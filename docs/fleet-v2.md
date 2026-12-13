@@ -3428,38 +3428,76 @@ M2-B, M2-C and M2-D can run side by side once M2-A lands.
 
 ### 15.3 M3
 
-The contract is §17 to §24, §27 and §28's M3 rows, and §29.1 to §29.3. Shared files have one owner each: `src/main.rs`, `src/server.rs`'s `router()` and `src/control/api.rs` belong to M3-F; `src/execution/`, `src/control/store.rs`'s schema and `src/settings/registry.rs`'s `execution.*` keys to M3-A. A package with new routes serves them from its own module's `routes()` (`control::placement`, `control::changes`, `control::pools`), and M3-F merges each into `router()` with one line. Other packages send the owner the lines they need.
+The contract is §17 to §24, §27 and §28's M3 rows, and §29.1 to §29.3. **Every file M3 touches has one owner** (M3r1-B4), in the table after this one; a package that needs a line in another's file sends it to the owner. A package with new routes serves them from its own module's `routes()` (`control::placement`, `control::changes`, `control::pools`), and M3-F merges each into `router()` with one line.
 
-| Package | Scope | Owns | Needs | Runs alongside | Proves |
-| --- | --- | --- | --- | --- | --- |
-| **M3-A · Types, storage and settings** (W05, W10 pre) | §28.2's and §28.3's M3 additions; `src/execution/placement.rs` (§18.10) and `feed.rs` (§21.2); A3w and A6r in `transition.rs` and §4.2 (§27.1), uncounted requeues (§27.2); `control::store::migrate_m3` with every M3 table, column, index and trigger (§18.12, §19.5, §21.6, §21.7); table classes; §18.13's settings; decoding `m3/` | `src/execution/`, `src/control/store.rs` (schema, migrations), `src/fleet/tables.rs`, `docs/fleet.md` (its table), `src/settings/registry.rs` (`execution.*`), `src/execution/fixtures.rs` | this document; M2-A merged (A21u, `Core.workers`) | nothing: it's first, and small | T22 (the rows) |
-| **M3-B · Scheduler and dispatch** (W05) | §18 but §18.11's worker side: eligibility, rank, fairness, permits, pools, explain (`src/scheduler/`); the pass off the lock, `commit_plan`'s recheck, the fast path, A3w in `drive` (`control::dispatch`); the folder rule and the project key (`control::normalize`); §3.8's workspace keys in `place_in`; `Prepare.source = LocalClone`; the placement routes (§28.4) | `src/scheduler/`, `src/control/dispatch.rs`, `src/control/normalize.rs`, `src/control/placement.rs` (new) | M3-A | M3-C, M3-D, M3-E, M3-I | T06, T22, P02 with M3-Q |
-| **M3-I · Isolated Git workspaces** (W06 core) | §18.11's worker side: `WorkspaceCaps.repos` from Build's and Review's configured clones, `Prepare` from a `LocalClone`, release by disposition | `src/worker/workspace.rs` (new), `Prepare`'s Git branch in `src/worker/commands.rs` | M3-A | M3-B, M3-C, M3-D, M3-E | T09 (clean Git) |
-| **M3-C · Rex adapter on rex-rs** (§8.8, §22) | The dependency (§22.1); `RexBackend::Api` and every operation (§22.2); choosing and falling back (§22.3); the local follower on rex-rs (§22.4); the key's retry rule (§22.5); MockServer tests | `Cargo.toml`, `Cargo.lock`, `src/worker/rex.rs`, `src/runtime/rex.rs` (the local follower) | M3-A | M3-B, M3-D, M3-E, M3-I | T02, T03, T21; P01 on the Api backend with M3-Q |
-| **M3-D · Change feed and compaction** (W10 core) | `/api/v1/snapshot`, `/api/v1/changes`, the `changes` hint (§21); `Store::changed`; feed and event-store compaction (§21.5, §21.6), and the stale-epoch rule in admission | `src/control/changes.rs` (new), `src/control/compact.rs` (new), `src/store.rs` (`Store::changed` only), `src/control/admit.rs` (the floor's check only) | M3-A | M3-B, M3-C, M3-E, M3-I | T08, T16 (feed) |
-| **M3-E · Pools, grants and rotation** (W08 rest) | §19: host pools and their routes, provider routes, grant changes and `ExchangeResponse.grant`, invites naming pools and labels, rotation by invite on both sides; §20.1's register `retry_after_ms` | `src/control/pools.rs` (new), `src/control/enroll.rs`, `src/control/worker_api.rs`, `src/worker/remote.rs`, `src/worker/rotate.rs` (new) | M3-A; M2-A merged | M3-B, M3-C, M3-D, M3-I | T07 (rotation, drain), T09 (pools) |
-| **M3-F · Owner API, CLI, admission and operations** (W10, W18 core) | The complete `WorkerView` and `ProviderView` (§23.2), `RunState`'s additions; admission limits (§20); every §23.1 command; `wh doctor`'s fleet checks (§23.3); `wh worker status` (§23.4); fleet attention items; merging the route modules | `src/control/api.rs`, `src/control/admission.rs` (new), `src/runs_cli.rs`, `src/main.rs`, `src/server.rs` (`router()`), `src/complete.rs`, `src/doctor.rs`, `src/evidence.rs` (`attention`) | M3-A; M3-B, M3-D and M3-E's route modules (it can start on the fixtures) | M3-G, M3-H | T08 (admission), T16 (CLI) |
-| **M3-G · Web and phone** (W11) | §24.1 and §24.2: the picker and its preview, the explanation, workers with grant and rotate, pools, fleet attention; `RunBook` on the feed (§21.8) | `web/src/` | M3-F (it can start on the fixtures) | M3-H, M3-Q | T16, T09 |
-| **M3-H · Mac app** (W12) | §24.3: M2's runs, run detail, workers and attention, from the feed, with typed models decoding the fixtures; M3's explanation read-only | `mac/Sources/Wheelhouse/` | M3-D, M3-F | M3-G, M3-Q | T16 (Mac) |
-| **M3-Q · Qualification** | §29.3: the simulator, T06, T07, T08, T22, P02, P03 (simulated), P01 again on the Api backend, the `placement` e2e suite, M3's kill points | `src/control/sim.rs` (new, test-only), `src/fault.rs` (M3's points), `scripts/placement-e2e.sh` (new), `scripts/e2e.sh` (registration), `scripts/p01-real-rex.sh` | all of M3 | | T06, T07, T08, T22, P02, P03, P01 |
+| Package | Scope | Needs | Runs alongside | Proves |
+| --- | --- | --- | --- | --- |
+| **M3-A · Types, storage, views and settings** (W05, W10 pre) | §28.2's and §28.3's M3 additions; `src/execution/placement.rs` (§18.10), `feed.rs` (§21.2) and `views.rs` (§23.2), with their builders in `control::views` (M3r1-B4); A3w and A6r in `transition.rs` and §4.2, `counted` in `run_step` (§27); `migrate_m3` and its call, every M3 table, column, index and trigger (§18.12, §19.5, §21.5–§21.7), and the store's column plumbing (`RunRow`, `insert_run`, `put_run_moved`, the allocation helpers and `held`); `Store::changed`, the store-instance check and `Store::restore_from`, the bulk flag in `insert_ordered_batch`; the worker's capabilities (`repos`, `modes`, `local_clone`, `Limits.slots`, `disk_free_mb`); `Clock` (§18.14); table classes; §18.13's settings; decoding `m3/` | this document; M2-A merged (A21u, `Core.workers`) | nothing: it's first | T22 and T08 (pre: the rows, triggers and fixtures) |
+| **M3-B · Scheduler, dispatch and run edges** (W05) | §18 but §18.11's worker side: eligibility (row 0 included), rank, fairness, permits, explain and preview (`src/scheduler/`); the pass with `Facts`, held dockets, locked keys, `commit_plan`'s recheck, the fast path, A3w at the start of the pass (`control::dispatch`); the retry placed by the pass, `Dispatch::place` removed (M3r1-S1), A28 supersede holding allocations; R1's new columns (`control::accept`); R4 counted or not, `queue_seq` kept, A16 releasing only the slot and A17 charging it again, the receipt-by-enrollment check (`control::admit`); the folder rule, the project key and replays across the upgrade (`control::normalize`); §3.8's workspace keys in `place_in`; `Prepare.source = LocalClone`; the placement routes | M3-A | M3-C, M3-D, M3-E, M3-I | T06, T22, P02 with M3-Q |
+| **M3-I · Isolated Git workspaces** (W06 core) | §18.11's worker side: `Prepare` from a `LocalClone`, per-clone serialized fetches, release on every end, the sweeper (M3r1-S15) | M3-A | M3-B, M3-C, M3-D, M3-E | T09 (clean Git) |
+| **M3-C · Rex adapter on rex-rs** (§8.8, §22) | The dependency and the three bumps (§22.1); `RexBackend::Api` and every operation (§22.2); choosing and falling back (§22.3); the local follower on rex-rs (§22.4); the key's resend rule (§22.5); MockServer tests | M3-A | M3-B, M3-D, M3-E, M3-I | T02, T03, T21; P01 on the Api backend with M3-Q |
+| **M3-D · Change feed and compaction** (W10 core) | `/api/v1/snapshot`, `/api/v1/changes`, the `changes` hint (§21.2–§21.4, §21.8); feed and event-store compaction (§21.5, §21.6) | M3-A | M3-B, M3-C, M3-E, M3-I | T08, T16 (feed) |
+| **M3-E · Pools, grants, rotation and links** (W08 rest) | §19 but the provider routes (M5): host pools and their routes, grant changes and `ExchangeResponse.grant` (applied before commands), grant declines uncounted, invites naming pools and labels, rotation by invite on both sides with `exec_worker_keys` and `worker.seed.next`; the register limit and its `retry_after_ms` (§20.1); `Links` on the `Clock`, `exec_workers.obs_quality` written on transitions; a revoke releasing held allocations (M3r1-S7); `control::embedded`'s grant, `rekeyed` and re-register (M3-C's line) | M3-A; M2-A merged | M3-B, M3-C, M3-D, M3-I | T07 (rotation, drain, revoke), T09 (pools) |
+| **M3-F · Owner API, CLI, admission and operations** (W10, W18 core) | The owner routes on `control::views` (§23.2), `RunState`'s additions; run admission limits (§20); every §23.1 command, `wh store restore`; `wh doctor`'s fleet checks (§23.3); `wh worker status` (§23.4); fleet attention items; a mark-lost on a revoked worker releasing (M3r1-S7); merging the route modules | M3-A; M3-B, M3-D and M3-E's route modules (it can start on the fixtures) | M3-G, M3-H | T08 (admission), T16 (CLI) |
+| **M3-G · Web and phone** (W11) | §24.1 and §24.2: the picker and its preview, the explanation, workers with grant and rotate, pools, fleet attention; `RunBook` on the feed (§21.8) | M3-F (it can start on the fixtures) | M3-H, M3-Q | T16, T09 |
+| **M3-H · Mac app** (W12) | §24.3: M2's runs, run detail, workers and attention, from the feed, with typed models decoding the fixtures; M3's explanation read-only | M3-D, M3-F | M3-G, M3-Q | T16 (Mac) |
+| **M3-Q · Qualification** | §29.3: the simulator on `FakeClock`, T06, T07, T08, T22, P02, P03 (simulated), P01 again on the Api backend, the `placement` e2e suite, M3's kill points | all of M3 | | T06, T07, T08, T22, P02, P03, P01 |
+
+**Who owns each file M3 touches (M3r1-B4):**
+
+| File | Owner | Lines others send |
+| --- | --- | --- |
+| `src/execution/` (all), `src/execution/fixtures.rs` | M3-A | |
+| `src/clock.rs` (new) | M3-A | |
+| `src/control/store.rs`, `src/control/views.rs` (new) | M3-A | queries a package needs go in its own module, not here |
+| `src/store.rs` | M3-A | |
+| `src/fleet/tables.rs`, `docs/fleet.md` (its table) | M3-A | |
+| `src/settings/registry.rs` (`execution.*`) | M3-A | |
+| `src/worker/link.rs` (capabilities, limits, disk) | M3-A | |
+| `src/scheduler/` | M3-B | |
+| `src/control/dispatch.rs`, `normalize.rs`, `placement.rs` (new), `accept.rs`, `admit.rs` | M3-B | M3-D: the event floor's check (§21.6); M3-E: the receipt check by enrollment (§18.12) |
+| `src/worker/workspace.rs` (new), `src/worker/commands.rs` | M3-I | M3-E: the Offer's grant declines |
+| `Cargo.toml`, `Cargo.lock`, `src/worker/rex.rs`, `src/runtime/rex.rs` | M3-C | |
+| `src/control/changes.rs` (new), `src/control/compact.rs` (new) | M3-D | |
+| `src/control/pools.rs` (new), `enroll.rs`, `worker_api.rs`, `embedded.rs`, `src/worker/remote.rs`, `src/worker/rotate.rs` (new) | M3-E | M3-C: `embedded`'s re-register on a backend switch |
+| `src/control/api.rs`, `src/control/admission.rs` (new), `src/runs_cli.rs`, `src/main.rs`, `src/server.rs` (`router()`), `src/complete.rs`, `src/doctor.rs`, `src/evidence.rs` (`attention`), `src/hub.rs` (`Shared.admission`), `src/worker/status.rs` (new) | M3-F | each package: its `routes()` and accessors |
+| `web/src/` | M3-G | |
+| `mac/Sources/Wheelhouse/` | M3-H | |
+| `src/control/sim.rs` (new), `src/fault.rs` (M3's points), `scripts/placement-e2e.sh` (new), `scripts/e2e.sh`, `scripts/p01-real-rex.sh` | M3-Q | |
 
 Order: M3-A; then M3-B, M3-C, M3-D, M3-E and M3-I together; then M3-F; then M3-G and M3-H together; then M3-Q. M3 ships to the two Macs once M3-Q passes on the integrated head; the Mac app's placement picker may follow in M4 (§24.3).
 
 ### 15.4 M4
 
-The contract is §25 to §27, §28's M4 rows and §29.4. `src/execution/`, `src/control/store.rs`'s schema and the settings keys belong to M4-A; `src/control/api.rs`, `src/main.rs`, `src/server.rs`'s `router()` and the CLI to M4-G; `src/control/dispatch.rs` to M4-C (M3-B's in M3). §31's **Blocked** item doesn't block any package: M4-B builds against `scripts/fake-gh`, and the credential is a setting of the publisher's interface.
+The contract is §25 to §27, §28's M4 rows and §29.4. Jordan's answers #23 and #24 (§31) settle what was **Blocked**, so nothing blocks a package. **Every file M4 touches has one owner** (M4r1-S12), in the table after this one.
 
-| Package | Scope | Owns | Needs | Runs alongside | Proves |
-| --- | --- | --- | --- | --- | --- |
-| **M4-A · Types and storage** (W13 pre) | `src/execution/effect.rs` (§25.3); `Checkpoint`, `FileChange`, `Excluded`, `ResultSpec` (§26.5, §26.6); protocol minor 1 (§28.1); §28.2's and §28.3's M4 additions; `EffectId`; A19t's outcomes (§27.3); `migrate_m4` (`exec_effects`, `exec_lineages`, `exec_checkpoints`, `exec_results`, their feed triggers); table classes; decoding `m4/` | `src/execution/`, `src/control/store.rs` (schema), `src/fleet/tables.rs`, `docs/fleet.md` (its table), `src/settings/registry.rs` (M4 keys), `src/execution/fixtures.rs` | M3 merged | nothing | T13, T15 (pre) |
-| **M4-B · Publisher and effect ledger** (W13) | §25: `control::role::intake`; the publisher's loop, kinds, preflight and lookups, push mechanics from a verified bundle, order, generation, restore (E13), kill switch, attention; `control::effects` (the table, `propose`, `authorize`, `invalidate`, `settled`, routes); the grep rule; fake-gh's fault flags | `src/control/publisher/` (new), `src/control/effects.rs` (new), `src/control/role.rs` (new), `scripts/fake-gh` | M4-A | M4-C, M4-F | T15, T14 (provider side), T20 (provider half) |
-| **M4-C · Workspaces, results and checkpoints** (W06) | §26.3 to §26.6: inputs, `blind`, bundles (`control::bundles`), the writable lineage, cutting, verifying and restoring checkpoints, moving a lineage, the PUT grace window, result markers and admission, A19 and A19t outcomes, `Refresh` | `src/worker/workspace.rs`, `src/worker/results.rs` (new), `src/worker/checkpoint.rs` (new), `src/control/{results,checkpoints,bundles,lineages}.rs` (new), `src/control/dispatch.rs`, `src/control/admit.rs` (the new non-transition events), `src/control/agent_tx.rs` (A19t's outcome), `src/control/worker_api.rs` (the grace window) | M4-A | M4-B, M4-F | T13 |
-| **M4-F · Checks: reported and repeated** (W13) | §26.7: `RunChecks` on the worker, `ChecksReported`, `check-report` entries, the control plane's repeat, evidence's words | `src/worker/checks.rs` (new), `src/control/checks.rs` (new), `src/checks.rs`, `src/evidence.rs` | M4-A | M4-B, M4-C | T10 |
-| **M4-D · Review through the dispatcher** (W14) | §26.1 to §26.3, §26.6, §26.8 for Review: reviewers and the checker as runs, inputs and briefs at `.tmp/inputs/`, results, `Refresh` and deltas, checker-only refresh, posting through effects, the legacy path for the laptop's in-flight reviews | `src/review/`, `scripts/review-e2e.sh` | M4-B, M4-C | M4-E | T14 |
-| **M4-E · Build through the dispatcher** (W15) | §26.1, §26.2, §26.5, §26.9 for Build: roles as runs on the lineage, the checker from the bundle, checks through M4-F, the gates as approvals, push, PR and address effects, the legacy path for in-flight Builds | `src/build/`, `scripts/build-e2e.sh` | M4-B, M4-C, M4-F | M4-D | T15, T13 (Build's handoff), T12 |
-| **M4-G · Owner API and CLI** | §28.4's M4 routes merged, `wh effect`, `wh lineage`, `RunState.results`, `wh doctor`'s effect line, the Unknown effect's attention item | `src/control/api.rs`, `src/runs_cli.rs`, `src/main.rs`, `src/server.rs` (`router()`), `src/complete.rs`, `src/doctor.rs` | M4-B, M4-C (it can start on the fixtures) | M4-D, M4-E, M4-H | T16 (CLI) |
-| **M4-H · Web, phone and Mac** | Effects (list, detail, authorize, resolve), lineages, results on a run's detail, Review's and Build's runs; the Mac app's M3 placement picker | `web/src/`, `mac/Sources/Wheelhouse/` | M4-G | M4-Q | T16 |
-| **M4-Q · Qualification** | §29.4: T13, T14, T15 and T20's provider half end to end on stand-ins, M4's kill points | `src/fault.rs` (M4's points), `scripts/effects-e2e.sh` (new), `scripts/e2e.sh` (registration) | all of M4 | | T13, T14, T15, T20 (provider half) |
+| Package | Scope | Needs | Runs alongside | Proves |
+| --- | --- | --- | --- | --- |
+| **M4-A · Types, storage and hooks** (W13 pre) | `src/execution/effect.rs` (§25.3, `Lookup` included); `Checkpoint`, `FileChange`, `Excluded`, `ResultSpec` (§26.5, §26.6); protocol minor 1 (§28.1); §28.2's and §28.3's M4 additions; `EffectId`; A3b and A19t's outcomes (§27); `migrate_m4` (`exec_effects`, `exec_lineages`, `exec_checkpoints`, `exec_results`, `finish_requested_at`, `wj_results`, their feed triggers) and the `engine` migration's helper; the hook registry (`control::hooks`, M4r1-S12); table classes; decoding `m4/` | M3 merged | nothing | T13, T15 (pre) |
+| **M4-B · Publisher and effect ledger** (W13) | §25: `control::role::intake` and the refusal of `wh review on` and `wh build resume` (`controllers`); the publisher's loop, lookups (`control::publisher::lookup`), the absence rules, the status table, push mechanics from a verified bundle, order, generation and task joins, restore (E13), kill switch, durable hooks; `control::effects` (the table, `propose`, `authorize` with chains, `invalidate`, `settled`, `retry`, routes); the grep test (`#[ignore]`); fake-gh's commands and fault flags (below) | M4-A | M4-C, M4-F | T15, T14 (provider side), T20 (provider half) |
+| **M4-C · Workspaces, results and checkpoints** (W06) | §26.3 to §26.6: inputs and their purposes, `blind` clones, full and thin bundles (`control::bundles`, A3b), the writable lineage and its states, cutting, verifying (with the recomputed tree) and restoring checkpoints, moves with preview, `accept_loss` and `restore_from_branch`, `ReleaseLineage`, the blob routes and quotas, result markers, versions and admission, `finish`, A19 and A19t outcomes, A19t's wait for results, `Settle` beyond the embedded worker, `Refresh` | M4-A | M4-B, M4-F | T13 |
+| **M4-F · Checks: reported and repeated** (W13) | §26.7: `RunChecks` in a scratch worktree on the worker, `ChecksReported` with its generation, `check-report` entries, the control plane's repeat | M4-A | M4-B, M4-C | T10, T15 (the repeat opens its gate) |
+| **M4-D · Review through the dispatcher** (W14) | §26.1 to §26.3, §26.6, §26.8 for Review: `engine`, reviewers and the checker as runs, inputs at `.tmp/inputs/`, `/agent/v1`'s blind refusals, results, `Refresh` and deltas, checker-only refresh, `finish`, proposals at preview and posting through effects, `review::on_effect`, the legacy path renamed `legacy_run` | M4-B, M4-C | M4-E, M4-G | T14 |
+| **M4-E · Build through the dispatcher** (W15) | §26.1, §26.2, §26.5, §26.9 for Build: `engine`, roles as runs on the lineage, the checker from the bundle, checks through M4-F, the gates as approvals of whole chains, push, PR, reviewers and address effects, `build::on_effect`, §25.9's actions, the legacy path renamed `legacy_open_pr` and `legacy_push` | M4-B, M4-C, M4-F | M4-D, M4-G | T15, T13 (Build's handoff), T12 |
+| **M4-G · Owner API, CLI and attention** | §28.4's M4 routes merged, `wh effect`, `wh lineage`, `RunState.results`, `wh doctor`'s effect line, every effect attention item (§25.6, M4r1-S12) and evidence's report words (from M4-F) | M4-B, M4-C (it can start on the fixtures) | M4-D, M4-E, M4-H | T16 (CLI) |
+| **M4-H · Web, phone and Mac** | Effects (list, detail, authorize, deny, retry, resolve), lineages (preview and move, restore from a branch), results on a run's detail, Review's and Build's runs; the Mac app's M3 placement picker | M4-G | M4-Q | T16 |
+| **M4-Q · Qualification** | §29.4: T13, T14, T15 and T20's provider half end to end on stand-ins, M4's kill points; un-ignores the grep test | all of M4 | | T13, T14, T15, T20 (provider half) |
+
+**Who owns each file M4 touches (M4r1-S12):**
+
+| File | Owner | Lines others send |
+| --- | --- | --- |
+| `src/execution/`, `src/execution/fixtures.rs`, `src/control/store.rs` (schema), `src/control/hooks.rs` (new), `src/fleet/tables.rs`, `docs/fleet.md`, `src/settings/registry.rs` (M4 keys) | M4-A | |
+| `src/control/publisher/` (new, `lookup` included), `src/control/effects.rs` (new), `src/control/role.rs` (new), `src/fleet/controllers.rs` (the refusal), `scripts/fake-gh` | M4-B | |
+| `src/worker/workspace.rs`, `results.rs` (new), `checkpoint.rs` (new), `commands.rs`, `remote.rs` (their M4 parts: restore, `Refresh`, `RunChecks` routing, `Finish`, `ReleaseLineage`, the new events), `src/agents.rs` (A19t's wait), `src/control/{results,checkpoints,bundles,lineages}.rs` (new), `dispatch.rs`, `admit.rs`, `agent_tx.rs`, `worker_api.rs` (all blob routes) | M4-C | M4-F: `worker::checks::run`, called from `commands.rs` |
+| `src/worker/checks.rs` (new), `src/control/checks.rs` (new), `src/checks.rs` | M4-F | |
+| `src/review/`, `src/control/agent_api.rs` (blind refusals), `scripts/review-e2e.sh` | M4-D | |
+| `src/build/`, `scripts/build-e2e.sh` | M4-E | |
+| `src/control/api.rs`, `src/runs_cli.rs`, `src/main.rs`, `src/server.rs` (`router()`), `src/complete.rs`, `src/doctor.rs`, `src/evidence.rs` | M4-G | M4-F: `evidence::of`'s report words; M4-B: the attention items' data |
+| `web/src/`, `mac/Sources/Wheelhouse/` | M4-H | |
+| `src/fault.rs` (M4's points), `scripts/effects-e2e.sh` (new), `scripts/e2e.sh` | M4-Q | |
+
+**fake-gh for M4 (M4r1-S12, owned by M4-B).** `scripts/fake-gh` answers, from files in `$WH_FAKE_GH`: `api --include` (and `-i`) with a status line and headers for `GET repos/{r}/pulls?head=…&state=all`, `…/pulls/{n}`, `…/pulls/{n}/reviews`, `…/pulls/{n}/comments`, `…/issues/{n}/comments`, and `POST` to the reviews, comment replies, issue comments, `pulls` and `requested_reviewers`; `pr view`, `pr list --state all`. Every write is logged in `writes.jsonl`, as now. Its fault flags are files: `drop-after-write` (make the write, log it, then exit as a dropped connection), `list-lag-s` (a new object is missing from lists for N s), `list-5xx` (lists answer 502), `rate-limit` (writes answer 429, or 403 with `x-ratelimit-remaining: 0`), `already-exists` (a `pulls` POST answers 422 "A pull request already exists").
 
 Order: M4-A; then M4-B, M4-C and M4-F together; then M4-D, M4-E and M4-G together; then M4-H; then M4-Q.
 
@@ -3560,7 +3598,7 @@ Nothing here blocks M1.
 | --- | --- |
 | Code baseline | `7f5307e` (`feat/fleet-v2`: M0, M1, M2-E's phase 1). Line numbers below are at that commit. |
 | M2-A's branch | `fleet-v2/m2-a-transport` at `8a56c94`, under review: `src/control/{worker_api,enroll}.rs`, `src/worker/remote.rs`, V14a–h and A21u. Its §10 is the transport M3 builds on. Where M3 touches its files, it says so. |
-| rex-rs | crate `rex-rs` 0.1.1 on crates.io, API revision 31 (Rex 1.0.1), repository `42f24b8` |
+| rex-rs | crate `rex-rs` 0.1.1 on crates.io, API revision 31 (Rex 1.0.1): tag `v0.1.1`, commit `208f531` (M3r1 notes) |
 | Yard | `a06e50e`: `poc/README.md`, `docs/yard-plan.html` §10–§11, `poc/deckhand/src/main.rs` |
 
 ### 17.1 What M3 and M4 deliver
@@ -3574,7 +3612,7 @@ Nothing here blocks M1.
 
 | Item | Where it lands |
 | --- | --- |
-| Provider pools in use (Yard as a provider, sandbox workers, `whsbx1` credentials issued), headless enrollment | Designed in §10.9, §13 and §30; built after M5's decision. M3's scheduler places onto elastic pools already (§18.5), tested against a fake provider only. |
+| Provider pools in use (Yard as a provider, sandbox workers, `whsbx1` credentials issued), headless enrollment | Designed in §10.9, §13 and §30; built after M5's decision. M3 has the types and `eligible_pool`'s unit tests only; the provider path (routes, commands, `ReserveCapacity` at A1) is built in M5 with `scripts/fake-yard` (M3r1-S19). |
 | A Kubernetes worker | Needs a new decision (S-30 M5). Not planned here. |
 | Linear writes through the effect ledger | After M4. `src/linear.rs` keeps writing as it does. |
 | Teams in the run model | Unchanged (§6.4, N9). Shared dockets stay on the legacy path through M4. |
@@ -3597,6 +3635,7 @@ Nothing here blocks M1.
 | S6 | Nothing heavy under the hub lock. Each stage below says where it runs (§18.1). |
 | V2, V12 | Entries a committed edge can't sign while the pen is away queue in `exec_record_outbox`. No automatic close while a run is live. Both hold for every run M4 dispatches. |
 | §6.1 | No new record kind. M3 and M4 add `data.what` values to `observed` only: `check-report` (§26.7), `effect` (§25.4) and `lineage` (§26.5). |
+| V2 | Effect, lineage and check-report entries go through `Signer::sign`, which queues them in `exec_record_outbox` while a docket's pen is away (M4r1-S10). |
 | §10.5, V14c | Per-stream sequences, no ack across a hole, per-enrollment commands. Compaction keeps those rules (§21.6). |
 
 ### 17.4 How the choices steer toward Yard
@@ -3623,27 +3662,56 @@ The dispatcher's pass (`dispatch::pass`, `src/control/dispatch.rs:720`) holds th
 
 | Step | What | Lock | Code |
 | --- | --- | --- | --- |
-| 1 | Copy the memory facts: each remote worker's last exchange (M2-A's `Core.workers`, `worker_api::Links`), whether the embedded link registered (`Runs::linked`), the fairness state (`Runs::fair`), the pass number | the hub lock, held only to copy: no store access | `dispatch::facts(&Core) -> Facts` |
+| 1 | **Withdraw what's stuck** (A3w, §18.8: M3r1-S9), then copy the memory facts (`Facts`, below) | the hub lock: one `Core::commit` for the withdrawals, then memory copies only | `dispatch::withdraw(&mut Core, &dyn Clock)`, `dispatch::facts(&Core) -> Facts` |
 | 2 | Read the snapshot and the demand from one read transaction | none: a reader (`Store::readers()`, `src/store.rs:870`) | `dispatch::snapshot_on(&Connection, &Facts, &Settings) -> (Snapshot, Vec<Demand>)` |
 | 3 | Eligibility, rank, fairness, permits: the plan | none: pure | `scheduler::plan(&Snapshot, &[Demand], &Fair) -> Plan` |
-| 4 | Reserve: each planned offer rechecked and committed (A1), each wait's reason written when it changed | the hub lock, one `Core::commit` with a savepoint per placement | `dispatch::commit_plan(&mut Core, &Plan) -> Committed` |
-| 5 | Drive what's placed (Prepare, withheld Activates), withdraw what's stuck (§18.8) | the hub lock, as today's `drive` | `dispatch::drive` |
+| 4 | Reserve: each planned offer rechecked and committed (A1), each wait's reason written when its code changed | the hub lock, one `Core::commit` with a savepoint per placement and per wait | `dispatch::commit_plan(&mut Core, &Plan, &Facts) -> Committed` |
+| 5 | Drive what's placed (Prepare, withheld Activates) | the hub lock, as today's `drive` | `dispatch::drive` |
 | 6 | Spawn basic creates; wake links | none | as today |
 
-Explain (§18.10) runs off the lock on a reader, on request, with the same `scheduler::explain`. Step 4's recheck is what makes an off-lock plan safe: the plan is a proposal, and only a committed A1 reserves anything.
+```rust
+// src/control/dispatch.rs (M3): what step 1 copies, so nothing in 2–4 reads memory under the lock again.
+pub struct Facts {
+    pub clock: Arc<dyn Clock>,                       // §18.14 (M3r1-S17)
+    pub now_mono_ms: u64,                            // clock.mono() at the copy
+    pub now: String,                                 // clock.wall() at the copy, RFC 3339 ms
+    pub embedded_linked: bool,                       // Runs::linked
+    /// Per remote worker, from M2-A's `worker_api::Links`.
+    pub links: BTreeMap<WorkerId, LinkFacts>,
+    /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held` (M3r1-B3).
+    pub held: BTreeMap<String, ReasonCode>,
+    pub fair: Fair,                                  // Runs::fair
+    pub pass: u64,
+}
 
-**The recheck (step 4), per planned offer, inside its savepoint:**
+pub struct LinkFacts {
+    pub since_last_exchange_ms: u64,                 // from the last exchange, or from this control plane's boot if none since (M3r1-S9)
+    pub minor: u16,
+    pub features: BTreeSet<String>,
+    pub capacity: Option<CapacityNow>,               // its last report; none before its first exchange after a restart (M3r1-S6)
+}
+```
 
-1. The run: `status = queued`, `desired = run`, `revision` equal to the plan's, no attempt that isn't Ended. Else skip it: nothing written.
-2. A1's checks as today (`place_in`, `src/control/dispatch.rs:518`): `Signer::writable` (a pen away holds the run `pen_away`, S8), authority generation.
-3. The worker: `exec_workers.state = 'active'`, `enrollment` equal to the snapshot's.
-4. Its slots: `SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state <> 'released'` on the new `exec_allocations_class` index (§18.12), plus this run's slots, within its effective slots (§18.7) and the interactive reserve (§18.6).
-5. Each permit the plan names: the same sum on `permit:<account>`, within the account's `max` (§18.9).
-6. A writable lineage's key: the `exec_attempts_writer` index refuses a second writer; the savepoint rolls back and the run waits `workspace_locked`. (M4) Its `exec_lineages` row still names the planned home (or none) at the generation the snapshot read: a lineage that moved meanwhile is re-planned.
+**Held runs aren't planned (M3r1-B3).** `Runs::held` becomes a map that lasts across passes: commit's recheck adds a docket when it holds a run for it (`pen_away`, `docket_not_writable`), and an entry goes when a `docket` or `pen` event for that docket arrives (the loop already watches them, §7.5), or after 60 s, whichever is first. `snapshot_on` leaves every run on a held docket out of `Demand`; its explanation says `Stage::Held`, and its stored queue reason stays. So a run whose pen is on the laptop for a day never takes a slot in the plan, and commit's `Signer::writable` check is only a recheck.
 
-A failed recheck rolls back that placement's savepoint only, leaves the run queued with no revision change, and wakes the dispatcher once more. A database error stops the commit, as admission's does.
+Explain (§18.10) runs off the lock on a reader, on request, with the same `scheduler::explain` and the dispatcher's current `Facts`. Step 4's recheck is what makes an off-lock plan safe: the plan is a proposal, and only a committed A1 reserves anything.
+
+**The recheck (step 4), per planned offer, inside its savepoint (M3r1-S2):**
+
+1. The run: `status = queued`, `desired = run`, `revision` equal to the plan's, no attempt that isn't Ended.
+2. A1's checks as today (`place_in`, `src/control/dispatch.rs:518`): `Signer::writable` (a pen away holds the run `pen_away`, S8, and adds its docket to `Runs::held`), authority generation.
+3. The worker: `exec_workers.revision` equal to the snapshot's (the column triggers of §21.7 raise it on any change to state, grant, label, enrollment, capabilities or observation, so this covers a drain, a revoke, a narrowed grant and a removed repo, M3r1-S2a); for a named host pool, `exec_pools.revision` and `generation` equal to the snapshot's.
+4. Its slots: `SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state <> 'released'` on the new `exec_allocations_class` index (§18.12), plus the worker's `unmanaged` from the same `Facts` the plan used, plus this run's slots, within its effective slots (§18.7) and the interactive reserve at the plan's `effective` priority (§18.6) (M3r1-S2b).
+5. Its permits: the applying accounts and each `max` **recomputed from the current `execution.accounts`** (not the plan's), and the same sum on each `permit:<account>` within it (M3r1-S2c).
+6. A writable lineage's key: free of any attempt not Ended or `held`, and (M4) its `exec_lineages` row naming the planned home (or none) at the generation the snapshot read.
+
+**A failed recheck writes nothing (M3r1-S2f).** Its savepoint rolls back, the run stays queued with its stored reason and revision, and the next pass plans it again from a fresh snapshot; its explanation is computed live (§18.10). The dispatcher is woken again at most once per pass for all failed rechecks together (M3r1-S2e). **A wait** is written in a savepoint of its own, only when its code changed, and only if the run's revision is still the plan's; otherwise it's skipped (M3r1-S2d). A database error stops the commit, as admission's does.
+
+**Locked keys are planned, not discovered (M3r1-S2e).** The snapshot holds `locked`: every non-folder workspace key that an attempt not Ended, or `held` (V8), still holds. A run whose writable key is in it waits `workspace_locked` in the plan and takes no slot there, so a lineage held by a Quarantined attempt never costs other runs a slot pass after pass.
 
 **The fast path at submit.** `submit_in` (`src/control/dispatch.rs:337`) places a new run at once, under the lock it already holds, only when no other run is queued with `desired = run`: it builds the snapshot under the lock for that one run and calls the same `scheduler::plan`, and keeps its `Fair` as a pass does. Otherwise it wakes the dispatcher and returns; the next pass places it in its turn. A lone start costs what it costs today (P01), and no start skips the queue **[decided here]**.
+
+**A retry doesn't place inline (M3r1-S1).** R5 requeues the run (in A28's transaction for `wh run retry --supersede`) and wakes the dispatcher; the pass places it, or the fast path when nothing else waits. `Dispatch::place` (`src/control/dispatch.rs:1491`) and `place_tx` go, and so do `scheduler::choose` and `waiting`.
 
 ### 18.2 Types (`src/scheduler/mod.rs`)
 
@@ -3679,6 +3747,20 @@ pub struct Demand {
     pub lineage_home: Option<WorkerId>,
     /// M4: the protocol features its role needs (`exec_runs.policy.features`, §26.2); empty for M3's runs.
     pub needs: BTreeSet<String>,
+    /// M3r1-S3: workers that declined, or failed to prepare, this run's attempts, from
+    /// `exec_attempts` (`worker_id`, `end_reason`, `ended_at`): row 0 (§18.3).
+    pub declined: Vec<Declined>,
+    /// The workspace key it needs while it waits, for `Snapshot::locked` (M4's writable lineages).
+    pub writer_key: Option<String>,
+}
+
+/// One earlier attempt of the run that a worker declined or couldn't prepare (M3r1-S3).
+#[derive(Clone, Debug)]
+pub struct Declined {
+    pub worker: WorkerId,
+    pub reason: ReasonCode,
+    pub permanent: bool,                     // the Declined or PrepareFailed said so
+    pub ago_ms: u64,                         // since its `ended_at`, on Facts' clock
 }
 
 /// A fixed-capacity worker (an enrolled host, the embedded worker, a
@@ -3690,19 +3772,21 @@ pub struct Candidate {
     pub kind: WorkerKind,
     pub state: WorkerState,
     pub enrollment: EnrollmentGen,
-    /// Heard within `Tuning.stale_after_ms` on the control plane's monotonic
-    /// clock (M2-A's freshness); the embedded worker: its link registered.
+    pub revision: u64,                       // `exec_workers.revision`, for the recheck (M3r1-S2a)
+    /// `LinkFacts.since_last_exchange_ms < stale_after_ms`; the embedded worker:
+    /// `Facts.embedded_linked` (M3r1-S9).
     pub reachable: bool,
     pub grant: Grant,
     pub caps: Option<Capabilities>,          // its last Register's; none: never registered
     pub minor: u16,                          // the protocol minor its session negotiated (§28.1)
     pub features: BTreeSet<String>,          // its session's negotiated features (`Welcome.features`)
-    /// min(grant.max_slots, caps.limits.slots); `u32::MAX` is unlimited (§18.7).
+    /// min(grant.max_slots, caps.limits.slots), each 0 or `u32::MAX` read as
+    /// unlimited; `u32::MAX` is unlimited (§18.7, M3r1-S6).
     pub slots: u32,
     pub charged: u32,                        // §18.7
-    pub unmanaged: u32,                      // its last `CapacityNow.unmanaged_agents`
+    pub unmanaged: u32,                      // `LinkFacts.capacity`'s `unmanaged_agents`; 0 before its first report (M3r1-S6)
     pub preparing: u32,                      // its attempts in Offered, Reserved or Preparing
-    pub disk_free_mb: u64,                   // its last `CapacityNow.disk_free_mb`
+    pub disk_free_mb: Option<u64>,           // its last report; none (or a reported 0) is unknown, which passes row 12 (M3r1-S6)
     /// Repos it can prepare from a local clone: `WorkspaceCaps.repos` (§18.11).
     pub repos: BTreeSet<String>,
 }
@@ -3723,7 +3807,13 @@ pub struct PoolCandidate {
 
 /// A host pool an owner defined (§19.1).
 #[derive(Clone, Debug)]
-pub struct HostPool { pub name: String, pub projects: BTreeSet<String>, pub roles: BTreeSet<RoleKind> }
+pub struct HostPool {
+    pub name: String,
+    pub generation: u64,                     // `exec_pools.generation` (M3r1 notes): a re-created pool is a new one
+    pub revision: u64,                       // `exec_pools.revision`, for the recheck (M3r1-S2a)
+    pub projects: BTreeSet<String>,
+    pub roles: BTreeSet<RoleKind>,
+}
 
 /// An account whose concurrent agents are limited: a provider permit (§18.9).
 #[derive(Clone, Debug)]
@@ -3735,16 +3825,18 @@ pub struct Account {
     pub charged: u32,                        // allocations on `permit:<name>`
 }
 
-/// The scheduler's settings (§18.13), read once per pass.
+/// The scheduler's settings (§18.13), read once per pass. Not the wire's
+/// `Tuning` (§3.13), which the Welcome carries: this one stays in `src/scheduler/`.
 #[derive(Clone, Debug)]
 pub struct Tuning {
     pub interactive_reserve: u32,            // 1
     pub max_offers_per_pass: u32,            // 64
-    pub max_preparing: u32,                  // 4 per worker or pool
+    pub max_preparing: u32,                  // 4 per worker with finite slots, or pool; none for unlimited (M3r1 notes)
     pub normal_ages_ms: u64,                 // 600_000: normal waits like interactive after 10 min
     pub background_ages_ms: u64,             // 1_800_000: background like normal after 30 min, interactive after 40
     pub project_max_active: Option<u32>,     // none: no cap
     pub min_disk_mb: u64,                    // 2_048
+    pub declined_for_ms: u64,                // 600_000: row 0 (M3r1-S3)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3758,6 +3850,8 @@ pub struct Snapshot {
     pub hosts: BTreeMap<String, String>,      // as in M1 (S10)
     /// Live attempts per project (not Ended, or held), for `project_max_active`.
     pub active: BTreeMap<ProjectKey, u32>,
+    /// Non-folder workspace keys an attempt not Ended, or `held`, holds (M3r1-S2e).
+    pub locked: BTreeSet<String>,
     pub tuning: Tuning,
 }
 
@@ -3779,7 +3873,7 @@ pub struct Plan {
 pub struct Planned {
     pub run: RunId,
     pub revision: Revision,
-    pub to: Target,
+    pub to: Destination,
     pub slots: u32,
     pub permits: Vec<String>,                // accounts charged, one permit each
     pub flow: FlowKey,
@@ -3788,8 +3882,9 @@ pub struct Planned {
     pub note: PlacementNote,                 // §3.4, as `exec_attempts.placement`
 }
 
+/// Named so it isn't `spec::Target` or §24.1's `PlacementTarget` (M3r1-S16).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
+pub enum Destination {
     Worker { worker: WorkerId, kind: AttemptKind },          // A1 to a fixed worker
     Pool { provider: ProviderId, pool: String },             // A1 with ReserveCapacity (§10.9)
     Basic { worker: WorkerId },                              // A30, as in M1
@@ -3813,18 +3908,20 @@ pub fn eligible_pool(snap: &Snapshot, d: &Demand, p: &PoolCandidate) -> Result<(
 pub fn rank(d: &Demand, c: &Candidate) -> Rank;
 pub fn plan(snap: &Snapshot, demand: &[Demand], fair: &Fair) -> Plan;
 pub fn explain(snap: &Snapshot, demand: &[Demand], fair: &Fair, run: RunId) -> Explanation; // §18.10
+pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation;                    // §18.10, for a run not made
 ```
 
-`choose` and `waiting` (M1) stay as thin wrappers over `plan` for one run, so `place_tx` (a retry's A1 inside A28's transaction) keeps its signature.
+M1's `choose` and `waiting` go with `place_tx`: a retry is placed by the pass (M3r1-S1).
 
 ### 18.3 Eligibility
 
-A candidate is eligible for a run when every row below passes, checked in this order; the first that fails is the candidate's reason, and the rest are still evaluated for the explanation (§18.10). Rows 1 to 12 are static for the pass; 13 to 16 depend on what this pass placed before.
+A candidate is eligible for a run when every row below passes, checked in this order; the first that fails is the candidate's reason, and the rest are still evaluated for the explanation (§18.10). Rows 0 to 12 are static for the pass; 13 to 16 depend on what this pass placed before.
 
 | # | Check | Fails with | Passes when |
 | --- | --- | --- | --- |
+| 0 | Declined here (M3r1-S3) | `declined_here` | No earlier attempt of this run on this worker ended with a decline or a prepare failure (`Demand.declined`) that is `permanent`, or that ended under `declined_for_ms` (10 min) ago. A fixed tie hash would otherwise send the run back to the worker that just refused it. |
 | 1 | State | `worker_draining`, `worker_quarantined` (revoked workers aren't candidates) | `state = active`. A duplicate Rex or a cloned key quarantines a worker (§10.4, M2-A), so this row covers them. |
-| 2 | Reachable | `worker_unreachable` | Heard within `stale_after_ms` (30 s). No offer goes to a sleeping laptop; its register wakes the dispatcher (D2). |
+| 2 | Reachable | `worker_unreachable` | `LinkFacts.since_last_exchange_ms < stale_after_ms` (30 s), measured from the last exchange or, after a control-plane restart with none since, from its boot (M3r1-S9). The embedded worker: its link registered. No offer goes to a sleeping laptop; its register wakes the dispatcher (D2). |
 | 3 | Pin, pool | `not_in_pool` | `pin`: it's the pinned worker. `pool` naming a host pool: `grant.pools` holds the pool's name. `auto`: any. |
 | 4 | Role | `grant_role` | `grant.roles` holds the run's `RoleKind`, and so does the host pool's `roles` when one is named (empty means any). |
 | 5 | Project | `grant_project` | Git: the repo matches a pattern in `grant.projects`, and in the host pool's `projects` when one is named (empty means any). A folder: `grant.trust = owner` (a folder isn't matched against patterns). Patterns: `*`, `owner/*`, `owner/name`. |
@@ -3833,16 +3930,18 @@ A candidate is eligible for a run when every row below passes, checked in this o
 | 8 | Tools and labels | `missing_tool` | Each other `requires` entry is in `caps.tools`, or, written `label:<x>`, in `grant.labels` (§19.3). |
 | 9 | Agent | `missing_agent` | `caps.agents` has the run's app; with a model set, that `AgentCap.models` lists it, or is empty. |
 | 10 | Runtime | `runtime_unavailable` | A `RuntimeCap` of kind `rex` with `coverage: true` whose instance isn't quarantined. |
-| 11 | Workspace | `unsupported_mode`, `no_source` | Folder: `caps.workspace.folder`, and the run is pinned to it (§18.5). Git: the mode is in `caps.workspace.modes`; and the repo is in `repos` (a local clone, §18.11), or `caps.workspace.bundles` is set and the mode allows a bundle (M4, §26.4). Writable (M4): the lineage has no home, or this is it (`lineage_home`, §26.5). |
-| 12 | Disk | `disk_low` | `disk_free_mb ≥ min_disk_mb`. |
+| 11 | Workspace | `unsupported_mode`, `no_source` | Folder: `caps.workspace.folder`, and the run is pinned to it (§18.5). Git: the mode is in `caps.workspace.modes`; and the repo is in `repos` (a local clone, §18.11), or `caps.workspace.bundles` is set and the mode allows a bundle (M4, §26.4). Writable (M4): the lineage has no home, or this is it (`lineage_home`, §26.5); while it's `moving`, never the home it's moving away from (M4r1-S4). Any run whose writer key is in `Snapshot.locked` fails here too, as `workspace_locked`, for every candidate (M3r1-S2e). |
+| 12 | Disk | `disk_low` | `disk_free_mb ≥ min_disk_mb`. No report, or a reported 0, is unknown, and passes (M3r1-S6). |
 | 13 | Slots | `no_capacity` | `slots − charged − unmanaged ≥ spec.resources.slots`, counting what this pass placed. Unlimited slots always pass. |
 | 14 | Interactive reserve | `interactive_reserve` | The run's effective priority (§18.6) is `interactive`, or after it the worker keeps `interactive_reserve` slots free. A worker whose slots don't exceed the reserve has none. Unlimited slots have none. |
-| 15 | Preparing | `preparing_full` | `preparing < max_preparing`, counting this pass: no fan-out takes every worker's preparation at once. |
+| 15 | Preparing | `preparing_full` | `preparing < max_preparing`, counting this pass: no fan-out takes every worker's preparation at once. A worker with unlimited slots has no such limit, so a fleet of one queues nothing it didn't before (X10, M3r1 notes). |
 | 16 | Permits | `permit_exhausted` | Every account that applies (§18.9) has `charged < max`, counting this pass. |
 
-A provider pool (`eligible_pool`) runs rows 1 to 5 against the provider and its `grant`, rows 6 to 11 against `PoolOffer.capabilities` (`bundles` only: a sandbox has no local clone or folder, §12), row 13 against `PoolOffer.max` (none: unlimited), and rows 15 and 16 as for a worker. Rows 12 and 14 don't apply: a provider queues on its own (§10.9).
+**A per-worker permanent failure** (a `Declined {permanent: true}`, or a `PrepareFailed {permanent: true}` such as `no_source` or `unsupported_mode`) excludes that worker for the rest of the run's life (row 0), and requeues the run **uncounted** (R4, §27.2) when another candidate could still take it: `scheduler::any_other(&workers, &spec, &excluded)`, a pure check of rows 1 and 3 to 11 against the worker rows read in the admitting transaction. When the run is pinned, or no other candidate exists, it ends as today (R6, `not_started`) (M3r1-S3).
 
-Run-level checks come before any candidate, as in M1: the docket's pen (held `pen_away`, S8, at commit) and S10's basic host. **Unknown attempts are never a free slot** (§18.7).
+A provider pool (`eligible_pool`) runs rows 1 to 5 against the provider and its `grant`, rows 6 to 11 against `PoolOffer.capabilities` (`bundles` only: a sandbox has no local clone or folder, §12), row 13 against `PoolOffer.max` (none: unlimited), and rows 15 and 16 as for a worker. Rows 12 and 14 don't apply: a provider queues on its own (§10.9). **In M3 this is types and `eligible_pool`'s unit tests only (M3r1-S19):** M2-A has no provider principal, so the provider path (`ReserveCapacity` at A1, a provider's `ReleaseOffer`, provider routes) is built in M5 with `scripts/fake-yard` (§30.3).
+
+Run-level checks come before any candidate, as in M1: a run on a docket in `Facts.held` isn't in `Demand` at all (M3r1-B3; commit rechecks `Signer::writable`, S8), and S10's basic host. **Unknown attempts are never a free slot** (§18.7).
 
 ### 18.4 Rank
 
@@ -3850,7 +3949,7 @@ Among the eligible candidates, the highest `Rank` wins, compared field by field:
 
 1. **`affinity`.** 2: the worker holds the run's writable lineage (M4; row 11 already makes it the only one while the lineage has a home). 1: the repo is in its `repos`, so the checkout is a local fetch, not a clone. 0: neither. A folder run has one candidate (§18.5).
 2. **`origin`.** The submitting endpoint's worker (`exec_runs.origin_worker`), for `auto` only: M2's "the submitting endpoint's worker when eligible" (§7.5), now below affinity.
-3. **`free_permille`.** `(slots − charged − unmanaged − this run's slots) × 1000 / slots`, integer division, computed after this pass's earlier placements. Unlimited: 1000. More free first: load spreads.
+3. **`free_permille`.** `(slots − charged − unmanaged − this run's slots) × 1000 / slots`, integer division, the subtraction saturating at 0, computed after this pass's earlier placements. Unlimited slots (0 or `u32::MAX` in either `grant.max_slots` or `caps.limits.slots`, M3r1-S6): 1000. More free first: load spreads. It's computed for ineligible candidates too, for the explanation, so it never underflows or divides by zero (M3r1-S16).
 4. **`tie`.** Lower first: the first 8 bytes of `SHA-256("wh-rank/v1\n" || <run id hex> || "\n" || <worker id hex>)`, as 16 lowercase hex digits. Equal candidates rotate by run identity, deterministically (WH-FLEET §7 step 4). For a pool, the worker id is the provider's id.
 
 Fixed workers rank before elastic pools when both are eligible, which only an `auto` run with `requires: ["label:…"]` matching a provider could see: **`auto` never places onto a provider pool** **[decided here]**: sandboxes cost money, so only an explicit `pool` placement spends them. The display score in the explanation is `affinity × 100 + free_permille / 20 + (origin ? 10 : 0)`, close to WH-FLEET's "100 cache points plus 0 to 50 availability points"; ordering never reads it.
@@ -3867,7 +3966,9 @@ Fixed workers rank before elastic pools when both are eligible, which only an `a
 | `basic` | As M1 (S10). |
 | `this_device` | Pin to `Ctx.worker`, as M1. |
 
-**A folder is on one Mac (M3, §3.2's normalization).** A `folder` workspace with `auto`, or no placement, normalizes to `pin` with `Ctx.worker`: the path names a folder on the submitting endpoint's machine. With `pool`, it's refused `invalid_spec` ("a folder is on one Mac: pin the run to it"). A phone has no worker and is refused, as for `this_device`. Vector A is unchanged (the legacy route already pins); a v1 API body with a folder and `auto` now digests as a pin, as it always placed.
+**A folder is on one Mac (M3, §3.2's normalization).** A `folder` workspace with `auto`, or no placement, normalizes to `pin` with `Ctx.worker`: the path names a folder on the submitting endpoint's machine. With `pool`, it's refused `invalid_spec` ("a folder is on one Mac: pin the run to it"). A submit from the phone or the web reaches the hub with `Ctx::here`, whose worker is the hub's embedded one, so its folder runs pin to the hub's Mac, as they run today (M3r1 notes). Vector A is unchanged (the legacy route already pins); a v1 API body with a folder and `auto` now digests as a pin, as it always placed.
+
+**Replays across the upgrade (M3r1 notes).** A request accepted before M3 is answered from `exec_requests` by `(principal, request_id)` and compared with the digest stored then: the incoming spec is digested for that comparison with the rules it was accepted under (a folder with `auto` stays `auto`), when the stored row is older than meta `exec.m3_at` (set by `migrate_m3`). Stored digests and bytes are never recomputed.
 
 ### 18.6 Fairness
 
@@ -3897,13 +3998,15 @@ for class in [interactive, normal, background] (effective):
 every run not placed waits, with §18.10's code and text
 ```
 
+**`fair_share` (M3r1-S16).** A run that is eligible against the pass's starting snapshot, but whose every eligible candidate lost the slot, the reserve's slot, its preparation room or its permit to an earlier placement in the same pass, waits `fair_share`. So does a run the budget never reached. A run that was ineligible before the pass began waits with its candidates' own code.
+
 A wait is written (`hold`, `src/control/dispatch.rs:629`) only when its code changes, as today, so a queued run's revision doesn't churn with every pass; its stored text can lag behind its numbers ("7 of 8" once a slot frees), and `GET /api/v1/runs/{run}/placement` is always current.
 
 What this gives:
 
 - **Across projects and roles:** a flow is one project's runs of one role kind, so a Review fan-out (`reviewer`) and Build (`builder`, `checker`) on the same repo take turns, and so do two repos. Within a round every flow with something placeable places exactly one run.
 - **Work-conserving:** a flow with nothing placeable is skipped, so a lone project uses every slot. No cap applies unless the owner sets `project_max_active`.
-- **Bounded offers:** at most 64 per pass, at most 4 preparing per worker or pool (row 15).
+- **Bounded offers:** at most 64 per pass, at most 4 preparing per worker with finite slots, or per pool (row 15).
 - **No head-of-line blocking:** a pinned run waiting on a sleeping laptop doesn't hold back its flow's other runs.
 - **Late interactive work:** the interactive class plans first, and row 14 keeps one slot per worker for it while non-interactive work waits (or ages).
 
@@ -3911,26 +4014,31 @@ What this gives:
 
 ### 18.7 Charging: what a slot is, and why Unknown is never free
 
-A worker's **effective slots** are `min(grant.max_slots, caps.limits.slots)`. For the embedded worker, `caps.limits.slots` is the new setting `execution.slots` (§8.2's "M3 makes slots a setting"): **0, the default, is unlimited**, as M1's `u32::MAX`, so a fleet of one queues nothing it doesn't today **[decided here]**; owners who want fairness to bite set it. A host worker reports its own `execution.slots` the same way. A worker reports `Limits.slots = 0` for unlimited, and the snapshot reads 0 as `u32::MAX`; an invite's grant has `max_slots: 4` unless the owner says otherwise (M2-A's `DEFAULT_SLOTS`), so an enrolled Mac is limited by its grant from the start. A sandbox's slots are its pool's `PoolOffer.capabilities.limits.slots`.
+A worker's **effective slots** are `min(grant.max_slots, caps.limits.slots)`, where **0 and `u32::MAX` both mean unlimited** in either (M3r1-S6; today's workers report `u32::MAX`, `src/worker/link.rs:83`). For the embedded worker, `caps.limits.slots` is the new setting `execution.slots` (§8.2's "M3 makes slots a setting"): **0, the default, is unlimited**, as M1's `u32::MAX`, so a fleet of one queues nothing it doesn't today **[decided here]**; owners who want fairness to bite set it. A host worker reports its own `execution.slots` the same way. An invite's grant has `max_slots: 4` unless the owner says otherwise (M2-A's `DEFAULT_SLOTS`), so an enrolled Mac is limited by its grant from the start. A sandbox's slots are its pool's `PoolOffer.capabilities.limits.slots`.
 
-**Charged** is the sum of `exec_allocations.amount` on `slot:<worker>` (or `pool:<provider>:<pool>`, or `permit:<account>`) with `state <> 'released'`. Allocations are released only by the edges §4.2 names (A3, A3w, A6, A6r, A8, A16's slot, A19, A19t, A21, A24, A25, A27, A28 without `held`, §4.6 step 6). So:
+**Charged** is the sum of `exec_allocations.amount` on `slot:<worker>` (or `pool:<provider>:<pool>`, or `permit:<account>`) with `state <> 'released'`. **Scheduling reads allocations only**: `AttemptPhase::charges_slot()` (§3.4), which leaves Offered out, describes a phase, and no placement reads it (M3r1 notes). Allocations are released only by the edges §4.2 names (A3, A3w, A6, A6r, A8, A16's slot, A19, A19t, A21, A24, A25, A27, A28 on a Quarantined attempt or with proof, §4.6 step 6), and by the release rules below. So:
 
 - **Unknown, Quarantined and held attempts stay charged.** They keep `claimed` allocations until an edge releases them (I07, V8). A worker whose report says `slots_free: 4` while the control plane charges 3 has `slots − 3 − unmanaged` free here: the worker's own number never frees what the control plane charges. That is "no unknown attempt treated as a free slot" (T22).
+- **A28 `supersede` of an Unknown attempt keeps it charged (M3r1 notes).** Its allocations go to state `held` (not `released`), as `mark_lost`'s do (V8): the old process may still be running. They're released by the same stop or absence proof (§4.6 step 6). `exec_allocations.state` gains the value `held` (the column has no CHECK), and every sum above counts it.
+- **Revocation is isolation proof (M3r1-S7).** Revoking a worker fences its runtime instance (A27's wording, "worker revoked and its runtime instance fenced"), so a revoke releases the `held` allocations of every attempt on that worker, and clears `exec_attempts.held`, in the revoke's transaction; a `mark_lost` or `supersede` of an attempt whose worker is already revoked releases at once. A lost laptop's two Unknown attempts never pin the fleet's `claude` permits for good.
 - **An unreachable worker's attempts stay charged** (D2), and it gets no new offer anyway (row 2).
 - **Suspended releases its slot, keeps its workspace** (A16), so a paused sandbox is no load.
 - **Offered charges** (`provisional`): an offer in flight holds its slot and permit, so two offers can't race the last one (T06).
-- **Unmanaged agents** (`CapacityNow.unmanaged_agents`, WH-FLEET §7 step 5) count against slots, never against permits.
+- **Unmanaged agents** (`CapacityNow.unmanaged_agents`, WH-FLEET §7 step 5) count against slots, never against permits. Before a worker's first report after a control-plane restart, `CapacityNow` is unknown: no slots are used beyond its allocation rows (M3r1-S6).
 - **Budgets survive a crash.** Allocations are rows: a restarted control plane charges exactly what it charged, and the first pass after `serve` boots runs only after `settle_left` and the embedded link's register (as today), so no queue opens on a half-read budget.
 
 ### 18.8 Withdrawing an offer from an unreachable worker (A3w)
 
-An `auto` or `pool` run whose offer went to a worker that then stopped reporting would wait on a closed lid, and I11 says a slow or offline worker can't keep healthy ones from work. M3 adds **A3w** (§27): an Offered, Reserved or Preparing attempt is withdrawn, ending `not_started` with reason `withdrawn`, when all of these hold, checked by `dispatch::drive` under the lock each pass:
+An `auto` or `pool` run whose offer went to a worker that then stopped reporting would wait on a closed lid, and I11 says a slow or offline worker can't keep healthy ones from work. M3 adds **A3w** (§27): an attempt with no Bind is withdrawn when all of these hold, checked by `dispatch::withdraw` at the **start** of each pass, under step 1's lock, so the same pass's plan sees what it freed (M3r1-S9b):
 
-- no `Bind` was ever issued for it (no `exec_bindings` row and no `bind` command in `exec_outbox` for the attempt): nothing can have been created;
-- its worker has been unreachable for `execution.withdraw_after` (default 120 s) on the control plane's monotonic clock, or is `draining`, `quarantined` or `revoked`;
-- its run's placement isn't a `pin` to that worker: a pin waits for its worker.
+- it's Offered, Reserved or Preparing (it ends `not_started`, reason `withdrawn`), or Stopping after a cancel that came before any Bind (it ends `canceled`, reason `canceled_by_owner` or `canceled_by_controller`, as its cancel said) (M3r1-S8);
+- no `Bind` was ever issued for it (no `exec_bindings` row and no `bind` command in `exec_outbox` for the attempt): nothing can have been created. Bind is only ever written in A5's commit, so the From set alone implies it; the check stays as a guard;
+- its worker's `since_last_exchange_ms ≥ stale_after_ms + withdraw_after_ms` (30 s + 120 s): measured from its last exchange, or, after a control-plane restart with no exchange since, from this control plane's boot (M3r1-S9a); or it's `draining`, `quarantined` or `revoked`;
+- its run's placement isn't a `pin` to that worker: a pin waits for its worker. (A Stopping attempt is withdrawn even when pinned: its run is canceled, so nothing waits for the worker.)
 
-The same transaction releases its allocations, queues `ReleaseOffer {offer, attempt}` for the principal holding the offer (the worker, or for a pool attempt still Offered, its provider; a sandbox that reserved it is a worker), applied on reconnect as §10.6 says, and requeues the run through R4 without counting toward `MAX_REQUEUES`, as a `contended` hold doesn't (§4.3). When the worker comes back, its `Reserved` or `Prepared` for that attempt is refused (`no_edge`: the attempt is Ended), and Register's verdict for it is `Void` (§10.4), so it releases locally. This is the one place elapsed time ends an attempt that never left the control plane's hands; A3's "except for a revoked worker" already does the same for revocation.
+The same transaction releases its allocations; marks the attempt's still-pending `offer` and `prepare` rows in `exec_outbox` `void`, so a reconnecting worker never reserves a dead offer (M3r1-S9d); queues `ReleaseOffer {offer, attempt}` for the principal holding the offer (its worker; a provider's, in M5), applied on reconnect as §10.6 says; and, for a not-started one, requeues the run through R4, **uncounted** (§27.2) and keeping its `queue_seq` and `queued_at` (M3r1-S5). The run's queue reason is A3w's `withdrawn` text until the next pass places it or writes a different code (M3r1 notes: the edge that requeues writes the reason; afterwards the plan's code wins).
+
+When the worker comes back, Register's verdict for the withdrawn attempt is `Void` (§10.4), so it releases locally. Its `Reserved` or `Prepared` for that attempt, sent before it slept, is stored **`late`** once the run has a newer current attempt (`admit_one` checks `is_late` before `step()`, `src/control/admit.rs:700`), or refused `no_edge` while the withdrawn attempt is still the run's current one (M3r1-S9c). This is the one place elapsed time ends an attempt that never left the control plane's hands; A3's "except for a revoked worker" already does the same for revocation. A3w's core guard holds under every reconnect order: M2-A clears a link's session on any failure (`worker/remote.rs:757`), so a returning worker always registers first.
 
 ### 18.9 Account permits
 
@@ -3956,12 +4064,19 @@ An account is a model provider's login whose concurrent agents are limited: a Cl
 // src/execution/placement.rs (M3): pure types, shared with clients.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Explanation {
-    pub run: RunId,
-    pub revision: Revision,                   // the run's, when this was computed
-    pub status: RunStatus,
+    /// The run, its revision and status when this was computed; all three
+    /// none for a preview of a run not made (M3r1-S16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RunStatus>,
     pub stage: Stage,
-    pub code: Option<ReasonCode>,            // while it waits: `exec_runs.queue_code`
-    pub text: String,                        // one line: `QueueReason.text`, or the placement note's
+    /// The live computation, never the stored `exec_runs.queue_code` (M3r1-S16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReasonCode>,
+    pub text: String,                        // one line, by §18.10's tables
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4033,7 +4148,7 @@ impl Rank {
 }
 ```
 
-**The run's code** when it waits is the reason of the candidate that got furthest down §18.3's rows (the one closest to placing), ties by rank; with no candidate at all, `no_eligible_worker`. A pin's code is its worker's (`pinned_worker_offline`, `pinned_worker_draining`, or the row's). A run that was placeable but lost its turn this pass waits `fair_share`. Its words:
+**The run's code** when it waits is the reason of the candidate that got furthest down §18.3's rows (the one closest to placing), ties by rank: **that candidate is the `<label>` in its text** (M3r1-S16). With no candidate at all, `no_eligible_worker`. A pin's code is its worker's (`pinned_worker_offline`, `pinned_worker_draining`, or the row's). `fair_share` is §18.6's rule. A run on a held docket is `Stage::Held` with its stored reason. Its words while it waits:
 
 | Code | Text |
 | --- | --- |
@@ -4043,7 +4158,7 @@ impl Rank {
 | `interactive_reserve` | `Waiting · <label>'s last free slot is kept for interactive work (this run counts as interactive in <minutes> min)` |
 | `preparing_full` | `Waiting · <label> is preparing <n> runs already` |
 | `permit_exhausted` | `Waiting · the <account> account is at its limit (<charged> of <max>)` |
-| `fair_share` | `Waiting · other projects take their turn first (<ahead> ahead in <project>)` |
+| `fair_share` | `Waiting · other runs took the free slots first this pass` |
 | `project_cap` | `Waiting · <project> has <n> runs live, its limit` |
 | `not_in_pool` | `Waiting · no worker in pool <pool> can take it` |
 | `missing_tool`, `missing_agent`, `os_mismatch`, `missing_feature` | `Waiting · no worker has <what>` (the first missing thing) |
@@ -4054,11 +4169,54 @@ impl Rank {
 | `grant_project`, `grant_role` | `Waiting · no worker is allowed <repo or role>` |
 | `disk_low` | `Waiting · <label> is low on disk (<n> MB free)` |
 | `no_eligible_worker` | `Waiting · no worker can take it now` |
+| `declined_here` | `Waiting · <label> turned it down <n> min ago; no other worker can take it now` |
+| `workspace_locked` | `Waiting · its workspace is still held by an earlier attempt` |
 | `pen_away` | as M1 (S8) |
 
-**What it never says (WH-FLEET §7 step 6).** No other run's docket, repo or title; `fair_share` names only this run's project and a count. Labels are the owner's own workers. A run token can't read any of it (§9.6: no route).
+**Its words at the other stages (M3r1-S16)**, from the run's current attempt:
 
-**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code and the dispatcher's current `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote, so `RunState` alone says why in one line. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24).
+| Stage | Text |
+| --- | --- |
+| `held` | the stored queue text (`pen_away`, `docket_not_writable`) |
+| `provider` | `Offered to <pool>, which is making a sandbox[ (<position> in its queue)]` |
+| `preparation` | `Offered to <label>[, which isn't reporting: A3w takes it back at <time>]`; for a pin, `…: it starts when <label> is back` |
+| `startup` | `Starting on <label>` |
+| `placed` | the placement note's text (§18.4) |
+| `ended` | `Ended: <outcome words>` |
+
+**What it never says (WH-FLEET §7 step 6).** No other run's docket, repo or title; `fair_share` names none. Labels are the owner's own workers. A run token can't read any of it (§9.6: no route).
+
+**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code, the dispatcher's current `Facts` and its `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote (when the code changed), so `RunState` alone says why in one line, possibly with older numbers. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24): `scheduler::preview`, with `run`, `revision` and `status` none.
+
+```rust
+// src/execution/placement.rs (M3r1-S16): one choice in a client's placement picker (§24.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlacementTarget {
+    pub kind: TargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerId>,             // kind worker
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,                 // kind pool
+    pub label: String,                        // `Auto`, `This Mac`, `mbp`, `mac`
+    pub reachable: bool,                      // auto and pools: any member reachable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<(u32, u32)>,            // (used, total); none: unlimited, or a pool
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,                 // a host pool's worker labels
+    pub note: String,                         // `6 of 8 free`, `isn't reporting`, `draining`
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind { Auto, Worker, Pool }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlacementTargets { pub targets: Vec<PlacementTarget>, pub default: PlacementDefault }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlacementDefault { Auto, Worker { worker: WorkerId }, Pool { pool: String } }
+```
 
 ### 18.11 Isolated Git workspaces from local clones (M3)
 
@@ -4066,10 +4224,10 @@ impl Rank {
 
 | Step | Worker (`src/worker/workspace.rs`, new) |
 | --- | --- |
-| Capabilities | `WorkspaceCaps.modes ∋ isolated`, `local_clone: true`, and the new `WorkspaceCaps.repos` (§28.2): each `owner/name` whose clone is configured on this Mac, as Build and Review name them (`[repos.<owner/name>] checkout`, `build::config`, `review::config`). Sent at Register; a change re-registers. |
-| `Prepare { source: LocalClone { repo } }` | Resolve `repo` to its configured checkout, never to a path from the control plane (WH-FLEET §8). `git fetch --no-tags origin <head>` there with the owner's own access, then `git worktree add --detach <WH_STATE>/worker/ws/<run>.<n> <head>`. Verify `rev-parse HEAD` equals `head`. |
+| Capabilities | `WorkspaceCaps.modes ∋ isolated`, `local_clone: true`, and the new `WorkspaceCaps.repos` (§28.2): each `owner/name` whose clone is configured on this Mac, as Build and Review name them (`[repos.<owner/name>] checkout`, `build::config`, `review::config`). Reported by `worker::link`'s capabilities (M3-A, M3r1-B4). Sent at Register; a change re-registers. |
+| `Prepare { source: LocalClone { repo } }` | Resolve `repo` to its configured checkout, never to a path from the control plane (WH-FLEET §8). `git fetch --no-tags origin <head>` there with the owner's own access, then `git worktree add --detach <WH_STATE>/worker/ws/<run>.<n> <head>`. Verify `rev-parse HEAD` equals `head`. **Fetches and worktree changes on one clone are serialized** by a per-clone lock in the worker, since the clone is the owner's live Build and Review checkout; a git lock error (`index.lock`, `shallow.lock`) is `PrepareFailed { reason: workspace_locked, permanent: false }`, retried, never permanent (M3r1-S15). |
 | Answer | `Preparing` while it fetches (renewing the lease), then `Prepared { cwd, head }`; `PrepareFailed { revision_unavailable, permanent: false }` when the fetch can't find `head`, `{no_source, permanent: true}` when the repo isn't configured here. |
-| Release | By the receipt's `WorkspaceDisposition`: `released` removes the worktree (`git worktree remove --force`); `retained` (a failure kept for inspection) leaves it for 7 days, then removes it. |
+| Release (M3r1-S15) | **An isolated worktree is removed when its attempt ends**, whatever ended it: a receipt's `WorkspaceDisposition::Released`, a `Settle` (the tracker's end of an embedded attempt), a `Void` verdict or `ReleaseOffer` (A3, A3w), a decline, and A6 and A6r's failed preparations. The one exception is an end that keeps it: `retained` (a failure kept for inspection) or, in M4, `kept` for a lineage handoff (§26.5). `Settle` gains `workspace: WorkspaceDisposition` (§28.2); the tracker sends `released` unless the run's policy says otherwise. A **sweeper** (`worker::workspace::sweep`, hourly) removes `retained` worktrees after 7 days and any worktree under `worker/ws/` that no journal row names, with `git worktree prune` on each clone. |
 
 On the control plane, `dispatch::prepare` (`src/control/dispatch.rs:689`) fills `Prepare.source = LocalClone { repo }` for a Git workspace on a worker whose `repos` has it, and the workspace key follows §3.8 exactly (`git:<repo>:isolated:<run>.<n>`): `place_in` builds `git:<repo>:<lineage or run>` today, which M3 corrects. A5's check (prepared head equals the spec's) is already there.
 
@@ -4090,18 +4248,38 @@ UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
   WHERE project IS NULL;
 UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL;
 UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status = 'queued';
--- then meta `exec.queue_seq` = MAX(queue_seq), so the next run enters after every old one.
+-- then meta `exec.queue_seq` = MAX(queue_seq), so the next run enters after every old one,
+-- and meta `exec.m3_at` = now (§18.5's replays).
 CREATE INDEX IF NOT EXISTS exec_runs_queue ON exec_runs(status, desired, queue_seq);
 
--- exec_workers: a revision for the change feed (§21), the negotiated minor (§28.1).
-ALTER TABLE exec_workers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;  -- +1 on a change a client shows: state, grant, label, enrollment, capabilities, observation quality
+-- exec_workers: a revision for commands and rechecks, raised by §21.7's column trigger,
+-- never by a writer (M3r1-B1); the observation a client shows; the negotiated minor (§28.1).
+ALTER TABLE exec_workers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE exec_workers ADD COLUMN obs_quality TEXT NOT NULL DEFAULT 'unknown';  -- current | stale | unreachable | unknown: written by M2-A's freshness sweep on a transition only
 ALTER TABLE exec_workers ADD COLUMN minor INTEGER NOT NULL DEFAULT 0;
+
+-- M3r1-B2: every key a worker has held, by enrollment, so a receipt verifies against
+-- the key of its own `enrollment`, even after a rotation retired that key.
+CREATE TABLE IF NOT EXISTS exec_worker_keys (
+  worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
+  enrollment INTEGER NOT NULL,
+  key TEXT NOT NULL,                       -- ed25519:<hex>
+  retired_at TEXT,                         -- set when a rotation or re-enrollment replaces it
+  PRIMARY KEY (worker_id, enrollment)
+);
+INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key)
+  SELECT worker_id, enrollment, key FROM exec_workers WHERE key IS NOT NULL;
+-- The enrollment that reserved an attempt; `enrollment` follows a rotation (M3r1-S10b).
+ALTER TABLE exec_attempts ADD COLUMN first_enrollment INTEGER;
+UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS NULL;
 
 -- Charged sums by class, for the recheck (§18.1) and the snapshot.
 CREATE INDEX IF NOT EXISTS exec_allocations_class ON exec_allocations(class, state);
 ```
 
-The pools, invites and change-feed tables are in §19.5 and §21.7. `exec_allocations.class` gains two forms beside `slot:<worker>`: `permit:<account>` (§18.9) and `pool:<provider>:<pool>` (§18.5). No new class needs its own table.
+The pools, invites and change-feed tables are in §19.5 and §21.7. `exec_allocations.class` gains two forms beside `slot:<worker>`: `permit:<account>` (§18.9) and `pool:<provider>:<pool>` (§18.5), and `exec_allocations.state` gains `held` (§18.7). No new class needs its own table. R4 keeps a run's `queue_seq` and `queued_at` (M3r1-S5): only R1 and R5 set new ones.
+
+**Receipts by enrollment (M3r1-B2).** A19's receipt check (`verified_receipt`, M2-A's `src/control/admit.rs:1095`) verifies the envelope against `exec_worker_keys.key` for `(receipt.worker, receipt.enrollment)`, retired or not, and requires `first_enrollment ≤ receipt.enrollment ≤ enrollment` for that attempt (a rotation moves `exec_attempts.enrollment` forward, §19.4; `first_enrollment` is the one that reserved it). So an `Ended` signed by the old key and resent after a rotation is admitted, and a retired key can't sign for an attempt reserved after it was retired. Every enrollment and rotation inserts its row and retires the previous one in the same transaction.
 
 ### 18.13 Settings
 
@@ -4117,12 +4295,31 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`:
 | `execution.aging` | `{"normal": "10m", "background": "30m"}` | control plane | §18.6. |
 | `execution.project_max_active` | none | control plane | §18.6's optional cap. |
 | `execution.min_disk` | `2GB` | control plane | Row 12. |
-| `execution.withdraw_after` | `2m` | control plane | §18.8. |
+| `execution.withdraw_after` | `2m` | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
+| `execution.declined_for` | `10m` | control plane | Row 0 (M3r1-S3). |
 | `execution.rex` | `auto` | each worker | §22.3 (M1's `cli` default changes). |
 | `execution.admission` | §20.1's values | control plane | §20. |
 | `execution.events_keep`, `execution.events_drop` | `7d`, `30d` | control plane | §21.6. |
 | `execution.changes_keep` | `7d` | control plane | §21.5. |
-| `execution.publisher` | `on` | control plane | M4: §25.6. |
+
+### 18.14 The clock (M3r1-S17)
+
+Everything here that measures time reads one injectable clock, so the simulator (§29.3) runs A3w's 150 s, row 0's 10 min and T22's 40-minute aging bound in CI with no waiting.
+
+```rust
+// src/clock.rs (new, M3-A): crate-level, no I/O beyond the system clock.
+pub trait Clock: Send + Sync {
+    /// Milliseconds on a monotonic clock from an arbitrary origin, this process only.
+    fn mono_ms(&self) -> u64;
+    /// The wall clock, RFC 3339 UTC to the millisecond (`crate::time::now_ms`'s format).
+    fn wall(&self) -> String;
+}
+pub struct SystemClock;                              // std::time::Instant and time::OffsetDateTime
+#[cfg(any(test, feature = "faults"))]
+pub struct FakeClock { /* both clocks moved by `advance(ms)` */ }
+```
+
+`Core` holds an `Arc<dyn Clock>` (`SystemClock` in `serve`). M2-A's `worker_api::Links` takes it in place of `std::time::Instant` for each link's last exchange; `dispatch::facts`, `dispatch::withdraw`, `drive`, the demand build (`waited_ms`, `Declined.ago_ms`) and the liveness sweep read it, never `Instant::now()` or `time::now_ms()` directly.
 
 ## 19. Pools and grants (M3)
 
@@ -4133,24 +4330,26 @@ A **pool** is a name a run can be placed by (`Placement::Pool { pool }`). There 
 | Kind | Name | Defined by | Members |
 | --- | --- | --- | --- |
 | Host pool | `mac`, `gpu`: `^[a-z0-9][a-z0-9-]{0,31}$` | The owner: `exec_pools` (§19.5), with `wh pools set` | Enrolled host workers (and the embedded one) whose `grant.pools` names it |
-| Provider pool | `<provider label>:<template>`, `yard:rex-claude`: it always has a `:` | The provider's `Register.pools` (`PoolOffer`, §3.13), kept in `exec_providers.pools` | The provider's sandboxes, made on demand (§10.9) |
+| Provider pool | `<provider label>:<template>`, `yard:rex-claude`: it always has a `:` | The provider's `Register.pools` (`PoolOffer`, §3.13), kept in `exec_providers.pools` | The provider's sandboxes, made on demand (§10.9). M3 defines the type and `eligible_pool` only; the provider path is M5's (M3r1-S19). |
 
 A host pool carries its own allowance: `projects` (repo patterns) and `roles`, both empty for "anything its members' grants allow". A run placed by a host pool must pass the pool's allowance and its worker's grant (§18.3 rows 4 and 5). A provider pool's allowance is the provider's grant: its `pools` names which of its offered pools may be used at all, and its `projects` and `roles` apply as for a host.
 
-A pool with members or live runs can't be removed: `DELETE` answers 409 `invalid_state` naming them. Renaming is remove and add.
+A pool with members or live runs can't be removed: `DELETE` answers 409 `invalid_state` naming them; an unknown pool is 404 `not_found` (M3r1 notes). Renaming is remove and add. **Each pool has a generation** (`exec_pools.generation`, from meta `exec.pool_gen` + 1 at each create): a pool removed and made again under its name is a new pool, never mistaken for the old one by a client, a recheck or a run placed by it (M3r1 notes).
 
 ### 19.2 Grants
 
 `Grant` (§3.6) is what the owner allows a worker or provider, as opposed to what its capabilities say it can do; the scheduler uses both (§18.3). M3 adds one field, and a way to change a grant without re-enrolling.
 
 ```rust
-// §3.6 Grant, (M3):
+// §3.6 Grant, (M3): its existing serde attributes kept (M3r1 notes).
 pub struct Grant {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
     pub roles: BTreeSet<RoleKind>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pools: BTreeSet<String>,
-    pub max_slots: u32,
+    pub max_slots: u32,                       // 0 or u32::MAX: unlimited (M3r1-S6)
     pub trust: TrustClass,
     /// (M3) Owner-set labels a run's `requires: ["label:<x>"]` matches (§19.3).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -4158,9 +4357,9 @@ pub struct Grant {
 }
 ```
 
-**Changing a grant.** `POST /api/v1/workers/{worker}/commands {command_id, action: "grant", expected_enrollment, grant, reason}` (and the same for a provider at `/api/v1/providers/{provider}/commands`): under the lock, the named pools must exist (422 `invalid_spec` otherwise), `grant.revision` becomes the stored one + 1, `exec_workers.grant_json` and `revision` change, `exec_audit` gets `grant`. Runs already placed keep going: a narrowed grant ends nothing, as a drain doesn't. The next pass uses the new grant.
+**Changing a grant.** `POST /api/v1/workers/{worker}/commands {command_id, action: "grant", expected_enrollment, grant, reason}`: under the lock, the named pools must exist (422 `invalid_spec` otherwise), `grant.revision` becomes the stored one + 1, `exec_workers.grant_json` changes (§21.7's column trigger raises `exec_workers.revision` and writes the change row), `exec_audit` gets `grant`. Runs already placed keep going: a narrowed grant ends nothing, as a drain doesn't. The next pass uses the new grant. (A provider's is the same command at `/api/v1/providers/{provider}/commands`, in M5, M3r1-S19.)
 
-**The worker learns it** from `ExchangeResponse.grant` (§28.2): the control plane sets it on the first exchange reply after the change, and on every reply until the worker's next `Register`, whose `Welcome.grant` carries it. A worker uses its grant only to decline what it may not take (§10.6 `Offer`), so a stale grant can only decline work the control plane wouldn't offer, which requeues (A3, R4).
+**The worker learns it** from `ExchangeResponse.grant` (§28.2): the control plane sets it on the first exchange reply after the change, and on every reply until the worker's next `Register`, whose `Welcome.grant` carries it. **The worker applies a reply's `grant` before any of its commands** (M3r1-S12), so an `Offer` planned under a widened grant, arriving in the same reply, is judged by it. A worker uses its grant only to decline what it may not take (§10.6 `Offer`), and **a decline for a grant reason is never permanent and never counted** (`Declined {reason: grant_role | grant_project | not_in_pool, permanent: false}`, R4 uncounted, §27.2): a grant mismatch is a race the next pass settles, never a reason to end a run.
 
 ### 19.3 Labels and `requires`
 
@@ -4186,11 +4385,11 @@ POST /api/v1/workers/invites {"label": "mbp", "kind": "host", "rotate": true}
   → 201 {invite, code, expires_at, control, rotates: "<worker id>"}
 ```
 
-1. **The invite.** `rotate: true` names a live worker by `label`: state `active`, `draining` or `quarantined`; any other is 404 `not_found`. `grant` may be omitted (the worker keeps its own) or given (it replaces the grant at enrollment). One unused rotation invite per worker (`exec_invites_rotate`, §19.5): a second is 409 `label_taken` naming the first's expiry. Audited `invite` with `rotate`.
-2. **On the worker:** `wh worker rotate [--control ID]` asks for the code with no echo (V14b; `--code -` reads stdin), makes a new key in memory, and sends `POST /worker/v1/enroll` with the new key and a proof made with the old one:
+1. **The invite.** `rotate: true` names a live worker by `label`: state `active`, `draining` or `quarantined`; any other is 404 `not_found`. `grant` may be omitted (the worker keeps its own) or given (it replaces the grant at enrollment). Making one first marks the worker's **expired** unused rotation invites dead (`used_at = expires_at`, `used_by = 'expired'`), in the same transaction, so an invite left to expire never blocks the next (M3r1-S11). Then at most one unused rotation invite per worker (`exec_invites_rotate`, §19.5): a second live one is 409 `label_taken` naming the first's expiry. Audited `invite` with `rotate`.
+2. **On the worker:** `wh worker rotate [--control ID]` asks for the code with no echo (V14b; `--code -` reads stdin), makes the new key and **writes it to `worker.seed.next` (0600) before sending anything** (M3r1-S10a), then sends `POST /worker/v1/enroll` with the new key and a proof made with the old one:
 
    ```rust
-   // `Enroll` (M2-A's control::enroll, to be typed in §3.13) gains, (M3):
+   // `Enroll` (M2-A's control::enroll; M3-E owns the addition, M3r1-B4), (M3):
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub prior: Option<Prior>,
 
@@ -4210,10 +4409,18 @@ POST /api/v1/workers/invites {"label": "mbp", "kind": "host", "rotate": true}
    <hex sha256 of the code exactly as the Enroll carries it>
    ```
 
-3. **The control plane, under the lock:** the code's hash is an unused, unexpired rotation invite for `prior.worker`; `prior.enrollment` is the worker's current one; `sig` verifies under `exec_workers.key`. Then, in one transaction: the invite is used; `key` becomes the new key, `enrollment` + 1, `connection` 0, `session_id` NULL; V14c's archive of the old enrollment's commands and principal stream runs, except that the old enrollment's unacked commands for attempts still live (an `Activate`, a `Cancel`, a `Deliver`) are queued again for the new enrollment, in their order, with their own `command_id`s, so the worker's `wj_commands` applies each at most once and nothing a live attempt waits for is lost; `exec_audit` gets `rotate`. **Its attempts keep their phases** (the same machine and journal continue): their observation becomes `unknown {unreconciled}` until the new enrollment's `Register`, whose inventory gives each its verdict, as after any reconnect. The reply is `Enrolled`, signed as V14h says.
-4. **The worker:** checks `Enrolled` (V14h), then replaces `worker.seed` atomically (written beside it, renamed over it, 0600, as `leave --new-key` does, M2-A r2 N8), swaps the key in `ReceiptSigner`, pins the new enrollment, and registers. Its own hub's control plane takes the new key at once (`embedded::rekeyed`, N8).
+3. **The control plane, under the lock:** the code's hash is an unused, unexpired rotation invite for `prior.worker`; `prior.enrollment` is the worker's current one; `sig` verifies under `exec_workers.key`. Then, in one transaction:
+   - the invite is used (`used_by` the worker);
+   - `key` becomes the new key, `enrollment` + 1, `connection` 0, `session_id` NULL; `exec_worker_keys` gets the new row and the old one's `retired_at` (M3r1-B2);
+   - V14c's archive of the old enrollment's principal stream runs; **every unacked command whose attempt isn't Ended is moved, not copied**, to the new enrollment (`UPDATE exec_outbox SET principal = 'worker:<id>', cmd_seq = <the new enrollment's next>, state = 'pending'`, in their old order, `command_id` unchanged, so `exec_outbox.command_id UNIQUE` holds and the worker's `wj_commands` applies each at most once), and those attempts' `exec_attempts.enrollment` becomes the new one (M3r1-S10b, S10c). An `Offer`, `Prepare` or `Bind` is moved like an `Activate`: nothing a live attempt waits for is lost. Commands for Ended attempts are voided, as V14c says;
+   - `exec_audit` gets `rotate`.
 
-A rotation with a missing or failing `prior` is 403 with nothing said, as a bad code is. A worker pinned to more than one remote control plane is refused locally (`wh worker rotate` names them): its one key serves every pin, so the others would lose it. A lost key can't rotate: revoke, invite and enroll stay the path for it, and its attempts go Unknown as §10.3 says.
+   **Its attempts keep their phases** (the same machine and journal continue): their observation becomes `unknown {unreconciled}` until the new enrollment's `Register`, whose inventory gives each its verdict, as after any reconnect. The reply is `Enrolled`, signed as V14h says.
+
+   **A replayed rotation is idempotent (M3r1-S10a).** An `Enroll` whose code is a rotation invite already used by this same worker, with this same new key, isn't refused: the control plane signs and returns the same `Enrolled` again (same enrollment), and changes nothing. So a lost reply, or a crash before the worker renamed `worker.seed.next`, is recovered by sending the same request again.
+4. **The worker:** checks `Enrolled` (V14h), then renames `worker.seed.next` over `worker.seed` (atomic, as `leave --new-key` does, M2-A r2 N8), swaps the key in `ReceiptSigner`, pins the new enrollment, and registers. At boot, a `worker.seed.next` beside `worker.seed` means a rotation was under way and its answer wasn't seen: the worker registers signed by the next key at the old enrollment + 1. A signed `Welcome` means the control plane committed it, so the worker renames the file and goes on; a signed final 401 (`not_enrolled`, V14e) means it didn't, so the worker deletes `worker.seed.next` and keeps its old key; anything else is tried again with backoff. No code is needed for that, so a crash after the control plane's commit never locks the worker out. Its own hub's control plane takes the new key at once (`embedded::rekeyed`, N8).
+
+A rotation with a missing or failing `prior` is 403 with nothing said, as a bad code is. A worker pinned to more than one remote control plane is refused locally (`wh worker rotate` names them): its one key serves every pin, so the others would lose it. A lost key can't rotate: revoke, invite and enroll stay the path for it, and its attempts go Unknown as §10.3 says. **A quarantined worker stays quarantined through a rotation** until the owner revokes it (M3r1-S10): rotation is never a remedy for a clone, where two machines hold one key and either could rotate it.
 
 ### 19.5 Tables
 
@@ -4223,7 +4430,8 @@ CREATE TABLE IF NOT EXISTS exec_pools (    -- host pools (§19.1); provider pool
   description TEXT,
   projects TEXT NOT NULL DEFAULT '[]',     -- JSON repo patterns; [] = any
   roles TEXT NOT NULL DEFAULT '[]',        -- JSON RoleKinds; [] = any
-  revision INTEGER NOT NULL DEFAULT 1,
+  generation INTEGER NOT NULL,             -- meta `exec.pool_gen` + 1 at each create (M3r1 notes)
+  revision INTEGER NOT NULL DEFAULT 1,     -- +1 on every change, by §21.7's trigger
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -4231,7 +4439,7 @@ CREATE TABLE IF NOT EXISTS exec_pools (    -- host pools (§19.1); provider pool
 ALTER TABLE exec_invites ADD COLUMN rotates TEXT;          -- the worker a rotation invite names (§19.4), else NULL
 CREATE UNIQUE INDEX IF NOT EXISTS exec_invites_rotate ON exec_invites(rotates) WHERE rotates IS NOT NULL AND used_at IS NULL;
 
-ALTER TABLE exec_providers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;  -- the change feed's (§21)
+ALTER TABLE exec_providers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;  -- raised by §21.7's trigger; for commands' expected_revision (M5)
 ```
 
 `exec_pools` is **Local** (§5.6): the `TABLES` list and `docs/fleet.md`'s table get its row ("Host pools the owner defined") in the same commit.
@@ -4241,13 +4449,13 @@ ALTER TABLE exec_providers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;  -- t
 | Method and path | Body | Success | Errors |
 | --- | --- | --- | --- |
 | `GET /api/v1/pools` | | **200** `{pools: [PoolView]}`: host pools and provider pools | |
-| `PUT /api/v1/pools/{name}` | `{description?, projects?, roles?, expected_revision?}` | **200** `PoolView`; creates with `expected_revision` absent | 409 `stale_revision`; 422 a bad name |
-| `DELETE /api/v1/pools/{name}` | | **200** `{removed: name}` | 409 `invalid_state` (members or live runs, named) |
+| `PUT /api/v1/pools/{name}` | `{command_id, description?, projects?, roles?, expected_revision?}` | **200** `PoolView`. With `expected_revision` absent it creates, and is 409 `stale_revision` if the pool exists (no blind overwrite); with it, it updates that revision (M3r1 notes). `command_id` replays through `exec_owner_commands` (subject `pool:<name>`). | 409 `stale_revision`; 422 a bad name |
+| `DELETE /api/v1/pools/{name}` | `{command_id, expected_revision}` | **200** `{removed: name}` | 404 `not_found`; 409 `stale_revision`, `invalid_state` (members or live runs, named) |
 | `POST /api/v1/workers/{worker}/commands` | gains `action: "grant"` with `grant` | **200** `WorkerView` | as M2, plus 422 an unknown pool |
-| `POST /api/v1/providers/{provider}/commands` | `{command_id, action: "drain" \| "undrain" \| "revoke" \| "grant", expected_enrollment, reason, grant?}` | **200** `ProviderView` | as for workers |
 | `POST /api/v1/workers/invites` | gains `rotate?: bool` | **201** gains `rotates` | 404 rotate of no live worker; 409 a second rotation |
+| (M5) `GET /api/v1/providers…`, `POST /api/v1/providers/{provider}/commands` | `{command_id, action: "drain" \| "undrain" \| "revoke" \| "grant", expected_revision, reason, grant?}` | **200** `ProviderView` | as for workers. Not built in M3 (M3r1-S19). |
 
-`PoolView` is `{name, kind: "host" | "provider", provider?, description?, projects, roles, members: [{worker, label, state}], offer?: PoolOffer, revision}`. CLI (§23.1): `wh pools ls|show|set|rm`, `wh workers grant WORKER [--projects P]… [--roles R]… [--pool P]… [--label L]… [--slots N] [--reason TEXT]`, `wh workers invite NAME --rotate`, `wh worker rotate`.
+`PoolView` (`src/execution/views.rs`, M3r1-B4) is `{name, kind: "host" | "provider", generation, provider?, description?, projects, roles, members: [{worker, label, state}], offer?: PoolOffer, revision}`. CLI (§23.1): `wh pools ls|show|set|rm`, `wh workers grant WORKER [--projects P]… [--roles R]… [--pool P]… [--label L]… [--slots N] [--reason TEXT]`, `wh workers invite NAME --rotate`, `wh worker rotate`. `wh providers …` waits for M5.
 
 ## 20. Admission limits (M3)
 
@@ -4257,13 +4465,13 @@ ALTER TABLE exec_providers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;  -- t
 
 | Limit | Default | Checked | Answer |
 | --- | --- | --- | --- |
-| New runs per submitter | token bucket, 20 per second, burst 100, per `Submitter` principal (`owner`, `controller:review`, `controller:build`) | `dispatch::submit`, before normalization | 429 `admission_pressure`, `retry_after_ms` = the time to the next token + 0–250 ms jitter |
+| New runs per submitter | token bucket, 20 per second, burst 100, per `Submitter` principal (`owner`, `controller:review`, `controller:build`) | `dispatch::submit_spec`, after normalization, off the lock (M3r1-S18): every surface reaches it, the legacy start route included (`start.rs` calls `submit_spec`, not `submit`) | 429 `admission_pressure`, `retry_after_ms` = the time to the next token + 0–250 ms jitter |
 | Queued runs, fleet-wide | 1,000 with `status = queued` | the same place, by a reader: `SELECT COUNT(*) FROM exec_runs WHERE status = 'queued'` (`exec_runs_status`) | 429, `retry_after_ms` = 5,000 + 0–1,000 ms jitter |
-| Queued runs per project | 200 | the same, `… AND project = ?` (`exec_runs_queue` doesn't cover it; a count on `exec_runs_status` filtered is fine at this size) | 429, the same wait |
-| Registers at once | 8 (M2) | `worker_api` (M2-A) | 429, `retry_after_ms` = min(2,000, 250 × the registers waiting) + 0–500 ms jitter (M3 replaces M2-A's flat 500–2,000) |
+| Queued runs per project | 200 | the same place, with the project key normalization just made (the canonical path and `checks::target`'s repo mapping, §18.2: why the check is after normalization, M3r1-S18): `… AND project = ?` | 429, the same wait |
+| Registers at once | 8 (M2) | M2-A's semaphore in `worker_api::Links` (`MAX_REGISTERS`), which **stays there**, owned by M3-E (M3r1-B4) | 429, `retry_after_ms` = 500 + 250 × min(6, the registers refused in the last second) + 0–500 ms jitter: `Links` counts refusals in a one-second window, since a `try_acquire` has no queue to measure (M3r1-S18). M3 replaces M2-A's flat 500–2,000. |
 | A worker's request rate | M2-A's token bucket (100/s, burst 400) | M2-A | unchanged |
 
-`execution.admission` holds the first three's values. The token buckets and the register count are memory: `control::admission::Admission`, held by `Shared` behind its own leaf `Mutex`, never under the hub lock (S6). The counts are approximate by design: two submits can both pass a count of 999 (the bucket bounds how far over it goes).
+`execution.admission` holds the first three's values. **`control::admission::Admission` covers runs only** (M3r1-B4): the token buckets, held by `Shared.admission` (`src/hub.rs`, M3-F) behind its own leaf `Mutex`, never under the hub lock (S6). The counts are approximate by design: two submits can both pass a count of 999 (the bucket bounds how far over it goes).
 
 ### 20.2 What's never refused with 429
 
@@ -4290,19 +4498,19 @@ content-type: application/json
 
 M1 and M2 clients learn of changes from `/api/events` hints and re-read (`{"type": "run", …}`, §9.2; M2-E's `RunBook`). M3 adds WH-FLEET §4's `GET /api/v1/snapshot` and `GET /api/v1/changes`: a consistent starting point, then ordered changes from a cursor, with an explicit answer when a cursor is too old.
 
-### 21.1 Subjects
+### 21.1 Subjects, and what orders them (M3r1-B1)
 
-A change names a **subject**, carries the subject's revision after the change, and, when served, the subject's current object:
+A change names a **subject** and, when served, carries the subject's current object. **The feed orders a subject's changes by the change row's `seq`, never by the object's revision** (M3r1-B1): a run's object (`RunState` with its attempts) changes when `exec_runs.revision` doesn't (an observation goes `unreachable`, a binding fills in, an allocation is held), so the revision can't order them. Each change row is written by a trigger (§21.7), so no writer has to remember one. Revisions keep their meaning for commands: `expected_revision` compares `exec_runs.revision` (desired and status), so an observation flip never makes a command stale.
 
-| Subject | Object | Revision | Removed when |
+| Subject | Object (types in `src/execution/`, builders in `control::views`, M3-A, M3r1-B4) | Change rows come from | Removed when |
 | --- | --- | --- | --- |
-| `run:<id>` | `RunState` with attempts and `permitted` (§9.2) | `exec_runs.revision` | never (an ended run stays) |
-| `worker:<id>` | `WorkerView` (§23.2) | `exec_workers.revision` | revoked |
-| `provider:<id>` | `ProviderView` (§23.2) | `exec_providers.revision` | revoked |
-| `pool:<name>` | `PoolView` (§19.6) | `exec_pools.revision` | deleted |
-| `docket:<D-n>` | `{docket, head, status}`: a hint; clients read the docket as today | the newest entry's `entries.journal` | never |
-| `effect:<id>` (M4) | `EffectView` (§25.3) | `exec_effects.revision` | never |
-| `lineage:<name>` (M4) | `LineageView` (§28.4) | `exec_lineages.revision` | never |
+| `run:<id>` | `RunState` with attempts and `permitted` (§9.2) | `exec_runs` (insert; `revision`), `exec_attempts`, `exec_bindings`, `exec_allocations` (insert, or an update of a column a view shows) | never (an ended run stays) |
+| `worker:<id>` | `WorkerView` (§23.2) | `exec_workers` (insert; `state`, `grant_json`, `label`, `enrollment`, `key`, `capabilities`, `obs_quality`, `minor`) | revoked |
+| `provider:<id>` (M5) | `ProviderView` (§23.2) | `exec_providers` (insert; `state`, `grant_json`, `label`, `enrollment`, `pools`) | revoked |
+| `pool:<name>` | `PoolView` (§19.6) | `exec_pools` (insert, update, delete) | deleted |
+| `docket:<D-n>` | `{docket, head, status}`: a hint; clients read the docket as today | `entries` (insert), except bulk imports (§21.7) | never |
+| `effect:<id>` (M4) | `EffectView` (§25.3) | `exec_effects` (insert; `state`, `basis`, `receipt`, `reason`, `handled_at`) | never |
+| `lineage:<name>` (M4) | `LineageView` (§28.4) | `exec_lineages` (insert, update) | never |
 
 ### 21.2 Types (`src/execution/feed.rs`)
 
@@ -4333,10 +4541,12 @@ pub enum ChangeOp { Upsert, Remove }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
-    pub seq: u64,                            // its row in exec_changes; 0 in a snapshot page
+    /// What orders it (M3r1-B1): its row in exec_changes; in a snapshot page,
+    /// the snapshot's cursor seq, so any later change replaces it.
+    pub seq: u64,
     pub subject: Subject,
     pub op: ChangeOp,
-    pub revision: u64,                       // the object's, as served: never lower than the change's
+    pub revision: u64,                       // the object's own revision, as served: for display and commands, never for ordering
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<serde_json::Value>,   // none for a removal
 }
@@ -4359,21 +4569,21 @@ pub struct ChangesPage {
 
 ### 21.3 `GET /api/v1/snapshot`
 
-`?kinds=run,worker,provider,pool,docket&docket=D-12&limit=200&page=<token>`. Owner only, on the existing listeners (§9.1), read through `Store::readers()`, never the hub lock.
+`?kinds=run,worker,pool,docket&docket=D-12&limit=200&page=<token>`. Owner only, on the existing listeners (§9.1), read through `Store::readers()`, never the hub lock.
 
-1. **Page one** reads `MAX(seq)` from `exec_changes` **first**, and makes that the snapshot's `cursor`. Then it reads current objects: live runs, plus runs that ended in the last 7 days (with `docket=`, every run on that docket); every worker, provider and pool not removed; open dockets' hints. In kind order (`run`, `worker`, `provider`, `pool`, `docket`), then by id, up to `limit` (≤ 500).
+1. **Page one** reads `MAX(seq)` from `exec_changes` **first**, and makes that the snapshot's `cursor`. Then it reads current objects: live runs, plus runs that ended in the last 7 days (with `docket=`, every run on that docket); every worker and pool not removed; open dockets' hints. In kind order (`run`, `worker`, `pool`, `docket`), then by id, up to `limit` (≤ 500). Each item's `seq` is the cursor's.
 2. **Later pages** carry `(cursor, kind, last id)` in their token, and read objects after it. They read current state, not state as of the cursor.
-3. **No hole.** Anything that changed after the cursor was read has a change row after it, so the first `changes` call from `cursor` delivers it, even if a page already showed it. Clients apply by revision (§21.8), so seeing a newer object twice is harmless. This is the "no hole between last page and first delta" WH-FLEET §4 asks for, without holding a read transaction across requests.
-4. A page token from another epoch, or whose cursor fell below the floor (§21.5), is 410 `cursor_expired`.
+3. **No hole.** Anything that changed after the cursor was read has a change row after it, so the first `changes` call from `cursor` delivers it, even if a page already showed it. Clients keep the object from the higher `seq` (§21.8), so seeing a newer object twice is harmless. This is the "no hole between last page and first delta" WH-FLEET §4 asks for, without holding a read transaction across requests.
+4. A page token from another epoch, or whose cursor fell below the floor or above `MAX(seq)` (§21.5), is 410 `cursor_expired`.
 
 ### 21.4 `GET /api/v1/changes`
 
 `?cursor=<c>&limit=500&wait_ms=25000&kinds=…&docket=…`.
 
-1. Parse the cursor: another epoch, or `seq < floor`, is **410** `cursor_expired` ("Take a fresh snapshot"). A malformed one is 400.
-2. Read rows with `seq > cursor's seq`, in order, up to `limit`, filtered by `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction; its `revision` is the object's.
-3. `next` is the cursor of the last row read (not the last sent), `more` whether a row past it exists.
-4. **Long poll.** With no row after the cursor, wait up to `wait_ms` (≤ 25,000) for `Store::changed` (§21.7), then read again; answer an empty page at the deadline. A new request from the same client replaces nothing: they're independent reads.
+1. Parse the cursor: another epoch, `seq < floor`, or **`seq > MAX(seq)`** (a store restored by copying keeps its sequence below a client's cursor, M3r1-S14) is **410** `cursor_expired` ("Take a fresh snapshot"). A malformed one is 400.
+2. Read rows with `seq > cursor's seq`, in order, up to `limit` rows **scanned**, keeping those that match `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction.
+3. `next` is the cursor of **the highest seq scanned**, matched or not (M3r1-S14), so a filtered poll never rescans the tail; `more` says whether a row past it exists.
+4. **Long poll.** With no matching row after the cursor: **arm** the wait on `Store::changed` first (`Notify::notified()` created and enabled before reading, since `notify_waiters` doesn't reach a waiter that arms later), **then** read once more, release the reader, and wait up to `wait_ms` (≤ 25,000) (M3r1-S14). Answer an empty page at the deadline. A new request from the same client replaces nothing: they're independent reads.
 5. Every page rechecks the caller (WH-FLEET §4: "recheck grants on every page"). In M3 the only principal with access is the owner; a run token gets 403 (§9.6 has no route here).
 
 `/api/events` gains a hint `{"type": "changes", "seq": N}` after each commit that wrote a change row, coalesced to at most one per 250 ms, so a client holding no long poll knows to ask. M1's `{"type": "run", …}` event stays through M3 for clients that haven't moved (M2-E's `RunBook` until M3-G moves it), and is dropped in M4.
@@ -4381,7 +4591,8 @@ pub struct ChangesPage {
 ### 21.5 Feed compaction and epochs
 
 - **Floor.** `control::compact::changes`, hourly, deletes `exec_changes` rows older than `execution.changes_keep` (7 days) but always keeps the newest 100,000, in batches of 5,000 per transaction under the lock. It writes meta `exec.changes_floor` = the lowest kept `seq` − 1. A cursor below it gets 410.
-- **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. It changes only when the store is restored (the restore raises `exec.authority`, WH-FLEET §13) or rebuilt; every older cursor then gets 410. A new epoch never reuses an old one's sequence: `seq` is `AUTOINCREMENT`.
+- **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. Every older cursor gets 410 once it changes. A new epoch never reuses an old one's sequence within one store: `seq` is `AUTOINCREMENT`.
+- **A restored store rotates it (M3r1-S14).** At its first open the hub writes a random `exec.store_instance` (32 hex) into `meta` and a copy into `<WH_STATE>/store-instance`, a file beside the database, outside it. At every open, `Store::open` compares them: a database copied from a backup brings an old `store_instance` that doesn't match the file (or there's no file), so the hub makes a new epoch, a new `store_instance` in both places, and raises `exec.authority` (WH-FLEET §13), before serving anything. And `wh store restore <backup>` (the CLI is M3-F's, `Store::restore_from` M3-A's), run with the hub stopped, copies the backup into place and does the same explicitly, saying so.
 
 ### 21.6 Compacting the event store (§10.5's "M3")
 
@@ -4390,13 +4601,13 @@ pub struct ChangesPage {
 | After | For | Becomes | A resend of that `(stream, seq)` |
 | --- | --- | --- | --- |
 | `execution.events_keep` (7 days) | events of attempts Ended that long ago, and principal-stream events acked that long ago | `bytes = ''`; `digest`, `event_id`, `disposition`, `reason`, `entry` kept: a **tombstone** | Same digest: the duplicate's stored disposition, as today. Another digest: stored `conflict` (A26 has no row for an Ended attempt, so nothing moves), as today. |
-| `execution.events_drop` (30 days) | the same, and every row of an enrollment V14c archived | the rows are deleted; `exec_cursors.floor` = the stream's committed cursor | **Stale epoch:** `seq ≤ floor` is acknowledged (the cursor answered again), admitted nowhere, counted as `stale`, and logged with reason `stale_epoch`. Nothing is stored. |
+| `execution.events_drop` (30 days) | the same, and every row of an enrollment V14c archived | the rows are deleted; `exec_cursors.floor` = the stream's committed cursor | **Below the floor:** `seq ≤ floor` is acknowledged (the cursor answered again), admitted nowhere, counted as `stale`, and logged with reason `below_floor` (M3r1 notes: not "stale epoch", which is the feed's word). Nothing is stored. |
 
 ```sql
 ALTER TABLE exec_cursors ADD COLUMN floor INTEGER NOT NULL DEFAULT 0;  -- events at or below it were dropped (§21.6)
 ```
 
-Receipts aren't events: their blobs, named by the record, are never compacted. An event whose `entry` names a record entry loses only its bytes; the entry has everything a reader needs. A worker's journal trims on ack as it does now (§10.5), so the only thing a stale-epoch resend can be is a worker restored from an old backup, which §10.4's Register reconciles anyway.
+Receipts aren't events: their blobs, named by the record, are never compacted. An event whose `entry` names a record entry loses only its bytes; the entry has everything a reader needs. A worker's journal trims on ack as it does now (§10.5), so the only thing a below-floor resend can be is a worker restored from an old backup, which §10.4's Register reconciles anyway. The floor's check is a line in `admit::batch` (M3-B's file), sent by M3-D (M3r1-B4).
 
 ### 21.7 Tables and triggers
 
@@ -4404,46 +4615,68 @@ Receipts aren't events: their blobs, named by the record, are never compacted. A
 CREATE TABLE IF NOT EXISTS exec_changes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   subject TEXT NOT NULL,                   -- run:<id> | worker:<id> | provider:<id> | pool:<name> | docket:<D-n> | effect:<id> | lineage:<name>
-  revision INTEGER NOT NULL,
+  revision INTEGER NOT NULL,               -- the subject's revision when the row was written (display only)
   op TEXT NOT NULL CHECK (op IN ('upsert', 'remove')),
   docket TEXT,                             -- for `docket=`: a run's, a docket's, an effect's
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exec_changes_subject ON exec_changes(subject, seq);
 
--- Written by triggers, so no code path can change a subject and forget its change row.
+-- Runs: the run row, and every row below it that its object shows (M3r1-B1).
+-- None of these touch exec_runs.revision, so put_run_moved's `WHERE revision = …` is never upset.
 CREATE TRIGGER IF NOT EXISTS exec_changes_run_new AFTER INSERT ON exec_runs BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('run:' || NEW.run_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
 CREATE TRIGGER IF NOT EXISTS exec_changes_run AFTER UPDATE OF revision ON exec_runs BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('run:' || NEW.run_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_attempt_new AFTER INSERT ON exec_attempts BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_attempt AFTER UPDATE OF phase, prior_phase, reason, revision, held, worker_id, placement,
+    obs_quality, obs_reason, outcome, end_reason, exit, receipt, enrollment ON exec_attempts BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.updated_at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+END;
+-- The same pair for exec_bindings (insert; update of state, generation, session, window, block, label, agent_session)
+-- and for exec_allocations (insert; update of state, amount), each writing 'run:' || NEW.run_id.
+
+-- Workers, providers and pools: column triggers raise the revision and write the row (M3r1-B1).
+-- Recursive triggers are off (SQLite's default), so the revision UPDATE doesn't fire them again.
 CREATE TRIGGER IF NOT EXISTS exec_changes_worker_new AFTER INSERT ON exec_workers BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('worker:' || NEW.worker_id, NEW.revision, 'upsert', NULL, NEW.updated_at);
 END;
-CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF revision ON exec_workers BEGIN
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_json, label, enrollment, key, capabilities, obs_quality, minor ON exec_workers BEGIN
+  UPDATE exec_workers SET revision = revision + 1 WHERE worker_id = NEW.worker_id;
   INSERT INTO exec_changes(subject, revision, op, docket, at)
-  VALUES ('worker:' || NEW.worker_id, NEW.revision, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+  VALUES ('worker:' || NEW.worker_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
 END;
--- The same two for exec_providers ('provider:'), and for exec_pools ('pool:', plus AFTER DELETE with 'remove').
-CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries BEGIN
+-- The same for exec_providers (columns state, grant_json, label, enrollment, pools: 'provider:'), and for
+-- exec_pools (AFTER INSERT; AFTER UPDATE OF description, projects, roles, raising revision; AFTER DELETE with 'remove': 'pool:').
+
+-- Dockets: a hint per record entry, except inside a bulk import (below).
+CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
+  WHEN NOT EXISTS (SELECT 1 FROM meta WHERE k = 'exec.changes_bulk') BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('docket:' || NEW.docket, COALESCE(NEW.journal, NEW.seq), 'upsert', NEW.docket, NEW.at);
 END;
 ```
 
-Every revision bump of a run already happens in `control::store::put_run` (`src/control/store.rs:695`), so runs need nothing more. Workers gain the rule in §18.12: `exec_workers.revision` + 1 on a change a client shows (state, grant, label, enrollment, capabilities, and observation quality moving between `current`, `stale`, `unreachable`), never on `last_seen_at` alone, so 50 workers' heartbeats don't flood the feed. M2-A's freshness sweep bumps it when it marks a worker unreachable, and the next exchange when it's current again.
+**Bulk imports skip the docket trigger (M3r1 notes).** `Store::insert_ordered_batch` (`src/store.rs:1292`, a peer's replicated strand) writes meta `exec.changes_bulk = 1` at the start of its transaction and deletes it before commit, then writes one `docket:` row per docket the batch touched, at its newest entry. The strand migration (`migrate_strands`) copies into a new table, which has no trigger yet. So a thousand-entry import is one hint per docket, not a thousand.
 
-`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit; the long poll waits on it. The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
+**Writers keep nothing in mind.** `exec_runs.revision` still moves on every committed change to the run row itself (§3.1, `put_run`, `src/control/store.rs:695`); every other change row comes from the triggers above. M2-A's freshness sweep (`worker_api.rs`) writes `exec_workers.obs_quality` on a transition (current, stale, unreachable) and never on a heartbeat, so 50 workers' exchanges don't flood the feed; it already writes `exec_attempts.obs_quality`, which the attempt trigger covers.
+
+`Store::write` (`src/store.rs`) notifies a `tokio::sync::Notify`, `Store::changed`, after each commit; the long poll arms itself on it (§21.4). The entries trigger runs inside `Tx::append_folded`'s transaction, so a record entry and its hint commit together. `exec_changes` is **Local** (§5.6): "Change rows for clients' cursors; rebuilt as a new epoch if lost".
 
 ### 21.8 What clients do
 
 | Situation | Client |
 | --- | --- |
 | Start, or no cached state | `GET /api/v1/snapshot` page by page, keep the cursor, then `changes` from it |
-| A change | Keep the object if its `revision` is greater than the one held; else ignore it (a repeat, or an older read). `remove` drops it. |
+| A change | **Keep the object if its `seq` is higher than the one held** for that subject (a snapshot item's `seq` is its cursor's); else ignore it. `remove` drops it (M3r1-B1). |
 | `more: true` | Ask again at once from `next` |
 | An empty page | Ask again (long poll), or wait for a `changes` hint |
-| **410 `cursor_expired`** | Drop every cached run, worker, provider, pool and effect; take a new snapshot. Show nothing stale as actionable meanwhile (WH-FLEET §11). |
+| **410 `cursor_expired`** | Drop every cached run, worker, pool, effect and lineage; take a new snapshot. Show nothing stale as actionable meanwhile (WH-FLEET §11). |
 | A transport failure | Ask again from the same cursor, with backoff: reads are idempotent |
 | A run event (M1 hint) | M3 clients ignore it once they use the feed |
 
@@ -4466,18 +4699,21 @@ rex-rs = { version = "=0.1.1", features = ["testing"] }
 
 | Option | Builds from a clean clone in CI | Verdict |
 | --- | --- | --- |
-| **crates.io `=0.1.1`** | Yes: the registry and `Cargo.lock`'s checksum, like every other dependency. | **Chosen.** It's published (MIT, Rust 1.85 ≤ our 1.88), and deckhand already uses it (`yard/poc/Cargo.lock`: `rex-rs 0.1.1`, crates.io), so the worker and deckhand speak to Rex through one library. |
-| git, pinned `rev = "42f24b8"` | Yes, with network access to GitHub at build time | Works, but it's slower, needs GitHub in every build, and makes a second source of truth for a version crates.io already has. Keep it for a fix that isn't released yet. |
+| **crates.io `=0.1.1`** | Yes: the registry and `Cargo.lock`'s checksum, like every other dependency. | **Chosen.** It's published (MIT, Rust 1.85 ≤ Wheelhouse's 1.88), and deckhand already uses it (`yard/poc/Cargo.lock`: `rex-rs 0.1.1`, crates.io), so the worker and deckhand speak to Rex through one library. |
+| git, pinned `tag = "v0.1.1"` (`208f531`) | Yes, with network access to GitHub at build time | Works, but it's slower, needs GitHub in every build, and makes a second source of truth for a version crates.io already has. Keep it for a fix that isn't released yet. |
 | path (`../rex-rs`) | No: outside the repository | Refused by the brief. |
 
 - **Why exact (`=`):** rex-rs speaks exactly one Rex API revision (31) and asks the server for it (`Error::NoCommonRevision` otherwise, rex-rs README "API revisions"). A minor update can change that revision, so moving it is a deliberate change with its own P01 run, never a `cargo update` side effect.
 - **No `tls`:** the worker talks to its own Rex over the local socket (`REX_SERVER`, then the default socket, as the `rex` CLI does). Remote Rex hosts stay on the CLI (§22.4).
-- **New crates in the lock:** `tokio-tungstenite`, `uuid`, `percent-encoding`'s users; `tokio`, `serde`, `serde_json`, `base64 0.23.1`, `bytes`, `futures-util`, `thiserror` and `tracing` are already there.
+- **New crates in the lock:** `tokio-tungstenite` and `uuid` are new; `tokio`, `base64 0.23.1`, `futures-util`, `percent-encoding`, `thiserror` and `tracing` are there already. **Three must be bumped (M3r1 notes):** rex-rs needs `serde ≥ 1.0.230`, `serde_json ≥ 1.0.157` and `bytes ≥ 1.12.2`, and the lock has 1.0.229, 1.0.154 and 1.12.1. M3-C raises them in `Cargo.toml` and `Cargo.lock` in the same commit.
+- **Its name in code:** the library is named `rex`, which is ambiguous inside `src/worker/` and `src/runtime/` (each has `pub mod rex`). Write `::rex::…` everywhere (M3r1 notes).
 - **Nothing to publish for M3.** A later Rex API revision needs a new rex-rs release first. That's Jordan's repository; it isn't blocking (§31, Open).
 
 `src/execution/` doesn't import rex-rs: only `src/worker/rex.rs` and `src/runtime/rex.rs` do (§3.0's rule holds, D4).
 
 ### 22.2 The Api backend
+
+This is `RexBackend`'s one definition: `Api` wraps `ApiRex` in place of §8.7's bare `rex::Client`.
 
 ```rust
 // src/worker/rex.rs
@@ -4490,8 +4726,8 @@ pub enum RexBackend {
 
 pub struct ApiRex {
     client: rex::Client,                     // Client::builder().name("wheelhouse-worker").kind("wheelhouse").version(<wh version>)
-    /// Each create's (key, server instance_id, when), kept 60 s: §22.5.
-    keys: Mutex<BTreeMap<String, (String, Instant)>>,
+    /// Each create in flight: key → the server `instance_id` it was sent to (§22.5 step 3).
+    keys: Mutex<BTreeMap<String, String>>,
 }
 ```
 
@@ -4521,11 +4757,11 @@ pub struct ApiRex {
 | `auto` | **Cli when `WH_REX` is set**: that's `scripts/fake-rex` or a test's stand-in, which only speaks the CLI, so every e2e suite keeps running unchanged. Otherwise Api if `Client::connect` succeeds and the server speaks revision 31; Cli on `NoCommonRevision`, on a socket that isn't there, or on any connection error. |
 | `api` | Api; a failure to connect is the worker's fault (`wh worker status` and `wh doctor` show it), with no fallback. For tests on real Rex. |
 
-**At runtime,** the Api backend reconnects on `ConnectionLost` (`client.reconnect()`, which keeps the client's id and attachments when the server still holds it, then a fresh connect), with backoff from 1 s to 30 s. Under `auto`, three failed reconnects in a row switch it to Cli until the next Rex restart or worker boot. A switch changes `RuntimeCap.create_idempotency`, so the worker registers again (a new connection generation) to tell its control planes; the embedded worker's in-process registration does the same. `wh worker status --json` names the backend in use and why (`api`, `cli: WH_REX set`, `cli: no common revision`, `cli: fell back after 3 failed reconnects`).
+**At runtime,** the Api backend reconnects on `ConnectionLost` (`client.reconnect()`, which keeps the client's id and attachments when the server still holds it, then a fresh connect), with backoff from 1 s to 30 s. Under `auto`, three failed reconnects in a row switch it to Cli until the next Rex restart or worker boot. A switch changes `RuntimeCap.create_idempotency`, so the worker registers again (a new connection generation) to tell its control planes; the embedded worker's in-process registration does the same (one line in `control::embedded`, M3-E's file, sent by M3-C, M3r1-B4). `wh worker status --json` names the backend in use and why (`api`, `cli: WH_REX set`, `cli: no common revision`, `cli: fell back after 3 failed reconnects`).
 
 ### 22.4 The local follower on rex-rs ("the event stream in place of CLI polling")
 
-The hub's follower of the local Rex server (`runtime::rex::follow` → `follow_server(None)` → `follow_once`, `src/runtime/rex.rs:628–794`) spawns `rex events`, then reads a snapshot through CLI calls (2+2S+3P processes per cold follow, architecture §06). M3 moves the **local** server's follower to rex-rs when the backend is Api; the follower and the worker share one `rex::Client`, owned by `worker::rex::RexAdapter` and lent to the follower.
+The hub's follower of the local Rex server (`runtime::rex::follow` → `follow_server(None)` → `follow_once`, `src/runtime/rex.rs:628–794`) spawns `rex events`, then reads a snapshot through CLI calls (2+2S+3P processes per cold follow, architecture §06). M3 moves the **local** server's follower to rex-rs when the backend is Api; the follower and the worker share one `::rex::Client` through a swappable handle (`Arc<ArcSwap>`-like: `RexAdapter::client() -> ::rex::Client`), owned by `worker::rex::RexAdapter`, because `Client::reconnect()` returns a new `Client` (M3r1 notes).
 
 1. Subscribe first (`client.events()`), then `session.attach_all`: its sessions and the `seq` it was read at; then `session.view` for each, and `program_status` and `process` for each block, as `follow_once`'s `snapshot` does. Apply the snapshot to the mirror with the same `install` (`src/runtime/rex.rs:796`).
 2. Then apply events with `seq` above the snapshot's, in order, through the same `apply_event_on` (`src/runtime/rex.rs:1095`), fed each event's JSON (`serde_json::to_value(&event.event)`, which is the frame `rex events` prints). The mirror, M0's coverage, `agents::reconcile` and the worker's `Observe` don't change.
@@ -4535,15 +4771,16 @@ The hub's follower of the local Rex server (`runtime::rex::follow` → `follow_s
 
 The Cli follower stays, and is what runs under `cli` or `WH_REX`. A test runs both followers over `rex::testing::MockServer` and fake-rex on the same scripted world and compares the mirrors.
 
-### 22.5 When the key doesn't survive a Rex restart
+### 22.5 When the key doesn't survive a Rex restart (M3r1-S13)
 
-Rex's `idempotency_key` holds for the same method and principal "a short time later" and dies with the server (Yard POC). The journal is the guarantee; the key only saves a create from a lost reply on the same server:
+Rex dedupes an `idempotency_key` only against an earlier **successful** call by the same principal "a short time later" (rex-rs `api/session.rs:212`, `schema/llms.txt`), with no window stated, and the key dies with the server (Yard POC). **The key is best-effort only.** The journal is the guarantee, and a resend never relies on the key alone:
 
-1. The key is `wh-<binding id>-<spawn>` (§8.4), journaled with the intent in `wj_launches.idempotency_key` before the call (§8.3 step 1).
-2. **A lost reply, same server:** on `ConnectionLost` or a timeout, the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to and fewer than 60 s have passed, it sends the same call with the same key **once**: Rex returns the first call's answer if it ran, or creates now if it didn't. Either way the outcome is `Created` with the ids, or the call's own refusal.
-3. **A Rex restart in between** (another `instance_id`): never resend. The outcome is `Unknown` (`CreateUncertain`, A9), and §8.6's recovery finds the pane by the wrapper's status record and correlation, or proves it absent, as it does for the Cli backend today.
-4. **A new spawn** (A8a, or §8.5 rule 6) has a new key (`…-2`): a key is never reused across spawns.
-5. The key is never a reason to skip the journal's intent, and a create with a key is never treated as "can't have happened" without §8.6's evidence.
+1. The key is `wh-<binding id>-<spawn>` (§8.4), journaled with the intent in `wj_launches.idempotency_key` before the call (§8.3 step 1). It's sent on every create, so a resend Rex does dedupe costs nothing.
+2. **Never resend while the first call may still be running.** On `Error::Timeout` (rex-rs: "the server may still finish it", `error.rs:147`), the worker waits for the call's own reply or for the connection's close; it doesn't resend meanwhile.
+3. **A lost reply, same server:** once the connection has closed (`ConnectionLost`), the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to, it **looks first**: `session.view` of the target session for a block labeled with the launch's unique name, or a wrapper status record whose `title` is its correlation (§8.3 step 2). Found: the outcome is `Created` with those ids, and nothing is sent. Not found, with that read complete: it sends the same call with the same key **once**. Rex returns the first call's answer if it ran and still dedupes, or creates now. A read that fails, or a second failure, is `Unknown` (`CreateUncertain`, A9).
+4. **A Rex restart in between** (another `instance_id`): never resend. The outcome is `Unknown` (A9), and §8.6's recovery finds the pane by the wrapper's status record and correlation, or proves it absent, as it does for the Cli backend today.
+5. **A new spawn** (A8a, or §8.5 rule 6) has a new key (`…-2`): a key is never reused across spawns.
+6. The key is never a reason to skip the journal's intent, and a create with a key is never treated as "can't have happened" without §8.6's evidence. So a second pane with one correlation (A26) can't come from a resend: the look in step 3 sees the first. `rex::testing::MockServer` can script drops and replies (`on`, `drop_controls`) but doesn't implement keys, so M3-C's tests exercise this logic, not Rex's dedupe.
 
 ### 22.6 What stays the same
 
@@ -4566,13 +4803,13 @@ Every command below takes `--json` and prints the API's body, or `{"error": ApiE
 | `wh workers grant` | `POST …/commands {action: "grant"}` | New (§19.6). |
 | `wh workers invite NAME --rotate` | `POST /api/v1/workers/invites` | New (§19.4). |
 | `wh pools ls\|show\|set\|rm` | `/api/v1/pools` | New (§19.6). |
-| `wh providers ls\|show\|drain\|undrain\|revoke\|grant` | `/api/v1/providers…` | New; lists nothing until a provider enrolls. |
+| `wh providers ls\|show\|drain\|undrain\|revoke\|grant` | `/api/v1/providers…` | M5 (M3r1-S19). |
 | `wh worker status` | the local journal and links | The full `WorkerStatus` (§23.4). |
 | `wh worker rotate` | `POST /worker/v1/enroll` | New (§19.4). |
 
 ### 23.2 `WorkerView`, complete
 
-§9.2's `WorkerView` (`src/control/api.rs:850`) becomes, with every field present (`null` when unknown):
+§9.2's `WorkerView` (`src/control/api.rs:850`) moves to `src/execution/views.rs`, with `ProviderView`, `PoolView`, `RuntimeView`, `LinkView` and `AttemptBrief`, and its builder to `control::views` (both M3-A's), so the feed (M3-D) serves the same objects as the owner API (M3-F) without waiting for it (M3r1-B4). It becomes, with every field present (`null` when unknown):
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4612,7 +4849,7 @@ pub struct LinkView {
 pub struct AttemptBrief { pub attempt: AttemptRef, pub alias: String, pub phase: AttemptPhase, pub observation: Observation, pub held: bool }
 ```
 
-`ProviderView` is the same shape for a provider, with `pools: Vec<PoolView>` and no `runtimes`. A run's `allocations` (in `wh run show --json`) are `[{attempt, class, amount, state}]`.
+`ProviderView` is the same shape for a provider, with `pools: Vec<PoolView>` and no `runtimes`: a type only in M3; served from M5 (M3r1-S19). A run's `allocations` (in `wh run show --json`) are `[{attempt, class, amount, state}]`.
 
 ### 23.3 `wh doctor`'s fleet checks
 
@@ -4640,7 +4877,7 @@ pub struct AttemptBrief { pub attempt: AttemptRef, pub alias: String, pub phase:
 
 ### 23.4 Worker diagnostics
 
-`wh worker status --json` reads the worker's own journal and memory, never a control plane:
+`wh worker status --json` reads the worker's own journal and memory, never a control plane. `worker::status::status()` (`src/worker/status.rs`, new, M3-F) builds it from read-only accessors each owner provides: `RexAdapter::backend_info()` (M3-C), `remote::links_status()` (M3-E), `workspace::list()` (M3-I) (M3r1-B4):
 
 ```rust
 pub struct WorkerStatus {
@@ -4680,12 +4917,13 @@ One table, used by the CLI's messages, `wh doctor`, the web's attention items an
 | Starting, no progress | §4.6: reconciled, then Quarantined (A33) | evidence arrives | Inspect, retry, mark lost (§4.6) |
 | Unknown | `uncertain` with its reason | reconciliation (A23, A24, A25) | wait for `unknown_stall`, then as Quarantined |
 | Quarantined | attention item (§4.6) | never | Inspect, `wh run retry --supersede`, `wh run mark-lost`, `wh run resolve` |
-| Held after mark lost | slot and lock still charged | stop or absence proof (§4.6 step 6) | close the pane, or revoke the worker |
+| Held after mark lost, or after a supersede of an Unknown attempt | slot, permits and lock still charged | stop or absence proof (§4.6 step 6), or revoking its worker (M3r1-S7) | close the pane, or revoke the worker: a revoke releases them at once |
 | Suspended | `suspended`, its wake policy | woken (A17, A17w) | open it to wake it, or cancel |
 | Worker unreachable | observation `unreachable` on its attempts | it reconnects (D2) | wake it; `wh workers drain` to stop new offers |
 | Worker quarantined | `quarantined` with the reason | never | revoke one, `wh worker leave --new-key` |
 | Worker draining with live work | `draining`, `Drained {active}` | its attempts end | wait, or cancel them |
-| Worker revoked with live work | its attempts Unknown (A22) | another enrollment's inventory, or never | `wh run mark-lost`, or enroll it again |
+| Worker revoked with live work | its attempts Unknown (A22) | another enrollment's inventory, or never | `wh run mark-lost`: on a revoked worker it releases at once (M3r1-S7); or enroll it again |
+| Offered to a worker that declined it | stage `eligibility` or `capacity` for 10 min with `declined_here` | another worker takes it, or 10 min pass | nothing; a pinned run that's declined permanently ends `not_started` (M3r1-S3) |
 | Stream stopped by a conflict | the attempt Quarantined, `stream_conflict` | never | as Quarantined; inspect the worker |
 | Record entries waiting for a pen | `wh doctor`'s list (V2) | the pen comes back | `wh pen ask` |
 | Client cursor expired | the client resnapshots (§21.8) | at once | nothing |
@@ -4703,10 +4941,10 @@ The data is the owner API's; each surface shows the same words (§18.10's table)
 
 | Need | Read | Notes |
 | --- | --- | --- |
-| Where a new run can go | `GET /api/v1/placement/targets?docket=D-12` → `{targets: [Target], default: "auto" \| worker id}` | `Target = {kind: "auto" \| "worker" \| "pool", id?, label, reachable, slots?: [used, total], pools?: [..], note}`. `default` is the docket's last run's placement, else `auto` for a Git workspace and this device for a folder. |
-| Why it would wait, before submitting | `POST /api/v1/placement/preview {spec}` → `Explanation` | Debounced 300 ms as the picker changes; nothing is accepted. |
-| Why a run waits, or where it went | `GET /api/v1/runs/{run}/placement` → `Explanation` | Re-read when the run's revision changes. |
-| Runs, workers, pools, providers | the feed (§21) | `RunBook` moves to it. |
+| Where a new run can go | `GET /api/v1/placement/targets?docket=D-12` → `PlacementTargets` (§18.10, M3r1-S16; fixture `m3/targets.json`) | `default` is the docket's last run's placement, else `auto` for a Git workspace and this device (the hub's Mac, from the phone) for a folder. |
+| Why it would wait, before submitting | `POST /api/v1/placement/preview {spec}` → `Explanation` with no `run` | Debounced 300 ms as the picker changes; nothing is accepted. |
+| Why a run waits, or where it went | `GET /api/v1/runs/{run}/placement` → `Explanation` | Re-read when a change for the run arrives (§21.8). |
+| Runs, workers, pools | the feed (§21) | `RunBook` moves to it. Providers come with M5. |
 
 ### 24.2 Web and phone (M3-G)
 
@@ -4727,34 +4965,36 @@ The Mac app may trail by one milestone (S-30), so in M3 it reaches M2's level: r
 
 ## 25. M4: controllers and the publisher
 
-### 25.1 Controllers run only on the control plane
+### 25.1 Controllers take new work only on the control plane (M4r1-B4)
 
-Review (`review::watch::run`, `src/review/watch.rs:20`) and Build (`build::watch::run`, `src/build/watch.rs:13`, and `build::intake`) are controllers: they decide which roles to start and which outward effects to ask for. In M4 they take new work only on a fleet's control plane:
+Review (`review::watch::run`, `src/review/watch.rs:20`) and Build (`build::watch::run`, `src/build/watch.rs:13`, and `build::intake`) are controllers: they decide which roles to start and which outward effects to ask for. They already run on one Mac at a time, through the arbitration in `src/fleet/controllers.rs` ("Controllers on either Mac", `docs/fleet.md`): `controllers::on` says a controller is on in this hub's settings, `controllers::may_run` holds it while a peer has it on, and turning it on takes the peer's working state in a signed one-time hand-over (`controllers::handover`, refused unless the peer has it off and drained). M4 keeps that mechanism and adds one gate:
 
-- **`control::role::intake(&Core) -> bool`** is true when this hub has no `execution.control` setting (it's its own control plane: the Studio, or a fleet of one), false on a hub linked as another control plane's worker (the laptop in M2, S9).
-- `review::watch` doesn't pick up a new PR, and `build::intake` doesn't take a new issue or spec, when it's false. What a hub already tracks keeps going on the legacy path (D3: in-flight `D-` dockets finish where they are), with M1's attached runs and that hub's own `gh`, until each is done or dismissed. So exactly one consumer takes each new PR or issue (WH-FLEET §10: "Intake has one consumer per source scope"), and two hubs never review one PR twice.
+- **Intake = `control::role::intake(&Core) ∧ controllers::on(&Core, ctl) ∧ controllers::may_run(&shared, ctl)`.** `role::intake` is true when this hub has no `execution.control` setting (it's its own control plane: the Studio, or a fleet of one), false on a hub linked as another control plane's worker (the laptop, S9). `review::watch` picks up a new PR, and `build::intake` takes a new issue or spec, only when all three hold. So exactly one consumer takes each new PR or issue (WH-FLEET §10), and two hubs never review one PR twice.
+- **Moving Review or Build to the Studio** is the existing hand-over: `wh review on` (or `wh build resume`) on the Studio, which `controllers` refuses while the laptop still has a round or Build in flight, until it's off and drained. Jordan decided the Studio takes all new Review and Build work once the laptop is linked (#23, §31).
+- **On a hub with `execution.control` set,** `wh review on` and `wh build resume` are refused: "Review and Build take new work on the Studio (studio): turn them on there". Its in-flight work keeps going (D3).
+- **An engine per PR and per Build (M4r1-S11).** Review's tracked PR row and Build's task gain `engine: "legacy" | "v2"`. M4's migration sets `legacy` on every PR and Build in flight at the upgrade, on every hub, the Studio included; new ones get `v2`. A `legacy` one finishes on M1's path (attached runs, panes opened by the controller, its own `gh` writes) wherever it is; only `v2` work is dispatched and published through effects. A hub whose spawn runtime is Herdr keeps `legacy` for new work too (D8), since its launches make no run.
 - A worker-only install (§12, M5) has no hub and runs no controller. Its boot starts the worker only (W08: "prove worker boot starts no controller"); a test asserts no `review::watch` or `build::watch` task in a worker-only process.
-- `wh doctor` warns when a hub with `execution.control` set still has Review or Build intake configured: "Review and Build take new work on the Studio now".
+- `wh doctor` warns when a hub with `execution.control` set still has Review or Build on: "Review and Build take new work on the Studio now".
 
 ### 25.2 One credentialed publisher
 
-`control::publisher` is one task in the control plane's `serve` (`publisher::run(shared)`, supervised), and the **only** code that writes to GitHub for fleet work. It owns every write that Review and Build make today:
+`control::publisher` is one task in the control plane's `serve` (`publisher::run(shared)`, supervised), and the **only** code that writes to GitHub for `v2` work. It owns every write that Review and Build make today:
 
 | Today | Write | Becomes the effect kind |
 | --- | --- | --- |
 | `review::post::run` (`src/review/post.rs:490`) | `POST repos/{repo}/pulls/{pr}/reviews` | `review_post` |
 | `review::post::run` (`:497`) | `POST …/pulls/{pr}/comments/{id}/replies` | `comment_reply`, one each |
 | `build::steps::open_pr` (`src/build/steps.rs:1319`) | `git push` of the branch, fast-forward | `push` |
-| `build::steps::open_pr` (`:1368`) | `gh pr create` (or reuse by `gh pr list --head`) | `pr_create` |
+| `build::steps::open_pr` (`:1368`) | `gh pr create`, with `--reviewer` (or reuse by `gh pr list --head`) | `pr_create` (one `POST repos/{r}/pulls`), then `reviewers_request` (M4r1-B6) |
 | `build::address::push` (`src/build/address.rs:851`, `:863`) | `git push`, with `--force-with-lease` after a rebase | `push` |
 | `build::address::push` (`:876`) | thread replies | `comment_reply`, one each |
 | `build::address::push` (`:888`) | the answers' comment, `POST repos/{repo}/issues/{n}/comments` | `issue_comment` |
 | `build::address::push` (`:898`) | `POST …/pulls/{n}/requested_reviewers` | `reviewers_request` |
 
-**Credentials.** The publisher uses the control plane's own GitHub login: `gh` (`review::github::gh_bin`) and its credential helper for `git push`, as `open_pr` does today (`credential.helper=!'gh' auth git-credential`). See §31's **Blocked** item for whether that login stays the owner's `gh` or becomes a GitHub App. Either way:
+**Credentials: decided (#24, §31).** The publisher uses Jordan's own `gh` login on the Studio: `gh` (`review::github::gh_bin`) and its credential helper for `git push`, as `open_pr` does today (`credential.helper=!'gh' auth git-credential`). Only the publisher uses it, and no worker ever sees it. It stays behind one interface, `control::publisher::Credential` (a `gh` login today; a GitHub App's key could replace it), so a change of credential is one implementation. Before any change of credential, every Unknown and Sending effect is drained, since a lookup finds what "this login" sent (M4r1 notes).
 
-- **No worker holds GitHub credentials (§10.6, Yard 7).** Every `Launch` the control plane makes adds `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GIT_ASKPASS` and `SSH_AUTH_SOCK` to `Launch.unset`, and the agent wall (`agentcli`) keeps its credential stripping, disallowed tools and push restriction. A Mac worker's own `gh` login is never used for fleet work: nothing on a worker pushes or posts for the control plane.
-- **The grep rule.** A test fails if `gh` with `-X POST|PATCH|PUT|DELETE`, `pr create`, `pr edit`, `pr merge`, `pr comment`, `issue comment`, or `git … push` appears in `src/` outside `src/control/publisher/` and the legacy branches M4 keeps for the laptop's in-flight dockets (`review::post::legacy`, `build::steps::legacy_push`, named in the test).
+- **No worker holds GitHub credentials (§10.6, Yard 7).** Every `Launch` the control plane makes adds `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_HOST`, `GIT_ASKPASS` and `SSH_AUTH_SOCK` to `Launch.unset`, and the agent wall (`agentcli`) keeps its credential stripping, disallowed tools and push restriction. A Mac worker's own `gh` login is never used for fleet work.
+- **The grep rule (M4r1-S11, S12, notes).** A test fails if any of these appears in `src/` outside `src/control/publisher/` and the named legacy functions: `gh` with `-X POST|PATCH|PUT|DELETE` or `--method` of the same, `pr create`, `pr edit`, `pr comment`, `issue comment`, `pr review`, or `git … push`. Three forms are banned **everywhere, the publisher included**, since nothing in Wheelhouse merges: `pr merge`, `PUT …/merge`, and `enablePullRequestAutoMerge`. The legacy functions are exactly: `review::post::legacy_run` (today's `run`), `build::steps::legacy_open_pr` (today's `open_pr` write half), and `build::address::legacy_push` (today's `push`: its push, replies, comment and re-request). The test lands with M4-B as `#[ignore]` (the legacy code is renamed by M4-D and M4-E), and M4-Q removes the `#[ignore]`.
 - **The publisher can't change a payload or a destination** (WH-FLEET §4): it sends the stored payload's exact bytes to the stored target.
 
 ### 25.3 The effect ledger: types (`src/execution/effect.rs`)
@@ -4774,7 +5014,8 @@ impl EffectState {
     pub fn is_terminal(self) -> bool { matches!(self, Self::Confirmed | Self::Denied | Self::Invalidated | Self::Failed) }
 }
 
-/// Exactly what goes out: stored as a blob (`exec_effects.payload` is its digest).
+/// Exactly what goes out: stored as a blob (`exec_effects.payload` is its digest),
+/// its bytes `serde_json::to_vec(&payload)` (declaration order).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Payload {
@@ -4786,30 +5027,29 @@ pub enum Payload {
         lease: Option<GitOid>,               // the remote tip it must replace; none: the branch must not exist yet
         rewrite: bool,                       // a rebase: `--force-with-lease=<ref>:<lease>`; else fast-forward only
     },
+    /// One `POST repos/{repo}/pulls` (M4r1-B6): reviewers are their own `ReviewersRequest`.
     PrCreate {
         repo: String, base: String, branch: String, head: GitOid,
         title: String, body: Digest,         // the body's blob: the exact text checked at the gate
         draft: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        reviewers: Vec<String>,
     },
     ReviewPost {
         repo: String, pr: u64, head: GitOid,
-        marker: String,                      // `round=R head=SHA`: post.rs's `<!-- pr-review … -->`
+        marker: String,                      // `round=R head=SHA v=N` (M4r1-B3)
         review: serde_json::Value,           // `post::render`'s payload, as rendered at proposal
     },
-    CommentReply { repo: String, pr: u64, reply_to: u64, body: String },   // body ends with the effect marker
+    CommentReply { repo: String, pr: u64, reply_to: u64, body: String },   // body ends with the op_key's marker
     IssueComment { repo: String, number: u64, body: String },              // the same
     ReviewersRequest { repo: String, pr: u64, reviewers: Vec<String> },
 }
 
-/// Why it may be sent: an owner's approval on the record, or a policy.
+/// Why it may be sent: an owner's approval on the record, or a standing order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Basis {
     pub kind: BasisKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,               // the `approval` entry's id (`sha256:…`), for `approval`
-    pub detail: String,                      // "post = auto", "rule allowed it: low risk, 0 blocking", "you approved the push"
+    pub detail: String,                      // "post = auto in review.lua", "rule allowed it: low risk, 0 blocking", "you approved the push"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4821,10 +5061,20 @@ pub enum BasisKind { Approval, Policy, Rule }
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderReceipt {
     Pushed { branch: String, sha: GitOid },
+    /// `reused`: the PR existed before this effect's first send (M4r1-S20).
     Pr { number: u64, url: String, reused: bool },
     Review { id: u64, url: String, state: String },
     Comment { id: u64, url: String },
     Requested { reviewers: Vec<String> },
+}
+
+/// What one lookup found (M4r1-B2). Never an `Option`: a lookup that failed is not absence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "found", rename_all = "snake_case")]
+pub enum Lookup {
+    Found { receipt: ProviderReceipt },
+    Absent,
+    Failed { why: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4836,114 +5086,149 @@ pub struct EffectView {
     pub docket: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
+    pub repo: String,
     pub target: String,                      // display: `acme/api#61`, `acme/api refs/heads/wh/D-40`
     pub payload: Digest,
     pub state: EffectState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<Basis>,
-    pub sends: u32,
+    pub sends: u32,                          // sends that may have reached GitHub; deferrals don't count (M4r1-S8)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ProviderReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ReasonCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,              // GitHub's words, or the owner's text on E12
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,         // E12's `by` (M4r1-S17)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<EffectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handled_at: Option<String>,          // its controller's hook ran (M4r1-S1)
     pub revision: u64,
-    pub permitted: Vec<String>,              // `authorize`, `deny`, `resolve`, `lookup`
+    pub permitted: Vec<String>,              // `authorize`, `deny`, `resolve`, `lookup`, `retry`
     pub created_at: String,
     pub updated_at: String,
 }
 
-pub const MAX_SENDS: u32 = 3;                // E10: sends after a verified absence, then the owner decides
+pub const MAX_SENDS: u32 = 3;                // E10: sends after a proved absence, then the owner decides
+pub const ABSENCE_AFTER_MS: u64 = 120_000;   // M4r1-B2: an Absent counts only from a lookup started this long after `sent_at`
+pub const ABSENCE_GAP_MS: u64 = 60_000;      // M4r1-B2: review and comment kinds need two Absent reads this far apart
 ```
 
-**Operation keys.** `exec_effects.op_key` is unique: one row per deliberate outward action (WH-FLEET §10: "scoped by controller, occurrence, action, target and version"):
+**Operation keys (M4r1-B6).** `exec_effects.op_key` is unique: one row per deliberate outward action (WH-FLEET §10: "scoped by controller, occurrence, action, target and version"). **Every op_key ends in `v<n>`:**
 
 | Kind | `op_key` |
 | --- | --- |
 | `review_post` | `review:<repo>#<pr>:r<round>:post:<head>:v<n>` |
 | `comment_reply` | `review:<repo>#<pr>:r<round>:reply:<comment id>:v<n>`, `build:<docket>:a<round>:reply:<comment id>:v<n>` |
-| `push` | `build:<docket>:open:push:<branch>:<new>`, `build:<docket>:a<round>:push:<branch>:<new>` |
-| `pr_create` | `build:<docket>:open:pr:<branch>` |
+| `push` | `build:<docket>:open:push:<branch>:<new>:v<n>`, `build:<docket>:a<round>:push:<branch>:<new>:v<n>` |
+| `pr_create` | `build:<docket>:open:pr:<branch>:v<n>` |
 | `issue_comment` | `build:<docket>:a<round>:answers:v<n>` |
-| `reviewers_request` | `build:<docket>:a<round>:rerequest:v<n>` |
+| `reviewers_request` | `build:<docket>:open:rerequest:v<n>`, `build:<docket>:a<round>:rerequest:v<n>` |
 
-`v<n>` grows when the controller proposes a changed payload for the same action (a redraft): the older version is invalidated in the same transaction (E4). Proposing an existing `op_key` with the same payload digest returns the existing effect; with another digest, it's refused (the controller must raise `v`).
+Proposing an existing `op_key` with the same payload digest returns the existing effect; with another digest it's refused, and the controller raises `v`. **`v<n+1>` is refused while any older version of that action is Sending or Unknown** (M4r1-B3): the older one must settle first, so two versions are never live at GitHub's door. A Proposed or Authorized older version is invalidated in the new one's transaction (E4, `newer_version`).
 
-**Markers.** A `comment_reply` or `issue_comment` body ends with `\n\n<!-- wh-effect <effect id> -->`, and a review keeps post.rs's `<!-- pr-review round=R head=SHA -->`, so the publisher can find what it sent without trusting its own memory (§25.5).
+**Markers come from the op_key (M4r1-B3).** A `comment_reply` or `issue_comment` body ends with `\n\n<!-- wh-effect <first 16 hex of sha256(op_key)> -->`, and a review's body ends with `<!-- pr-review round=R head=SHA v=N -->` (post.rs's marker with the version added). A marker is the same for the same action whatever ledger row carries it, so a re-proposal after a restore, or a second identical `post`, finds what's already on GitHub instead of posting it again, and versions never confirm each other.
 
 ### 25.4 The state machine
 
-`control::effects::step(state, on, actor) -> Result<EffectState, Refusal>`, a table like §4.2's, tested the same way (every `(state, on, actor)`; exactly one row or `no_edge`).
+`control::effects::step(state, on, actor) -> Result<EffectState, Refusal>`, a table like §4.2's, tested the same way (every `(state, on, actor)` with every value of the facts its checks read; exactly one row or `no_edge`).
 
 | # | From → To | On (actor) | Checked first | Persisted (one control transaction) |
 | --- | --- | --- | --- | --- |
-| E1 | none → Proposed | `propose` (Controller, Owner) | the docket is writable here (`Signer::writable`); the `op_key` is new, or the same with the same digest (returns it) | `exec_effects` row, the payload blob; `parent` set for an ordered chain (§25.5) |
-| E2 | Proposed → Authorized | `authorize` (Owner: an approval; Controller: its policy or rule) | the docket isn't held; the payload's digest is the one approved (`seen`, as `post_as` checks today); a `Basis` | `basis`. Record: `observed {what: "effect", event: "authorized"}` |
-| E3 | Proposed → Denied | `deny` (Owner) | | Record: `… event: "denied"` |
-| E4 | Proposed or Authorized → Invalidated | `invalidate` (Controller: the head moved, the draft changed, a newer version, the round stood down; Owner: the docket closed) | | `reason`. Record: `… event: "invalidated"` |
-| E5 | Authorized → Sending | `send` (Publisher) | `execution.publisher = on`; the docket isn't held; `parent` is Confirmed; the preflight (§25.5) found it not done and its preconditions hold | `state`, `sends + 1`, `publisher` = this boot's generation, `sent_at`. **Committed before the request leaves.** |
+| E1 | none → Proposed | `propose` (Controller, Owner) | the docket is writable here or queues its entries (§25.8); the `op_key` is new, or the same with the same digest (returns it); no older version Sending or Unknown (M4r1-B3) | `exec_effects` row, the payload blob; `parent` set for an ordered chain (§25.5); an older Proposed or Authorized version E4 |
+| E2 | Proposed → Authorized | `authorize` (Owner: an approval; Controller: its standing order) | the docket isn't held; the payload digest is the one approved (M4r1-S7); a `Basis`; from a pane (a `block` or a run token), refused, as `wh review post` is today (M4r1 notes) | `basis`. One approval authorizes a whole chain: every child gets E2 in the same transaction with the same `basis` (M4r1-S7). Record: `observed {what: "effect", event: "authorized"}` |
+| E3 | Proposed or Authorized → Denied | `deny` (Owner) | an Authorized one not yet sent (M4r1-S18) | Record: `… event: "denied"` |
+| E4 | Proposed or Authorized → Invalidated | `invalidate` (Controller: `head_moved`, `draft_changed`, `newer_version`, `stood_down`; Owner: `docket_closed`) | | `reason`. Record: `… event: "invalidated"` |
+| E5 | Authorized → Sending | `send` (Publisher) | `execution.publisher = on`; the docket isn't held; `parent` is Confirmed; the preflight (§25.5) found it not done, by its absence rule, and its preconditions hold | `state`, `sends + 1`, `publisher` = the current generation, `sent_at`. **Committed before the request leaves.** |
 | E5c | Authorized → Confirmed | `found` (Publisher) | the preflight found it already done (a crash after the provider's success, a restore) | `receipt`. Record: `… event: "confirmed"` |
-| E5i | Authorized → Invalidated | `stale` (Publisher) | the preflight found a precondition broken: the remote branch moved off the lease, the PR's head isn't the review's, the PR closed | `reason`. Record: `… event: "invalidated"`; the controller is woken (`saw_head`) |
-| E6 | Sending → Confirmed | `sent` (Publisher) | a success with the provider's ids | `receipt`, `settled_at`. Record: `… event: "confirmed"`, then the controller's own entries (§25.8) |
-| E7 | Sending → Failed | `refused` (Publisher) | a refusal that proves nothing was written: HTTP 400, 401, 403, 404, 410, 422 from the API before any write; `git push` rejected (non-fast-forward, stale lease) | `reason: provider_refused`, the message. Record: `… event: "failed"` |
-| E7d | Sending → Authorized | `deferred` (Publisher) | a refusal that says "not now" and proves no write: 429 or 503 with `Retry-After`, a `git push` that couldn't connect | `next_at`; `sends` stays counted |
-| E8 | Sending → Unknown | `lost` (Publisher; at boot, `restarted`) | a timeout, a lost connection, any 5xx, any answer it can't read; at boot, every Sending row (the crash happened mid-request) | `reason: lookup_needed` or `publisher_restarted`. Record: `… event: "unknown"`. Attention after 10 min. |
-| E9 | Unknown → Confirmed | `found` (Publisher) | a lookup that succeeded and found it (§25.5) | `receipt`. Record: `… event: "confirmed"` |
-| E10 | Unknown → Authorized | `absent` (Publisher) | a lookup that **succeeded and proved it absent**, its preconditions still hold, and `sends < MAX_SENDS` | `reason` cleared; it sends again through E5 |
+| E5i | Authorized → Invalidated | `stale` (Publisher) | the preflight found a precondition broken: `branch_moved` (off the lease), `head_moved` (the PR's head isn't the review's), `pr_closed`, `bundle_bad` | `reason`. Record: `… event: "invalidated"`; the controller is woken |
+| E6 | Sending → Confirmed | `sent` (Publisher) | a success with the provider's ids; `publisher` is the current generation (M4r1-S9) | `receipt`, `settled_at`. Record: `… event: "confirmed"`; then its hook (§25.8) |
+| E7 | Sending → Failed | `refused` (Publisher) | a refusal that proves nothing was written (§25.5's table); `publisher` is the current generation | `reason: provider_refused`, `detail`. Record: `… event: "failed"` |
+| E7d | Sending → Authorized | `deferred` (Publisher) | a refusal that says "not now" and proves no write, or a local failure before anything was sent (§25.5's table); `publisher` is current | `next_at`, and `sends − 1`: **a deferral doesn't count** (M4r1-S8). Its next preflight follows the absence rule (M4r1-B2) |
+| E8 | Sending → Unknown | `lost` (Publisher; at boot, `restarted`) | a timeout, a lost connection, a 5xx other than 503, any answer it can't read; at boot, every Sending row; `publisher` is current, or the row is the boot sweep's | `reason: lookup_needed` or `publisher_restarted`. Record: `… event: "unknown"`. Attention after 10 min. |
+| E9 | Unknown → Confirmed | `found` (Publisher) | a lookup that succeeded and found it (§25.5) | `receipt`. Record: `… event: "confirmed"`; then its hook |
+| E10 | Unknown → Authorized | `absent` (Publisher) | absence **proved by §25.5's rule**, its preconditions still hold, `sends < MAX_SENDS`, and **`basis` is set** (M4r1-B1) | `reason` cleared; it sends again through E5 |
+| E10p | Unknown → Proposed | `absent` (Publisher) | as E10, but `basis` is none (M4r1-B1) | `reason: restored`: it needs its approval again |
 | E11 | Unknown → Invalidated | `absent` (Publisher) | proved absent, and a precondition no longer holds | Record: `… event: "invalidated"` |
-| E12 | Unknown → Confirmed or Failed | `resolve` (Owner) | the owner's word, with a reason (`wh effect resolve E --as confirmed\|failed`) | `reason`, `by`. Record: `… event: "resolved"` |
-| E13 | Authorized, Sending or Proposed → Unknown | `restored` (Control, at boot) | `exec.authority` rose since the publisher last ran: the store was restored, and anything not terminal may have gone out after the backup | `reason: restored` |
+| E12 | Unknown → Confirmed or Failed | `resolve` (Owner) | the owner's word, with a reason (`wh effect resolve E --as confirmed\|failed --reason TEXT`); as confirmed, it may carry the receipt fields the controller needs, `receipt?: ProviderReceipt` (a `pr_number` the owner read on GitHub) (M4r1-S17) | `reason: resolved`, `detail` = the owner's text, `resolved_by`, `receipt` when given. Record: `… event: "resolved"`; then its hook |
+| E13 | Authorized or Sending → Unknown | `restored` (Control, at boot) | `exec.authority` rose since the publisher last ran: the store was restored, and anything authorized may have gone out after the backup. **Proposed rows stay Proposed** (M4r1-B1): they were never approved in this ledger | `reason: restored` |
 
-A lookup that **fails** (GitHub unreachable, a 5xx, a read error) is never absence: the effect stays Unknown and the lookup is tried again after 1, 2, 5, 10 and then every 30 min (WH-FLEET §10: "a failed lookup is distinct from verified absence"). With `sends = MAX_SENDS`, a proved absence leaves it Unknown for the owner.
+`retry` isn't a row: after Failed, Invalidated, or a proved absence at `MAX_SENDS`, the owner's `retry` command asks the effect's controller to propose `v<n+1>` of the same action, built afresh (§25.9) (M4r1-B6). The old row stays as it ended.
+
+A lookup that **fails** (GitHub unreachable, a 5xx, a read error, a login failure) is never absence: the effect stays Unknown and the lookup is tried again after 1, 2, 5, 10 and then every 30 min (WH-FLEET §10). With `sends = MAX_SENDS`, a proved absence leaves it Unknown for the owner.
 
 ### 25.5 Preflight, lookup and order
 
-**Preflight is a lookup.** Before E5, the publisher does exactly what a lookup does (off the hub lock, reading GitHub), so a restore, a crash after success, or an effect missing from a restored ledger is found, not sent twice:
+**Lookups are the publisher's (M4r1-B2).** `control::publisher::lookup(kind, payload, op_key) -> Lookup` (M4-B), never `review::post::find_posted`, which reads any `gh` error as "not posted". Every GitHub read goes through `gh api --include` (or direct HTTP), so the publisher reads the **status line and headers**, not just stderr (M4r1-S8).
 
-| Kind | Lookup (the publisher's own login) | Found | Proved absent | Precondition |
+**Preflight is a lookup.** Before E5 the publisher does exactly what a lookup does (off the hub lock), so a restore, a crash after success, or an effect missing from a restored ledger is found, not sent twice:
+
+| Kind | Endpoint (the publisher's own login) | Found | Absent | Precondition |
 | --- | --- | --- | --- | --- |
-| `push` | `git ls-remote --heads <url> <branch>` | the remote tip is `new` | it's `lease` (or the branch doesn't exist and `lease` is none) | the same: any other tip breaks it (E5i, E11) |
-| `pr_create` | `gh pr list --repo R --head <branch> --state all --json number,url,headRefOid,state` | an open PR for the branch (reused: `reused: true`, as `open_pr` does) | the list answered and has none open | the branch's remote tip is `head` |
-| `review_post` | `post::find_posted(repo, pr, marker)` (`src/review/post.rs:411`) | a review by this login with the marker | the reviews list answered without it | the PR is open at `head` (`gh pr view --json headRefOid,state`) |
-| `comment_reply`, `issue_comment` | the PR's or issue's comments, paginated, for the `wh-effect` marker | a comment by this login with it | the list answered without it | the PR or issue is open; for a reply, the comment it answers exists |
-| `reviewers_request` | none: requesting the same reviewers twice is harmless | | always: send | the PR is open |
+| `push` | `git ls-remote <url> refs/heads/<branch>` (the full ref: `--heads <branch>` matches by suffix, M4r1 notes) | the remote tip is `new` | it's `lease` (or there's no such ref and `lease` is none) | the same: any other tip breaks it (`branch_moved`) |
+| `pr_create` | `GET repos/{r}/pulls?head={owner}:{branch}&state=all`, paginated | **any PR, in any state, whose `head.sha` is `head`** (M4r1-S20); `reused` is true when it was found before this effect's first send | the list answered with none | the branch's remote tip is `head` |
+| `review_post` | `GET repos/{r}/pulls/{pr}/reviews`, paginated | a review by this login whose body has the marker (with `v=N`) | the list answered without it | the PR is open at `head` (`GET repos/{r}/pulls/{pr}`: `head.sha`, `state`) |
+| `comment_reply` | `GET repos/{r}/pulls/{pr}/comments`, paginated: a reply is a review comment, never an issue comment (M4r1-B2) | a comment by this login with the marker and `in_reply_to_id = reply_to` | the list answered without it | the PR is open; the comment it answers exists |
+| `issue_comment` | `GET repos/{r}/issues/{n}/comments`, paginated | a comment by this login with the marker | the list answered without it | the PR or issue is open |
+| `reviewers_request` | none: requesting the same reviewers again is harmless | | always: send | the PR is open |
 
-**Push mechanics.** The publisher pushes from a trusted publishing workspace, never from a worker's: the control plane's own clone of the repo (`cfg.repos[repo].checkout`, as `open_pr` uses for `ls-remote`), into which it first fetches the payload's verified bundle (`git fetch <bundle> <ref>:refs/wh/publish/<effect>`), checks that `new` is that ref's tip and that `lease` is its ancestor (fast-forward) or that `rewrite` is set, then `git push --force-with-lease=refs/heads/<branch>:<lease or empty> <url> refs/wh/publish/<effect>:refs/heads/<branch>`. A lease on every push, even a fast-forward, makes it a compare-and-swap on the remote: a branch someone else moved is a definite refusal (E7), never an overwrite (T15).
+**When "absent" counts (M4r1-B2).** GitHub's lists can lag an object just made, and a request cut off by a deadline or a crash can still complete. So, for any effect with `sends > 0` (a lookup after E8, and the preflight after E7d):
+- an `Absent` counts only from a lookup that **started at least `ABSENCE_AFTER_MS` (2 min) after the last `sent_at`**; an earlier one is retried at that time;
+- for `review_post`, `comment_reply` and `issue_comment`, which GitHub doesn't dedupe, it needs **two `Absent` reads at least `ABSENCE_GAP_MS` (60 s) apart**, both after that 2 min (`exec_effects.absent_at` keeps the first);
+- `push` (a resend of the same `new` is "up to date") and `pr_create` (GitHub refuses a second open PR for one head, below) need one.
+A preflight for an effect never sent (`sends = 0`) takes one `Absent` at once.
+
+**How a send's answer is read (M4r1-S8):**
+
+| Answer | Row |
+| --- | --- |
+| 2xx with the object's ids | E6 |
+| 400, 404, 410, 422 (other than below), a 403 that isn't a rate limit; `git push` rejected (non-fast-forward, stale lease) | E7 (Failed) |
+| **422 "A pull request already exists for …"** on `pr_create` | a lookup at once, which finds it: E6 with `reused: true`, never Failed (M4r1-B6) |
+| 429; 403 with `x-ratelimit-remaining: 0` or a secondary rate limit; 503 with `Retry-After`; 401 (the sign-in expired) | E7d, with publisher-level attention for 401 and rate limits ("GitHub's sign-in on studio expired: run `gh auth login` there") |
+| a local failure before anything was sent: `gh` missing, not signed in, the bundle fetch into the publishing clone failed | E7d (`next_at` + 1 min, attention after 10 min) |
+| a timeout (60 s), a lost connection, any other 5xx, an answer it can't read, `git push` failing after it connected | E8 |
+
+**Push mechanics.** The publisher pushes from a trusted publishing workspace, never from a worker's: the control plane's own clone of the repo (`cfg.repos[repo].checkout`), into which it first fetches the payload's verified bundle (`git fetch <bundle> <ref>:refs/wh/publish/<effect>`), checks that `new` is that ref's tip and that `lease` is its ancestor (fast-forward) or that `rewrite` is set, then `git push --force-with-lease=refs/heads/<branch>:<lease or empty> <url> refs/wh/publish/<effect>:refs/heads/<branch>`. A lease on every push, even a fast-forward, makes it a compare-and-swap on the remote: a branch someone else moved is a definite refusal (E7), never an overwrite (T15).
 
 **Deadlines.** Every provider call has a 60 s deadline (`git push` and `gh` alike); past it the call is abandoned and the effect is E8 (Unknown). So no effect stays Sending, and the one-per-repo index never wedges a repo.
 
-**Order.** `parent` chains effects that must go in order: a PR after its push; a round's replies, then its answers' comment, then its re-request, each the parent of the next (`build::address::push`'s "contract's order"). A child waits until its parent is Confirmed; a parent that ends Failed, Denied or Invalidated invalidates its waiting children (E4, `reason: parent_failed`). Effects on one repo send one at a time, oldest first; different repos go in parallel. A review's replies (`comment_reply`) have the review as parent, so a review that posted but lost two of its replies is never posted again to repair them: only the two replies are looked up and sent (WH-FLEET §10).
+**Order.** `parent` chains effects that must go in order: a PR after its push, its reviewers after the PR; a round's replies, then its answers' comment, then its re-request, each the parent of the next (`build::address::push`'s "contract's order"). A child waits until its parent is Confirmed; a parent that ends Failed, Denied or Invalidated invalidates its waiting children (E4, `reason: parent_failed`). **Effects on one repo send one at a time, the oldest eligible first** (M4r1-S19): one whose docket is held, whose parent isn't Confirmed, or whose `next_at` hasn't come doesn't block the repo. `repo` is stored lower-cased, so the one-per-repo index can't be dodged by case. Different repos go in parallel. A review's replies have the review as parent, so a review that posted but lost two of its replies is never posted again to repair them: only the two replies are looked up and sent (WH-FLEET §10).
 
 ### 25.6 Fencing and the kill switch
 
-- **One publisher.** There's one control plane (D1); the publisher runs only in its `serve`, only when `control::role::intake` is true (§25.1). The laptop's legacy hub keeps its own `gh` for its in-flight `D-` dockets only (D3), and never for a run of the Studio's.
-- **Its generation.** Meta `exec.publisher_gen` grows by one each time the publisher starts. A Sending row carries the generation that sent it. At start, before any send, every Sending row is moved to Unknown (E8, `publisher_restarted`), and, when `exec.authority` differs from meta `exec.publisher_authority`, every non-terminal row to Unknown (E13, `restored`), then the meta is updated. So a restored ledger reconciles before anything goes out (T20's provider half).
-- **Kill switch.** `execution.publisher`: `on` sends; `hold` sends nothing (E5 and E10 wait), and lookups still run, so Unknown effects can still be confirmed. The owner can hold it from Settings or `wh settings set execution.publisher hold`. A held docket (`hold` on the record) holds its own effects the same way.
-- **Attention.** An effect Unknown for 10 min is an attention item, `{docket, kind: "effect", effect, text: "D-40's PR may have opened: GitHub didn't answer. Look, then resolve it."}`, with **Look** (`wh effect show`, the lookup's last answer), **Look again** (`lookup`) and **Resolve**.
+- **One publisher.** There's one control plane (D1); the publisher runs only in its `serve`, only when `control::role::intake` is true (§25.1). A hub's `legacy` work (§25.1) keeps its own `gh` until it finishes, and never publishes a `v2` run's effects.
+- **Its generation.** Meta `exec.publisher_gen` grows by one each time the publisher starts. A Sending row carries the generation that sent it. **Before the boot sweep, every send task of an older generation in this process is aborted and joined** (a supervisor restart of the task, M4r1-S9). Then, before any send: every Sending row is moved to Unknown (E8, `publisher_restarted`); and when `exec.authority` differs from meta `exec.publisher_authority`, every Authorized or Sending row to Unknown (E13, `restored`); then the meta is updated. **E6, E7, E7d and E8 commit only when the row's `publisher` is the current generation**; an older task's answer is logged and dropped. So one request never goes out twice, and a restored ledger reconciles before anything goes out (T20's provider half).
+- **Kill switch.** `execution.publisher`: `on` sends; `hold` sends nothing (E5 waits), and lookups still run, so Unknown effects can still be confirmed. The owner can hold it from Settings or `wh settings set execution.publisher hold`. A held docket (`hold` on the record) holds its own effects the same way.
+- **Attention (M4-G's).** An effect Unknown for 10 min is an attention item, `{docket, kind: "effect", effect, text: "D-40's PR may have opened: GitHub didn't answer. Look, then resolve it."}`, with **Look** (`wh effect show`, the lookups' answers), **Look again** (`lookup`) and **Resolve**; a Failed or Invalidated effect whose controller is waiting on it, with **Retry** (§25.9); and the publisher-level ones above (sign-in expired, rate limited).
 
 ### 25.7 Tables
 
 ```sql
 CREATE TABLE IF NOT EXISTS exec_effects (
   effect_id TEXT PRIMARY KEY,
-  op_key TEXT NOT NULL UNIQUE,
+  op_key TEXT NOT NULL UNIQUE,             -- ends in :v<n> (M4r1-B6)
   controller TEXT NOT NULL,                -- review | build | owner
   kind TEXT NOT NULL,                      -- EffectKind
   docket TEXT NOT NULL,
   run_id TEXT,                             -- the run whose result it publishes, if any
-  repo TEXT NOT NULL,                      -- `owner/name`: effects on one repo send one at a time
+  repo TEXT NOT NULL,                      -- `owner/name`, lower-cased (M4r1-S19)
   target TEXT NOT NULL,                    -- display, as EffectView.target
   payload TEXT NOT NULL,                   -- the payload blob's digest (in `blobs`)
   basis TEXT,                              -- Basis, JSON; set by E2
   state TEXT NOT NULL CHECK (state IN ('proposed','authorized','sending','confirmed','unknown','denied','invalidated','failed')),
-  sends INTEGER NOT NULL DEFAULT 0,
+  sends INTEGER NOT NULL DEFAULT 0,        -- sends that may have reached GitHub (deferrals don't count)
   publisher INTEGER,                       -- the publisher generation that last sent it
   receipt TEXT,                            -- ProviderReceipt, JSON
   reason TEXT,                             -- a ReasonCode
-  detail TEXT,                             -- the provider's words, display-safe
+  detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
+  resolved_by TEXT,                        -- E12 (M4r1-S17)
+  absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
   parent TEXT REFERENCES exec_effects(effect_id),
   next_at TEXT,                            -- the next lookup or deferred send
+  handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
   revision INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -4953,30 +5238,58 @@ CREATE TABLE IF NOT EXISTS exec_effects (
 );
 CREATE INDEX IF NOT EXISTS exec_effects_state ON exec_effects(state, next_at);
 CREATE INDEX IF NOT EXISTS exec_effects_docket ON exec_effects(docket, created_at);
--- At most one effect in flight per repo: the publisher's own rule, kept by this index.
+CREATE INDEX IF NOT EXISTS exec_effects_unhandled ON exec_effects(state) WHERE handled_at IS NULL AND state IN ('confirmed','failed','invalidated','denied');
+-- At most one effect in flight per repo.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_effects_sending ON exec_effects(repo) WHERE state = 'sending';
 ```
 
-The change feed's triggers (§21.7) gain `effect:` rows for `exec_effects` inserts and revision updates. `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
+The change feed's triggers (§21.7) write `effect:` rows for `exec_effects` inserts and changes of `state`, `basis`, `receipt`, `reason` and `handled_at`. `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
 
 ### 25.8 How controllers use it
 
 `control::effects` is the controllers' only door:
 
 ```rust
-// src/control/effects.rs (M4)
+// src/control/effects.rs (M4-B)
 pub fn propose(tx: &mut Tx, s: &mut Signer, p: &Proposal) -> Result<EffectId>;          // E1
-pub fn authorize(tx: &mut Tx, s: &mut Signer, e: EffectId, basis: Basis) -> Result<()>;  // E2
+pub fn authorize(tx: &mut Tx, s: &mut Signer, e: EffectId, basis: Basis) -> Result<()>;  // E2, and its chain's children
 pub fn invalidate(tx: &mut Tx, s: &mut Signer, e: EffectId, why: ReasonCode) -> Result<()>; // E4
 /// Wait for a settled state, up to `timeout`, on the effect's watch (as `until_bound`).
 pub async fn settled(shared: &Shared, e: EffectId, timeout: Duration) -> EffectView;
 pub struct Proposal { pub op_key: String, pub controller: &'static str, pub docket: String, pub run: Option<RunId>,
-                      pub target: String, pub payload: Payload, pub parent: Option<EffectId> }
+                      pub repo: String, pub target: String, pub payload: Payload, pub parent: Option<EffectId> }
+
+// src/control/hooks.rs (M4-A, M4r1-S12): what a controller does once its effect settles.
+pub trait EffectHook: Send + Sync {
+    /// Called after an effect is Confirmed, Failed, Invalidated or Denied, with no lock held.
+    /// Idempotent: it may run again after a crash. It returns once its own writes are done.
+    fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>>;
+}
+pub fn register(controller: &'static str, hook: Arc<dyn EffectHook>);   // `review`, `build`, at boot
 ```
 
-- **Review** (`rounds::post_as`): renders the review as today (off the lock), then in one commit proposes `review_post` and each `comment_reply` (parent: the review), and, by `post` mode: `ask` waits for the owner (`wh review post` after preview is the approval: E2 with `approval`, the `approval` entry it writes today); `auto` authorizes with `policy`; `rule` with `rule` and the rule's facts. Then `settled(…, 30 s)`: Confirmed runs today's after-post code (`rules::mark_posted`, the `posted` event, the `link`), now in the publisher's confirm hook `review::on_effect(e)`; Unknown answers "GitHub didn't answer; Wheelhouse is checking whether it posted" and leaves the round `awaiting`.
-- **Build** (`steps::open_pr`, `address::push`): its gates (`ask_open`, `answer_push`) are the approvals (E2 `approval`). `open_pr` proposes `push` then `pr_create` (parent: the push); `address::push` proposes `push`, each `comment_reply`, `issue_comment`, `reviewers_request`, chained. `build::on_effect(e)` writes `pushed_head`, `pr_number` and the `opened` event on Confirmed, as today's code does after its calls.
-- **No double send across a restart (T15):** after a crash between GitHub creating the PR and the ledger, the effect is Sending → Unknown at boot (E8), its lookup finds the PR by its branch (E9), and `build::on_effect` continues at the PR's confirmation, never at a second create.
+**Hooks are durable (M4r1-S1).** After a settling commit, the publisher calls the controller's registered hook, then sets `handled_at` in its own commit. At boot, and every pass, it calls the hook again for every settled effect with no `handled_at` (`exec_effects_unhandled`). Each hook is idempotent: `build::on_effect` writes `pr_number` only if unset, the `opened` event only once (keyed by the effect), closes panes that are open; `review::on_effect` marks the round posted only if not. A crash between E6 and the hook (kill point `publisher.confirmed`, §29.4) therefore loses nothing.
+
+**Record entries queue while the pen is away (M4r1-S10).** Every `observed {what: "effect"}` entry, and the hooks' entries, go through `Signer::sign`, which queues them in `exec_record_outbox` when the docket's pen is away (V2), so an effect always reaches its terminal state.
+
+**Approvals and `seen` (M4r1-S7).**
+- **`seen` is the payload digest:** the digest of the exact bytes the publisher will send. `wh review preview` shows the rendered payload and its digest; `wh review post` approves that digest; Build's gates show the push's `new`, the PR's title and body, and approve their payloads' digests.
+- **Review in `ask` mode proposes at preview time**: `wh review preview` renders the review (off the lock: `pr_diff`, the login), proposes `review_post` and its `comment_reply` children, and shows them. `wh review post` is the owner's E2 for the review, with the same `approval` entry as today, and so for each reply in the same transaction. A preview after the draft changed proposes `v<n+1>` (and E4s the old one, `draft_changed`).
+- **`auto` is a standing order the owner wrote**: the repo's `post = "auto"` in `review.lua`, or a posting rule that passed (`rule`), named in `basis.detail`. A ready marker alone never authorizes anything: the checker's `READY_TO_POST` triggers the controller to check the standing order, which is the basis.
+- **Build's E2 checks**, in the gate's transaction: `approved_head == push.new`; the PR payload's `body` digest equals the digest of the text the owner was asked about (`asked_pr`); its `title` is the asked one; no `.tmp/` files between `base_head` and `new` (today's `open_pr` checks, moved before the proposal).
+
+### 25.9 What a controller does when an effect doesn't confirm (M4r1-B6)
+
+| Kind | Failed | Invalidated | Denied | Unknown at `MAX_SENDS`, proved absent | What the owner sees and can do |
+| --- | --- | --- | --- | --- | --- |
+| `review_post` | the round stays `awaiting`; attention "GitHub refused the review: <detail>" | `head_moved`: Review follows the head (`saw_head`), and the next round's review is a new action; `draft_changed`: the new version is already proposed | the round stays `awaiting` with nothing to post | attention | **Retry** (a fresh `v<n+1>` rendered now), **Resolve**, or dismiss the round |
+| `comment_reply` | the review stands; attention per reply | `parent_failed`: none sent | | attention | **Retry** that reply |
+| `push` | Build's step stays at its gate; attention with GitHub's words (a rejected lease means someone pushed: "wh/D-40 moved on GitHub") | `branch_moved`: the same, and the owner decides (look, then retry on the new tip after a rebase round) | the step stays at its gate | attention | **Retry** (re-proposed against the current remote tip as `lease`, after the owner looked) |
+| `pr_create` | Build stays `opening`; attention | `branch_moved` (a CI bot pushed after the publisher): Build re-checks the branch and proposes a new push and PR at the new tip, or asks the owner | stays `opening` | attention | **Retry**; Resolve with a `pr_number` |
+| `issue_comment` | attention; the round's replies stand | `parent_failed` | | attention | **Retry** |
+| `reviewers_request` | attention, nothing blocks | `parent_failed` | | (never: always sent) | **Retry** |
+
+**`retry`** is `POST /api/v1/effects/{effect}/commands {action: "retry"}`: allowed on Failed, Invalidated, and Unknown with `sends = MAX_SENDS` after a proved absence. It wakes the controller with the effect; the controller re-renders the action from its current state and proposes `v<n+1>` (refused while an older version is Sending or Unknown), with a fresh basis where its policy needs one. The owner never edits a payload.
 
 ## 26. M4: Review and Build through the dispatcher
 
@@ -4985,8 +5298,8 @@ pub struct Proposal { pub op_key: String, pub controller: &'static str, pub dock
 In M1 and M2, Review and Build open their panes themselves (`review::panes::open_in`, `src/review/panes.rs:69`; `build::steps::open_role`, `src/build/steps.rs:343`) and record an attached run in their claim's commit (A32, S2). In M4 every role they start is a **dispatched run**: `dispatch::submit(shared, &Submitter::Controller(kind), req, Origin::Review | Origin::Build, policy)`, and records the run. They don't wait for a pane (`until_bound`): a role may wait in the queue, so each controller's own loop follows its runs' status and results on each tick (`rounds::progress`, `src/review/rounds.rs:996`, reads `exec_results` and `RunState`, never a worktree's status file, which may be on another Mac). The dispatcher places it (§18), the worker prepares its workspace, launches the wrapper and activates it, and its end comes through A19 (remote) or A19t (embedded, B1).
 
 - `open_reviewer` (`src/review/rounds.rs:774`), `start_checker` (`:1036`), `open_role` (`src/build/steps.rs:343`, its callers at `:467`, `:971–972`, `src/build/address.rs:460`, `src/build/prereview.rs:67`) call `submit` instead of opening a pane. Their `adopt` and claim code goes: A11 writes the claim (§6.2).
-- Herdr Macs keep the legacy launch (D8, Q11): `panes::open_in`'s Herdr branch and Build's are untouched, and still record no run.
-- The legacy path for the laptop's in-flight dockets (§25.1) keeps M1's attached runs until each is done.
+- Herdr Macs keep the legacy launch (D8, Q11): `panes::open_in`'s Herdr branch and Build's are untouched, and still record no run; their PRs and Builds are `engine: legacy` (§25.1).
+- **`legacy` work keeps M1's attached runs, on any hub, until each is done** (M4r1-S11): `rounds::progress` reads worktree status files for a `legacy` PR, as today, and `exec_results` and `RunState` for a `v2` one. Only `v2` work does what this section says.
 - §7.2's grep for `rt.open(`, `panes::open`, `open_in(` and `open_role(` on the M4 head finds only the dispatcher's worker path and the two Herdr branches.
 
 ### 26.2 Roles as runs
@@ -5004,14 +5317,19 @@ In M1 and M2, Review and Build open their panes themselves (`review::panes::open
 - **Policy.** As M1's (`PolicyInput`, §7.1): `launch: Argv(…)` from `agentcli::reviewer` or Build's `wall::argv`, `deliver_after_ready: true` (the prompt goes through `then_deliver`, §8.5, never `panes::deliver`), the same session labels and pane labels.
 - **Features.** Each of these roles needs protocol minor 1's features (§28.1): `inputs.v1`, `results.v1`, and for Build `checkpoints.v1` and `checks.v1`. A worker without them isn't eligible (§18.3 row 6, `missing_feature`).
 - **Supersede.** A controller ends its own run by `cancel` (A20, Controller) or replaces it with `RunRequest.supersede` (the same instance, §5.4 #1): a new round's reviewers, Review's checker-only refresh, Build's address round.
+- **Finish (M4r1-S15).** Controllers end interactive roles themselves (agents don't exit on their own), so a cancel would leave a reviewer with its draft `canceled`. `dispatch::finish(shared, by: Controller, run)` ends a run whose required results are all admitted (else 409 `invalid_state`), **without changing `desired`**: for an embedded attempt the control plane closes its pane after the commit and the tracker's release ends it (A19t); for a remote one it queues `Finish {attempt, generation}` (§28.1), the worker closes the pane and reports `Ended` (A19). Either way §27.3's rule makes it `completed`. `exec_runs.finish_requested_at` records the ask (a run change, so a revision).
 
 ### 26.3 Inputs, context and blind separation
 
 `Prepare.inputs` (`InputRef`, §3.13) carries every file a role starts with, as blobs the control plane holds: never a path, never another run's directory (WH-FLEET §8).
 
-- **Where they land.** The worker writes each into `<workspace>/.tmp/inputs/<purpose>/<name>`: `purpose` is one of `brief`, `context`, `draft`, `snapshot`, and `name` a file name, checked locally (no `/`, no `..`, ≤ 128 bytes). Briefs name those paths. `.tmp/` is already outside every commit (Build refuses `.tmp/` files, `src/build/steps.rs:1290`).
+- **Where they land (M4r1 notes).** With `inputs.v1`, the worker writes each into `<workspace>/.tmp/inputs/<purpose>/<name>`, for every `InputRef.purpose`: M2's `image`, `brief` and `file`, and M4's `context`, `draft` and `snapshot`; any other purpose is refused (`PrepareFailed {reason: invalid_input, permanent: true}`). `name` is a file name, checked locally (no `/`, no `..`, ≤ 128 bytes). Briefs name those paths. A minor-0 worker keeps M2's rule (the run's directory). `.tmp/` is already outside every commit (Build refuses `.tmp/` files, `src/build/steps.rs:1290`).
 - **The context manifest.** The controller writes the run's inputs into `exec_runs.policy` as `inputs: [InputRef]`, in the accept transaction, after putting the blobs (off the lock: `fetch_context`, briefs, snapshots are I/O). `dispatch::prepare` copies them into `Prepare.inputs`. A changed required input means a new run (WH-FLEET §8: "A changed required revision invalidates the old release").
-- **Blind (`IsolationMode::Blind`).** Each reviewer is its own run: its own attempt, workspace key (`git:<repo>:blind:<run>.<n>`), worktree, run directory, run token and agent session. Its inputs are its own brief and the PR's context, nothing of another reviewer's. Its result is admitted to the control plane (§26.6) and isn't a docket artifact: no `/agent/v1/artifacts` listing shows it, and only a checker run's `Prepare` names it. Reviewers can be on different workers. (Today's reviewers share a checkout's worktrees and the checker reuses the first reviewer's worktree; M4 ends both.)
+- **Blind (`IsolationMode::Blind`, M4r1-S13).** Each reviewer is its own run: its own attempt, workspace key (`git:<repo>:blind:<run>.<n>`), run directory, run token and agent session. Its inputs are its own brief and the PR's context, nothing of another reviewer's.
+  - **Its own repository, not a worktree:** a blind workspace is `git clone --shared <the worker's configured clone> <WH_STATE>/worker/ws/<run>.<n>` (from a bundle: its own clone of the bundle), detached at `head`. Objects are shared through alternates, but there's no shared worktree list, so `git worktree list` in one reviewer's repository shows no other's.
+  - **No talk between them:** `/agent/v1` refuses `messages` (send and reply), `note` and `brief` reads that would reach another run of the same round while either run's role is blind: 403, "reviewers in a round don't see each other's work".
+  - Its result is admitted to the control plane (§26.6) and isn't a docket artifact: no `/agent/v1/artifacts` listing shows it, and only a checker run's `Prepare` names it. Reviewers can be on different workers.
+  - **What channel remains: none, beyond the owner.** A reviewer reaches another only through what the owner sends to both. (Today's reviewers share a checkout's worktrees and the checker reuses the first reviewer's worktree; M4 ends both.)
 - **The fresh checker.** A new run, `isolated`, at the round head, whose inputs are the admitted drafts as `draft/<name>-review.json` and `draft/<name>-report.md`, plus the merge brief. Its worktree has no reviewer's probes or builds in it; the brief says each draft's reviewer and agent, as `start_checker` does now.
 
 ### 26.4 Workspaces in M4
@@ -5021,14 +5339,14 @@ M3 prepares `isolated` from a local clone (§18.11). M4 adds, in `src/worker/wor
 | Mode | Source | Prepared | Kept |
 | --- | --- | --- | --- |
 | `blind` | as `isolated` | a worktree of its own, detached at `head` | released at the end |
-| `isolated` from a bundle | `CodeSource::Bundle {digest, bytes, refs}` | `GET /worker/v1/blobs/{digest}`, verify the digest, `git bundle verify`, clone or fetch from it into the worker's bundle cache for that repo, then a worktree at `head` (deckhand's `repos.rs` does the same) | released |
-| `writable` | the lineage's home worker: its existing worktree; a new home: the lineage's last verified checkpoint (§26.5) | the lineage's worktree at `<WH_STATE>/worker/lineages/<lineage>` | **kept** between attempts (`WorkspaceDisposition::Kept`); released only when the Build ends or the lineage moves |
+| `isolated` from a bundle | `CodeSource::Bundle {digest, bytes, refs, base}` | `GET /worker/v1/blobs/{digest}`, verify the digest, `git bundle verify`, clone (a full bundle) or fetch (a thin one, into the clone that has `base`) from it into the worker's bundle cache for that repo, then a worktree at `head` (deckhand's `repos.rs` does the same) | released |
+| `writable` | the lineage's home worker: its existing worktree; a new home: the lineage's checkpoint (§26.5) | the lineage's worktree at `<WH_STATE>/worker/lineages/<lineage>/<generation>` (M4r1-S4) | **kept** between attempts (`WorkspaceDisposition::Kept`); released by `ReleaseLineage` when the Build ends or the lineage moves |
 
-**Which source.** `dispatch::prepare` chooses: `LocalClone` when the worker's `repos` has the repo and its trust is `owner`; else `Bundle`. A bundle is made by the control plane from its own clone, `git bundle create` of `head` with `base` as its prerequisite when `base` is set, off the lock in `control::bundles::make(repo, base, head) -> CodeSource`, kept as a blob keyed by `(repo, base, head)` so a fan-out of reviewers makes one. The attempt stays Reserved until it exists; then Prepare goes out. A sandbox (`TrustClass::Sandbox`) only ever gets bundles (§12).
+**Which source.** `dispatch::prepare` chooses: `LocalClone` when the worker's `repos` has the repo and its trust is `owner`; else `Bundle`. A bundle is made by the control plane from its own clone, off the lock in `control::bundles::make(repo, base, head, full) -> Result<CodeSource>`, kept as a blob keyed by `(repo, base, head, full)` so a fan-out of reviewers makes one. **Full or thin (M4r1-S3):** a worker whose `repos` doesn't have the repo, and any bundle for a spec with no `base`, gets a **full** bundle (`git bundle create <file> <head>`, every object reachable from `head`; `CodeSource::Bundle.base` none), which clones on an empty worker. A worker that has the repo gets a **thin** one (`base..head`, `base` set as its prerequisite), which it fetches into the clone that already has `base`; a thin bundle whose prerequisite the worker lacks is `PrepareFailed {reason: revision_unavailable, permanent: false}`, and the next Prepare sends a full one. Bundles over 25 MiB go up and down in chunks (§26.5's blob routes). The attempt stays Reserved until the bundle exists; then Prepare goes out. **A bundle that can't be made** (the control plane's clone lacks `head`, a git error) ends the attempt `not_started`, reason `bundle_failed`, through A3b (§27.1), and the run requeues counted (M4r1 notes). A sandbox (`TrustClass::Sandbox`) only ever gets bundles (§12).
 
 ### 26.5 The writable lineage and the checkpoint handoff (T13)
 
-A Build keeps **one writable workspace lineage**, `build:<docket>`: one worktree, on one worker at a time, across plan, build, check rounds and address rounds. `exec_attempts_writer` (§5.2) keeps one writer on its key at a time; `exec_lineages` says where it lives.
+A Build keeps **one writable workspace lineage**, `build:<docket>`: one worktree, on one worker at a time, across plan, build, check rounds and address rounds. `exec_attempts_writer` (§5.2) keeps one writer on its key at a time; `exec_lineages` says where it lives. **M4-C creates the `exec_lineages` row** in the accept transaction of a Build's first role on that lineage (M4r1 notes).
 
 ```rust
 // src/execution/workspace.rs, (M4)
@@ -5043,9 +5361,12 @@ pub struct Checkpoint {
     pub repo: String,
     pub base: GitOid,                         // the Build's base: the bundle's prerequisite
     pub tip: GitOid,                          // HEAD at the cut
-    pub bundle: ReturnBundle,                 // §3.8: the commits from base to tip, refs `refs/heads/wh/<docket>` → tip
+    pub bundle: ReturnBundle,                 // §3.8: a thin bundle of base..tip, refs `refs/heads/wh/<docket>` → tip
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dirty: Vec<FileChange>,               // uncommitted changes to tracked files, in path order
+    pub dirty: Vec<FileChange>,               // what differs from `tip` in the worktree, in path order
+    /// One tar of every `Write`'s bytes, by path (M4r1-S2): one blob per checkpoint, not one per file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<Excluded>,              // what a restore won't have, listed before anyone relies on it
     pub tree: Digest,                         // the tree digest after restoring (rule below)
@@ -5057,7 +5378,9 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum FileChange {
-    Write { path: String, mode: u32, digest: Digest, bytes: u64 },   // mode: 0o100644, 0o100755 or 0o120000 (a symlink: its target is the content)
+    /// mode: 0o100644, 0o100755 or 0o120000 (a symlink: its target is the content).
+    /// `untracked`: a file git doesn't track and doesn't ignore (M4r1-S5): carried, so nothing is lost without consent.
+    Write { path: String, mode: u32, digest: Digest, bytes: u64, #[serde(default, skip_serializing_if = "std::ops::Not::not")] untracked: bool },
     Delete { path: String },
 }
 
@@ -5066,34 +5389,63 @@ pub struct Excluded { pub path: String, pub why: ExcludeWhy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExcludeWhy { Untracked, Ignored, Oversized, SymlinkOutside, Lfs, Submodule }
+pub enum ExcludeWhy { Ignored, Oversized, SymlinkOutside, Lfs, Submodule }
 ```
 
-**The tree digest.** Over every tracked file after a restore, in byte order of their paths:
+**The tree digest (M4r1-S6).** Over every file **a restore produces**, in byte order of their paths: the tracked files at `tip`, with `dirty` applied (untracked writes included), **minus** every `excluded` path:
 
 ```text
 tree = "sha256:" + lowerhex(SHA-256("wh-tree/v1\n" || for each path: "<mode, 6 octal digits> <lowerhex SHA-256 of its bytes> <path>\n"))
 ```
 
-A symlink's bytes are its target. Submodules and LFS pointers count as their pointer files and are also listed in `excluded`. So bytes, modes and the revision (`tip`) are all checked: the three T13 asks for.
+A symlink's bytes are its target. An excluded tracked file (an oversized one, an LFS object, a submodule) isn't in `tree`, since a restore doesn't have it. So bytes, modes and the revision (`tip`) are all checked: the three T13 asks for.
 
-**When a checkpoint is cut.** At the end of every builder attempt (plan, build, address), the worker cuts one before it releases the lineage's lock: `git bundle create` of `base..HEAD` (its `ReturnBundle`), each dirty tracked file as a blob, the manifest as a blob (`purpose=checkpoint`). Files over 25 MiB (`artifacts::MAX`), untracked and ignored files, symlinks out of the worktree, LFS objects and submodules are listed in `excluded`, never sent (WH-FLEET §8: "Do not ingest an entire home directory"). It sends `CheckpointReady { checkpoint: <manifest digest> }` (§28.1) and names the manifest in its receipt's `outputs` (A19); an embedded attempt names it in the tracker's release (A19t's `observed_exit` receipt, signed by the worker key as now).
+**When a checkpoint is cut.** At the end of every builder attempt (plan, build, address), the worker cuts one before it releases the lineage's lock: `git bundle create` of `base..HEAD` (its `ReturnBundle`, `purpose=return_bundle`), one tar of every changed tracked file and every untracked, non-ignored file (`purpose=checkpoint_files`), and the manifest (`purpose=checkpoint`). Files over 25 MiB, ignored files, symlinks out of the worktree, LFS objects and submodules are listed in `excluded`, never sent (WH-FLEET §8). It sends `CheckpointReady { checkpoint: <manifest digest> }` (§28.1) and names the manifest in its receipt's `outputs` (A19); an embedded attempt names it in the tracker's release (A19t's `observed_exit` receipt, signed by the worker key as now).
 
-**Verifying it (control plane, off the lock).** `control::checkpoints::verify(digest)`: every blob present with its digest and size; `git bundle verify` against the control plane's clone; the bundle's ref equals `tip`; `tip` descends from `base`. Then, under the lock: `exec_checkpoints.state = verified` and `exec_lineages.checkpoint` points at it. A missing blob or a bad bundle is `refused` with `checkpoint_incomplete`, and the lineage stays where it is (its last verified checkpoint, if any, stands).
+**The lineage's last writer (M4r1-B5).** `exec_lineages.last_writer` is the attempt that last became the lineage's writer: set when an attempt on the lineage's key takes A11 or A23a. A checkpoint counts only if it's that attempt's.
 
-**The grace window (M2-A's Sec-4 note).** M2-A's blob PUT needs a live attempt the worker holds. A checkpoint's blobs come after the attempt's end, so M4 lets **the attempt's own worker PUT for 10 minutes after its `ended_at`** (`execution.blob_grace`), within the same per-attempt quota (16 blobs, 200 MiB), for purposes `checkpoint`, `return_bundle`, `result` and `file` only. After that, a PUT is 410 `gone` and the checkpoint stays incomplete. `worker_api`'s check becomes "a live attempt, or one this worker held that ended within the grace window".
+**Verifying it (control plane, off the lock, M4r1-S6).** `control::checkpoints::verify(digest)`:
+1. every blob present with its digest and size;
+2. the bundle fetched into the control plane's own clone (`git fetch <bundle> refs/heads/wh/<docket>:refs/wh/checkpoints/<digest>`, which is also `git bundle verify`), its ref equal to `tip`, `tip` descending from `base`;
+3. **the tree recomputed**: a scratch worktree of the control plane's clone at `tip` (`<WH_STATE>/checkpoints/<digest>`), the tar applied, `dirty`'s deletions made, `excluded` paths removed, and §26.5's digest computed; it must equal `tree`. The scratch worktree is then removed.
 
-**Moving a lineage (the handoff).** A lineage moves when its home can't take its next attempt: the worker is revoked, quarantined, or unreachable past `execution.withdraw_after` with a run waiting for it, or the owner moves it (`POST /api/v1/lineages/{lineage}/commands {action: "move", to?, reason}`, `wh lineage move build:D-40 [--to mini]`). In order, refusing at the first that fails:
+Then, under the lock, `exec_checkpoints.state = verified`, and **`exec_lineages.checkpoint` moves to it only if its `generation` equals the lineage's and its `creator` is the lineage's `last_writer`, or an attempt newer than the current pointer's creator** (M4r1-B5). An older or other-generation checkpoint is kept as `verified` and never pointed at. A missing blob, a bad bundle or a tree that doesn't match is `refused` (`checkpoint_incomplete` or `checkpoint_mismatch`).
+
+**Blobs for M4 (M4r1-S2).** M2-A's blob routes serve only `Prepare.inputs` and `source`, and take PUTs only for a live attempt. M4-C owns all of `worker_api.rs`'s blob routes (`blob_get`, `blob_put`, their quotas) and makes them:
+
+| Route | Who, for what | Allowed when |
+| --- | --- | --- |
+| `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>` | a worker, a blob a command to it names | the digest is in that attempt's `Prepare` (`source`, `inputs`, `checkpoint`), in the named checkpoint's manifest (its `bundle`, `files`), or in a `Refresh.source` for that attempt; the worker holds the attempt |
+| `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>` | a worker, an attempt's output | the worker holds the attempt, or held it and it ended within `blob_grace` (10 min); **or** the worker is the attempt's lineage's home and the blob belongs to that lineage's latest checkpoint (no time limit: a home that comes back finishes its upload) |
+| `PUT /worker/v1/blobs/{digest}?lineage=<l>&generation=<g>&purpose=check_output` | the lineage's home, a `RunChecks` output | the worker is that generation's home |
+
+**The purpose set, once:** `receipt`, `artifact`, `result`, `return_bundle`, `checkpoint`, `checkpoint_files`, `check_output`. Any other is 400. **Sizes:** 25 MiB per request (`artifacts::MAX`). A blob larger than that (a bundle, a checkpoint's tar) goes up in 16 MiB chunks: `PUT /worker/v1/blobs/{digest}/chunks/{i}?total=<n>&…` with each chunk's own `x-wh-content-sha256`, assembled and verified against `{digest}` on the last, up to 1 GiB per blob; and comes down with HTTP `Range`. A checkpoint is at most 3 blobs (bundle, tar, manifest), so the per-attempt quota (16 blobs) is never its limit; its bytes count toward a quota of 2 GiB per attempt for `return_bundle` and `checkpoint_files`, 200 MiB for the rest.
+
+**Lineage states (M4r1-S5):**
+
+| State | Means | Leaves by |
+| --- | --- | --- |
+| `live` | it has a home worker, which holds its worktree | **moving**: the owner's move, or an automatic one (below); **ended**: the Build ends (Done, discarded), and `ReleaseLineage` goes to the home |
+| `moving` | its next builder run is placed with no home (row 11) and restores the checkpoint | **live**: A5 of the restore on the new home; **parked**: the restore failed (`checkpoint_mismatch`, `checkpoint_incomplete`) |
+| `parked` | no home and no checkpoint it can restore | **live**: its old home comes back (it still holds the worktree, so nothing moves); **moving**: the owner's move with `accept_loss`, or `restore_from_branch` |
+| `ended` | released | never |
+
+**Moving a lineage (the handoff).** In order, refusing at the first that fails:
 
 1. **The old writer has stopped.** No attempt on the lineage's key holds it: none not Ended, none `held` (V8). An old writer still running blocks it: `lineage_busy` (T13: "active old writer").
-2. **A verified checkpoint** from the lineage's current generation exists. Without one: `checkpoint_incomplete`, and the owner sees the lineage `parked`, with "the last checkpoint couldn't be verified: restore from the commits GitHub has, or wait for mbp".
-3. **The move commits:** `exec_lineages.worker_id` NULL, `generation + 1`, `state = moving`; on the docket's record, `observed {what: "lineage", v: 1, event: "moved", lineage, from, generation, checkpoint, excluded: [paths]}`, so what a restore won't carry is said where the owner looks, for an automatic move too. The next builder run is placed by §18 with no lineage home; row 11 needs `writable` and `bundles` (`unsupported_mode` otherwise: T13's "unsupported mode").
-4. **Restore on the new home:** `Prepare { source: Bundle {checkpoint's bundle}, checkpoint: Some(digest) }` (§28.1): clone from the bundle, check out `tip`, apply `dirty` in order, compute the tree digest, and answer `Prepared { cwd, head: tip, tree }`. A5's check gains: for a restore, `head == checkpoint.tip` and `tree == checkpoint.tree`. A mismatch is `PrepareFailed { reason: checkpoint_mismatch, permanent: true }` and the lineage goes back to `parked`: nothing runs on a restore that doesn't match (T13: "incomplete bundle, missing file").
-5. On A5: `exec_lineages.worker_id` is the new home, `state = live`. "No implicit loss of local edits": everything uncommitted is either restored by bytes or listed in `excluded`, which the move's reply shows before it commits.
+2. **The last writer's checkpoint** is verified, of the lineage's current generation, and is what `exec_lineages.checkpoint` names (M4r1-B5). If it isn't (the last attempt's upload never finished), the lineage **parks**, and only the owner can move it, naming what's lost: `{action: "move", accept_loss: {checkpoint: <the newest verified one>, lost_attempt: <last_writer>}}`, the reply and the record saying "restores X, losing attempt Y's work".
+3. **A preview first (M4r1-S5).** `{action: "preview_move", to?}` answers, writing nothing, `{checkpoint, tip, excluded, lost_attempt?, expected_checkpoint}`; a `move` must carry that `expected_checkpoint`, and is refused (`stale_revision`) if the pointer moved since.
+4. **The move commits:** `exec_lineages.worker_id` NULL, `generation + 1`, `state = moving`; on the docket's record, `observed {what: "lineage", v: 1, event: "moved", lineage, from, generation, checkpoint, excluded: [paths], lost_attempt?}`, so what a restore won't carry is said where the owner looks; a `ReleaseLineage {lineage, generation: <old>}` goes to the old home, on the control lane, for when it's back (M4r1-S4). The old home's pending `RunChecks` for the old generation are voided. The next builder run is placed by §18 with no lineage home, never on the home it's moving from; row 11 needs `writable` and `bundles` (`unsupported_mode` otherwise: T13's "unsupported mode").
+5. **Restore on the new home:** `Prepare { source: <a full or thin bundle of tip from the control plane's clone, by §26.4's rule>, checkpoint: Some(digest) }` (§28.1): clone or fetch, check out `tip`, apply the tar and the deletions in order, compute the tree digest, and answer `Prepared { cwd, head: tip, tree }`. A5's check gains: for a restore, `head == checkpoint.tip` and `tree == checkpoint.tree`. **A mismatch ends the attempt** (M4r1-S6): the worker answers `PrepareFailed { reason: checkpoint_mismatch, permanent: true }`, and a `Prepared` whose head or tree doesn't match is taken as that same `prepare_failed` (A6, never a refused event that leaves it Preparing); the lineage goes back to `parked`: nothing runs on a restore that doesn't match (T13: "incomplete bundle, missing file").
+6. On A5: `exec_lineages.worker_id` is the new home, `state = live`, and the worktree lives at `…/lineages/<lineage>/<generation>`. "No implicit loss of local edits": everything uncommitted is restored by bytes (untracked files included) or listed in `excluded`, which the preview showed.
 
-**A parked lineage whose home comes back** goes `live` again at that home: it still holds the worktree, so no checkpoint is needed, and the grace window doesn't apply to a lineage's home uploading that lineage's latest checkpoint. Automatic moves (revoked, quarantined, unreachable with a run waiting) are made by `dispatch::drive` under the lock, never while step 1 fails.
+**Automatic moves (M4r1-S5).** `dispatch::drive` moves a lineage by itself, under the lock, only when step 1 passes, step 2's checkpoint exists, **every `excluded` entry is `Ignored`** (anything else needs the owner's consent), and its home is revoked or quarantined, or unreachable with a run waiting for it for `execution.lineage_auto_move` (default 30 min, longer than `withdraw_after` on purpose: a sleeping laptop usually comes back). Otherwise the lineage waits for its home, and its run shows why.
 
-The old home, if it comes back after a move, holds a worktree for a lineage it no longer owns: Register's verdict for the lineage's old attempts is `Stop` or `Void`, and `Settle` tells it to release the workspace (`WorkspaceDisposition::Retained` for 7 days, then removed).
+**Restore from GitHub (M4r1-S5).** `{action: "restore_from_branch", branch?: "wh/D-40", accept_loss: {lost_attempt}}`: for a parked lineage with a dead home and no usable checkpoint, a new generation from the branch's remote tip (`ls-remote`, the control plane's clone fetches it), with no dirty files, the record naming the attempt whose unpushed work is lost. So a lineage is never stuck for good.
+
+**The old home** after a move holds a worktree for a generation it no longer owns: `ReleaseLineage` (applied when it's back) releases exactly that generation's path, so a late release can never touch the new generation's worktree; Register's verdict for the lineage's old attempts is `Stop` or `Void`. A `ChecksReported` from a worker that isn't the generation's home is stored `late` (M4r1-S4).
+
+**`Settle` beyond the embedded worker (M4r1 notes).** §10.6 says `Settle` is "embedded only". From M4 the control plane sends it to any worker whose attempt it ended without that worker's own `Ended` (A27, A28, the tracker's A19t, a `finish` on the embedded worker), with the workspace's disposition (§28.2), so the worker frees the reservation and lock and keeps or releases the workspace as told.
 
 ### 26.6 Results: what a role hands back
 
@@ -5115,18 +5467,20 @@ A role's result is files its agent writes and a marker it sets, as today's agent
   pub struct Marker { pub file: String, pub prefix: String }   // ready when the file's first line starts with `prefix`
   ```
 
-- **The worker** (`src/worker/results.rs`) checks each marker every 2 s while the attempt runs and once at its end. When one reads ready, it PUTs each file as a blob (`purpose=result`), a bundle when asked, and sends `ResultReady` on the attempt's stream (§28.1): `{name, marker, files: [{path, digest, bytes}], bundle?}`. A later ready marker with other content is a new version (`version` + 1), as a reviewer's draft updated after a delta is.
+- **The worker** (`src/worker/results.rs`) checks each marker every 2 s while the attempt runs and once at its end. When one reads ready, it PUTs each file as a blob (`purpose=result`), a bundle when asked, and sends `ResultReady` on the attempt's stream (§28.1): `{name, version, marker, files: [{path, digest, bytes}], bundle?}`. A later ready marker with other content is a new version, as a reviewer's draft updated after a delta is.
+- **A stable read (M4r1-S16).** The worker reads the marker, then each file, then the marker again two seconds later, and each file again: only when the marker's line and every file's size and digest are the same both times does it hand them over. A file half written by the agent is never a result.
+- **The version survives a crash (M4r1-S16).** The worker journals each version before sending (`wj_results (control, run_id, n, name, version, digest_of_files)`, a new journal table); after a restart, content it already sent keeps its number, and new content takes the next. So v1 never comes back with other bytes.
 - **Before the end.** A remote worker checks every marker once more when its agent's process ends, and sends any `ResultReady` before its `Ended` on the same stream, so A19 sees it admitted. The embedded worker does the same check when the mirror shows the pane gone, then sets `worker::Results::finished(attempt)`, a lock-free leaf like `Partition` (§8.1). The tracker's release (A19t) of an attempt whose role has a required result waits, staying in its grace, until `finished` is set or 30 s more have passed (M0's `GRACE` is 6 s); past that, it ends `exited`, `result_missing`, and a result arriving later is stored `late` and never used. So the outcome is exact, and bounded.
-- **The control plane** admits it (`control::results::admit`, in §5.4 #4's transaction): every blob present with its digest; the attempt is the run's current one. It writes `exec_results` (§26.10) and wakes the run's controller (`review::on_result`, `build::on_result`). A result for an attempt that isn't current is stored `late` and never wakes anyone (§4.4).
+- **The control plane** admits it (`control::results::admit`, in §5.4 #4's transaction): every blob present with its digest; the attempt is the run's current one **and isn't Ended** (M4r1-S16). It writes `exec_results` (§26.10) and wakes the run's controller (`review::on_result`, `build::on_result`). A result for an attempt that isn't current, or that has ended, is stored `late` and never wakes anyone (§4.4); a version number seen before with other content is refused (`result_conflict`, logged).
 - **Partial drafts.** A marker that never reads ready is no result. A reviewer run that ends with no admitted `draft` ends `exited`, reason `result_missing` (§27.3), and Review's attention says so ("codex ended without a draft: retry it, or check with the drafts there are"), with **Retry** (a new run, `supersede`) and **Check now** (the checker with the drafts admitted). It never waits forever, and it never posts what wasn't admitted.
 
 ### 26.7 Checks: run where the checkout is, reported until repeated
 
 `checks::run` (`src/checks.rs`) runs a repo's checks in the hub's own worktree and writes `check` entries that the hub saw, so they're **witnessed**; `checks::passed_at` (`:240`) gates Build's open and push on them. With the lineage on another worker, the hub has no worktree to run them in.
 
-1. **On the worker holding the checkout.** The Build controller sends `RunChecks` to the lineage's home (§28.1): `{lineage, head, checks: [CheckDef]}`, where `CheckDef = {name, run, timeout_s, required, digest}` comes from Build's config (`CheckSpec`) and `digest` is the SHA-256 of `name\nrun\ntimeout` so the definition the worker ran is pinned. The worker runs each in the lineage's worktree, behind its own wall (`checks::walled`'s rules), and answers `ChecksReported {lineage, head, dirty, reports: [CheckReport]}`, each `{name, digest, exit, ok, ms, output: Digest, patch: Option<Digest>}` with the output PUT as a blob.
+1. **On the worker holding the checkout.** The Build controller sends `RunChecks` to the lineage's home (§28.1): `{lineage, generation, head, checks: [CheckDef]}`, where `CheckDef = {name, run, timeout_s, required, digest}` comes from Build's config (`CheckSpec`) and `digest` is the SHA-256 of `name\nrun\ntimeout` so the definition the worker ran is pinned. **The worker runs them in a scratch worktree at `head`** (`git worktree add --detach` from the lineage's repository, removed after), never in the lineage's own worktree, so the next builder isn't disturbed and a formatter's edits never reach the next checkpoint (M4r1-S14). It runs behind its own wall (`checks::walled`'s rules) and answers `ChecksReported {lineage, generation, head, dirty: false, reports: [CheckReport]}`, each `{name, digest, exit, ok, ms, output: Digest, patch: Option<Digest>}`, with each output PUT as a `check_output` blob (§26.5). A report for a generation that isn't the lineage's current one, or from a worker that isn't its home, is stored `late` (M4r1-S4).
 2. **Reported.** The control plane writes one `observed` entry per report, `data: {what: "check-report", v: 1, name, digest, head, dirty, ok, exit, ms, output, patch, reported_by: {worker, label}}`, signed by the hub, marked **said** by §6.2's `reported_by` rule. It's not a `check` entry: `fold` (`CheckBrief`) and `checks::latest` read only `check`, so a report never opens a gate (WH-FLEET §8: "A worker signature alone cannot promote a check to witnessed").
-3. **Repeated by a trusted runner.** The control plane itself is the trusted runner in M4. When every required report passed at `head` (or Build's step asks regardless), `checks::repeat(shared, docket, lineage, head)` fetches the lineage's latest verified bundle into a scratch worktree of the control plane's own clone (`<WH_STATE>/checks/<docket>`), checks out `head`, and runs `checks::run` there: those are `check` entries, witnessed, and `passed_at` reads them. A failure the worker didn't see is shown beside the report ("passed on mbp, failed here").
+3. **Repeated by a trusted runner.** The control plane itself is the trusted runner in M4. When every required report passed at `head` (or Build's step asks regardless), `checks::repeat(shared, docket, lineage, head)` fetches the lineage's latest verified bundle into a scratch worktree of the control plane's own clone (`<WH_STATE>/checks/<docket>`), checks out `head`, and runs `checks::run` there: those are `check` entries, witnessed, and `passed_at` reads them. A failure the worker didn't see is shown beside the report ("passed on mbp, failed here"). **The repeat runs in today's walled runner** (`checks::walled`), as Build's checks do now (M4r1-S14): builder-written code runs on the Mac that holds the publisher's credential, with the wall's limits (it keeps `HOME`, and doesn't block the macOS keychain where `gh` keeps its token). That's no regression for the owner's own Macs; a runner with no credentials, which sandboxed work needs, is an open M5 item (§30.2).
 4. **The embedded worker's lineage** is the hub's own disk: Build runs `checks::run` in it directly, as today, and the result is witnessed with no repeat.
 5. **`wh check` from a managed agent** (`/agent/v1/checks`, §9.6) stays report-only: it writes the same `check-report`.
 
@@ -5137,12 +5491,12 @@ A role's result is files its agent writes and a marker it sets, as today's agent
 | Situation | M4 |
 | --- | --- |
 | **Round inputs** | Each reviewer's run carries its round in `RoleSpec.round`, its brief and the PR's context snapshot for that head (§26.3). A changed brief or config makes the next round's runs, never edits a live one. |
-| **The head moves mid-round** | `follow_head` waits for pushes to stop, as today. Then `send_deltas` (`src/review/rounds.rs:1502`) sends each reviewer the new commits: `Refresh {attempt, source, head}` (§28.1) puts them in the reviewer's workspace as `refs/wh/round-head` without touching its working tree, the worker answers `Refreshed {head}`, then the delta's message goes as a `Deliver` (§8.5) by binding. A reviewer whose draft then names the new head (`READY_TO_POST <new>`) hands in a new result version. `stand_down` cancels the round's runs (A20, Controller) when the change is too large, as its rules say today. |
+| **The head moves mid-round** | `follow_head` waits for pushes to stop, as today. Then `send_deltas` (`src/review/rounds.rs:1502`) sends each live reviewer the new commits (a reviewer whose attempt has ended gets no `Refresh`: Review supersedes it with a new run at the new head, M4r1 notes): `Refresh {attempt, source, head}` (§28.1) puts them in the reviewer's workspace as `refs/wh/round-head` without touching its working tree, the worker answers `Refreshed {head}`, then the delta's message goes as a `Deliver` (§8.5) by binding. A reviewer whose draft then names the new head (`READY_TO_POST <new>`) hands in a new result version. `stand_down` cancels the round's runs (A20, Controller) when the change is too large, as its rules say today. |
 | **Checker-only refresh** | Only the base moved (`set_aside_check`): Review supersedes the checker run (`supersede`, a new run of the same instance) with the same drafts as inputs at the new head. |
 | **Partial drafts** | §26.6. |
 | **Post policies** | `ask`, `auto`, `rule` are the effect's basis (§25.8): `approval`, `policy`, `rule`. A ready marker alone never authorizes anything. |
-| **No stale draft posted** | The `review_post` effect's payload is the verified draft as rendered when proposed, its digest the one previewed (`seen`); the preflight's precondition is the PR open at the round head. A moved head invalidates it (E5i), and Review follows the head (`saw_head`). |
-| **A lost provider reply** | `review_post` goes Sending → Unknown (E8); its lookup is `find_posted` by marker (E9: found, confirmed; E10: proved absent, sent again). A failed lookup is never absence. |
+| **No stale draft posted** | The `review_post` effect's payload is the verified draft as rendered at preview (`ask`) or when the standing order fires (`auto`, `rule`), and `seen` is that payload's digest (§25.8, M4r1-S7); the preflight's precondition is the PR open at the round head. A moved head invalidates it (E5i), and Review follows the head (`saw_head`). |
+| **A lost provider reply** | `review_post` goes Sending → Unknown (E8); the publisher's own lookup reads `pulls/{pr}/reviews` for the marker with its `v=N` (E9: found, confirmed; E10: proved absent by two reads 60 s apart, at least 2 min after the send, then sent again). A failed lookup is never absence (M4r1-B2). |
 | **Duplicate review or reply** | Impossible by the marker lookup before every send (§25.5), and each reply is its own effect. |
 
 ### 26.9 Build: lineage, wall and the publisher (T15)
@@ -5154,9 +5508,9 @@ A role's result is files its agent writes and a marker it sets, as today's agent
 | Independent check | A checker run, `isolated`, at `built`'s head from the bundle: never the builder's worktree. |
 | Checks | §26.7: reported on the lineage's worker, repeated on the control plane, `passed_at` on the repeat. |
 | Pre-review | Blind reviewer runs, as Review's. |
-| Approval | The open gate (`ask_open`): the owner's answer is the `push` and `pr_create` effects' basis. The `approved_head` and PR text checks stay (`open_pr`: head equals checked, PR text unchanged since asked, no `.tmp/` files, no first person). |
+| Approval | The open gate (`ask_open`): the owner's answer authorizes the whole chain, `push`, `pr_create` and `reviewers_request`, in one transaction with one basis (M4r1-S7). Build's E2 checks (§25.8): `approved_head == push.new`, the PR payload's body digest is the asked text's, no `.tmp/` files, no first person. |
 | Push | A `push` effect from the bundle, leased (§25.5): no branch overwrite. |
-| PR reuse | `pr_create`'s preflight reuses an open PR for the branch (`reused: true`), as today. |
+| PR reuse | `pr_create`'s preflight finds any PR whose head is the pushed tip (`reused: true`); a 422 "already exists" on the send is a lookup, then Found (M4r1-B6, S20). Reviewers are their own `reviewers_request` after it. |
 | Failure after push, before the PR's answer | `push` Confirmed; `pr_create` Sending → Unknown at the crash or timeout; its lookup finds the PR by branch (E9). One PR, one push (T15). |
 | Address | A builder run on the lineage with the threads' snapshot; result `replies` and a bundle; then `push` (leased on `pushed_head`, `rewrite` after a rebase), each `comment_reply`, `issue_comment`, `reviewers_request`, chained. |
 | Merge | Read only, as today (`step_open`'s polling). Not an effect: GitHub merges, not Wheelhouse. |
@@ -5171,8 +5525,11 @@ CREATE TABLE IF NOT EXISTS exec_lineages (   -- one writable workspace lineage p
   repo TEXT NOT NULL,
   docket TEXT NOT NULL,
   worker_id TEXT REFERENCES exec_workers(worker_id),  -- its home; NULL while it moves or before its first attempt
+  prev_worker TEXT,                        -- the home it's moving away from, never the restore's (M4r1-S4)
   generation INTEGER NOT NULL DEFAULT 1,   -- +1 each time it moves
-  checkpoint TEXT,                         -- the last verified checkpoint's digest
+  checkpoint TEXT,                         -- the verified checkpoint a move restores: the last writer's (M4r1-B5)
+  last_writer_run TEXT,                    -- the attempt that last became its writer (A11, A23a) (M4r1-B5)
+  last_writer_n INTEGER,
   state TEXT NOT NULL CHECK (state IN ('live', 'moving', 'parked', 'ended')),
   reason TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
@@ -5189,6 +5546,7 @@ CREATE TABLE IF NOT EXISTS exec_checkpoints (
   worker_id TEXT NOT NULL,
   tip TEXT NOT NULL,
   tree TEXT NOT NULL,
+  files TEXT,                              -- the tar's digest (M4r1-S2)
   state TEXT NOT NULL CHECK (state IN ('pending', 'verified', 'refused')),
   reason TEXT,
   at TEXT NOT NULL
@@ -5207,26 +5565,57 @@ CREATE TABLE IF NOT EXISTS exec_results (    -- what a role handed back (§26.6)
   at TEXT NOT NULL,
   PRIMARY KEY (run_id, n, name, version)
 );
+
+-- (M4r1-S15) a controller's `finish` (§26.2):
+ALTER TABLE exec_runs ADD COLUMN finish_requested_at TEXT;
 ```
 
-All three are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (§21.7's trigger pattern).
+```sql
+-- The worker journal (§5.3), (M4r1-S16): a result's version survives a crash.
+CREATE TABLE IF NOT EXISTS wj_results (
+  control TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  digest TEXT NOT NULL,                    -- over its files' digests, in path order
+  sent INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (control, run_id, n, name, version)
+);
+```
+
+All three `exec_` tables are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (§21.7's trigger pattern). Review's tracked PR row and Build's task gain `engine` (§25.1, M4r1-S11): in their own JSON state, set by `migrate_m4` (`legacy` for every one in flight).
 
 ## 27. The state machine's additions
 
 ### 27.1 Rows added to §4.2
 
-M3-A appends these to `transition.rs`'s `EDGES` and to §4.2's table, in the same commit. No phase is added. Counted after M2-A's A21u lands (47 ids, 44 step edges, 47 rows), M3 makes **49 ids, 46 step edges, in 49 rows**.
+The package that lands a row appends it to `transition.rs`'s `EDGES` and to §4.2's table, in the same commit (M3-A for A3w and A6r, M4-A for A3b). No phase is added. Counted after M2-A's A21u lands (47 ids, 44 step edges, 47 rows), M3 makes **49 ids, 46 step edges, in 49 rows**, and M4 **50, 47, in 50**.
 
 | # | From → To | On (event, actor) | Guard | Persisted |
 | --- | --- | --- | --- | --- |
-| A3w | Offered, Reserved or Preparing → Ended (`not_started`) (M3) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker or provider has been unreachable for `withdraw_after` (control plane's monotonic clock), or is `draining`, `quarantined` or `revoked`; the run's placement isn't a `pin` to it. | Control tx: allocations released; outbox `ReleaseOffer {offer, attempt}` to the principal holding the offer (its worker, or its provider while a pool attempt is still Offered) for when it's back; run requeued (R4) with reason `withdrawn`, not counted toward `MAX_REQUEUES`. Record: none. |
-| A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `Prepare` refused before any `Preparing`: a folder's missing path, M3's `no_source`, a checkpoint whose bundle won't fetch (contracts round 4's open gap: A6 left only Preparing). | As A6: journal lock and reservation released; allocations released; requeue if `permanent = false` (R4). |
+| A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` `void` (M3r1-S9d); outbox `ReleaseOffer {offer, attempt}` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
+| A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
+| A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `Prepare` refused before any `Preparing`: a folder's missing path, M3's `no_source`, a checkpoint whose bundle won't fetch (contracts round 4's open gap: A6 left only Preparing). | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
 
-`On` gains `Withdraw`; `Event` gains `Withdraw`; `Edge` gains `A3w` and `A6r`. Both are rows `step()` walks: the generated test covers them with every `(phase, event, actor)` as it does the rest, and a test asserts A3w's guard never passes from Starting (a Bind was issued there by A5).
+`On` gains `Withdraw` (M3) and `SourceFailed` (M4); `Event` gains `Withdraw` and `SourceFailed`; `Edge` gains `A3w`, `A6r` (M3) and `A3b` (M4). `Edge::A3w.outcomes()` is `[NotStarted, Canceled]`, by the phase it leaves. All three are rows `step()` walks: the generated test covers them with every `(phase, event, actor)` as it does the rest, and a test asserts A3w's guard never passes from Starting (a Bind was issued there by A5).
 
-### 27.2 The run's requeue count
+### 27.2 The run's requeue count (M3r1-S4, S5)
 
-R4's `requeue` guard counts `exec_runs.requeues` (§4.3). M3 makes three kinds of requeue **uncounted**: `contended` (S9 note, already), `withdrawn` (A3w) and `declined` with `permanent: false` from a worker that is now `draining`. The caller of `run_step` passes `requeues` unchanged for them and doesn't increment the column. So a flapping laptop can't use up a run's three automatic requeues.
+R4's `requeue` guard counts `exec_runs.requeues` (§4.3). M3 gives `RunEvent::AttemptEnded` a field, `counted: bool`, and changes the guard:
+
+```rust
+RunEvent::AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32, counted: bool }
+
+// RunGuard::Requeue, (M3):
+let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted }
+                        if !counted || requeues < MAX_REQUEUES)
+    && r.desired == Desired::Run;
+```
+
+An **uncounted** requeue passes whatever the count, and doesn't increment `exec_runs.requeues`. Uncounted are: `contended` (S9 note), `withdrawn` (A3w), a decline or prepare failure for a grant reason (§19.2, M3r1-S12), a decline from a worker that is now `draining`, and a per-worker permanent failure while another candidate exists (§18.3, M3r1-S3). So a flapping laptop can't use up a run's three automatic requeues, and a run with `requeues = 3` isn't ended because a laptop slept. M3-A's generated `run_step` walk covers `counted` both ways.
+
+**An R4 for `not_started` keeps the run's `queue_seq` and `queued_at`** (M3r1-S5): a withdrawn or declined run keeps its place in its flow and its aging. Only R1 (accept) and R5 (an owner's retry) set new ones.
 
 ### 27.3 Outcomes for roles with a required result (M4)
 
@@ -5235,21 +5624,21 @@ R4's `requeue` guard counts `exec_runs.requeues` (§4.3). M3 makes three kinds o
 - A run whose policy names a `required` result (§26.6) ends **`completed`** when every required result has an admitted version for the attempt at the moment its end commits, and **`exited`** with reason `result_missing` otherwise.
 - A19: a receipt that says `completed` without them is recorded `exited`, `result_missing`; a receipt that says `exited` with them is recorded `completed`. The receipt's own words stay in its blob; `AttemptEnd.outcome` is the control plane's.
 - A19t: the tracker's release (§7.3) reads `exec_results` in the same `Core::commit`. `Edge::A19t.outcomes()` gains `Completed`: `[Exited, Canceled, Failed, Completed]`.
-- `failed` and `canceled` are untouched: a canceled reviewer with a draft is still canceled (§4.4: a cancel's win is final).
-- A role with no required result (an interactive agent) is never `completed`, as M1.
+- **A controller's `finish` (M4r1-S15)** ends a run this way with `desired` still `run` (§26.2), so a reviewer finished with its draft admitted is `completed`. A cancel stays a cancel: a run canceled (`desired = cancel`) with a draft is still `canceled` (§4.4: a cancel's win is final).
+- `failed` is untouched. A role with no required result (an interactive agent) is never `completed`, as M1.
 
 ### 27.4 The effect state machine
 
-§25.4's table is `control::effects::EDGES`, with its own generated test: every `(state, on, actor)` with every value of the facts its checks read (lookup found, proved absent, failed; preconditions held or broken; `sends` below or at `MAX_SENDS`) gives exactly the row's target or `no_edge`, and no two rows pass at once. It lives in `src/control/effects.rs`, not `src/execution/`, because its checks read the store; its types are in `src/execution/effect.rs`.
+§25.4's table is `control::effects::EDGES`, with its own generated test: every `(state, on, actor)` with every value of the facts its checks read (lookup found, proved absent, failed; preconditions held or broken; `sends` below or at `MAX_SENDS`; **`basis` set or none**, so E10 and E10p are told apart, M4r1-B1; the row's `publisher` the current generation or an older one, M4r1-S9) gives exactly the row's target or `no_edge`, and no two rows pass at once. The walk includes the restore case: a Proposed row is never moved by E13, and an Unknown row with no basis never reaches Authorized. It lives in `src/control/effects.rs`, not `src/execution/`, because its checks read the store; its types are in `src/execution/effect.rs`.
 
 ### 27.5 The generated tests, all together
 
 | Test | Package | Covers |
 | --- | --- | --- |
-| `transition`'s generated walk | M3-A | A3w, A6r with §4.2's rows; 49 ids |
-| `run_step`'s walk | M3-A | uncounted requeues (§27.2) |
-| `scheduler::plan` properties | M3-B | Deterministic (the same input, the same plan, 1,000 seeded snapshots); work-conserving (a lone flow fills every eligible slot); no starvation (with spare eligible capacity, every run places within its aging bound plus one pass); bounded offers (≤ 64 per pass, ≤ 4 preparing per worker); permits never over `max`; an Unknown attempt's slot never offered |
-| `effects::step`'s walk | M4-B | §25.4, E1 to E13 |
+| `transition`'s generated walk | M3-A, then M4-A | A3w (with Stopping), A6r with §4.2's rows, 49 ids; A3b, 50 ids |
+| `run_step`'s walk | M3-A | `counted` both ways (§27.2) |
+| `scheduler::plan` properties | M3-B | Deterministic (the same input, the same plan, 1,000 seeded snapshots); work-conserving (a lone flow fills every eligible slot); no starvation (with spare eligible capacity, every run places within its aging bound plus one pass); bounded offers (≤ 64 per pass, ≤ 4 preparing per worker); permits never over `max`; an Unknown attempt's slot never offered; a run on a held docket, or with a locked key, never takes a slot in the plan (M3r1-B3, S2e); a worker in row 0 is never chosen (M3r1-S3) |
+| `effects::step`'s walk | M4-B | §25.4, E1 to E13 with E5c, E5i, E7d and E10p; the restore case (M4r1-B1) |
 | `results`, A19 and A19t outcomes | M4-C | §27.3's four cases |
 
 ## 28. Additions to types, wire and the owner API
@@ -5265,6 +5654,8 @@ R4's `requeue` guard counts `exec_runs.requeues` (§4.3). M3 makes three kinds o
 | `checkpoints.v1` | `Prepare.checkpoint`, `Prepared.tree`, `EventBody::CheckpointReady`; cutting at a builder's end (§26.5) |
 | `refresh.v1` | `Command::Refresh`, `EventBody::Refreshed` (§26.8) |
 | `checks.v1` | `Command::RunChecks`, `EventBody::ChecksReported` (§26.7) |
+| `lineages.v1` | `Command::ReleaseLineage` (§26.5, M4r1-S4) |
+| `finish.v1` | `Command::Finish` (§26.2, M4r1-S15) |
 
 ```rust
 // src/execution/wire.rs, (M4). Appended to the enums: strict, as §3.0 says.
@@ -5272,7 +5663,15 @@ pub enum Command {
     // … M1 and M2's …
     Refresh(Refresh),                        // run lane
     RunChecks(RunChecks),                    // run lane
+    ReleaseLineage(ReleaseLineage),          // control lane (M4r1-S4)
+    Finish(Finish),                          // control lane (M4r1-S15)
 }
+
+/// Release exactly that generation's worktree of the lineage; a newer generation's is never touched.
+pub struct ReleaseLineage { pub lineage: String, pub generation: u32 }
+
+/// A controller's finish: close the attempt's pane and report `Ended`; `desired` is unchanged.
+pub struct Finish { pub attempt: AttemptRef, pub generation: BindingGen }
 
 pub struct Refresh {
     pub attempt: AttemptRef,
@@ -5283,8 +5682,9 @@ pub struct Refresh {
 
 pub struct RunChecks {
     pub lineage: String,
-    pub head: GitOid,                        // refused (`ChecksReported` with no reports, reason head_moved) if the lineage isn't at it
-    pub checks: Vec<CheckDef>,
+    pub generation: u32,                     // M4r1-S4: a report names it; another generation's is late
+    pub head: GitOid,                        // refused (`ChecksReported` with no reports, reason head_moved) if the lineage has no such commit
+    pub checks: Vec<CheckDef>,               // run in a scratch worktree at `head` (§26.7, M4r1-S14)
 }
 pub struct CheckDef { pub name: String, pub run: String, pub timeout_s: u32, pub required: bool, pub digest: Digest }
 
@@ -5295,7 +5695,7 @@ pub enum EventBody {
     CheckpointReady { checkpoint: Digest },
     Refreshed { head: GitOid },
     // principal stream (a lineage outlives its attempts)
-    ChecksReported { lineage: String, head: GitOid, dirty: bool, reports: Vec<CheckReport>, #[serde(default, skip_serializing_if = "Option::is_none")] refused: Option<ReasonCode> },
+    ChecksReported { lineage: String, generation: u32, head: GitOid, dirty: bool, reports: Vec<CheckReport>, #[serde(default, skip_serializing_if = "Option::is_none")] refused: Option<ReasonCode> },
 }
 
 pub struct FileRef { pub path: String, pub digest: Digest, pub bytes: u64 }
@@ -5317,10 +5717,13 @@ All are additive: an optional field with `#[serde(default)]`, readable by an old
 | `Grant` (§3.6) | `labels: BTreeSet<String>` | M3 | §19.3 |
 | `WorkspaceCaps` (§3.6) | `repos: BTreeSet<String>` | M3 | §18.11 |
 | `ExchangeResponse` (§3.13) | `grant: Option<Grant>` | M3 | §19.2 |
-| `Enroll` (M2-A's) | `prior: Option<Prior>` | M3 | §19.4 |
+| `Enroll` (M2-A's `control::enroll`) | `prior: Option<Prior>` | M3 | §19.4; M3-E's, not M3-A's (M3r1-B4) |
 | `RunState` (§3.3) | `project: Option<String>`, `priority: Option<Priority>` | M3 | §18.12's columns, for clients |
 | `QueueReason` (§3.3) | `stage: Option<Stage>` | M3 | §18.10 |
+| `Settle` (§3.13) | `workspace: Option<WorkspaceDisposition>` | M3 | §18.11 (M3r1-S15); none: `released` |
+| `CodeSource::Bundle` (§3.8) | `base: Option<GitOid>` | M4 | §26.4: the prerequisite of a thin bundle; none: a full one (M4r1-S3) |
 | `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt, name, version, marker, files, at}`) | M4 | §26.6 |
+| `RunState` (§3.3) | `finish_requested_at: Option<String>` | M4 | §26.2 |
 | `Prepare` (§3.13) | `checkpoint: Option<Digest>` | M4 | §26.5 |
 | `EventBody::Prepared` | `tree: Option<Digest>` | M4 | §26.5 |
 | `WireEvent`'s `Stream` | none: `ChecksReported` uses `Stream::Principal` | M4 | §28.1 |
@@ -5333,40 +5736,43 @@ Appended to §3.5's enum before `#[serde(other)] Other`, so an older reader show
     // M3: eligibility and placement (§18.3, §18.10)
     WorkerDraining, WorkerQuarantined, WorkerUnreachable, NotInPool, GrantRole, GrantProject,
     MissingFeature, OsMismatch, RuntimeUnavailable, NoSource, InteractiveReserve, PreparingFull,
-    PermitExhausted, FairShare, ProjectCap, Withdrawn,
+    PermitExhausted, FairShare, ProjectCap, Withdrawn, DeclinedHere,
     // M3: why a candidate won (§18.4's placement note)
     RepoCached, Origin, MostFree, HoldsLineage,
-    // M3: identity and the event store (§19.4, §21.6)
-    IdentityRotated, StaleEpoch,
+    // M3: identity and the event store (§19.4, §21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    IdentityRotated, BelowFloor,
     // M4: results, workspaces and effects (§25, §26)
-    ResultMissing, CheckpointIncomplete, CheckpointMismatch, LineageBusy, HeadMoved, DraftChanged,
-    ParentFailed, ProviderRefused, LookupNeeded, PublisherRestarted, Restored, Resolved,
+    ResultMissing, ResultConflict, CheckpointIncomplete, CheckpointMismatch, LineageBusy, BundleFailed,
+    InvalidInput, HeadMoved, DraftChanged, NewerVersion, StoodDown, BranchMoved, PrClosed, BundleBad,
+    ParentFailed, ProviderRefused, LookupNeeded, PublisherRestarted, Restored, Resolved, Finished,
 ```
+
+`workspace_locked` (§18.3 row 11) and `docket_closed` (E4) are M1's already. `Finished` is a remote `Finish`'s receipt reason (§26.2).
 
 No `ErrorCode` is added: placement and effects answer with M1's codes (`invalid_spec`, `invalid_state`, `stale_revision`, `not_found`, `label_taken`, `admission_pressure`, `cursor_expired`).
 
 ### 28.4 Owner API additions
 
-Every route is on the existing listeners with their checks (§9.1); reads go through `Store::readers()`; commands take `command_id` and `expected_revision` and replay through `exec_owner_commands` (subject `pool:<name>`, `provider:<id>`, `effect:<id>`, `lineage:<name>`).
+Every route is on the existing listeners with their checks (§9.1); reads go through `Store::readers()`; commands take `command_id` and `expected_revision` and replay through `exec_owner_commands` (subject `pool:<name>`, `provider:<id>`, `effect:<id>`, `lineage:<name>`). Each new route lives in its package's module (`control::placement`, `control::changes`, `control::pools`, `control::effects`, `control::lineages`) as `routes()`, and the API package merges it (§15.3, §15.4). Every command route on a subject that doesn't exist answers 404 `not_found` (M4r1 notes).
 
 | Method and path | M | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/runs/{run}/placement` | M3 | | **200** `Explanation` (§18.10) | 404 |
 | `POST /api/v1/placement/preview` | M3 | `{spec: RawRunSpec}` | **200** `Explanation` for a run not made | 400, 422 as `POST /api/v1/runs` |
-| `GET /api/v1/placement/targets?docket=` | M3 | | **200** `{targets: [Target], default}` (§24.1) | |
+| `GET /api/v1/placement/targets?docket=` | M3 | | **200** `PlacementTargets` (§18.10, M3r1-S16) | |
 | `GET /api/v1/snapshot` | M3 | | **200** `SnapshotPage` (§21.3) | 400; 410 `cursor_expired` |
 | `GET /api/v1/changes` | M3 | | **200** `ChangesPage` (§21.4) | 400; 410 `cursor_expired` |
 | `GET /api/v1/pools`, `PUT`, `DELETE /api/v1/pools/{name}` | M3 | §19.6 | §19.6 | §19.6 |
-| `GET /api/v1/providers`, `GET /api/v1/providers/{p}`, `POST …/commands` | M3 | §19.6 | `ProviderView` (§23.2) | as workers |
+| `GET /api/v1/providers`, `GET /api/v1/providers/{p}`, `POST …/commands` | **M5** (M3r1-S19) | §19.6 | `ProviderView` (§23.2) | as workers |
 | `POST /api/v1/workers/{w}/commands` `grant` | M3 | §19.2 | `WorkerView` | §19.6 |
 | `POST /api/v1/workers/invites` `rotate` | M3 | §19.4 | §19.4 | §19.4 |
 | `GET /api/v1/effects?docket=&state=&limit=&after=` | M4 | | **200** `{effects: [EffectView], next}` | |
 | `GET /api/v1/effects/{effect}` | M4 | | **200** `EffectView`, plus `lookups: [{at, found, detail}]` (the last 10) | 404 |
-| `POST /api/v1/effects/{effect}/commands` | M4 | `{command_id, action: "authorize" \| "deny" \| "resolve" \| "lookup", expected_revision, as?: "confirmed" \| "failed", reason?}` | **200** `EffectView` | 409 `stale_revision`, `invalid_state`; 422 `resolve` without `as` and `reason` |
-| `GET /api/v1/lineages/{lineage}` | M4 | | **200** `LineageView` `{lineage, repo, docket, worker?, label?, generation, state, reason?, checkpoint?: {digest, tip, tree, excluded, at}, revision}` | 404 |
-| `POST /api/v1/lineages/{lineage}/commands` | M4 | `{command_id, action: "move", to?: worker, expected_revision, reason}` | **200** `LineageView` | 409 `lineage_busy` or `checkpoint_incomplete` as `invalid_state` with the reason |
+| `POST /api/v1/effects/{effect}/commands` | M4 | `{command_id, action: "authorize" \| "deny" \| "resolve" \| "lookup" \| "retry", expected_revision, as?: "confirmed" \| "failed", receipt?: ProviderReceipt, reason?}`. From a managed pane (a `block`, or a run token), every action is refused, as `wh review post` is today (M4r1 notes). | **200** `EffectView` | 404; 409 `stale_revision`, `invalid_state` (an action its state doesn't take; `retry` while an older version is Sending or Unknown); 422 `resolve` without `as` and `reason` |
+| `GET /api/v1/lineages/{lineage}` | M4 | | **200** `LineageView` (`src/execution/views.rs`) `{lineage, repo, docket, worker?, label?, generation, state, reason?, last_writer?: AttemptRef, checkpoint?: {digest, tip, tree, excluded, creator, at}, revision}` | 404 |
+| `POST /api/v1/lineages/{lineage}/commands` | M4 | `{command_id, action: "preview_move" \| "move" \| "restore_from_branch", to?: worker, expected_checkpoint?, accept_loss?: {checkpoint?, lost_attempt}, branch?, expected_revision, reason}` (§26.5) | **200** `LineageView`; `preview_move` **200** `{checkpoint, tip, excluded, lost_attempt?, expected_checkpoint}` and writes nothing | 404; 409 `stale_revision` (the checkpoint moved since the preview), `invalid_state` with `lineage_busy` or `checkpoint_incomplete` |
 
-CLI for M4: `wh effect ls [--docket D] [--state unknown]`, `wh effect show E`, `wh effect authorize|deny E`, `wh effect resolve E --as confirmed|failed --reason TEXT`, `wh effect lookup E`; `wh lineage show L`, `wh lineage move L [--to W] --reason TEXT`.
+CLI for M4: `wh effect ls [--docket D] [--state unknown]`, `wh effect show E`, `wh effect authorize|deny|retry E`, `wh effect resolve E --as confirmed|failed --reason TEXT [--pr N]`, `wh effect lookup E`; `wh lineage show L`, `wh lineage move L [--to W] --reason TEXT` (which previews first and asks), `wh lineage restore L --from-branch [B] --reason TEXT`. `wh store restore <backup>` (M3, §21.5).
 
 ### 28.5 Settings (M4)
 
@@ -5374,6 +5780,7 @@ CLI for M4: `wh effect ls [--docket D] [--state unknown]`, `wh effect show E`, `
 | --- | --- | --- |
 | `execution.publisher` | `on` | `on` or `hold` (§25.6) |
 | `execution.blob_grace` | `10m` | §26.5's grace window |
+| `execution.lineage_auto_move` | `30m` | §26.5: how long a home is unreachable before an automatic move (M4r1-S5) |
 | Review and Build's `placement`, `requires` per repo | `auto`, none | §26.2 |
 
 ## 29. Fixtures and tests for M3 and M4
@@ -5384,38 +5791,40 @@ CLI for M4: `wh effect ls [--docket D] [--state unknown]`, `wh effect show E`, `
 
 | File | What it pins | Proves |
 | --- | --- | --- |
-| `m3/placement.json` | One pass over a snapshot of three workers (one unreachable), two accounts and four queued runs: each candidate's rows, ranks and tie hashes, the plan's offers in order, each wait's code and text, the fairness state after, and one run's `Explanation` | T22, T06 (pre), §18 |
-| `m3/fairness.json` | Six passes: a noisy project's 12 normal runs, then a late interactive run of another project, on two workers of 2 slots; which run each pass places, aging, the interactive reserve | T22 |
-| `m3/withdraw.json` | A3w: an `auto` run offered to a laptop that goes quiet; withdrawn after 120 s, re-offered to the Studio; the laptop's late `Reserved` refused and its Register verdict `void`; the requeue not counted. A pinned run that keeps its offer. | T22, I11 |
-| `m3/feed.json` | A two-page snapshot and its cursor, a `changes` page with a collapsed subject, a removal, a long poll's empty page, and 410 for a cursor below the floor and for another epoch | T08, T16 |
-| `m3/compaction.json` | `exec_events` rows before and after both steps, the stream's floor, a same-digest resend of a tombstone, and a stale-epoch resend | T08 |
-| `m3/admission.json` | 429 for a submit over the token bucket, over the queue cap, and a register over 8 at once, with their `retry_after_ms` and `retry-after`; a replay that isn't limited | T08 |
-| `m3/rotate.json` | A rotation invite, `wh worker rotate`'s `Enroll` with its `prior` lines and signature by the old key, the control plane's row before and after, and the attempts keeping their phases | T07 |
-| `m4/effects.json` | T15's failure after push and before the PR's answer, step by step through the ledger; a review whose reply was lost (E8, E9); a lookup that fails (stays Unknown); a restore (E13) whose lookup finds the PR | T15, T14, T20 (provider half) |
-| `m4/checkpoint.json` | A builder's checkpoint with a dirty file, a mode change, a deletion and exclusions; its tree digest worked out line by line; a restore that matches, and one that doesn't (`checkpoint_mismatch`) | T13 |
-| `m4/results.json` | Two reviewers' `ResultReady` and their `exec_results` rows, a second version after a delta, the checker's `Prepare.inputs`, and A19t's `completed` and `result_missing` | T14 |
+| `m3/placement.json` | One pass over a snapshot of three workers (one unreachable), two accounts, a held docket and five queued runs: each candidate's rows (row 0 included), ranks and tie hashes, the plan's offers in order, each wait's live code and text (the label is the candidate that set the code; `fair_share` for a run that lost its slot this pass), the fairness state after, one run's `Explanation`, and a preview's | T22, T06 (pre), §18 |
+| `m3/fairness.json` | Four passes: a noisy project's 12 normal runs, then a late interactive run of another project, on two workers of 2 slots; which run each pass places, aging, the interactive reserve | T22 |
+| `m3/targets.json` | `PlacementTargets` for a docket: auto, three workers, a host pool, the default (M3r1-S16) | T09, T16 |
+| `m3/withdraw.json` | A3w: an `auto` run offered to a laptop that goes quiet; withdrawn at 150 s after its last exchange, at the start of a pass, and re-offered to the Studio in that same pass; its pending Offer voided; the laptop's `Reserved` stored `late` and its Register verdict `void`; the requeue uncounted with its `queue_seq` kept. A pinned run that keeps its offer, and a canceled one in Stopping that's withdrawn `canceled`. | T22, I11 |
+| `m3/feed.json` | A two-page snapshot and its cursor; a `changes` page where an attempt's observation changed with no run revision (ordered by `seq`), a collapsed subject, a removal; an empty long poll; 410 for a cursor below the floor, above `MAX(seq)`, and of another epoch | T08, T16 |
+| `m3/compaction.json` | `exec_events` rows before and after both steps, the stream's floor, a same-digest resend of a tombstone, and a below-floor resend | T08 |
+| `m3/admission.json` | 429 for a submit over the token bucket, over the queue cap, over a project's cap (after normalization), and a register over 8 at once, with their `retry_after_ms` and `retry-after`; a replay that isn't limited | T08 |
+| `m3/rotate.json` | A rotation invite, `wh worker rotate`'s `Enroll` with its `prior` lines and signature by the old key, the control plane's rows before and after (`exec_worker_keys`, the moved command), the attempts keeping their phases, an old-key receipt admitted after it, and a replayed rotation answered with the same `Enrolled` | T07 |
+| `m4/effects.json` | T15's failure after push and before the PR's answer, step by step through the ledger, with the PR's reviewers as their own effect; a review whose answer was lost (E8, E9); a reply whose lookup fails (stays Unknown), then two absent reads 60 s apart (E10); a restore (E13) that leaves a Proposed row alone; a hook re-driven at boot; op keys with `v<n>` and their markers | T15, T14, T20 (provider half) |
+| `m4/checkpoint.json` | A builder's checkpoint with a changed file, a mode change, a deletion, an untracked file and exclusions, packed in one tar; its tree digest worked out line by line; verification's recomputation; a restore that matches, and one that doesn't (`checkpoint_mismatch`) | T13 |
+| `m4/results.json` | Two reviewers' `ResultReady` and their `exec_results` rows, a second version after a delta, the checker's `Prepare.inputs`, a `finish` ending `completed`, and `result_missing` | T14 |
 | `m4/review-runs.json` | A reviewer's and the checker's `RunRequest`s with their normalized specs, canonical bytes and digests, policy inputs and results | T14 |
-| `m4/checks.json` | `RunChecks`, `ChecksReported`, the `check-report` entries, the control plane's repeated `check` entries, and what `passed_at` reads | T10, T15 |
+| `m4/checks.json` | `RunChecks` with its generation, `ChecksReported`, the `check-report` entries, the control plane's repeated `check` entries, and what `passed_at` reads | T10, T15 |
 
 ### 29.2 M3: tests by package
 
 | Package | Tests | T-IDs |
 | --- | --- | --- |
-| M3-A types and storage | Decode `m3/`; `transition`'s generated walk with A3w and A6r (49 ids); `run_step` with uncounted requeues; `migrate_m3` on the three §5.7 stores and on an M2 store, twice, converging; the feed's triggers write one row per revision change and none for `last_seen_at`; `every_table_is_classed` | T22 (pre) |
-| M3-B scheduler and dispatch | `m3/placement.json`, `fairness.json`, `withdraw.json` replayed byte for byte through `plan` and `commit_plan`; §27.5's properties; the recheck: a placement whose slot, permit or run revision changed between plan and commit is skipped and re-planned; the fast path places a lone run in the submit's commit; the import whitelist for `src/scheduler/` | T06, T22, P02 (sim) |
-| M3-C rex-rs adapter | Every operation on `rex::testing::MockServer`; the key retry rule (§22.5) with a dropped reply on one instance and across a restart; `EventsLost` makes coverage partial and resyncs; the two followers give one mirror on one scripted world; `auto` picks Cli under `WH_REX`; a switch re-registers | T02, T03, T21 |
-| M3-D feed and compaction | `m3/feed.json` and `compaction.json`; no hole: a change committed between a snapshot's cursor and its last page is in the first `changes` page; the long poll wakes on `Store::changed`; 410 on floor and epoch; a stale-epoch resend is acked and admits nothing | T08, T16 |
-| M3-E pools, grants and rotation | Pools and their allowances in §18.3's rows; a grant change reaches the worker in `ExchangeResponse.grant`; `m3/rotate.json`; a rotation with a bad `prior`, a second rotation invite, a rotation of a revoked worker | T07, T09 (pool refusals) |
-| M3-F API, CLI and operations | Every §28.4 M3 route; `m3/admission.json`; CLI exit codes and `--json` for each command in §23.1; every `wh doctor` fleet check (§23.3) in a scratch world | T08, T16 |
+| M3-A types, storage, views | Decode `m3/`; `transition`'s generated walk with A3w (Stopping included) and A6r (49 ids); `run_step` with `counted` both ways; `migrate_m3` on the three §5.7 stores and on an M2 store, twice, converging; the triggers: a run row per attempt, binding and allocation change with `exec_runs.revision` untouched, a worker row per column change and none for `last_seen_at`, no `docket:` row per entry inside `insert_ordered_batch`; the store-instance check rotates the epoch on a copied store; `every_table_is_classed` | T22, T08 (pre) |
+| M3-B scheduler, dispatch, run edges | `m3/placement.json`, `fairness.json`, `withdraw.json` replayed byte for byte through `plan` and `commit_plan`; §27.5's properties; the recheck: a placement whose run, worker or pool revision, slot, permit or account settings changed between plan and commit writes nothing and is planned again; a wait whose run moved is skipped; the fast path places a lone run in the submit's commit; a retry is placed by the pass; an old-key receipt after a rotation is admitted; the import whitelist for `src/scheduler/` | T06, T22, P02 (sim) |
+| M3-I isolated workspaces | Prepare from a local clone; two fetches on one clone serialized; a worktree removed on every kind of end (receipt, `Settle`, void, decline, A6, A6r); the sweeper | T09 |
+| M3-C rex-rs adapter | Every operation on `rex::testing::MockServer`; §22.5: no resend on a timeout, a resend only after `session.view` shows nothing, none across a restart; `EventsLost` makes coverage partial and resyncs; the two followers give one mirror on one scripted world; `auto` picks Cli under `WH_REX`; a switch re-registers | T02, T03, T21 |
+| M3-D feed and compaction | `m3/feed.json` and `compaction.json`; no hole: a change committed between a snapshot's cursor and its last page is in the first `changes` page; an observation flip reaches a client with no run revision; the long poll arms before it reads; 410 on floor, above `MAX(seq)`, and epoch; a filtered poll's `next`; a below-floor resend is acked and admits nothing | T08, T16 |
+| M3-E pools, grants, rotation, links | Pools and their allowances in §18.3's rows; a grant change reaches the worker in `ExchangeResponse.grant`, applied before an Offer in the same reply; a grant decline is uncounted; `m3/rotate.json`; a rotation with a bad `prior`, a second live rotation invite, an expired one that doesn't block, a replayed rotation, a crash with `worker.seed.next`, a rotation of a revoked worker, a quarantined worker staying quarantined; a revoke releasing held allocations | T07, T09 (pool refusals) |
+| M3-F API, CLI and operations | Every §28.4 M3 route; `m3/admission.json`, the legacy route's 429 included; CLI exit codes and `--json` for each command in §23.1; every `wh doctor` fleet check (§23.3) in a scratch world; a mark-lost on a revoked worker releasing | T08, T16 |
 | M3-G web and phone | The picker, preview, explanation and workers views against the fixtures; `RunBook` on the feed, including 410 and a repeated change; narrow layouts | T16, T09 |
 | M3-H Mac app | Swift models decoding `api/`, `wire/` and `m3/`; runs, run detail, workers and attention from the feed | T16 |
-| M3-Q qualification | §29.3 | T06, T07, T08, T22, P02, P03 |
+| M3-Q qualification | §29.3, on `FakeClock` | T06, T07, T08, T22, P02, P03, P01 |
 
 ### 29.3 M3: qualification on stand-ins
 
 Each result is recorded "passed with stand-ins" and labeled **simulated** (WH-FLEET §15). Nothing here claims 50 physical hosts.
 
-- **The simulator** (`src/control/sim.rs`, `cfg(test)` and `feature = "faults"`): one control plane on a scratch store, and N simulated workers as in-process `ControlLink::Remote` peers on an in-memory transport (M2-A's two-hub harness without HTTP), each with its own journal, a fake monotonic clock, and a scripted world (reserve at once; prepare in a seeded 50–500 ms; create, register and start in a seeded 100–800 ms). Seeds are recorded with each result.
+- **The simulator** (`src/control/sim.rs`, `cfg(test)` and `feature = "faults"`): one control plane on a scratch store with a `FakeClock` (§18.14), and N simulated workers as in-process `ControlLink::Remote` peers on an in-memory transport (M2-A's two-hub harness without HTTP), each with its own journal, the same `FakeClock`, and a scripted world (reserve at once; prepare in a seeded 50–500 ms; create, register and start in a seeded 100–800 ms). Seeds are recorded with each result.
 - **T06:** two runs for one last slot, one last permit, one lineage key: one wins, the other waits with the right code. Repeated with the commit killed at `dispatch.planned` (nothing reserved; re-planned after the restart) and at `dispatch.committed` (the offer resent from the outbox), and with an offer that expires at the worker (A3, requeued).
 - **T07 (M3 part):** a rotation during live work keeps every attempt's phase and continues its streams; a drained worker gets no offers and its unbound ones are withdrawn; a revoked one's are A3 and A22, as M2.
 - **T08 (M3 part):** a client whose cursor falls below the floor resnapshots and misses nothing; 1,000 queued runs answer 429 with a wait; compaction during traffic loses no admitted event.
@@ -5430,13 +5839,13 @@ Each result is recorded "passed with stand-ins" and labeled **simulated** (WH-FL
 | Package | Tests | T-IDs |
 | --- | --- | --- |
 | M4-A types and storage | Decode `m4/`; the effect walk (§27.4); `migrate_m4` on M3 stores; protocol minor 1's negotiation: a minor-0 worker is never sent a minor-1 command, and is ineligible for roles that need one (`missing_feature`) | T13, T15 (pre) |
-| M4-B publisher | `m4/effects.json` replayed through the publisher against `scripts/fake-gh` and a bare repo (`WH_GIT_BASE`); E1 to E13 each by a test; a failed lookup is never absence; one in flight per repo; the kill switch; the grep rule (§25.2); kill points `publisher.sending` and `publisher.sent` | T15, T14, T20 (provider half) |
+| M4-B publisher | `m4/effects.json` replayed through the publisher against `scripts/fake-gh` and a bare repo (`WH_GIT_BASE`); E1 to E13 each by a test; a failed lookup is never absence; absence needs the 2 min and two-read rules; a 422 "already exists" is Found; deferrals don't count; an older generation's answer is dropped; one in flight per repo; the kill switch; hooks re-driven at boot; the grep rule (§25.2, `#[ignore]` until M4-Q); kill points `publisher.sending`, `publisher.sent` and `publisher.confirmed` | T15, T14, T20 (provider half) |
 | M4-C workspaces, results and checkpoints | `blind`, `isolated` from a bundle, `writable` lineage on stand-in workers with real git; `m4/checkpoint.json`'s tree digest; a restore to an empty worker; each blocked handoff (incomplete bundle, missing file, unsupported mode, old writer active, a mismatch); the grace window; `m4/results.json`; kill points `checkpoint.cut`, `results.admit`, `lineage.move` | T13 |
 | M4-D Review | `scripts/review-e2e.sh` with dispatched runs on two scratch workers; `m4/review-runs.json`; blind contexts (a reviewer's token can't list another's draft); changed head with `Refresh` and a delta; checker-only refresh; partial drafts; `ask`, `auto`, `rule`; a missing marker lookup; a lost reply | T14 |
 | M4-E Build | `scripts/build-e2e.sh` through plan, build, check, pre-review, approval, push, PR reuse, address and merge, with the lineage moved once between workers; a failure after push before the PR's answer; a rebase round's lease | T15, T13, T12 |
 | M4-F checks | `m4/checks.json`; a report never opens a gate; the repeat's result does; the embedded lineage's checks are witnessed directly; `wh check` from a pane stays reported | T10, T15 |
-| M4-G API, CLI | §28.4's M4 routes; `wh effect`, `wh lineage`; the attention item for an Unknown effect | T16 |
-| M4-H clients | Effects and lineages in the web, phone and Mac (M3's placement in the Mac app, which trailed) | T16 |
+| M4-G API, CLI | §28.4's M4 routes; `wh effect`, `wh lineage`; the effect attention items (§25.6), which are M4-G's only (M4r1-S12); an `authorize` from a pane refused | T16 |
+| M4-H clients | Effects (Unknown, Failed, retry, resolve) and lineages (move with its preview, restore from a branch) in the web, phone and Mac (M3's placement in the Mac app, which trailed) | T16 |
 | M4-Q qualification | T13, T14, T15 and T20's provider half end to end on stand-ins, each recorded "passed with stand-ins" | T13, T14, T15, T20 |
 
 **M4's kill points** (`cfg(any(test, feature = "faults"))`, `WH_FAULT=<name>`), with the state after a restart:
@@ -5445,6 +5854,7 @@ Each result is recorded "passed with stand-ins" and labeled **simulated** (WH-FL
 | --- | --- |
 | `publisher.sending` (E5 committed, request not sent) | Sending → Unknown (E8, `publisher_restarted`); the lookup proves it absent; sent once (E10, E5) |
 | `publisher.sent` (GitHub answered, E6 not committed) | Sending → Unknown; the lookup finds it (E9); never sent twice |
+| `publisher.confirmed` (E6 committed, the hook not run) | Confirmed with no `handled_at`; the hook runs at boot, once in effect: `pr_number` set, one `opened` event (M4r1-S1) |
 | `checkpoint.cut` (bundle made, `CheckpointReady` not journaled) | The worker cuts it again from the same worktree at recovery; the same digest, or a new one; the old attempt's end names whichever was sent |
 | `results.admit` (before its commit) | The event is resent; admitted once (`(run, n, name, version)`) |
 | `lineage.move` (the move committed, `Prepare` not sent) | `moving`; the dispatcher places the next builder run and issues the restore |
@@ -5479,6 +5889,7 @@ The design walks §12's table again with what M3 and M4 added, and states each v
 | Effects (§25) | no credentials in a pod: everything publishes from the control plane | OK |
 | Checkpoints (§26.5) | a sandbox's lineage lives on its volume; suspending keeps it; deleting it moves the lineage by its last verified checkpoint | OK |
 | Results and checks (§26.6, §26.7) | deckhand watches markers and runs checks behind its own sandbox | OK; reported forever unless repeated |
+| The repeat runner (§26.7) | M4 repeats checks on the control plane in today's walled runner, which keeps `HOME` and doesn't block the keychain where `gh` keeps the publisher's token: fine for the owner's own Macs, not for builder code from a sandbox | **Open (M4r1-S14):** sandboxed work needs a repeat runner with no credentials (a scratch user, or a sandbox of its own); M5's design decides which |
 | Rotation (§19.4) | a sandbox never rotates: its credential is minted fresh, and a new receipt key comes with a recreated sandbox | OK |
 | Fairness (§18.6) | a pool's sandboxes are one candidate; `max_preparing` bounds a fan-out into a pool | OK |
 
@@ -5488,8 +5899,8 @@ The design walks §12's table again with what M3 and M4 added, and states each v
 | --- | --- | --- |
 | Workload | 300 visible agents (observed or waiting), 60 simultaneous asks per kind, 500 status changes per second in bursts | 24 hours of mixed work, then a 24-hour backlog with the control plane down, a restart, disk pressure, delayed receipts, grant changes |
 | Stand-ins | the M3 simulator (§29.3) with 50 simulated workers × 6 agents; `scripts/fake-rex` worlds for 20 real panes; `scripts/fake-phone.py` as 3 clients on the feed | the same, plus a fake provider (`scripts/fake-yard`, new: speaks provider `register` and `exchange`, makes simulated sandboxes that suspend on idle and wake on `Wake`) |
-| Measures | p95 event-to-visible (a worker's event to the client's feed): target < 1 s, p99 < 3 s; every ask reachable past the first page; no repeated actuation | no lost committed event under recoverable faults; no false completion; no duplicate effect (the publisher against fake-gh); no stale approval; storage, memory, file descriptors and feed lag bounded after the backlog drains |
-| Faults | seeded: worker restarts, dropped and duplicated exchanges, a 410 per client per hour | the above, plus `ENOSPC` in a worker's journal (§5.3: it declines with `disk_low`), clock offsets, a restore of the control plane's store mid-run (E13) |
+| Measures | p95 event-to-visible (a worker's event to the client's feed): target < 1 s, p99 < 3 s; every ask reachable past the first page; no repeated actuation | no lost committed event under recoverable faults; no false completion; no duplicate effect (the publisher against fake-gh with its list lag, its answers dropped after a write, its 5xx and 429, below); no stale approval; storage, memory, file descriptors and feed lag bounded after the backlog drains |
+| Faults | seeded: worker restarts, dropped and duplicated exchanges, a 410 per client per hour | the above, plus `ENOSPC` in a worker's journal (§5.3: it declines with `disk_low`), clock offsets, a restore of the control plane's store mid-run (E13), and fake-gh's faults (M4r1 notes): `list-lag-s` up to 90 s, `drop-after-write` on 1 write in 20, `list-5xx` and `rate-limit` bursts |
 | Labeled | simulated (stand-ins) | simulated (stand-ins) |
 
 ### 30.4 What a Kubernetes worker build would need decided
@@ -5498,7 +5909,7 @@ Not planned here. The decision M5 hands Jordan names: deckhand only, or `wh` on 
 
 ## 31. M3 and M4: decisions
 
-Decided in this round, each marked **[decided here]** in its section, for the lead's review:
+Decided in round 1 (X1 to X26), each marked **[decided here]** in its section, and in round 2 (X27 to X63) by the lead's decisions on the two design reviews, each marked with its review ID:
 
 | # | Decision | Why |
 | --- | --- | --- |
@@ -5509,38 +5920,132 @@ Decided in this round, each marked **[decided here]** in its section, for the le
 | X5 | Rank: affinity, then the submitting worker, then load, then a SHA-256 tie by run and worker (§18.4). | The brief's order (pins and pools filter first), M2's origin rule kept below the cache, deterministic rotation. |
 | X6 | `auto` never places onto a provider pool (§18.4). | Sandboxes cost money: only an explicit `pool` spends it. |
 | X7 | A folder run with `auto` normalizes to a pin to the submitting worker; with a pool it's refused (§18.5). | A folder is on one Mac; M1's scheduler could have offered one to any owner Mac. |
-| X8 | Unreachable workers get no offers, and A3w withdraws an unbound offer from one after 2 min, uncounted (§18.8, §27.1). | I11: a sleeping laptop can't hold an `auto` run. No Bind was issued, so nothing can have been created. |
+| X8 | Unreachable workers get no offers, and A3w withdraws an unbound offer from one at `stale_after + withdraw_after` after its last exchange, uncounted (§18.8, §27.1; revised by X37). | I11: a sleeping laptop can't hold an `auto` run. No Bind was issued, so nothing can have been created. |
 | X9 | Accounts are a setting, `execution.accounts`; permits are allocations on `permit:<account>` (§18.9). | No new table or route; budgets survive a crash because allocations do. |
 | X10 | `execution.slots` defaults to unlimited (§18.7). | M1's promise: a fleet of one queues nothing new. Owners turn fairness on by setting it. |
 | X11 | M3 prepares isolated Git workspaces from local clones (§18.11). | Without a run more than one worker can take, M3's `auto` and fairness are exercised only in the simulator. The lead may move it to M4; nothing else changes. |
 | X12 | Host pools in `exec_pools`, membership in `Grant.pools`, owner-set labels in `Grant.labels`, grants changed by a command and pushed in `ExchangeResponse.grant` (§19). | One source of truth per fact; workers can't claim labels. |
 | X13 | Rotation by invite with a proof signed by the old key; attempts keep their phases (§19.4). | WH-FLEET §13: "Key rotation … requires proof of continuity". A lost key keeps M2's revoke path. |
 | X14 | Admission: per-submitter token buckets, fleet and per-project queue caps, replays and commands never limited (§20). | M2-A's Open 5, with nothing that could block a cancel or a retry. |
-| X15 | The change feed's rows are written by SQLite triggers; the snapshot reads current objects after fixing its starting cursor (§21). | No code path can forget a change row, and no read transaction spans HTTP requests. |
+| X15 | The change feed's rows are written by SQLite triggers; the snapshot reads current objects after fixing its starting cursor (§21; ordering by X27). | No code path can forget a change row, and no read transaction spans HTTP requests. |
 | X16 | Event-store compaction: tombstones after 7 days, rows dropped and a per-stream floor after 30; a resend below the floor is acked and admits nothing (§21.6). | §10.5's "M3", keeping dedupe as long as a worker could resend. |
-| X17 | rex-rs from crates.io, `=0.1.1`, no default features (§22.1). | Builds from a clean clone; the same library as deckhand; exact because it speaks exactly one API revision. |
+| X17 | rex-rs from crates.io, `=0.1.1` (tag `v0.1.1`), no default features, with `serde`, `serde_json` and `bytes` raised to what it needs (§22.1). | Builds from a clean clone; the same library as deckhand; exact because it speaks exactly one API revision. |
 | X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). | Every e2e suite keeps its stand-in; real Rex gets rex-rs. |
-| X19 | The same key is resent once, only to the same `instance_id` within 60 s (§22.5). | The key's only guarantee; across a restart the journal decides. |
-| X20 | Controllers take new work only where `execution.control` is unset (§25.1). | One consumer per source; the laptop's in-flight `D-` work finishes where it is (D3). |
-| X21 | Every outward write is an effect; a preflight lookup before every send; leases on every push; one in flight per repo (§25). | T15 and T14 without trusting the ledger's own memory; a restore is safe (T20). |
+| X19 | The key is best-effort: a create is resent once, only to the same `instance_id`, only after the connection closed and `session.view` shows nothing, never on a timeout (§22.5, M3r1-S13). | Rex states no dedupe window; across a restart, and whenever in doubt, the journal decides. |
+| X20 | Controllers take new work only where `execution.control` is unset, and where `controllers::on` and `may_run` allow (§25.1, M4r1-B4). Jordan confirmed it (#23). | One consumer per source; the laptop's in-flight `D-` work finishes where it is (D3). |
+| X21 | Every outward write is an effect; a preflight lookup before every send, by X47's rules; leases on every push; one in flight per repo (§25). | T15 and T14 without trusting the ledger's own memory; a restore is safe (T20). |
 | X22 | Every Build commit reaches GitHub as a verified bundle pushed from the control plane's clone, even from the embedded worker (§25.5, §26.5). | One path to test; Yard 7 by construction. |
 | X23 | Results are files plus a marker the worker watches, admitted as `ResultReady` (§26.6). | Today's agents already write them; prompts don't change their contract. |
 | X24 | Reported checks are `observed check-report` entries, not `check`; the control plane repeats them to make them witnessed (§26.7). | No fold change (`fold::VERSION` stays 6), and no report can open a gate. |
 | X25 | M4's new commands and events are protocol minor 1, behind named features (§28.1). | Decision enums are strict (§3.0); a minor-0 deckhand keeps working. |
 | X26 | The PUT grace window is 10 min after `ended_at`, same quota (§26.5). | M2-A's Sec-4 note: a checkpoint's blobs come after the end. |
+| X27 | The feed orders a subject's changes by the change row's `seq`; triggers on `exec_attempts`, `exec_bindings` and `exec_allocations` write run rows without touching the run's revision; workers, providers and pools get column triggers (§21.1, §21.7). | M3r1-B1: an observation flip changes a run's object but not its revision; no writer has to remember a change row. |
+| X28 | `exec_worker_keys` keeps every key by enrollment, and a receipt verifies against its own enrollment's key (§18.12). | M3r1-B2: an `Ended` signed by the old key and resent after a rotation would otherwise be refused, and its attempt never end. |
+| X29 | Held dockets are a plan input (`Facts.held`); their runs aren't planned (§18.1). | M3r1-B3: a run whose pen is away would take a slot in every plan. |
+| X30 | Every file M3 and M4 touch has one owner; view types live in `src/execution/views.rs` and their builders in `control::views` (§15.3, §15.4). | M3r1-B4, M4r1-S12: no package invents another's code. |
+| X31 | A retry is placed by the pass, never inline; `Dispatch::place` goes (§18.1). | M3r1-S1: an inline place has no `Facts` and skips fairness. |
+| X32 | The recheck compares worker and pool revisions, recomputes accounts from current settings, and writes nothing when it fails; locked writer keys are planned (§18.1). | M3r1-S2: a narrowed grant or a held lineage key can't slip through, and a failed recheck can't loop or starve others. |
+| X33 | Row 0, `declined_here`: a worker that declined or couldn't prepare a run's attempt waits 10 min for it, or for good when it was permanent; a per-worker permanent failure requeues, uncounted, while another candidate exists (§18.3). | M3r1-S3: one bad worker can't end an `auto` run while others sit idle. |
+| X34 | `RunEvent::AttemptEnded` carries `counted`; an R4 for `not_started` keeps `queue_seq` and `queued_at` (§27.2). | M3r1-S4, S5: a flapping laptop can't end a run or reset its aging. |
+| X35 | Disk with no report (or 0) is unknown and passes; slots of 0 or `u32::MAX` are unlimited; `max_preparing` doesn't apply to unlimited workers (§18.3, §18.7). | M3r1-S6, notes: today's workers report `disk_free_mb: 0` and `slots: u32::MAX`. |
+| X36 | Revocation is isolation proof: a revoke, or a mark-lost on a revoked worker, releases held allocations; a supersede of an Unknown attempt holds its allocations until proof, as mark-lost does (§18.7). | M3r1-S7, notes: fleet-wide permits can't be pinned by a dead laptop, and Unknown is never free. |
+| X37 | A3w also ends a Stopping attempt with no Bind (`canceled`), is measured from the last exchange (or boot) as `stale_after + withdraw_after`, runs at the start of the pass, and voids the attempt's pending Offer and Prepare (§18.8, §27.1). | M3r1-S8, S9. |
+| X38 | Rotation persists `worker.seed.next`, answers a replay with the same `Enrolled`, moves (not copies) the old enrollment's live commands, keeps a quarantined worker quarantined, and clears expired invites first (§19.4). | M3r1-S10, S11. |
+| X39 | A worker applies a reply's grant before its commands; a grant decline is never permanent and never counted (§19.2). | M3r1-S12. |
+| X40 | A copied store rotates its feed epoch (`store_instance`), a cursor above `MAX(seq)` is 410, a filtered poll's `next` is the highest seq scanned, and the long poll arms before it reads (§21.4, §21.5). | M3r1-S14. |
+| X41 | An isolated worktree is removed when its attempt ends however it ends, unless the end keeps it; a sweeper clears the rest; fetches on one clone are serialized (§18.11). | M3r1-S15. |
+| X42 | `Explanation` has optional `run`, `revision` and `status` (for previews), a live `code`, a text for every stage, the label of the candidate that set the code, and `fair_share` for a slot lost this pass; `PlacementTarget` is typed (§18.10). | M3r1-S16. |
+| X43 | One injectable `Clock` for every timer the scheduler, the links and the sweep read (§18.14). | M3r1-S17: the simulator runs 150 s and 40 min in CI. |
+| X44 | Run limits are checked in `submit_spec`, after normalization; the register limit stays in `Links`, with a refusal-rate wait (§20.1). | M3r1-S18, B4. |
+| X45 | M3's provider part is types and `eligible_pool`'s unit tests; the provider path is M5's (§18.3, §19.6). | M3r1-S19: M2-A has no provider principal. |
+| X46 | E13 moves only Authorized and Sending rows; E10 needs a `basis`, and E10p returns a basis-less one to Proposed (§25.4). | M4r1-B1: a restore can never send what nobody approved. |
+| X47 | Lookups are the publisher's and typed (`Found`, `Absent`, `Failed`); an absence counts only 2 min after the last send, and twice 60 s apart for reviews and comments; each kind names its endpoint (§25.5). | M4r1-B2. |
+| X48 | Markers come from the op_key; `v<n+1>` is refused while an older version is Sending or Unknown (§25.3). | M4r1-B3. |
+| X49 | Every op_key ends in `v<n>`; an owner's `retry` asks the controller for `v<n+1>`; §25.9 says what each kind's controller and owner do; `pr_create` is one POST with reviewers apart; a 422 "already exists" is Found (§25.3, §25.9). | M4r1-B6. |
+| X50 | A lineage keeps its last writer, and a move restores only that attempt's checkpoint; otherwise it parks for the owner, who names the loss (§26.5). | M4r1-B5. |
+| X51 | Hooks are durable (`handled_at`, re-driven at boot, idempotent) (§25.8). | M4r1-S1. |
+| X52 | Blob routes cover checkpoints, refresh bundles and check outputs; one purpose set; a checkpoint is three blobs (bundle, tar, manifest); large blobs go in chunks (§26.5). | M4r1-S2. |
+| X53 | A full bundle for a worker without the repo or a spec without a base, a thin one otherwise; `CodeSource::Bundle.base` (§26.4). | M4r1-S3. |
+| X54 | Lineage worktrees by generation, `ReleaseLineage`, a state table, a preview with `expected_checkpoint`, untracked files carried, automatic moves only when every exclusion is ignored and after 30 min, `restore_from_branch`, and verification that recomputes the tree (§26.5). | M4r1-S4, S5, S6. |
+| X55 | One approval authorizes a chain; `seen` is the payload digest; Review proposes at preview; `auto` is a standing order the owner wrote; Build's E2 checks (§25.8). | M4r1-S7. |
+| X56 | Statuses are read with `gh api --include`; 401, rate limits and local failures defer and don't count; 503 is a deferral only (§25.5). | M4r1-S8. |
+| X57 | Old send tasks are aborted and joined before the boot sweep; E6, E7, E7d and E8 commit only for the current generation (§25.6). | M4r1-S9. |
+| X58 | Effect entries queue in `exec_record_outbox` while the pen is away (§25.8). | M4r1-S10. |
+| X59 | Every PR and Build has an `engine`; work in flight at the upgrade stays `legacy` wherever it is, and Herdr control planes stay `legacy` (§25.1). | M4r1-S11. |
+| X60 | Blind reviewers get their own `git clone --shared`; `/agent/v1` refuses messages, notes and briefs between blind runs of a round; no channel remains beyond the owner (§26.3). | M4r1-S13. |
+| X61 | `RunChecks` runs in a scratch worktree at `head`; the control plane repeats in today's walled runner; a credential-free runner for sandboxes is M5's open item (§26.7, §30.2). | M4r1-S14. |
+| X62 | A controller's `finish` ends a run `completed` once its required results are admitted, without changing `desired` (§26.2, §27.3). | M4r1-S15. |
+| X63 | Results: admitted only for a current attempt not Ended, read stably, versions journaled; E12 keeps the owner's text, `by` and receipt; `deny` from Authorized; "oldest eligible" per repo with `repo` lower-cased; `pr_create` found by head in any state (§25, §26.6). | M4r1-S16 to S20. |
 
-### Blocked: the publisher's GitHub credential (Jordan's decision)
+### Decided by Jordan
 
-The publisher needs one GitHub credential on the Studio (§25.2). Today Review and Build post and push as **you**, through `gh`'s login on each Mac. Options:
+| # | Question | Answer |
+| --- | --- | --- |
+| #24 | Which GitHub credential does the publisher use? (round 1's **Blocked** item) | **Jordan's own `gh` login on the Studio.** Only the publisher uses it, and no worker ever sees it. `publisher::Credential` stays the interface (§25.2). |
+| #23 | Does the laptop keep reviewing and building on its own once linked? (round 1's Open) | **No: the Studio takes all new Review and Build work once the laptop is linked** (X20 as written, with M4r1-B4's arbitration). In-flight laptop work finishes where it is (§25.1). |
 
-1. **Your `gh` login on the Studio** (recommended for M4). Nothing new: reviews, PRs and pushes keep appearing as you, as now; the publisher is the only code that uses it; workers never see it. The laptop stops publishing for new work (§25.1). Cost: the token is a personal one, with your full scope.
-2. **A GitHub App** installed on your repositories, the Studio holding its private key and minting installation tokens per repo for each send (Yard plan §9's model). Least privilege and per-repo scope, and it's what sandboxes will want. Cost: reviews and PRs appear as the app, not as you; a setup step; Review's "posted as you" text and byline rules change.
-3. **A fine-grained personal token** for the publisher only, scoped to the repos Review and Build use. Between the two: still you, narrower scope, a token to rotate.
-
-**Recommendation: 1 for M4**, with the publisher's credential behind one interface (`publisher::Credential`, a `gh` login or an app's key) so 2 can replace it when sandboxes arrive. Until this is answered, M4-B builds against `scripts/fake-gh` only, which needs no decision.
+Nothing is blocked.
 
 ### Open
 
 - **rex-rs releases.** A Rex API revision after 31 needs a rex-rs release before the worker can use it. rex-rs is Jordan's repository; nothing in M3 needs one.
-- **The laptop's Review and Build.** §25.1 turns off new intake on a hub with `execution.control` set. If you want the laptop to keep reviewing PRs on its own (not through the Studio), that's a different rule: say so before M4.
+- **A credential-free repeat runner** for sandboxed work: M5's design (§30.2, M4r1-S14).
 - **M2 open items this design assumes are closed:** M2-A's Open 3 (V8's sweep for remote attempts, step 2 of its review), Open 4 (`Launch.env` set by the worker, M2-C), and B6's partition on the laptop (M2-B).
+
+### Round 2 changes
+
+The two independent design reviews (`spec/review-m3-contracts-r1-m3.md`, `spec/review-m3-contracts-r1-m4.md`) found 10 blockers and about 40 should-fix items; the lead's decisions on each (`spec/review-m3-contracts-r1.md`) are binding. Each change is marked in the text with its ID.
+
+| ID | Decision, in short | Where |
+| --- | --- | --- |
+| M3r1-B1 | The feed orders by change `seq`; triggers below the run row; column triggers for workers, providers and pools; `exec_workers.obs_quality` | §18.12, §21.1, §21.2, §21.3, §21.7, §21.8; X27 |
+| M3r1-B2 | `exec_worker_keys`; receipts verify by their own enrollment, bounded by `first_enrollment` | §18.12, §19.4; X28 |
+| M3r1-B3 | `Facts.held`; held runs not in `Demand`, `Stage::Held` | §18.1, §18.3, §18.10; X29 |
+| M3r1-B4 | One owner per file; views in `src/execution/views.rs` and `control::views` (M3-A); `accept.rs` and `admit.rs` to M3-B; `link.rs` to M3-A; `embedded.rs` to M3-E; the register limit in `Links`; `Shared.admission` to M3-F; `Enroll` to M3-E | §15.3, §20.1, §21.1, §23.2, §23.4, §28.2; X30 |
+| M3r1-S1 | A retry is placed by the pass; `Dispatch::place`, `place_tx`, `choose`, `waiting` go | §18.1, §18.2; X31 |
+| M3r1-S2 | (a) worker and pool revisions rechecked; (b) `unmanaged` from `Facts`; (c) accounts from current settings; (d) waits rechecked in savepoints; (e) locked keys in the snapshot, one wake per pass; (f) a failed recheck writes nothing | §18.1, §18.2, §18.3; X32 |
+| M3r1-S3 | Row 0 `declined_here`; per-worker permanent failures uncounted unless pinned or alone | §18.2, §18.3, §23.5, §27.2; X33 |
+| M3r1-S4, S5 | `counted`; R4 keeps `queue_seq` and `queued_at` | §18.8, §18.12, §27.2; X34 |
+| M3r1-S6 | Unknown disk passes; 0 and `u32::MAX` unlimited; `CapacityNow` unknown before a first report | §18.1, §18.2, §18.3, §18.4, §18.7, §19.2; X35 |
+| M3r1-S7 | Revocation releases held allocations; so does a mark-lost on a revoked worker | §18.7, §23.5; X36 |
+| M3r1-S8 | A3w from Stopping with no Bind, `canceled` | §18.8, §27.1; X37 |
+| M3r1-S9 | A3w: from the last exchange or boot, `stale_after + withdraw_after`, at the start of the pass, outbox voids, "late" | §18.1, §18.3, §18.8, §27.1, `m3/withdraw.json`; X37 |
+| M3r1-S10 | Rotation: `worker.seed.next` and replays, moved commands with `exec_attempts.enrollment`, quarantined stays | §18.12, §19.4; X38 |
+| M3r1-S11 | Expired rotation invites cleared first | §19.4; X38 |
+| M3r1-S12 | Grant before commands; grant declines uncounted | §19.2, §27.2; X39 |
+| M3r1-S13 | Key best-effort; look before a resend; never on a timeout | §22.5; X19 |
+| M3r1-S14 | 410 above `MAX(seq)`; `store_instance` and `wh store restore`; `next` = highest scanned; arm before read | §21.3, §21.4, §21.5; X40 |
+| M3r1-S15 | Isolated worktrees removed on every end; `Settle.workspace`; sweeper; serialized fetches | §18.11, §28.2; X41 |
+| M3r1-S16 | `PlacementTarget`; optional `Explanation` fields; live `code`; stage texts; label rule; `fair_share` rule; saturating rank | §18.2, §18.4, §18.6, §18.10, §24.1, `m3/targets.json`; X42 |
+| M3r1-S17 | `Clock` | §18.1, §18.14, §29.3; X43 |
+| M3r1-S18 | Run limits in `submit_spec` after normalization; the register wait | §20.1; X44 |
+| M3r1-S19 | Providers are types and unit tests in M3; routes and commands in M5 | §17.2, §18.3, §19.1, §19.2, §19.6, §23.1, §28.4; X45 |
+| M3r1 notes | rex-rs tag `v0.1.1` and the three bumps; `::rex::`; phone folder runs pin to the hub's Mac; replays across the upgrade; supersede holds allocations; pool generations; pool commands with `command_id` and `expected_revision`, 404; bulk imports skip the docket trigger; `max_preparing` for unlimited workers; `Grant`'s serde; `charges_slot()`; `BelowFloor`; which writer's text wins | §17, §18.3, §18.5, §18.7, §18.8, §19.1, §19.2, §19.5, §19.6, §21.6, §21.7, §22.1, §22.4, §28.3 |
+| M4r1-B1 | E13 only Authorized and Sending; E10 needs a basis; E10p | §25.4, §27.4; X46 |
+| M4r1-B2 | Typed lookups owned by the publisher; absence rules; endpoints per kind | §25.3, §25.5, §26.8; X47 |
+| M4r1-B3 | Markers from the op_key with `v=N`; v+1 refused while an older one is live | §25.3, §25.4; X48 |
+| M4r1-B4 | Intake = `role::intake ∧ controllers::on ∧ may_run`; the hand-over; refusals on a linked hub | §25.1, §15.4; X20, X49 |
+| M4r1-B5 | Last writer; pointer moves only for the current generation and a newer creator; park and `accept_loss` | §26.5, §26.10; X50 |
+| M4r1-B6 | `v<n>` on every op_key; `retry`; §25.9's table; `pr_create` one POST; 422 is Found | §25.2, §25.3, §25.5, §25.9, §26.9, §28.4; X49 |
+| M4r1-S1 | `handled_at`, durable idempotent hooks, kill point `publisher.confirmed` | §25.7, §25.8, §29.4; X51 |
+| M4r1-S2 | Blob routes, purposes, quotas, chunks; one tar per checkpoint; M4-C owns the blob routes | §26.5, §15.4; X52 |
+| M4r1-S3 | Full and thin bundles; `CodeSource::Bundle.base` | §26.4, §28.2; X53 |
+| M4r1-S4 | Worktrees by generation; `ReleaseLineage`; generation on checks; non-home reports late | §26.4, §26.5, §26.7, §28.1; X54 |
+| M4r1-S5 | Lineage states; `restore_from_branch`; `preview_move` and `expected_checkpoint`; untracked included; automatic moves only when exclusions are ignored | §26.5, §28.4, §28.5; X54 |
+| M4r1-S6 | Verification recomputes the tree; the tree rule for exclusions; a mismatch ends the attempt | §26.5; X54 |
+| M4r1-S7 | One approval per chain; `seen` is the payload digest; proposals at preview; standing orders; Build's E2 checks | §25.4, §25.8, §26.8, §26.9; X55 |
+| M4r1-S8 | `gh api --include`; 401 and rate limits defer with attention; local failures defer; deferrals don't count; 503 once | §25.4, §25.5; X56 |
+| M4r1-S9 | Old tasks aborted and joined; generation checks on E6, E7, E7d, E8 | §25.4, §25.6, §27.4; X57 |
+| M4r1-S10 | Effect entries through `exec_record_outbox` | §25.8; X58 |
+| M4r1-S11 | `engine: legacy \| v2`; grep exemptions completed; Herdr control planes legacy | §25.1, §25.2, §26.1, §26.10; X59 |
+| M4r1-S12 | Files assigned; the hook registry in M4-A; the grep test ignored until M4-Q; fake-gh's commands and flags | §15.4, §25.2, §25.8, §29.4; X30 |
+| M4r1-S13 | Blind clones; `/agent/v1` refusals; no channel beyond the owner | §26.3; X60 |
+| M4r1-S14 | `RunChecks` in a scratch worktree; the walled repeat; §30.2 open | §26.7, §28.1, §30.2; X61 |
+| M4r1-S15 | A controller's `finish` | §26.2, §27.3, §28.1, §26.10; X62 |
+| M4r1-S16 | Results: current and not Ended, stable reads, journaled versions | §26.6, §26.10; X63 |
+| M4r1-S17 | E12 keeps text, `by` and receipt | §25.3, §25.4, §25.7; X63 |
+| M4r1-S18 | `deny` from Authorized | §25.4; X63 |
+| M4r1-S19 | Oldest eligible per repo; `repo` lower-cased | §25.5, §25.7; X63 |
+| M4r1-S20 | `pr_create` found by head in any state; `reused` defined | §25.3, §25.5; X63 |
+| M4r1 notes | Merge forms banned everywhere; `refs/heads/…` with `ls-remote`; the asker check on `authorize`; the missing reasons and 404s; where each `InputRef.purpose` lands; `Refresh` for an ended reviewer; a failed bundle ends the attempt (A3b); `Settle` beyond embedded; who makes `exec_lineages`; fake-gh's lag and drop for P05 | §25.2, §25.4, §25.5, §26.3, §26.4, §26.5, §26.8, §27.1, §28.3, §28.4, §30.3 |
+| #23, #24 | Jordan's answers | §25.1, §25.2, §31 |
