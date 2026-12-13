@@ -56,7 +56,7 @@ async fn the_worker_keeps_its_grant_and_judges_offers_by_it() {
     assert_eq!(b.w.grant_refuses(pin.control, &offer(RoleKind::Reviewer, git("other/api"))), Some(ReasonCode::GrantProject));
     assert_eq!(b.w.grant_refuses(pin.control, &offer(RoleKind::Agent, folder())), Some(ReasonCode::GrantProject), "a folder needs the owner's trust");
     // An older revision, late: never taken back.
-    b.w.set_grant(pin.control, g);
+    b.w.set_grant(pin.control, pin.enrollment, g);
     assert_eq!(b.w.grant(pin.control).unwrap().revision, 2);
     // Another control plane's grant is its own; none known refuses nothing.
     assert_eq!(b.w.grant_refuses(ControlId(cs::new_id()), &offer(RoleKind::Builder, git("x/y"))), None);
@@ -313,7 +313,7 @@ async fn r1_an_offer_outside_the_grant_is_declined_through_apply_never_permanent
     let (_d, _a, b, _pin) = pair("r1-grant").await;
     let control = ControlId(cs::new_id());
     let grant: crate::execution::worker::Grant = serde_json::from_value(json!({ "revision": 1, "roles": ["agent"], "max_slots": 4, "trust": "owner" })).unwrap();
-    b.w.set_grant(control, grant);
+    b.w.set_grant(control, 1, grant);
     let mut seq = 0;
     let mut send = |o: &wire::Offer| {
         seq += 1;
@@ -497,4 +497,33 @@ async fn r1_s5_no_enrollment_while_a_rotation_is_finishing() {
     assert!(format!("{e:#}").contains("rotation"), "{e:#}");
     let unused: i64 = a.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_invites WHERE label = 'mbp2' AND used_at IS NULL", [], |r| r.get(0)).unwrap();
     assert_eq!(unused, 1, "the code is still good");
+}
+
+/// Review r1 S3 (the reviewer's probe): the worker keeps its grant by
+/// enrollment. Raised to revision 3, then revoked and enrolled again with
+/// a narrower grant (revision 1 again): the worker holds the new grant,
+/// and judges by it.
+#[tokio::test]
+async fn r1_s3_an_enrollment_again_takes_its_new_grant() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s3").await;
+    b.until("the Welcome's grant", || b.w.grant(pin.control).is_some()).await;
+    for roles in [json!(["agent", "reviewer"]), json!(["agent", "reviewer", "checker"])] {
+        let cmd = crate::control::enroll::m3::grant_cmd(1, json!({ "roles": roles }));
+        crate::control::enroll::command(&a.shared, &pin.worker.hex(), &cmd).unwrap();
+    }
+    b.until("revision 3 here", || b.w.grant(pin.control).is_some_and(|g| g.revision == 3)).await;
+    a.command(pin.worker, "revoke", "lost").unwrap();
+    b.until("its link stops", || b.w.link(pin.control).state == "stopped").await;
+    let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": "mbp", "grant": { "roles": ["builder"] } })).unwrap();
+    let code = crate::control::enroll::invite(&a.shared, req).unwrap().code;
+    let pin2 = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("the new enrollment's grant is kept", || b.w.grant(pin2.control).is_some_and(|g| g.roles == [RoleKind::Builder].into())).await;
+    assert_eq!(b.w.grant(pin2.control).unwrap().revision, 1);
+    assert_eq!(b.w.grant_refuses(pin2.control, &offer(RoleKind::Builder, WorkspaceSpec::Folder { path: "/x".into() })), None);
+    assert_eq!(b.w.grant_refuses(pin2.control, &offer(RoleKind::Agent, WorkspaceSpec::Folder { path: "/x".into() })), Some(ReasonCode::GrantRole));
+    // A late reply of the old enrollment's is never taken.
+    let old: crate::execution::worker::Grant = serde_json::from_value(json!({ "revision": 9, "roles": ["agent"], "max_slots": 4, "trust": "owner" })).unwrap();
+    b.w.set_grant(pin2.control, pin.enrollment, old);
+    assert_eq!(b.w.grant(pin2.control).unwrap().roles, [RoleKind::Builder].into());
 }

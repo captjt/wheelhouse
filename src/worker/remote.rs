@@ -180,7 +180,7 @@ pub struct Remotes {
     links: Mutex<HashMap<ControlId, LinkState>>,
     /// Each control plane's grant to this worker, as its last Welcome or
     /// reply carried it (§19.2): what an Offer is judged by.
-    grants: Mutex<HashMap<ControlId, crate::execution::worker::Grant>>,
+    grants: Mutex<HashMap<ControlId, (EnrollmentGen, crate::execution::worker::Grant)>>,
     /// One rotation finisher at a time: the run loop's and the owner's
     /// route take turns (§19.4; review r1 S2).
     pub(super) rotating: tokio::sync::Mutex<()>,
@@ -259,16 +259,24 @@ impl Worker {
 
     /// `control`'s grant to this worker, as it last said (§19.2).
     pub fn grant(&self, control: ControlId) -> Option<crate::execution::worker::Grant> {
-        lock(&self.remote.grants).get(&control).cloned()
+        lock(&self.remote.grants).get(&control).map(|(_, g)| g.clone())
     }
 
-    /// Keep `control`'s grant: a Welcome's, or a reply's before any of its
-    /// commands is applied (§19.2, M3r1-S12). An older revision than the
-    /// one kept is never taken back.
-    pub fn set_grant(&self, control: ControlId, grant: crate::execution::worker::Grant) {
+    /// Keep `control`'s grant to this worker at `enrollment`: a Welcome's,
+    /// or a reply's before any of its commands is applied (§19.2,
+    /// M3r1-S12). Kept by enrollment (review r1 S3): a new enrollment
+    /// starts afresh, whatever revision it starts at (an enrollment again
+    /// restarts at 1); within one, an older revision is never taken back;
+    /// an older enrollment's is never taken at all.
+    pub fn set_grant(&self, control: ControlId, enrollment: EnrollmentGen, grant: crate::execution::worker::Grant) {
         let mut g = lock(&self.remote.grants);
-        if g.get(&control).is_none_or(|had| had.revision <= grant.revision) {
-            g.insert(control, grant);
+        let take = match g.get(&control) {
+            None => true,
+            Some((had, _)) if enrollment > *had => true,
+            Some((had, kept)) => enrollment == *had && kept.revision <= grant.revision,
+        };
+        if take {
+            g.insert(control, (enrollment, grant));
         }
     }
 
@@ -774,7 +782,7 @@ impl ControlLink for RemoteLink {
             anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
             *lock(&self.session) = Some(w.header.session);
             if let Some(g) = &w.grant {
-                self.w.set_grant(self.pin.control, g.clone());
+                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
             }
             self.w.link_state(self.pin.control, |l| {
                 l.state = "linked".into();
@@ -806,7 +814,7 @@ impl ControlLink for RemoteLink {
             // once this returns, so an Offer in it is judged by this grant
             // (§19.2, M3r1-S12).
             if let Some(g) = &reply.grant {
-                self.w.set_grant(self.pin.control, g.clone());
+                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
             }
             self.w.link_state(self.pin.control, |l| l.last = Some(Instant::now()));
             Ok(reply)

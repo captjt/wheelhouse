@@ -323,7 +323,7 @@ impl ControlLink for Embedded {
             drop(core);
             // Its grant, before anything the link brings next (§19.2).
             if let (Some(g), Some(w)) = (&grant, &self.w) {
-                w.set_grant(self.control, g.clone());
+                w.set_grant(self.control, r.principal.enrollment(), g.clone());
             }
             let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
             Ok(Welcome {
@@ -404,7 +404,7 @@ impl ControlLink for Embedded {
                         links.grant_went(worker, g.revision, false);
                         // Applied before the reply's commands (§19.2, M3r1-S12).
                         if let Some(w) = &self.w {
-                            w.set_grant(self.control, g.clone());
+                            w.set_grant(self.control, req.header.principal.enrollment(), g.clone());
                         }
                     }
                     return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant });
