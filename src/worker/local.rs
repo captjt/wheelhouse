@@ -469,6 +469,45 @@ impl Worker {
     }
 }
 
+impl Worker {
+    /// A remote run's hook as a `Hook` event on its attempt's stream, after
+    /// its `Started` (§10.7 step 3). A `SessionStart` with a session other
+    /// than the pane's first ends the attempt, as `/clear` ends a local one
+    /// (B3): its `Ended` follows, and the pane is this Mac's own again.
+    pub fn hook_event(&self, l: &super::journal::Launch, event: &str, agent: &str, payload: &Value) -> anyhow::Result<()> {
+        let data = hook_data(agent, payload);
+        let session = data["session_id"].as_str().or_else(|| data["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        self.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data })?;
+        if event == "SessionStart"
+            && let Some(s) = session
+        {
+            let key = format!("hook.{}.session", l.binding);
+            match self.journal(|j| j.meta(&key))? {
+                None => self.journal(|j| j.set_meta(&key, &s))?,
+                Some(cur) if cur == s => {}
+                Some(_) => {
+                    if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
+                        say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A hook for the pane `block`, if a remote run's agent runs there:
+    /// made its `Hook` event, as `/agent/v1/hook` makes one. For a hook that
+    /// reached this hub without its run's token (a Rex restore lost the
+    /// pane's variables), which `agents::hook` routes here by the partition
+    /// (B6, M2-B). False when no remote run holds the pane.
+    pub fn remote_hook(&self, block: &str, event: &str, agent: &str, payload: &Value) -> anyhow::Result<bool> {
+        let l = self.read(super::open_launches)?.into_iter().find(|l| l.ran() && l.block() == Some(block) && self.is_remote(l.control));
+        let Some(l) = l else { return Ok(false) };
+        self.hook_event(&l, event, agent, payload)?;
+        Ok(true)
+    }
+}
+
 /// A request to a control plane, signed as this worker over its method,
 /// path and query, time and body (§10.2): its status, headers and body.
 pub(crate) async fn signed(
@@ -657,32 +696,10 @@ impl Agents {
         let Some(event) = v["event"].as_str().filter(|e| !e.is_empty() && e.len() <= 64) else {
             return agent_error(ErrorCode::Malformed, "A hook names its event.");
         };
-        let data = hook_data(v["agent"].as_str().unwrap_or("agent"), &v["payload"]);
-        let session = data["session_id"].as_str().or_else(|| data["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-        if let Err(e) = self.w.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data }) {
-            return failed(e);
+        match self.w.hook_event(l, event, v["agent"].as_str().unwrap_or("agent"), &v["payload"]) {
+            Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+            Err(e) => failed(e),
         }
-        if event == "SessionStart"
-            && let Some(s) = session
-        {
-            let key = format!("hook.{}.session", l.binding);
-            let was = self.w.journal(|j| j.meta(&key));
-            match was {
-                Ok(None) => {
-                    if let Err(e) = self.w.journal(|j| j.set_meta(&key, &s)) {
-                        return failed(e);
-                    }
-                }
-                Ok(Some(cur)) if cur == s => {}
-                Ok(Some(_)) => {
-                    if let Err(e) = self.w.end_remote_as(l, ReasonCode::NewSession) {
-                        say!("worker: ending {} on its new session: {e:#}", l.attempt);
-                    }
-                }
-                Err(e) => return failed(e),
-            }
-        }
-        (StatusCode::OK, Json(json!({}))).into_response()
     }
 
     /// Forward to the run's control plane, with its token, signed as this

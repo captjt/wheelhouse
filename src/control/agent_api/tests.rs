@@ -346,6 +346,12 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     assert_eq!((view.session.as_deref(), view.state.as_deref()), (Some("s-1"), Some("idle")));
     assert!(!a.shared.lock().agents.by_block.contains_key(&block), "a remote block never enters the tracker");
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "mbp's hub makes no docket for the run's pane");
+    // A hook that reached mbp's hub without the run's token (a Rex restore
+    // lost the pane's variables): the worker makes it the same event.
+    assert!(!b.w.remote_hook("block:nobody", "Stop", "claude-code", &json!({})).unwrap(), "no run holds that pane");
+    let said = json!({ "session_id": "s-1", "last_assistant_message": "Back after a restore." });
+    assert!(b.w.remote_hook(&block, "Stop", "claude-code", &said).unwrap());
+    until("its second turn", || entries(&a, &docket).iter().any(|x| x.kind == "turn" && x.body.as_deref() == Some("Back after a restore."))).await;
     // `/clear`: another session in the pane ends the attempt, new_session.
     let token = token_of(&b, run);
     assert!(check(a.shared.lock().store.conn(), token.trim(), None).unwrap().is_ok());
