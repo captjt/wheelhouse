@@ -15,6 +15,14 @@ use crate::execution::spec::WorkspaceSpec;
 use crate::execution::transition::MAX_SPAWN;
 use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, Offer, Prepare, ReleaseOffer, Settle, Stream, WireCommand, WorkspaceDisposition};
 
+/// What a Prepare's check came to, beyond a refusal.
+enum Prepared {
+    /// A folder, ready now.
+    Folder(String),
+    /// An isolated worktree, made by a task of its own.
+    Git { repo: String, head: crate::execution::ids::GitOid },
+}
+
 impl Worker {
     /// Apply one command from `control`'s link, in its `cmd_seq` order.
     pub async fn apply(&self, control: ControlId, cmd: &WireCommand) -> Result<()> {
@@ -151,7 +159,10 @@ impl Worker {
     }
 
     /// A Folder's Prepare is a path check: `Prepared` with no `Preparing`
-    /// (A5). M1's worker prepares folders only; git workspaces are M3 and M4.
+    /// (A5). An isolated Git workspace is checked from the command first
+    /// (A6r's refusals), then made from this Mac's own clone by a task of its
+    /// own (§18.11, `workspace`): `Preparing`, then `Prepared` or
+    /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
         let space = self.mem(|m| m.spaces.get(&p.offer).map(|s| s.0.clone()));
@@ -175,19 +186,24 @@ impl Worker {
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
                     t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None })?;
-                    Ok(Some(path))
+                    Ok(Some(Prepared::Folder(path)))
                 }
                 Some(WorkspaceSpec::Folder { path }) => failed(ReasonCode::PrepareFailed, true, format!("{path} isn't a folder on this Mac")),
-                Some(WorkspaceSpec::Git { .. }) => failed(ReasonCode::UnsupportedMode, true, "this worker prepares folders only".into()),
+                Some(WorkspaceSpec::Git { repo, head, mode, .. }) => match super::workspace::check(p.source.as_ref(), &repo, mode) {
+                    Ok(()) => Ok(Some(Prepared::Git { repo, head })),
+                    Err(r) => failed(r.reason, r.permanent, r.detail),
+                },
                 None => failed(ReasonCode::OfferExpired, false, "this worker restarted since the offer".into()),
             }
         })?;
-        if let Some(cwd) = prepared {
-            self.mem(|m| {
+        match prepared {
+            Some(Prepared::Folder(cwd)) => self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&p.offer) {
                     s.1 = Some(cwd);
                 }
-            });
+            }),
+            Some(Prepared::Git { repo, head }) => self.start_prepare(control, p.offer, p.attempt, repo, head, p.lease_ms),
+            None => {}
         }
         self.events.notify_waiters();
         Ok(())
@@ -225,8 +241,8 @@ impl Worker {
         if let Some(other) = self.read(|t| t.latest_launch(b.binding))?.filter(|l| l.control != control) {
             anyhow::bail!("binding {} is another control plane's here ({})", b.binding.short(), other.control.short());
         }
-        // The folder Prepare checked. A restart since then lost it: nothing
-        // is created, which is definite (A8a, then A8).
+        // The folder or worktree Prepare made ready. A restart since then
+        // lost it: nothing is created, which is definite (A8a, then A8).
         let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
@@ -240,7 +256,7 @@ impl Worker {
                 return Ok(Some("the run was canceled".to_string()));
             }
             if cwd.is_none() {
-                return Ok(Some("this worker has no prepared folder for the attempt (it restarted since)".to_string()));
+                return Ok(Some("this worker has no prepared workspace for the attempt (it restarted since)".to_string()));
             }
             t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
             t.set_launch_label(b.binding, b.spawn, &format!("{}/{label}", b.session_label))?;
@@ -507,8 +523,13 @@ impl Worker {
     }
 
     /// B1: the control plane ended the attempt itself. Free its reservation
-    /// and lock, keep the workspace, and send nothing more for it.
+    /// and lock, and send nothing more for it. Its workspace goes as
+    /// `Settle.workspace` says (none: `released`, M3r1-S15): an isolated
+    /// worktree is removed, unless the end retains or keeps it; a folder is
+    /// never touched.
     fn settle(&self, control: ControlId, cmd: &WireCommand, s: &Settle) -> Result<()> {
+        // Noted before the reservation ends, so no look sees the end without it.
+        self.keep_workspace(s.attempt, s.workspace, &crate::time::now_ms())?;
         let blocks = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(r) = t.reservation_of(control, s.attempt)? {
@@ -519,6 +540,8 @@ impl Worker {
         for b in blocks {
             self.release_block(control, &b);
         }
+        // Settle journals no event: wake the look itself.
+        self.release_soon();
         Ok(())
     }
 
