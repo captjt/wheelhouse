@@ -26,12 +26,18 @@
 //!   run command that's the Studio's, sent there (§11, S9).
 //! - `views`: what the owner API and the change feed serve for a run, a
 //!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
+//! - `changes`: the change feed, `/api/v1/snapshot` and `/api/v1/changes`,
+//!   and the `changes` hint on `/api/events` (§21, M3).
+//! - `compact`: the feed's floor and the event store's tombstones and
+//!   stream floors (§21.5, §21.6, M3).
 
 pub mod accept;
 pub mod admit;
 pub mod agent_tx;
 pub mod api;
 pub mod bindings;
+pub mod changes;
+pub mod compact;
 pub mod dispatch;
 pub mod embedded;
 pub mod enroll;

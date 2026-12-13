@@ -298,3 +298,17 @@ fn a_docket_hint_names_its_head_and_status() {
     let revision: i64 = c.query_row("SELECT revision FROM exec_changes WHERE subject = 'docket:D-1' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(hint["head"], revision, "the change row's revision");
 }
+
+/// A pool's members are in worker-ID order, which a rename never moves
+/// (the lead's call in M3-D's review r1; `m3/feed.json` lists them so).
+#[test]
+fn a_pools_members_are_in_worker_id_order() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    c.execute("INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [AT]).unwrap();
+    let grant = r#"{"revision":1,"roles":["agent"],"pools":["mac"],"max_slots":4,"trust":"owner"}"#;
+    host(c, wid(9), "alpha", grant, None);
+    host(c, wid(1), "zulu", grant, None);
+    let m: Vec<(WorkerId, String)> = pool_view(c, "mac").unwrap().unwrap().members.into_iter().map(|m| (m.worker, m.label)).collect();
+    assert_eq!(m, [(wid(1), "zulu".to_string()), (wid(9), "alpha".to_string())]);
+}
