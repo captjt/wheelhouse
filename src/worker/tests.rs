@@ -466,6 +466,44 @@ async fn a_wrapper_killed_after_registering_is_gone() {
     assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("activation_refused"));
 }
 
+/// fake-rex keeps following a pane's program when the program ends between
+/// its two looks at it (`kill -0`, then `ps`). There `ps` fails, and under
+/// `set -e` that ended fake-rex's monitor: the pane never showed the shell
+/// (or closed), so `a_wrapper_killed_after_registering_is_gone` timed out
+/// now and then under load (M1-F). The `ps` here ends the program and
+/// fails, as one that comes a moment too late does.
+#[test]
+fn fake_rex_follows_a_program_that_ends_while_its_name_is_read() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wps-{}", random_id().short())));
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ps = bin.join("ps");
+    std::fs::write(
+        &ps,
+        "#!/bin/sh\n# ps -o comm= -p PID: the program ends now, and ps finds nothing.\nwhile [ $# -gt 0 ]; do [ \"$1\" = -p ] && kill -9 \"$2\"; shift; done\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [], "exec_argv": true, "keep_open": true }).to_string()).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let out = std::process::Command::new(&fake)
+        .args(["new", "ps-race", "-c", "/", "--window", "w", "--json", "--", "/bin/sleep", "60"])
+        .env("WH_WORLD", &world.0)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "fake-rex new: {}", String::from_utf8_lossy(&out.stderr));
+    for _ in 0..300 {
+        if world.blocks().first().is_some_and(|b| b["process"] == "zsh") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the pane never showed a shell after its program ended: {}", world.read());
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
