@@ -824,6 +824,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         Ok(st) => st,
         Err(e) => return refused(e.reason.into()),
     };
+    // V13b: a create refused after the cancel committed ends it canceled.
+    if step.edge == Edge::A8s {
+        let why = if run.desired == Desired::Cancel { ReasonCode::CanceledByOwner } else { ReasonCode::NotCreated };
+        fx.end = Some(End::new(Outcome::Canceled, why));
+    }
     // A20b keeps the receipt and changes nothing else.
     if step.edge == Edge::A20b {
         return Ok((Disposition::Admitted, None, None));

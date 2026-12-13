@@ -158,17 +158,17 @@ fn the_table_has_every_edge_of_section_4() {
     // §4.2 lists A1–A32 with A8a, A19t, A20a, A20b, A23a, A31n and A31u, less
     // A13 (removed, N10): 38. Round 4 adds A31a (V1) and A33 (V8), and A17's
     // two targets need two ids (A17, A17w, V7): 41. V10 adds A31s, A31ns and
-    // A31us: 44. V11 adds A20u: 45.
-    assert_eq!(Edge::ALL.len(), 45);
-    assert_eq!((begins.len(), in_rows.len()), (3, 42));
-    assert_eq!(EDGES.len(), 45, "A12, A20 and A29 take two rows each");
+    // A31us: 44. V11 adds A20u: 45. V13 adds A8s: 46.
+    assert_eq!(Edge::ALL.len(), 46);
+    assert_eq!((begins.len(), in_rows.len()), (3, 43));
+    assert_eq!(EDGES.len(), 46, "A12, A20 and A29 take two rows each");
     let keys: usize = EDGES.iter().map(|r| r.from.len() * r.on.len()).sum();
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
     assert_eq!(
-        keys, 125,
-        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V11's A20u (two) and A33 from Stopping"
+        keys, 126,
+        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V11's A20u (two) and A33 from Stopping, plus V13's A8s"
     );
 }
 
@@ -522,6 +522,21 @@ fn v11_a_canceled_basic_unknown_attempt_keeps_its_phase() {
         let both = passing(&a, &Event::Cancel, Actor::Owner);
         assert_eq!(both.len(), 1, "{kind:?}: one row passes");
     }
+}
+
+/// V13b: a create's `NotCreated` after the cancel committed ends the
+/// attempt `canceled` (A8s), whatever spawn it names; no spawn follows.
+#[test]
+fn v13_a_create_refused_after_the_cancel_ends_it_canceled() {
+    for kind in [Remote, Embedded] {
+        for spawn in [1, 2] {
+            assert_eq!(edge(at(Stopping, None, kind), Event::NotCreated { spawn }, Actor::Worker), Ok((Edge::A8s, Ended)), "{kind:?} spawn {spawn}");
+        }
+    }
+    for kind in [Basic, Attached] {
+        assert_eq!(edge(at(Stopping, None, kind), Event::NotCreated { spawn: 1 }, Actor::Worker), Err(Refusal::NoEdge));
+    }
+    assert_eq!(Edge::A8s.outcomes(), &[Outcome::Canceled]);
 }
 
 #[test]

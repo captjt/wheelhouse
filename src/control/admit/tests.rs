@@ -676,3 +676,41 @@ fn r3_r2_8_a_late_bound_fills_in_only_a_live_attempts_pane() {
     assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::NoEdge)), "{:?}", b.taken);
     assert!(cs::binding_of(core.store.conn(), me).unwrap().unwrap().session.is_none(), "nothing filled in");
 }
+
+/// V13b (review m1-d1 r3, the reviewer's W1 ordering): the cancel commits
+/// (Stopping) while the last spawn's create is in flight, and Rex refuses it
+/// before the Cancel reaches the worker. Its `NotCreated` ends the attempt
+/// `canceled` (A8s), whatever spawn it names, with no new spawn; a `Stopped`
+/// after it is a duplicate, and changes nothing.
+#[test]
+fn r5_v13b_a_create_refused_after_the_cancel_ends_it_canceled() {
+    for last in [false, true] {
+        let mut core = core();
+        let acc = accept::submit_in(&mut core, &submission(spec_a(), if last { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7b" } else { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7c" })).unwrap();
+        let a = offer(&mut core, acc.run);
+        let me = a.attempt_ref();
+        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+        if last {
+            let one = last_bind(&core, me);
+            send(&mut core, me, &[EventBody::NotCreated { binding: one.binding, why: "no Rex".into() }]);
+        }
+        let bind = last_bind(&core, me);
+        assert_eq!(bind.spawn, if last { 2 } else { 1 });
+        crate::control::dispatch::cancel_locked(
+            &mut core,
+            &crate::control::dispatch::Submitter::Owner,
+            acc.run,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        )
+        .unwrap();
+        assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Stopping);
+        let binds = cs::binds_of(core.store.conn(), me).unwrap().len();
+        send(&mut core, me, &[EventBody::NotCreated { binding: bind.binding, why: "no Rex".into() }]);
+        let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+        assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)), "spawn {}", bind.spawn);
+        assert_eq!(cs::binds_of(core.store.conn(), me).unwrap().len(), binds, "no new spawn");
+        let b = send(&mut core, me, &[EventBody::Stopped { never_started: true, process_gone: false, workspace: wire::WorkspaceDisposition::Released }]);
+        assert_ne!(b.taken[0].disposition, Disposition::Admitted, "a duplicate");
+        assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.data["event"] == "ended").count(), 1);
+    }
+}

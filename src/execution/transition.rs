@@ -457,6 +457,8 @@ pub enum Edge {
     A7,
     A8a,
     A8,
+    /// V13: a create refused after the cancel committed.
+    A8s,
     A9,
     A10,
     A11,
@@ -498,7 +500,7 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub const ALL: [Edge; 45] = [
+    pub const ALL: [Edge; 46] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -508,6 +510,7 @@ impl Edge {
         Edge::A7,
         Edge::A8a,
         Edge::A8,
+        Edge::A8s,
         Edge::A9,
         Edge::A10,
         Edge::A11,
@@ -552,7 +555,7 @@ impl Edge {
             Edge::A3 | Edge::A6 | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
             Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed],
-            Edge::A21 | Edge::A31ns => &[Outcome::Canceled],
+            Edge::A8s | Edge::A21 | Edge::A31ns => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
             Edge::A28 => &[Outcome::Superseded, Outcome::Lost],
@@ -617,6 +620,8 @@ pub const EDGES: &[Row] = &[
     row(Edge::A7, &[Starting, Unknown], &[(On::Bound, Worker), (On::Registered, Worker)], G::Dispatched, Same),
     row(Edge::A8a, &[Starting], &[(On::NotCreated, Worker)], G::SpawnLtMax, Same),
     row(Edge::A8, &[Starting], &[(On::NotCreated, Worker)], G::SpawnEqMax, Phase(Ended)),
+    // V13: after the cancel, whatever spawn it names.
+    row(Edge::A8s, &[Stopping], &[(On::NotCreated, Worker)], G::Dispatched, Phase(Ended)),
     // A9's Observer half (a crash with a journaled intent and partial
     // coverage) is A22 from Starting: one key, one edge.
     row(Edge::A9, &[Starting], &[(On::CreateUncertain, Worker)], G::Dispatched, Phase(Unknown)),
