@@ -205,6 +205,9 @@ pub const HOOK_TEXT_MAX: usize = 16 * 1024;
 /// that ended, or a docket this hub can't write now. Returns the entry it
 /// wrote, for `exec_events.entry`.
 pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef, event: &str, session: Option<&str>, p: &Value) -> Result<Option<String>> {
+    // Either shape a worker sends: the payload's fields beside `agent`
+    // (`worker::local::hook_data`), or the whole payload under `payload`.
+    let p = if p["payload"].is_object() { &p["payload"] } else { p };
     let Some(mut agent) = agent_of(tx.conn(), a)? else { return Ok(None) };
     if !agent.live() {
         return Ok(None);

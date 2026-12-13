@@ -352,6 +352,12 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     let said = json!({ "session_id": "s-1", "last_assistant_message": "Back after a restore." });
     assert!(b.w.remote_hook(&block, "Stop", "claude-code", &said).unwrap());
     until("its second turn", || entries(&a, &docket).iter().any(|x| x.kind == "turn" && x.body.as_deref() == Some("Back after a restore."))).await;
+    // The other shape a worker may send: the payload whole, under `payload`.
+    let control = a.shared.lock().store.conn().query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |r| r.get::<_, String>(0)).unwrap();
+    let nested = json!({ "agent": "claude-code", "payload": { "session_id": "s-1", "last_assistant_message": "Nested, as the partition sends it." } });
+    let body = crate::execution::wire::EventBody::Hook { event: "Stop".into(), session: Some("s-1".into()), data: nested };
+    b.w.emit(crate::execution::ids::ControlId::parse(&control).unwrap(), AttemptRef { run, n: 1 }, crate::execution::wire::Lane::Run, body).unwrap();
+    until("the nested hook's turn", || entries(&a, &docket).iter().any(|x| x.kind == "turn" && x.body.as_deref() == Some("Nested, as the partition sends it."))).await;
     // `/clear`: another session in the pane ends the attempt, new_session.
     let token = token_of(&b, run);
     assert!(check(a.shared.lock().store.conn(), token.trim(), None).unwrap().is_ok());
