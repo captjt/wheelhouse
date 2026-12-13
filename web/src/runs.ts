@@ -262,11 +262,33 @@ export function uncertainNow(r: RunState): boolean {
 export type Command =
   | { action: "cancel"; keep_pane: boolean; reason?: string }
   | { action: "retry"; supersede: boolean }
-  | { action: "resolve"; as: "lost" | "canceled"; reason: string }
+  /** `as` has no default, as `wh run resolve` requires `--as`. */
+  | { action: "resolve"; as: "lost" | "canceled" | null; reason: string }
   | { action: "mark_lost"; reason: string };
 
 /** One of the run's actions, as its button and its question say it. */
 export type ActionView = { action: Action; label: string; ask: string; needsReason: boolean; detail: string };
+
+/**
+ * One action as its button and its question say it, whether or not the run
+ * takes it now (a form stays open across a change). Labels are sentence case.
+ */
+export function actionView(r: RunState, action: Action): ActionView {
+  const a = currentAttempt(r);
+  const at = a ? a.alias : r.alias;
+  switch (action) {
+    case "cancel":
+      return { action, label: "Cancel run", ask: "Cancel it now?", needsReason: false, detail: `${r.alias} stops. Its pane closes, unless you keep it.` };
+    case "retry":
+      return uncertainNow(r)
+        ? { action, label: "Supersede and retry", ask: "Retry it now?", needsReason: false, detail: `${at} ends as superseded, and ${r.alias} is queued for a new attempt.` }
+        : { action, label: "Retry", ask: "Retry it now?", needsReason: false, detail: `${r.alias} is queued for a new attempt.` };
+    case "resolve":
+      return { action, label: "Resolve", ask: "Resolve it now?", needsReason: true, detail: `${at} ends as lost or canceled, once its pane is shown closed.` };
+    case "mark_lost":
+      return { action, label: "Mark lost", ask: "Mark it lost now?", needsReason: true, detail: `${at} ends lost, with no new attempt. Its slot stays held until its pane is shown closed.` };
+  }
+}
 
 /**
  * The actions a run offers now: its `permitted` list, in its order, and
@@ -274,30 +296,8 @@ export type ActionView = { action: Action; label: string; ask: string; needsReas
  * it first (`wh run retry --supersede`); of an ended run it doesn't.
  */
 export function actionsFor(r: RunState): ActionView[] {
-  const a = currentAttempt(r);
-  const at = a ? a.alias : r.alias;
-  const out: ActionView[] = [];
-  for (const p of r.permitted ?? []) {
-    switch (p) {
-      case "cancel":
-        out.push({ action: p, label: "Cancel run", ask: "Cancel it now?", needsReason: false, detail: `${r.alias} stops. Its pane closes, unless you keep it.` });
-        break;
-      case "retry":
-        out.push(
-          uncertainNow(r)
-            ? { action: p, label: "Supersede and retry", ask: "Retry it now?", needsReason: false, detail: `${at} ends as superseded, and ${r.alias} is queued for a new attempt.` }
-            : { action: p, label: "Retry", ask: "Retry it now?", needsReason: false, detail: `${r.alias} is queued for a new attempt.` },
-        );
-        break;
-      case "resolve":
-        out.push({ action: p, label: "Resolve", ask: "Resolve it now?", needsReason: true, detail: `${at} ends as lost or canceled, once its pane is shown closed.` });
-        break;
-      case "mark_lost":
-        out.push({ action: p, label: "Mark lost", ask: "Mark it lost now?", needsReason: true, detail: `${at} ends lost, with no new attempt. Its slot stays held until its pane is shown closed.` });
-        break;
-    }
-  }
-  return out;
+  const known: Action[] = ["cancel", "retry", "resolve", "mark_lost"];
+  return (r.permitted ?? []).filter((p) => known.includes(p)).map((p) => actionView(r, p));
 }
 
 /** The command a button sends, before any choice is made on it. */
@@ -308,18 +308,25 @@ export function commandFor(r: RunState, action: Action): Command {
     case "retry":
       return { action, supersede: uncertainNow(r) };
     case "resolve":
-      return { action, as: "lost", reason: "" };
+      return { action, as: null, reason: "" };
     case "mark_lost":
       return { action, reason: "" };
   }
 }
 
-/** Whether a command can go: a reason where one is needed. */
-export const commandReady = (c: Command) => (c.action === "resolve" || c.action === "mark_lost" ? c.reason.trim().length > 0 : true);
+/** Whether a command can go: a reason where one is needed, and Resolve's `as` chosen. */
+export const commandReady = (c: Command) =>
+  c.action === "resolve" ? c.as !== null && c.reason.trim().length > 0 : c.action === "mark_lost" ? c.reason.trim().length > 0 : true;
 
-/** `POST /api/v1/runs/{run}/commands`'s body: a fresh command ID, and the revision that was read. */
-export function commandBody(r: Pick<RunState, "revision">, c: Command, commandId: string): Record<string, unknown> {
+/**
+ * `POST /api/v1/runs/{run}/commands`'s body: its command ID, the revision
+ * shown, and `attempt`, the attempt shown when its form opened
+ * (`expected_attempt`): if another attempt has replaced it meanwhile, the
+ * hub refuses the command rather than doing it to the new one.
+ */
+export function commandBody(r: Pick<RunState, "revision">, c: Command, commandId: string, attempt?: number | null): Record<string, unknown> {
   const body: Record<string, unknown> = { command_id: commandId, action: c.action, expected_revision: r.revision };
+  if (attempt != null) body.expected_attempt = attempt;
   switch (c.action) {
     case "cancel":
       body.keep_pane = c.keep_pane;
@@ -337,6 +344,29 @@ export function commandBody(r: Pick<RunState, "revision">, c: Command, commandId
       break;
   }
   return body;
+}
+
+/**
+ * A form's command ID: the same one while what it would send is the same
+ * (the action, its choices, the revision and attempt shown), so pressing
+ * again after "it may have gone through" gets the hub's first answer back
+ * (§9.1), and a new one once any of that changes.
+ */
+export class CommandIds {
+  private key: string | null = null;
+  private id = "";
+  private make: () => string;
+  constructor(make: () => string = newCommandId) {
+    this.make = make;
+  }
+  for(r: Pick<RunState, "revision">, c: Command, attempt?: number | null): string {
+    const key = JSON.stringify([r.revision, attempt ?? null, c]);
+    if (key !== this.key) {
+      this.key = key;
+      this.id = this.make();
+    }
+    return this.id;
+  }
 }
 
 /** A new 128-bit ID as 32 lowercase hex, as `command_id` takes it. */
@@ -368,8 +398,12 @@ export function errorOf(g: Got): ApiErrorBody {
 export type Sent =
   /** It went through: the run as it is now. */
   | { kind: "done"; run: RunState }
-  /** The run changed since it was read (409 `stale_revision`): it as it is now, and whether the command is still one it takes. Ask again. */
-  | { kind: "stale"; message: string; run: RunState | null; again: boolean }
+  /**
+   * The run changed since it was read (409 `stale_revision`): it as it is
+   * now, and whether the command is still one it takes. Ask again. When
+   * reading it again failed, `run` is null and `reread` says why.
+   */
+  | { kind: "stale"; message: string; run: RunState | null; again: boolean; reread?: string }
   /** Refused (`invalid_state`, `already_ended`, a missing reason): the API's own message. */
   | { kind: "refused"; code: string; message: string }
   /** Nothing came back after it was sent: it may have gone through. */
@@ -377,17 +411,22 @@ export type Sent =
 
 export const runPath = (id: string) => `/api/v1/runs/${encodeURIComponent(id)}`;
 
+/** How long a command waits for the hub before its outcome is unknown (`wh run`'s exit 3). */
+export const COMMAND_TIMEOUT_MS = 30_000;
+
 /**
- * Send a command on a run as it was read (§9.5, as `wh run` does): a new
- * command ID and the revision read. On `stale_revision`, the run is read
- * again so the person sees what changed and is asked again.
+ * Send a command on a run as it was read (§9.5, as `wh run` does): its
+ * command ID, the revision read and the attempt shown. On `stale_revision`,
+ * the run is read again so the person sees what changed and is asked again.
  */
-export async function sendCommand(f: Fetcher, r: RunState, c: Command, commandId: string = newCommandId()): Promise<Sent> {
+export async function sendCommand(f: Fetcher, r: RunState, c: Command, commandId: string = newCommandId(), attempt?: number | null): Promise<Sent> {
   let g: Got;
   try {
-    g = await f(`${runPath(r.run)}/commands`, { method: "POST", body: commandBody(r, c, commandId) });
+    g = await f(`${runPath(r.run)}/commands`, { method: "POST", body: commandBody(r, c, commandId, attempt) });
   } catch (e) {
-    return { kind: "unknown", message: `${(e as Error).message || "The hub didn't answer"}. It may have gone through: look at ${r.alias} again.` };
+    const err = e as Error;
+    const why = err.name === "TimeoutError" ? `The hub didn't answer in ${COMMAND_TIMEOUT_MS / 1000} s` : err.message || "The hub didn't answer";
+    return { kind: "unknown", message: `${why}. It may have gone through: look at ${r.alias} again.` };
   }
   if (g.status >= 200 && g.status < 300) {
     const run = (g.body as { run?: RunState } | null)?.run;
@@ -397,13 +436,16 @@ export async function sendCommand(f: Fetcher, r: RunState, c: Command, commandId
   const err = errorOf(g);
   if (err.code !== "stale_revision") return { kind: "refused", code: err.code, message: err.message };
   let fresh: RunState | null = null;
+  let reread: string | undefined;
   try {
     const again = await f(runPath(r.run));
     if (again.status === 200) fresh = again.body as RunState;
-  } catch {
-    /* shown as the message alone */
+    else reread = errorOf(again).message;
+  } catch (e) {
+    reread = (e as Error).message || "the hub didn't answer";
   }
-  return { kind: "stale", message: err.message, run: fresh, again: !!fresh?.permitted?.includes(c.action) };
+  if (!fresh) return { kind: "stale", message: err.message, run: null, again: false, reread: reread ?? "the hub's answer had no run" };
+  return { kind: "stale", message: err.message, run: fresh, again: !!fresh.permitted?.includes(c.action) };
 }
 
 /** What a read holds of one run: it, and the ETag of the bytes it came as (only from its own GET). */

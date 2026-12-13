@@ -4,7 +4,10 @@ import { docketFrom } from "./hubs";
 import { ago, go, useChanges, useClock, useHub, useRoute } from "./live";
 import {
   actionsFor,
+  actionView,
   attemptShort,
+  COMMAND_TIMEOUT_MS,
+  CommandIds,
   commandFor,
   commandReady,
   currentAttempt,
@@ -41,6 +44,8 @@ export const fetchV1: Fetcher = async (path, init = {}) => {
     method: init.method ?? "GET",
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    // A command that doesn't come back in time has an unknown outcome (sendCommand says so).
+    signal: init.method === "POST" ? AbortSignal.timeout(COMMAND_TIMEOUT_MS) : undefined,
   });
   const text = res.status === 304 ? "" : await res.text();
   let body: unknown = text;
@@ -302,15 +307,15 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   );
 }
 
-/** The run's `permitted` list as buttons. */
+/** The run's `permitted` list as buttons; the first has the focus. */
 function RunActions({ r, onPick }: { r: RunState; onPick: (a: Action) => void }) {
   if (!r.permitted) return <p className="muted small">Reading what it permits…</p>;
   const acts = actionsFor(r);
   if (acts.length === 0) return <p className="muted small run-none">Nothing to do on it now.</p>;
   return (
     <div className="run-actions">
-      {acts.map((a) => (
-        <button key={a.action} className={`btn btn-small${a.action === "retry" ? " btn-primary" : ""}`} onClick={() => onPick(a.action)}>
+      {acts.map((a, i) => (
+        <button key={a.action} autoFocus={i === 0} className={`btn btn-small${a.action === "retry" ? " btn-primary" : ""}`} onClick={() => onPick(a.action)}>
           {a.label}
         </button>
       ))}
@@ -320,25 +325,32 @@ function RunActions({ r, onPick }: { r: RunState; onPick: (a: Action) => void })
 
 /**
  * One command, asked once: its choices (keep the pane, a reason, lost or
- * canceled), then sent with a fresh command ID and the revision shown. On a
- * stale revision the run as it is now is shown above, with the hub's words,
- * and the question is asked again, as `wh run` does.
+ * canceled), then sent with the revision shown and the attempt shown when
+ * the form opened (`expected_attempt`). Its command ID stays while what it
+ * would send stays, so pressing again after "it may have gone through" gets
+ * the hub's first answer. On a stale revision the run as it is now is shown
+ * above, with the hub's words, and the question is asked again, as `wh run`
+ * does.
  */
 function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDone: () => void }) {
   const toast = useToast();
   const hub = useHub();
   const [cmd, setCmd] = useState<Command>(() => commandFor(r, action));
+  const [attempt, setAttempt] = useState<number | null>(() => r.current ?? null);
   const [busy, setBusy] = useState(false);
+  const [rereading, setRereading] = useState(false);
   const [said, setSaid] = useState<Sent | null>(null);
-  const view = actionsFor(r).find((a) => a.action === action);
+  const ids = useRef(new CommandIds());
+  const view = actionView(r, action);
   const permitted = !!r.permitted?.includes(action);
   // A retry's supersede follows the run as it is now, not as it was first read.
   useEffect(() => {
     if (cmd.action === "retry") setCmd(commandFor(r, "retry"));
   }, [r.revision]);
   const send = async () => {
+    if (busy) return;
     setBusy(true);
-    const out = await sendCommand(fetchV1, r, cmd);
+    const out = await sendCommand(fetchV1, r, cmd, ids.current.for(r, cmd, attempt), attempt);
     setBusy(false);
     if (out.kind === "done") {
       runBook.put(out.run);
@@ -348,16 +360,41 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
       onDone();
       return;
     }
-    if (out.kind === "stale" && out.run) runBook.put(out.run, null);
+    if (out.kind === "stale" && out.run) {
+      runBook.put(out.run, null);
+      // Asked again on the run as it's shown now: its attempt now.
+      setAttempt(out.run.current ?? null);
+    }
     setSaid(out);
   };
+  const reread = () => {
+    setRereading(true);
+    runBook.readRun(r.run).then(
+      () => (setRereading(false), setSaid(null), setAttempt(runBook.run(r.run)?.current ?? null)),
+      (e: Error) => (setRereading(false), setSaid((was) => (was?.kind === "stale" ? { ...was, reread: e.message } : was))),
+    );
+  };
   const ready = commandReady(cmd) && permitted && !busy;
+  const needsReason = cmd.action === "resolve" || cmd.action === "mark_lost";
+  const onEnter = (e: React.KeyboardEvent) => {
+    // Never while an input method is still composing the word.
+    if (e.key === "Enter" && !e.nativeEvent.isComposing && ready) void send();
+  };
   return (
     <div className="run-form">
-      {said?.kind === "stale" && (
+      {said?.kind === "stale" && said.run && (
         <div className="callout callout-blocked run-said" role="status">
           <div>{said.message}</div>
-          {!said.again && <div className="muted small">It doesn't take that now: look at it as it is above.</div>}
+        </div>
+      )}
+      {said?.kind === "stale" && !said.run && (
+        <div className="callout callout-blocked run-said" role="status">
+          <div>
+            {said.message} Reading it again failed: {said.reread}.
+          </div>
+          <button className="btn btn-small" disabled={rereading} onClick={reread}>
+            {rereading ? "Reading…" : "Read it again"}
+          </button>
         </div>
       )}
       {(said?.kind === "refused" || said?.kind === "unknown") && (
@@ -366,7 +403,7 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
         </div>
       )}
       <p className="run-ask">
-        <strong>{view?.ask ?? "Do it now?"}</strong> <span className="muted">{view?.detail}</span>
+        <strong>{view.ask}</strong> <span className="muted">{view.detail}</span>
       </p>
       {cmd.action === "cancel" && (
         <>
@@ -376,7 +413,7 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
           </label>
           <label className="run-field">
             <span className="muted small">Reason (optional)</span>
-            <input className="set-input run-input" value={cmd.reason ?? ""} onChange={(e) => setCmd({ ...cmd, reason: e.target.value })} placeholder="Why it stops" />
+            <input className="set-input run-input" value={cmd.reason ?? ""} onChange={(e) => setCmd({ ...cmd, reason: e.target.value })} onKeyDown={onEnter} placeholder="Why it stops" />
           </label>
         </>
       )}
@@ -390,7 +427,7 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
           ))}
         </div>
       )}
-      {(cmd.action === "resolve" || cmd.action === "mark_lost") && (
+      {needsReason && (
         <label className="run-field">
           <span className="muted small">Reason (kept with it)</span>
           <input
@@ -399,16 +436,24 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
             value={cmd.reason}
             onChange={(e) => setCmd({ ...cmd, reason: e.target.value })}
             placeholder={cmd.action === "mark_lost" ? "Why it's gone" : "How you know its pane stopped"}
-            onKeyDown={(e) => e.key === "Enter" && ready && void send()}
+            onKeyDown={onEnter}
           />
         </label>
       )}
+      {!permitted && !busy && r.permitted && <p className="muted small run-why-not">The run changed: it doesn't take this now.</p>}
+      {cmd.action === "resolve" && cmd.as === null && permitted && <p className="muted small run-why-not">Say whether it ended lost or canceled.</p>}
       <div className="run-form-foot">
-        <button className="btn btn-small" onClick={onDone}>
+        <button className="btn btn-small" disabled={busy} onClick={onDone}>
           Back
         </button>
-        <button className="btn btn-small btn-primary" disabled={!ready} onClick={() => void send()}>
-          {busy ? "Sending…" : (view?.label ?? action.replace(/_/g, " "))}
+        <button
+          className="btn btn-small btn-primary"
+          autoFocus={!needsReason}
+          disabled={!ready}
+          title={!permitted && r.permitted ? "The run changed: it doesn't take this now." : undefined}
+          onClick={() => void send()}
+        >
+          {busy ? "Sending…" : view.label}
         </button>
       </div>
     </div>

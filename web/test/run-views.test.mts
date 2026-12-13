@@ -8,6 +8,8 @@ import { test } from "node:test";
 import { addEvent, emptyChange, type Change } from "../src/follow.ts";
 import {
   actionsFor,
+  actionView,
+  CommandIds,
   commandBody,
   commandFor,
   commandReady,
@@ -431,6 +433,18 @@ test("r2 item 1: a run shown on its own is forgotten when its view hides, so the
   assert.ok(b2.run(RUN));
 });
 
+test("r2 expected_attempt: a command names the attempt shown when its form opened", async () => {
+  const r = run({ revision: 7, current: 1 });
+  assert.equal(commandBody(r, { action: "mark_lost", reason: "gone" }, "0a".repeat(16), 1).expected_attempt, 1);
+  assert.equal("expected_attempt" in commandBody(r, { action: "retry", supersede: false }, "0a".repeat(16), null), false, "a queued run has no attempt to name");
+  // r1.1 was replaced by r1.2 while the reason was typed: the hub refuses rather than mark r1.2.
+  const h = hub({ status: 409, etag: null, body: { error: { code: "stale_revision", message: "D-57/r1 is on attempt 2 now, not attempt 1. Look again before marking it lost.", retry: "after_change", correlation: "1", revision: 8 } } }, { status: 200, etag: null, body: run({ revision: 8, current: 2, permitted: ["cancel"] }) });
+  const out = await sendCommand(h.f, run({ revision: 8, current: 2 }), { action: "mark_lost", reason: "gone" }, "1b".repeat(16), 1);
+  assert.equal((h.asked[0].body as Record<string, unknown>).expected_attempt, 1);
+  assert.ok(out.kind === "stale");
+  assert.equal(out.again, false, "a run on attempt 2 that's running doesn't take mark lost");
+});
+
 test("r2 item 3: another Mac's quarantined item offers no actions here, and says where it lives", () => {
   const item = { docket: "S-61", title: "Fix it", kind: "quarantined", run: "a".repeat(32), text: "S-61/r1.1 stalled starting: inspect it, retry it, or mark it lost", actions: ["wh run show S-61/r1", "wh run retry S-61/r1 --supersede", "wh run mark-lost S-61/r1 --reason TEXT"] };
   assert.deepEqual(quarantinedPlace(item, "", "Mac Studio"), { here: true });
@@ -454,4 +468,35 @@ test("r2 item 3: another Mac's run event reads nothing on this hub", async () =>
   b.showList("S-61");
   await Promise.all(b.follow(c));
   assert.equal(asked.length, 0);
+});
+
+test("r2 nits: Resolve has no default, a command's ID stays while what it sends stays, and its words", async () => {
+  const q = run({ status: "uncertain", permitted: ["resolve"], attempts: [attempt({ phase: "quarantined" })] });
+  const c = commandFor(q, "resolve");
+  assert.deepEqual(c, { action: "resolve", as: null, reason: "" });
+  assert.equal(commandReady({ action: "resolve", as: null, reason: "pane closed by hand" }), false, "wh run resolve requires --as");
+  assert.equal(commandReady({ action: "resolve", as: "lost", reason: "pane closed by hand" }), true);
+  // Labels are sentence case, taken or not.
+  assert.equal(actionView(run({ permitted: [] }), "mark_lost").label, "Mark lost");
+  assert.equal(actionView(q, "retry").label, "Supersede and retry");
+  // The same command again keeps its ID (the hub replays its first answer); any change gets a new one.
+  let made = 0;
+  const ids = new CommandIds(() => `id${++made}`);
+  const r = run({ revision: 5 });
+  const lost = { action: "mark_lost" as const, reason: "gone" };
+  assert.equal(ids.for(r, lost, 1), "id1");
+  assert.equal(ids.for(r, { ...lost }, 1), "id1");
+  assert.equal(ids.for(r, { ...lost, reason: "gone for good" }, 1), "id2");
+  assert.equal(ids.for(run({ revision: 6 }), { ...lost, reason: "gone for good" }, 1), "id3");
+  assert.equal(ids.for(run({ revision: 6 }), { ...lost, reason: "gone for good" }, 2), "id4");
+  // A POST that times out: its outcome is unknown, in 30 s's words.
+  const timeout = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+  const out = await sendCommand(hub(timeout).f, r, lost);
+  assert.ok(out.kind === "unknown");
+  assert.equal(out.message, "The hub didn't answer in 30 s. It may have gone through: look at D-57/r1 again.");
+  // A stale answer whose re-read fails says so, rather than that the run doesn't take it.
+  const failed = await sendCommand(hub(stale.response, { status: 503, etag: null, body: { error: { code: "unavailable", message: "The hub can't read runs now." } } }).f, r, lost);
+  assert.ok(failed.kind === "stale");
+  assert.equal(failed.run, null);
+  assert.equal(failed.reread, "The hub can't read runs now.");
 });
