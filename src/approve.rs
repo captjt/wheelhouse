@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+use crate::execution::ids::Digest;
 use crate::hub::{Shared, Who};
 use crate::mirror::{Record, app_name};
 use crate::runtime;
@@ -41,6 +42,28 @@ pub struct Seen {
 pub fn prompt_sha256(msg: &str) -> String {
     use sha2::Digest;
     crate::record::hex::encode(&sha2::Sha256::digest(msg.as_bytes()))
+}
+
+/// The digest that names a prompt as it's shown (docs/fleet-v2.md §9.2's
+/// `prompt`): its record, its report time and its words (the hex sha256 of
+/// its text, or none). The worker that holds the pane computes it from the
+/// prompt it reads now, and an answer by binding names the one the person
+/// saw: the same words asked again, or another prompt in its place, never
+/// match.
+pub fn prompt_digest(record: &str, updated_at: &str, words: Option<&str>) -> Digest {
+    Digest::of(format!("wh-prompt/v1\n{record}\n{updated_at}\n{}", words.unwrap_or("-")).as_bytes())
+}
+
+/// A prompt's digest as Rex's record says it: none without a report time
+/// (it can't be told from a later one), nor for a prompt with no words and
+/// no record id (nothing to tell it by).
+pub fn digest_of(r: &Record) -> Option<Digest> {
+    let at = r.updated_at.as_deref()?;
+    let words = (!wordless(r.msg.as_deref())).then(|| prompt_sha256(r.msg.as_deref().unwrap_or_default()));
+    if words.is_none() && r.id.is_empty() {
+        return None;
+    }
+    Some(prompt_digest(&r.id, at, words.as_deref()))
 }
 
 /// Whether a prompt says nothing of what it asks: no words, or only blanks

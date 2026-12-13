@@ -46,6 +46,13 @@ impl Worker {
                 let d = d.clone();
                 tokio::spawn(async move { w.deliver(control, &d).await });
             }
+            // §9.2's answer by binding (M2-D): re-read and pressed in `deliver.rs`.
+            Command::Answer(a) => {
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+                let w = self.clone();
+                let a = a.clone();
+                tokio::spawn(async move { w.answer(control, &a).await });
+            }
             Command::Drain(_) | Command::Undrain => {
                 let drain = matches!(cmd.body, Command::Drain(_));
                 // A remote control plane drains its own offers only (M2-A).

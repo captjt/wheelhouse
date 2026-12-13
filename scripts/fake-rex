@@ -8,7 +8,9 @@
 # and the worktree's files. What's pasted into a pane goes in "pasted", the
 # keys pressed in "keys", and the panes shown in "focused"; pressing 1 or
 # escape answers a blocked agent, which goes idle, and Enter is a quick turn
-# (its status is reported again, now). (From rex-inbox's.)
+# (its status is reported again, now). "drop_keys_reply": true presses the
+# keys and then loses the reply, as a connection that drops after the
+# request went in. (From rex-inbox's.)
 #
 # The world is JSON: {"sessions": [{"session_id", "label", "windows": [{"window_id",
 # "label", "blocks": [{"block_id", "label", "cwd", "process", "records": [...]}]}]}],
@@ -575,6 +577,10 @@ case "${1:-}" in
         elif $k == ["enter"] then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(.updated_at = $at)
         else . end' --arg b "$b" --argjson k "$keys" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [ "$(q '$w.drop_keys_reply // false')" = true ]; then
+      echo 'Error: stream response "control-1" failed: connection lost' >&2
+      exit 1
+    fi
     echo '{}'
     ;;
   focus)

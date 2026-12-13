@@ -12,7 +12,7 @@ use super::ids::{
     ActivationId, AttemptRef, AuthorityGen, BindingGen, BindingId, BootId, CommandId, ConnectionGen, ControlId, CorrelationId, DeliveryId, Digest, EnrollmentGen, EventId, GitOid,
     OfferId, ProviderId, Revision, SessionId, WorkerId,
 };
-use super::input::{Delivery, DeliveryDisposition, InputReadiness};
+use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
@@ -275,6 +275,7 @@ pub enum Command {
     Bind(Bind),
     Activate(Activate),
     Deliver(Delivery), // §3.9
+    Answer(Answer),    // §3.9 (M2-D)
     Inspect(Inspect),
     Cancel(Cancel),
     ReleaseOffer(ReleaseOffer),
