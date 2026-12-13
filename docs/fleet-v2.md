@@ -1574,7 +1574,7 @@ pub struct Settle {
 
 ## 4. State machine
 
-**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 47 ids in all, 3 begins and 44 step edges, in 47 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
+**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 49 ids in all, 3 begins and 46 step edges, in 49 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r, §27.1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
 
 `step()` takes the rows whose From holds the attempt's phase and whose On holds the event's kind and the actor, and evaluates their guards in the table's order. Exactly one must pass. None passing is refused `no_edge`; two passing is refused `ambiguous_edge`. A refused worker event is stored with `exec_events.disposition = 'refused'` and that reason, and logged; it never changes state. A refused action of the control plane's own (a reconcile, a stall, an owner's command) changes nothing; a command's caller gets its error (§9). The generated test walks every `(phase, event, actor)` with every value of the facts the guards read: each row's keys succeed with its target exactly when its guard holds, everything else is refused `no_edge`, and no two rows' guards ever pass for one input, so `ambiguous_edge` is unreachable. `begin` has its own test.
 
@@ -1657,6 +1657,7 @@ pub enum Event {
     BasicCreated, BasicNotCreated, BasicUnknown,     // M0's three create outcomes for a basic attempt
     Adopted,                                         // V1: the tracker adopted a basic attempt's pane by its label
     Stalled,                                         // V8: a stall the reconciliation couldn't settle
+    Withdraw,                                        // M3, A3w: the scheduler takes back an offer no Bind was issued for (§18.8)
 }
 
 /// An event's kind, without its facts: what a row matches on. Serialized in
@@ -1670,6 +1671,7 @@ pub enum On {
     CapacityReserved, CapacityDeclined, SandboxSuspended,
     Activate, Cancel, Release, SessionStart, Void, NewBoot, Revoked, Reconcile, Conflict,
     Resolve, Supersede, MarkLost, BasicCreated, BasicNotCreated, BasicUnknown, Adopted, Stalled,
+    Withdraw, // M3 (§27.1)
 }
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
@@ -1718,6 +1720,7 @@ pub enum Edge {
     A1, A2, A3, A4, A5, A6, A7, A8a, A8, A8s, A9, A10, A11, A12, A14, A15, A16, A17, A17w, A18, A19,
     A19t, A20, A20u, A20a, A20b, A21, A21u, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
     A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us; V11: A20u; V13: A8s; V14d: A21u
+    A3w, A6r,                                 // M3 (§27.1)
 }
 
 /// Where a row goes.
@@ -1876,8 +1879,10 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A31us | Stopping → Unknown (prior Stopping) | `basic_unknown` (Control) | `basic` (V10). Checked first: M0's `Unknown`, after the cancel. | Control tx: phase, reason `create_unknown`, `prior_phase` Stopping. No M0 `start: unknown` note. Record: `run uncertain`. The pane, if it turns up, is adopted by its label (A31a) and closed after that commit, as `desired = cancel`; the tracker then ends it `canceled`. V8's `unknown_stall` bounds it if it never turns up. |
 | A32 | none → Running (`begin`, attached) | attach (Control) | Not a `step()` row (N6). Checked first: `wh join` from a Rex pane, or Review or Build recording the pane it opened (S2, S3). Not a Herdr terminal, and not a shared docket: those stay on the legacy path (N7, N9). No create, no activation. | In the same commit as the claim: run, attempt (`activation: not_required`, naming the embedded worker, N7), binding (`live`, no correlation). Record: the one `claim`, with run fields. |
 | A33 | Starting, Unknown or Stopping → Quarantined | `stalled` (Control) | `always` (V8, V11). Checked first: the attempt made no admitted progress in Starting or Stopping for `starting_stall`, or stayed Unknown for `unknown_stall`, and the §8.6 pass for this one attempt didn't settle it (§4.6). | Control tx: phase, reason `stalled`, `prior_phase` cleared; its slot and workspace stay charged (I07). Record: `run quarantined` with reason `stalled`, and `was: "stopping"` from Stopping (V11). After the commit: the owner's attention item (§4.6). |
+| A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` `void` (M3r1-S9d); outbox `ReleaseOffer {offer, attempt}` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
+| A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
 
-Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u and A33 included, with their actors and guards (V7); `begin` has its own test (S3, N6).
+Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u, A33, A3w and A6r included, with their actors and guards (V7); `begin` has its own test (S3, N6).
 
 Every key not in this table is refused `no_edge` (V7). In particular: nothing leaves `Ended`; `Offered` can't jump to `Running`; a `Started` for an activation the control plane didn't issue is a conflict (A26), never a start.
 
@@ -1906,7 +1911,7 @@ Run edges are a table too, with the same model as §4.2 (M1-A r1): `RUN_EDGES` h
 | R1 | none → Queued | `run_begin` (Control: accept) | Not a `run_step()` row. Checked first: §5.4 step 1. | `exec_requests`, `exec_runs` rev 1, the `open` for a new docket, `run requested` |
 | R2 | Queued → Ended (`canceled`) | `cancel` (Owner, Controller) | `always`. Checked first: no active attempt. | `desired = cancel`, outcome. Record: `run cancel-requested`, then `run ended`. |
 | R3 | Queued → Placing | `dispatch` (Scheduler) | `desired_run`, with A1. | |
-| R4 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Queued | `attempt_ended` (Control) | `requeue`: the attempt ended `not_started` for a retryable reason, `desired = run`, and fewer than `MAX_REQUEUES` (3) automatic requeues so far **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
+| R4 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Queued | `attempt_ended` (Control) | `requeue`: the attempt ended `not_started` for a retryable reason, `desired = run`, and the requeue is uncounted (M3, §27.2) or fewer than `MAX_REQUEUES` (3) automatic requeues came before it **[decided here]**. A loser of a contention between two control planes for one workspace (`contended`, S9 note) is held instead, retried when the workspace frees, and never counted toward the 3. | Run `queued` with the reason. No record entry. |
 | R5 | Ended (`failed`, `lost`, `not_started`, `superseded`) → Queued | `retry` (Owner) | `retryable_outcome`. Checked first: the last attempt is terminal, or A28 ends it in the same transaction; a `writable` workspace's lock is released. | Run `desired = run`, rev +1. Record: `run retried` with the new `n`. |
 | R6 | Placing, Starting, Running, Waiting, Suspended, Finishing, Uncertain or Stopping → Ended (the attempt's outcome) | `attempt_ended` (Control) | `no_requeue`: anything R4 doesn't take. | Outcome copied from the attempt. |
 
@@ -1914,7 +1919,7 @@ Run edges are a table too, with the same model as §4.2 (M1-A r1): `RUN_EDGES` h
 | --- | --- |
 | `always` | Always: nothing beyond the caller's checks. |
 | `desired_run` | `desired = run`. |
-| `requeue` | The `attempt_ended` says `not_started`, retryable, with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`. |
+| `requeue` | The `attempt_ended` says `not_started`, retryable, and uncounted or with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`. |
 | `no_requeue` | An `attempt_ended` that `requeue` doesn't take. |
 | `retryable_outcome` | The run ended `failed`, `lost`, `not_started` or `superseded`. |
 
@@ -1930,7 +1935,7 @@ pub struct Run { pub status: RunStatus, pub desired: Desired, pub outcome: Optio
 pub enum RunEvent {
     Cancel,                                                          // R2
     Dispatch,                                                        // R3, with A1
-    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32 }, // R4 or R6; a contended hold never counts (S9)
+    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32, counted: bool }, // R4 or R6; a contended hold never counts (S9); `counted` (M3, §27.2)
     Retry,                                                           // R5
 }
 
@@ -1944,7 +1949,8 @@ pub enum RunGuard { Always, DesiredRun, Requeue, NoRequeue, RetryableOutcome }
 
 impl RunGuard {
     pub fn passes(self, r: &Run, e: &RunEvent) -> bool {
-        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues } if requeues < MAX_REQUEUES)
+        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted }
+                                if !counted || requeues < MAX_REQUEUES)
             && r.desired == Desired::Run;
         match self {
             RunGuard::Always => true,
@@ -2027,7 +2033,7 @@ Each guard reads only the `Attempt` and the `Event` (`Guard::passes`, §4). Rows
 | Guard | Passes when | Rows |
 | --- | --- | --- |
 | `always` | Always: nothing beyond the caller's checks of identity, generation and state. | A14, A15, A16, A20, A20a, A26, A27, A28, A33 |
-| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting) |
+| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r |
 | `remote` | The attempt is on a remote worker, whose own events end it (B1). | A18, A19, A20b, A29 (`rebound`) |
 | `tracker_owned` | The attempt is embedded, basic or attached: M0's tracker owns its end (B1). | A19t, A29 (`session_start`) |
 | `basic` | The attempt is basic (A30): the hub drives a legacy Rex host itself. | A20u, A31, A31n, A31u, A31a, A31s, A31ns, A31us |

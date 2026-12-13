@@ -825,7 +825,7 @@ fn api_stalled() {
     assert_eq!(end.outcome, Outcome::Lost);
     assert!(x.outcomes().contains(&end.outcome));
     let r = Run { status: run.status, desired: run.desired, outcome: None };
-    let ended = run_step(&r, &RunEvent::AttemptEnded { outcome: end.outcome, retryable: false, requeues: 0 }, Actor::Control).unwrap();
+    let ended = run_step(&r, &RunEvent::AttemptEnded { outcome: end.outcome, retryable: false, requeues: 0, counted: true }, Actor::Control).unwrap();
     assert_eq!((ended.edge, ended.outcome), (RunEdge::R6, Some(Outcome::Lost)));
     assert_eq!(serde_json::to_value(ended.to).unwrap(), m["run_after"]["status"]);
     assert_eq!(m["run_after"]["outcome"], "lost");

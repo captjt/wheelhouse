@@ -150,7 +150,8 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if run.current_n == Some(a.n) {
         if ended {
             let end = fx.end.as_ref().expect("checked above");
-            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues };
+            // Every requeue here counts until M3-B tells them apart (§27.2).
+            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues, counted: true };
             let rs = tr::run_step(&tr::Run { status: run.status, desired: run.desired, outcome: run.outcome }, &ev, Actor::Control).map_err(|e| anyhow!("{}: {e}", run.alias()))?;
             if rs.edge == tr::RunEdge::R4 {
                 r.status = RunStatus::Queued;
