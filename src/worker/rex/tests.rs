@@ -76,7 +76,7 @@ async fn every_operation_goes_through_rex_rs() {
     a.refresh().await.unwrap();
     let cap = a.capability();
     assert_eq!((cap.instance.as_str(), cap.boot.as_str()), ("host-m3c", "rex-boot-1"));
-    assert!(matches!(cap.create_idempotency, CreateIdempotency::None), "no key claimed until the creates send one (M3-C r1 S1)");
+    assert_eq!(matches!(cap.create_idempotency, CreateIdempotency::ServerLifetime), KEYS_WIRED, "Rex's key claimed once the creates send one (M3-C r1 S1)");
 
     // create: in a session that's there, a tab of its own, with the key.
     let argv = argv();
