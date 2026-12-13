@@ -24,7 +24,8 @@ t=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/wh-t05.XXXXXX")" && pwd -P)
 
 cleanup() {
   for d in "$t"/*/; do [ -f "$d/pid" ] && hub_cleanup "${d%/}"; done
-  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else sleep 1; rm -rf "$t"; fi
+  # fake-rex's monitors may still be writing as they end: a second go.
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else sleep 1; rm -rf "$t" 2>/dev/null || { sleep 2; rm -rf "$t"; }; fi
 }
 trap cleanup EXIT
 
@@ -162,7 +163,7 @@ row() { # point index
       check "no runtime call yet" eq "$at_kill" 0 || return 1
       ;;
     dispatch.commit)
-      check "the Offer waits in the outbox" eq "$(db "$d" "SELECT count(*) FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"offer\"%'")" 1 || return 1
+      check "the Offer waits in the outbox" eq "$(db "$d" "SELECT count(*) FROM exec_outbox WHERE state = 'pending' AND json_extract(body, '$.body.type') = 'offer'")" 1 || return 1
       check "nothing reserved" eq "$(jdb "$d" "SELECT count(*) FROM wj_reservations")" 0 || return 1
       check "no runtime call yet" eq "$at_kill" 0 || return 1
       ;;
@@ -203,7 +204,7 @@ row() { # point index
       ;;
     tracker.released)
       check "the release committed" eq "$(db "$d" "SELECT phase FROM exec_attempts")" ended || return 1
-      check "its Settle waits in the outbox" eq "$(db "$d" "SELECT count(*) FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"settle\"%'")" 1 || return 1
+      check "its Settle waits in the outbox" eq "$(db "$d" "SELECT count(*) FROM exec_outbox WHERE state = 'pending' AND json_extract(body, '$.body.type') = 'settle'")" 1 || return 1
       ;;
     admit.commit)
       check "the worker's events are admitted" sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' 'SELECT count(*) FROM exec_events')\" -ge 1 ]" || return 1
@@ -220,7 +221,7 @@ row() { # point index
       check "one run ended on $docket" eq "$(count_run "$d" "$docket" ended)" 1 || return 1
       check "one claim on $docket" eq "$(count_kind "$d" "$docket" claim)" 1 || return 1
       check "ended exited: $(runs "$d" | jq -c '.[0].attempts[-1]')" sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' 'SELECT outcome FROM exec_attempts')\" = exited ]" || return 1
-      check "its Settle went to the worker: $(db "$d" "SELECT state, body FROM exec_outbox WHERE body LIKE '%settle%'")" until_s "settle" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT count(*) FROM exec_outbox WHERE state = 'acked' AND body LIKE '%\\\"settle\\\"%'\")\" = 1 ]" || return 1
+      check "its Settle went to the worker: $(db "$d" "SELECT state, body FROM exec_outbox WHERE body LIKE '%settle%'")" until_s "settle" 30 sh -c "[ \"\$(sqlite3 '$d/state/wheelhouse.db' \"SELECT count(*) FROM exec_outbox WHERE state = 'acked' AND json_extract(body, '\$.body.type') = 'settle'\")\" = 1 ]" || return 1
       check "one pane made" eq "$(creates "$d")" 1 || return 1
       echo "  recovered: ended exited once: 1 release, 1 run ended, 1 claim, its Settle acked"
       ;;
