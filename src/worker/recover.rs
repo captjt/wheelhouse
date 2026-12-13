@@ -66,6 +66,10 @@ pub struct Facts {
     pub settled: bool,
     /// Its create call is in flight on this boot (C5).
     pub in_flight: bool,
+    /// With no block of its own, a pane by its name (`session_label/label`)
+    /// that no other launch made: Rex made it, and its wrapper says nothing
+    /// (R2-4).
+    pub labelled: Option<PaneView>,
 }
 
 /// What a launch comes to.
@@ -121,8 +125,14 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
             (Some(_), _) => Step::StopFenced { close: !gone },
             // Created after all, by its wrapper's record: identify it first.
             (None, Some(p)) => Step::Created(p.clone()),
-            // Never made: nothing to close, once Rex is read in full.
-            (None, None) if f.complete && !matches!(l.create, CreateOutcome::Pending) => Step::StopFenced { close: false },
+            // Made by the name it was given, its wrapper saying nothing (a
+            // reply lost, an earlier boot's create): identify it, then the
+            // next pass closes it with proof (R2-4).
+            (None, None) if f.complete && f.labelled.is_some() => Step::Created(f.labelled.clone().expect("checked")),
+            // Never made: nothing to close, once Rex is read in full and the
+            // absence held (a full pass judges at once). A create no boot is
+            // waiting on any more (C5) is judged so too.
+            (None, None) if f.complete && (pass.full() || f.settled) => Step::StopFenced { close: false },
             (None, None) => Step::Keep(Some(Evidence::Doubt)),
         };
     }
@@ -266,10 +276,20 @@ impl Worker {
         let register_late = l.registered.is_none()
             && matches!(l.create, CreateOutcome::Created { .. })
             && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.settings.register_deadline;
+        let labelled = match (l.block(), l.label.as_deref()) {
+            (None, Some(name)) => panes
+                .iter()
+                .find(|p| format!("{}/{}", p.session_label, p.label) == name && !self.partition.contains(&p.block) && !p.records.iter().any(|r| r.is_wrapper()))
+                .cloned(),
+            _ => None,
+        };
         let bad = match &pane {
             Seen::Here(p) => l.registered.as_ref().is_some_and(|r| !p.runs(&self.settings.wrapper_name(), r.pid)) && !l.consumed(),
             Seen::Gone => true,
-            Seen::Unknown => false,
+            // A fenced launch with no pane known, none by its record or its
+            // name: absent only once that holds for the grace, as the
+            // mirror can show a new pane a read late (R2-4).
+            Seen::Unknown => l.fenced && l.block().is_none() && record.is_none() && labelled.is_none(),
         };
         let settled = self.mem(|m| {
             if bad {
@@ -280,7 +300,7 @@ impl Worker {
             }
         });
         let in_flight = self.mem(|m| m.names.contains_key(&key));
-        Facts { pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight }
+        Facts { pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight, labelled }
     }
 
     /// One pass over the launches that haven't ended. Returns what it found
