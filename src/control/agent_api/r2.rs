@@ -284,7 +284,8 @@ async fn r2_s7_a_stray_token_file_goes_at_boot() {
     assert!(stray.parent().unwrap().exists(), "the run's folder stays: only its token goes");
 }
 
-/// Nit: a wrapper's registration names its own pid, as the kernel says.
+/// Nit: a wrapper's registration names its own pid, as the kernel says
+/// (round 3 makes the rule strict: `r3`).
 #[tokio::test]
 async fn r2_nit_register_names_the_callers_own_pid() {
     let _lock = crate::settings::ENV_LOCK.lock().await;

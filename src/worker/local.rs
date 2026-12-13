@@ -101,15 +101,15 @@ const DUPLICATE: &str = "Another pane already holds this launch: this one gets n
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
 async fn register(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<RegisterBody>) -> Response {
-    // The pid it names is the caller's own, as the kernel says (M2-C r1):
-    // never another live process's. A pid no process has (fake-rex's played
-    // wrapper, above any real one) can't be checked, and looks gone to the
-    // liveness sweep at once.
+    // The pid it names is the caller's own, or one of its ancestors', as
+    // the kernel and `ps` say (M2-C r2): never another process's, live or
+    // not. With no peer credentials (an older unit-test harness's socket)
+    // there's nothing to check; `serve` always has them.
     if let Some(p) = peer
         && p != b.pid as i32
-        && ancestry().await.contains_key(&(b.pid as i32))
+        && !may_register(&ancestry().await, p, b.pid as i32)
     {
-        return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own.");
+        return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own, or its parent's.");
     }
     match w.register(&b) {
         Ok(r) => r,
@@ -169,17 +169,17 @@ impl Worker {
 /// §8.3 steps 3 and 4: the same `Launch` to the same registered wrapper,
 /// consumed once (V6: never for a void launch).
 async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
-    // Only the registered wrapper, or a process under it, asks for its
-    // Launch (M2-C r1), when that wrapper is a live process (as `register`).
+    // Only the live registered wrapper, or a process under it, asks for its
+    // Launch (M2-C r2). A dead wrapper's is refused: the liveness sweep takes
+    // it as gone (`WrapperGone`). With no peer credentials (an older
+    // unit-test harness's socket) there's nothing to check; `serve` always
+    // has them.
     if let Some(p) = peer
         && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
         && let Some(r) = &l.registered
-        && p != r.pid as i32
+        && !may_activate(&ancestry().await, p, r.pid as i32)
     {
-        let anc = ancestry().await;
-        if anc.contains_key(&(r.pid as i32)) && !descends(&anc, p, r.pid as i32) {
-            return error(ErrorCode::Forbidden, "This launch's Launch goes to its own wrapper.");
-        }
+        return error(ErrorCode::Forbidden, "This launch's Launch goes to its own live wrapper.");
     }
     let until = tokio::time::Instant::now() + w.settings.activate_hold;
     loop {
@@ -619,7 +619,7 @@ pub(crate) async fn signed(
 }
 
 /// Every process now: its parent and its name (`ps`, as `hooks` reads it).
-type Ancestry = std::collections::HashMap<i32, (i32, String)>;
+pub type Ancestry = std::collections::HashMap<i32, (i32, String)>;
 
 async fn ancestry() -> Ancestry {
     let out = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,comm="]).kill_on_drop(true).output()).await;
@@ -635,6 +635,19 @@ async fn ancestry() -> Ancestry {
             Some((pid, (ppid, name)))
         })
         .collect()
+}
+
+/// `/register`'s rule (M2-C r2): the pid a wrapper registers is the
+/// caller's own, or one of its ancestors' (fake-rex's played wrapper is a
+/// shell whose `curl` child calls). Live or not, nothing else.
+pub fn may_register(anc: &Ancestry, caller: i32, pid: i32) -> bool {
+    caller == pid || (anc.contains_key(&pid) && descends(anc, caller, pid))
+}
+
+/// `/activate`'s rule (M2-C r2): the registered wrapper is live, and the
+/// caller is it or under it.
+pub fn may_activate(anc: &Ancestry, caller: i32, wrapper: i32) -> bool {
+    anc.contains_key(&wrapper) && descends(anc, caller, wrapper)
 }
 
 /// Whether `pid` is `ancestor`, or descends from it.

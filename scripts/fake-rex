@@ -230,11 +230,14 @@ follow_argv() { # session block
 # Fleet v2's wrapper (`<wh> __activate --correlation C --socket S`) in a
 # world that doesn't run argvs: played here, so a scratch hub starts its
 # agents through its worker without running any real program. The pane
-# shows the wrapper (its process, a pid above any real one, and the OSC
-# 7501 record the real one reports) until the worker admits its exec, then
-# the agent, idle, with the agent's argv kept for a test to read and never
-# run. Refused, or past the real wrapper's 120 s, the pane closes, as it
-# does when the real one exits.
+# shows the wrapper (its process, and the OSC 7501 record the real one
+# reports) until the worker admits its exec, then the agent, idle, with the
+# agent's argv kept for a test to read and never run. The played wrapper is
+# a shell of its own: the pane's pid is that shell's, and it registers that
+# pid, its curl children calling the worker (the worker takes the caller's
+# own pid or an ancestor's, M2-C r2). It lives on as the pane's agent until
+# the pane closes (a close hangs it up). Refused, or past the real
+# wrapper's 120 s, the pane closes, as it does when the real one exits.
 wrapper_pane_json() { # block label cwd pid argv...
   local b=$1 l=$2 c=$3 pid=$4 corr=""
   shift 4
@@ -254,6 +257,11 @@ play_wrapper() { # session block pid argv...
 play_wrapper_loop() { # session block pid argv...
   local sid=$1 b=$2 pid=$3 corr="" sock="" stage=register out code body launch="" deadline
   shift 3
+  # This shell's own pid (bash 3.2 has no BASHPID: an exec'd sh's parent is
+  # this subshell), which it registers and the pane shows.
+  pid=$(exec sh -c 'echo $PPID')
+  edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
+    (.pid = $p | .records |= map(if .id == "wh" then .owner.pid = $p else . end))' --arg s "$sid" --arg b "$b" --argjson p "$pid" || true
   while [ $# -gt 0 ]; do
     case $1 in --correlation) corr=$2; shift ;; --socket) sock=$2; shift ;; esac
     shift
@@ -284,6 +292,9 @@ play_wrapper_loop() { # session block pid argv...
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
           (.process = $n | .argv = ($l.argv // .argv) | .cwd = ($l.cwd // .cwd) | .records = [{state: "idle", app: (if $n == "claude" then "claude-code" else $n end), updated_at: $at}])' \
           --arg s "$sid" --arg b "$b" --arg n "$app" --argjson l "$launch" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+        # The agent: alive while its pane is, so the pane's pid stays this
+        # shell's, never another process's.
+        while [ -e "$world" ] && grep -q "\"$b\"" "$world" 2>/dev/null; do sleep 1; done
         return 0
         ;;
       *:404 | *:409 | *:410) close; return 0 ;;
