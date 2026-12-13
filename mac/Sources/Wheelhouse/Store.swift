@@ -798,7 +798,8 @@ final class Store {
     func create(title: String, note: String) async -> String? {
         guard let r = await act("/api/dockets", ["title": title]), let id = r["docket"].str else { return nil }
         if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { _ = await self.note(id, note) }
-        toast("\(id) created")
+        // Made on the Studio when this Mac's worker serves one (fleet v2 §11).
+        if let on = r["control"].str { toast("\(id) created on \(on)") } else { toast("\(id) created") }
         return id
     }
 
@@ -974,7 +975,8 @@ final class Store {
 
     func fromLinear(_ key: String) async -> String? {
         guard let r = await act("/api/dockets/from-linear", ["key": key]), let id = r["docket"].str else { return nil }
-        toast(r["existing"].bool ? "\(key) is already \(id)" : "\(id) created from \(key)")
+        let on = r["control"].str.map { " on \($0)" } ?? ""
+        toast(r["existing"].bool ? "\(key) is already \(id)" : "\(id) created from \(key)\(on)")
         return id
     }
 
