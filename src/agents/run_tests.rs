@@ -528,7 +528,7 @@ pub(crate) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (
 
 /// The follower shows an agent's pane named `label` in the `wheelhouse`
 /// session on Rex host `host`.
-fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
+pub(crate) fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
     use crate::mirror::{Coverage, Session};
     let sid = format!("session:{host}-wh");
     crate::runtime::rex::remember(&sid, Some(host));

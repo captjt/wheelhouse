@@ -892,8 +892,90 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
             return;
         }
     }
+    // Its pane's name on the record before Rex is asked (V11c): a restart
+    // while the create runs then knows what to look for.
+    {
+        let mut core = shared.lock();
+        let named = core.store.write(|tx| {
+            let c = tx.conn();
+            match crate::control::store::attempt(c, a)? {
+                Some(at) => name_pane(c, &plan, &at, None),
+                None => Ok(()),
+            }
+        });
+        if let Err(e) = named {
+            say!("runs: {a}'s pane couldn't be named before its create: {e:#}");
+        }
+    }
     let opened = open(&plan.host, plan.bin, plan.app, plan.session.as_deref(), &plan.pane, &plan.cwd, Some(&plan.sent)).await;
     settle_basic(&shared, &plan, opened);
+}
+
+/// A basic attempt's pane, by name, as a pending binding: the tracker fills
+/// it in when it adopts it (A31a), and a create's reply fills it in here.
+/// Named before the create (V11c), with the pane once Rex answered.
+fn name_pane(c: &rusqlite::Connection, p: &Basic, a: &crate::control::store::AttemptRow, created: Option<&crate::runtime::Created>) -> Result<()> {
+    use crate::control::store as cs;
+    if let Some(b) = cs::binding_of(c, p.attempt)? {
+        if let Some(cr) = created
+            && b.block.is_none()
+        {
+            c.execute(
+                "UPDATE exec_bindings SET session = ?2, window = ?3, block = ?4, updated_at = ?5 WHERE binding_id = ?1",
+                rusqlite::params![b.binding_id.hex(), cr.session_id, cr.window_id, cr.block_id, crate::time::now_ms()],
+            )?;
+        }
+        return Ok(());
+    }
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: crate::execution::ids::BindingId(cs::new_id()),
+            attempt: p.attempt,
+            generation: 1,
+            worker_id: a.worker_id.ok_or_else(|| anyhow::anyhow!("a basic attempt names the embedded worker"))?,
+            instance: &p.instance,
+            session: created.map(|c| c.session_id.as_str()),
+            window: created.and_then(|c| c.window_id.as_deref()),
+            block: created.map(|c| c.block_id.as_str()),
+            label: &p.pane,
+            agent_session: None,
+            activation: a.activation,
+            correlation: None,
+            state: crate::execution::binding::BindingState::Pending,
+            at: &crate::time::now_ms(),
+        },
+    )
+}
+
+/// V11c: a basic attempt the last boot left in Starting (its create lived
+/// only in that boot's memory, and may have run), or in Stopping with no
+/// live binding: its create's outcome is unknown, A31u (with M0's note, so
+/// its pane is found by its label) or A31us. It's then V11a's and V10's,
+/// bounded by A33.
+pub(crate) fn settle_restarted(shared: &Shared, a: crate::execution::ids::AttemptRef) {
+    let plan = {
+        let core = shared.lock();
+        basic_plan(&core, a).map(|p| {
+            p.map(|mut p| {
+                // The name it was opened under, when it was named (`basic`).
+                if let Ok(Some(b)) = crate::control::store::binding_of(core.store.conn(), a)
+                    && !b.label.is_empty()
+                {
+                    p.pane = b.label;
+                }
+                p
+            })
+        })
+    };
+    match plan {
+        Ok(Some(p)) => {
+            say!("runs: {a} was starting on {} as Wheelhouse stopped: its outcome is unknown", p.host.id());
+            settle_basic(shared, &p, Err(anyhow::Error::new(crate::runtime::MaybeCreated("Wheelhouse restarted while Rex was opening its pane".into()))));
+        }
+        Ok(None) => {}
+        Err(e) => say!("runs: the basic attempt {a}, left from before the restart, can't be read: {e:#}"),
+    }
 }
 
 /// How `basic_not_created` ends a basic attempt: A31n (`not_started`,
@@ -953,7 +1035,6 @@ fn close_later(session: String, block: String) {
 /// and the tracker.
 fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Created>) {
     use crate::control::{admit, record_outbox, store as cs};
-    use crate::execution::binding::BindingState;
     use crate::execution::codes::ReasonCode;
     use crate::execution::state::AttemptPhase;
     use crate::execution::transition::{self as tr, Actor, Edge, Event};
@@ -961,30 +1042,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
     let docket = p.docket.as_str();
     let place = format!("{SESSION}/{} on {}", p.pane, p.host.id());
     // Its pane, by name, for the tracker to fill in when it adopts it (A31a).
-    let named = |c: &rusqlite::Connection, a: &cs::AttemptRow, created: Option<&crate::runtime::Created>| -> Result<()> {
-        if cs::binding_of(c, p.attempt)?.is_some() {
-            return Ok(());
-        }
-        cs::insert_binding(
-            c,
-            &cs::NewBinding {
-                binding_id: crate::execution::ids::BindingId(cs::new_id()),
-                attempt: p.attempt,
-                generation: 1,
-                worker_id: a.worker_id.ok_or_else(|| anyhow::anyhow!("a basic attempt names the embedded worker"))?,
-                instance: &p.instance,
-                session: created.map(|c| c.session_id.as_str()),
-                window: created.and_then(|c| c.window_id.as_deref()),
-                block: created.map(|c| c.block_id.as_str()),
-                label: &p.pane,
-                agent_session: None,
-                activation: a.activation,
-                correlation: None,
-                state: BindingState::Pending,
-                at: &crate::time::now_ms(),
-            },
-        )
-    };
+    let named = |c: &rusqlite::Connection, a: &cs::AttemptRow, created: Option<&crate::runtime::Created>| name_pane(c, p, a, created);
     match opened {
         Ok(created) => {
             let agent =
@@ -1796,6 +1854,58 @@ mod tests {
             }
             crate::agents::gone_for_good(&mut h.shared.lock(), &block);
             ended_once(&h, run, &d);
+        }
+
+        /// V11c (review m1-d1 r2): a basic attempt whose create lived only in
+        /// the last boot's memory. In Starting at boot, it goes Unknown
+        /// (A31u) with M0's note naming the pane it was opened under, and the
+        /// pane, when it turns up, is adopted by that name (A31a). In Stopping
+        /// with no live binding, it goes Unknown too (A31us, no note), and is
+        /// adopted, then closed, the same way. Once per process.
+        #[test]
+        fn r3_v11c_a_basic_attempt_a_restart_left_goes_unknown_and_is_found_by_its_name() {
+            for canceled in [false, true] {
+                let (shared, acc) = placed();
+                let me = AttemptRef { run: acc.run, n: 1 };
+                {
+                    let mut core = shared.lock();
+                    let plan = basic_plan(&core, me).unwrap().unwrap();
+                    core.store
+                        .write(|tx| {
+                            let a = cs::attempt(tx.conn(), me)?.unwrap();
+                            name_pane(tx.conn(), &plan, &a, None)
+                        })
+                        .unwrap();
+                }
+                if canceled {
+                    dispatch::cancel(
+                        &shared,
+                        &Submitter::Owner,
+                        acc.run,
+                        Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None },
+                    )
+                    .unwrap();
+                }
+                // The restart: the loop's first step on a new boot.
+                dispatch::settle_left(&shared);
+                let mut core = shared.lock();
+                let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+                let prior = if canceled { AttemptPhase::Stopping } else { AttemptPhase::Starting };
+                assert_eq!((a.phase, a.prior_phase), (AttemptPhase::Unknown, Some(prior)), "canceled: {canceled}");
+                let label = cs::binding_of(core.store.conn(), me).unwrap().unwrap().label;
+                let notes: Vec<_> = crate::control::admit::tests::entries(&core, &acc.docket).into_iter().filter(|e| e.data["start"] == "unknown").collect();
+                if canceled {
+                    assert!(notes.is_empty(), "A31us: no M0 note");
+                } else {
+                    assert_eq!(notes.len(), 1);
+                    assert_eq!(notes[0].data["name"], label.as_str(), "the name it was opened under");
+                }
+                crate::agents::run_tests::on_host(&mut core, "mini", "block:rs1", &label);
+                assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running, "A31a, by its name");
+                drop(core);
+                dispatch::settle_left(&shared);
+                assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running, "once per process");
+            }
         }
 
         /// R2-1 (V11a): a basic start's reply is lost (A31u) while its pane

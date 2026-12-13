@@ -163,6 +163,9 @@ pub struct Runs {
     /// Basic creates whose outcome was unknown (A31u): their route answers
     /// as M0 did (502), even once the pane turned up and joined (A31a).
     uncertain: std::collections::HashSet<RunId>,
+    /// The basic attempts the last boot left were settled (V11c): once per
+    /// process, even when the loop is started again.
+    recovered: bool,
 }
 
 impl Runs {
@@ -656,6 +659,7 @@ fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
 /// wake (a submit, an admitted edge, a requeue), a change on a docket whose
 /// pen holds a run (its return, S8 note), or five seconds.
 pub async fn run(shared: Shared) {
+    settle_left(&shared);
     let (wake, mut events) = {
         let core = shared.lock();
         (core.runs.wake.clone(), core.events.subscribe())
@@ -683,6 +687,44 @@ pub async fn run(shared: Shared) {
 }
 
 // ---- until_bound (§7.1, S6) --------------------------------------------------------
+
+/// V11c: before the loop's first pass, the basic attempts the last boot
+/// left, once per process (the loop may be started again).
+pub(crate) fn settle_left(shared: &Shared) {
+    let leftover = {
+        let mut core = shared.lock();
+        if std::mem::replace(&mut core.runs.recovered, true) {
+            Vec::new()
+        } else {
+            left_basic(core.store.conn()).unwrap_or_else(|e| {
+                say!("runs: the basic attempts from before the restart can't be read: {e:#}");
+                Vec::new()
+            })
+        }
+    };
+    for a in leftover {
+        crate::start::settle_restarted(shared, a);
+    }
+}
+
+/// V11c: the current basic attempts in Starting, or in Stopping with no
+/// live binding: a create the last boot ran, or was about to.
+fn left_basic(c: &rusqlite::Connection) -> Result<Vec<AttemptRef>> {
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n, a.phase FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE a.kind = 'basic' AND a.phase IN ('starting', 'stopping') ORDER BY a.created_at",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n, phase) in rows {
+        let a = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if phase == "stopping" && live_pane(c, a)?.is_some() {
+            continue;
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
 
 /// For callers that need a pane back (the legacy start route, Review,
 /// Build): wait until the run's attempt is Running, Ended, or Unknown, or
