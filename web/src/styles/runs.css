@@ -1,0 +1,322 @@
+/* Runs and workers (RunViews.tsx, Workers.tsx): a docket's runs, a run as
+   `wh run show` says it, and the workers runs go to. The app's own tokens
+   only, so dark and light follow them. */
+
+.runs {
+  margin-top: 22px;
+}
+.run-list,
+.worker-list,
+.run-attempts,
+.worker-attempts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.run-list,
+.worker-list {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.run-row + .run-row,
+.worker-row + .worker-row {
+  border-top: 1px solid var(--line);
+}
+.run-line,
+.worker-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  text-align: left;
+  font-size: 13px;
+}
+.run-line:hover,
+.worker-line:hover {
+  background: var(--hover);
+}
+.run-top,
+.worker-top,
+.run-attempt-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+.run-alias,
+.worker-label {
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.run-worker,
+.run-when {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.run-when {
+  min-width: 28px;
+  text-align: right;
+}
+/* A long worker label gives way, with an ellipsis; the alias, status and age never do. */
+.run-top > .run-alias,
+.run-top > .run-chip,
+.run-top > .run-when,
+.worker-top > .run-chip,
+.worker-top > .run-when {
+  flex-shrink: 0;
+}
+.run-top > .run-worker,
+.worker-top > .worker-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.run-why {
+  color: var(--text-2);
+  font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-row-error .run-why {
+  color: var(--error);
+}
+.run-row-warn .run-why {
+  color: var(--blocked);
+}
+.run-row-idle .run-alias,
+.run-row-done .run-alias {
+  color: var(--text-2);
+}
+.run-more {
+  margin-top: 8px;
+}
+
+/* A status, as a chip: the CLI's words in the app's colors. */
+.run-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.run-working {
+  color: var(--working);
+  background: var(--success-tint);
+}
+.run-progress {
+  color: var(--text-2);
+  background: var(--recessed);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.run-warn {
+  color: var(--blocked);
+  background: var(--warning-tint);
+}
+.run-error {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.run-done {
+  color: var(--done);
+  background: var(--accent-soft);
+}
+.run-idle {
+  color: var(--muted);
+  background: var(--recessed);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+/* A run's detail: `wh run show`. */
+.modal.run-modal {
+  width: min(600px, calc(100vw - 32px));
+}
+.run-head {
+  font-size: 14px;
+}
+.run-head .run-alias {
+  font-size: 15px;
+  font-weight: 600;
+}
+.run-sub {
+  margin: 0 0 10px;
+}
+.run-note {
+  margin: 0 0 10px;
+  color: var(--text-2);
+}
+.run-attempt {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+.run-attempt + .run-attempt {
+  margin-top: 6px;
+}
+.run-attempt.current {
+  border-color: var(--line-2);
+}
+.run-phase {
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.run-phase-quarantined,
+.run-phase-unknown {
+  color: var(--blocked);
+  font-weight: 500;
+}
+.run-phase-quarantined {
+  color: var(--error);
+}
+.run-phase-running,
+.run-phase-waiting {
+  color: var(--working);
+}
+.run-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 6px 0 0;
+  font-size: 12.5px;
+}
+.run-facts dt {
+  color: var(--muted);
+}
+.run-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.run-actions,
+.run-form-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.run-form-foot {
+  justify-content: flex-end;
+}
+.run-none {
+  margin: 14px 0 0;
+}
+.run-why-not {
+  margin: 8px 0 0;
+}
+.run-said .btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.run-form {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.run-said {
+  margin: 0 0 10px;
+}
+.run-ask {
+  margin: 0 0 10px;
+  line-height: 1.5;
+}
+.run-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px 0;
+  cursor: pointer;
+}
+.run-seg {
+  display: flex;
+  flex-wrap: wrap;
+}
+.run-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.set-input.run-input {
+  width: 100%;
+  height: 32px;
+}
+
+/* Workers (Settings › Workers). */
+.worker-detail {
+  padding: 2px 12px 10px;
+}
+.worker-attempts {
+  margin-top: 8px;
+}
+.worker-attempt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+  font-size: 13px;
+}
+.worker-attempt:hover {
+  background: var(--hover);
+}
+
+/* The Inbox's quarantined run: its icon, and Inspect, Retry and Mark lost. */
+.att-quarantined {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.att-run-there {
+  display: block;
+  margin-top: 6px;
+}
+.att-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+@media (max-width: 760px) {
+  /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
+  .run-line,
+  .worker-line {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .run-why {
+    white-space: normal;
+  }
+  .run-actions .btn,
+  .run-form-foot .btn,
+  .att-run-actions .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .run-check {
+    min-height: 44px;
+  }
+  .set-input.run-input {
+    height: 44px;
+    font-size: 16px;
+  }
+  .worker-attempt {
+    min-height: 44px;
+    align-items: center;
+  }
+}

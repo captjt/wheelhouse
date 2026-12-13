@@ -4,7 +4,7 @@
 // keeps what didn't change the same object.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, type Change, type Cursored, type Deps } from "../src/follow.ts";
+import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, stateDeps, type Change, type Cursored, type Deps, type StateLike } from "../src/follow.ts";
 
 /** The change a burst of events makes. */
 const burst = (...events: unknown[]): Change => {
@@ -238,3 +238,49 @@ test("the whole state, or a delta over nothing it can place, isn't folded", () =
   assert.equal(cursorOf(null), null);
   assert.equal(cursorOf({ cursor: "" }), null);
 });
+
+// The owner API's `run` event (docs/fleet-v2.md §9.2): only the views of
+// runs read again for it (src/runs.ts).
+const RUN = "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c";
+
+test("a run event names its run for the views of runs, and makes nothing else read again", () => {
+  const c = burst({ type: "run", run: RUN, docket: "D-57", revision: 4 }, { type: "run", run: RUN, docket: "D-57", revision: 6 });
+  assert.equal(c.all, false, "before, a run event read as anything: every read fetched again");
+  assert.deepEqual([...c.runs], [[RUN, { docket: "D-57", revision: 6 }]]);
+  assert.equal(affects(state, c), false, "the hub's state doesn't read again for a run's revision");
+  assert.equal(affects({ docket: "D-57" }, c), false, "nor its docket's page");
+  assert.equal(
+    affects((x) => x.runs.size > 0, c),
+    true,
+    "a view of runs does",
+  );
+  // With a docket's own event in the same burst, its page reads as before.
+  assert.equal(affects({ docket: "D-57" }, burst({ type: "run", run: RUN, docket: "D-57", revision: 7 }, { type: "docket", docket: "D-57" })), true);
+  // A run event it can't read is anything.
+  assert.equal(burst({ type: "run", docket: "D-57" }).all, true);
+  // Two bursts merged keep each run's newest revision.
+  const m = merge(burst({ type: "run", run: RUN, docket: "D-57", revision: 9 }), burst({ type: "run", run: RUN, docket: "D-57", revision: 8 }));
+  assert.equal(m.runs.get(RUN)?.revision, 9);
+});
+
+test("r2 item 2: the hub's state reads again for a run its attention names, and for a run on a docket whose pen is away", () => {
+  const held: StateLike = {
+    attention: [{ run: RUN }],
+    dockets: [
+      { id: "D-57", written_here: true, writer: "mbp" },
+      { id: "D-61", written_here: false, writer: "studio" },
+    ],
+  };
+  const hub = stateDeps(() => held);
+  // Mark lost or Retry from anywhere takes its item away: the run's revision says so.
+  assert.equal(affects(hub, burst({ type: "run", run: RUN, docket: "D-57", revision: 9 })), true);
+  // With the pen away, a quarantine's record entries wait and send no docket event.
+  assert.equal(affects(hub, burst({ type: "run", run: "b".repeat(32), docket: "D-61", revision: 6 })), true);
+  // Any other run's revision: no read of the state.
+  assert.equal(affects(hub, burst({ type: "run", run: "c".repeat(32), docket: "D-57", revision: 2 })), false);
+  // Every other event, as before.
+  assert.equal(affects(hub, burst({ type: "docket", docket: "D-57" })), true);
+  assert.equal(affects(hub, { ...emptyChange(), all: true }), true);
+  assert.equal(affects(stateDeps(() => null), burst({ type: "run", run: RUN, docket: "D-57", revision: 9 })), false);
+});
+

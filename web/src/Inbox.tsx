@@ -75,6 +75,9 @@ import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { AwayMacs } from "./Away";
+import { RunDetail } from "./RunViews";
+import { docketFrom } from "./hubs";
+import { quarantinedPlace, type Action } from "./runs";
 import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
@@ -320,8 +323,15 @@ export function inboxItems(
   );
 }
 
-/** An attention item's key in the list. */
-const attKey = (a: Attention) => `at:${a.docket ?? a.title}:${a.kind}`;
+/** A quarantined run's three actions (§4.6, as `wh attention` lists them): Inspect shows it as `wh run show` does. */
+const QUARANTINED_ACTIONS: { label: string; action?: Action }[] = [
+  { label: "Inspect" },
+  { label: "Retry", action: "retry" },
+  { label: "Mark lost", action: "mark_lost" },
+];
+
+/** An attention item's key in the list: a quarantined one is its run's (two on one docket are two items). */
+const attKey = (a: Pick<Attention, "docket" | "title" | "kind" | "run">) => `at:${a.docket ?? a.title}:${a.kind}${a.run ? `:${a.run}` : ""}`;
 
 function firstLine(s?: string) {
   return s
@@ -622,6 +632,8 @@ export function InboxView() {
     seq: number;
   } | null>(null);
   const [sheetKey, setSheetKey] = useState<string | null>(null);
+  // A quarantined run's Inspect, Retry or Mark lost (§4.6): its detail, over the Inbox.
+  const [runAsk, setRunAsk] = useState<{ id: string; action?: Action } | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const changeGroupBy = (g: "priority" | "docket") => {
@@ -1589,6 +1601,40 @@ export function InboxView() {
                           )}
                           <InlineMd text={a.text} links={false} />
                         </span>
+                        {a.kind === "quarantined" &&
+                          a.run &&
+                          (() => {
+                            // Another Mac's run (fleet phase 8) isn't on this hub: say where it is.
+                            const place = quarantinedPlace(
+                              a,
+                              a.docket ? docketFrom(a.docket) : "",
+                              macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? ""),
+                            );
+                            if (!place.here)
+                              return (
+                                <span className="inbox-stale-note att-run-there">
+                                  {place.words}
+                                </span>
+                              );
+                            return (
+                              <span className="inbox-actions att-run-actions">
+                                {QUARANTINED_ACTIONS.map((x) => (
+                                  <button
+                                    key={x.label}
+                                    type="button"
+                                    className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setRunAsk({ id: a.run!, action: x.action });
+                                    }}
+                                  >
+                                    {x.label}
+                                  </button>
+                                ))}
+                              </span>
+                            );
+                          })()}
                       </span>
                     </a>
                   );
@@ -1632,6 +1678,14 @@ export function InboxView() {
             ) : null}
           </div>
         </div>
+      )}
+      {runAsk && (
+        <RunDetail
+          key={`${runAsk.id}:${runAsk.action ?? ""}`}
+          id={runAsk.id}
+          action={runAsk.action}
+          onClose={() => setRunAsk(null)}
+        />
       )}
       {sheetItem && (
         <Sheet
