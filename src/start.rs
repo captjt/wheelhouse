@@ -1512,7 +1512,10 @@ mod tests {
         }
         let mut out = Vec::new();
         for reply in ["", "lost"] {
-            std::fs::write(&world, json!({ "sessions": [], "hosts": { host: { "sessions": [], "open_delay": 1, "open_reply": reply } } }).to_string()).unwrap();
+            // Under fake-rex's lock: the first start's last fake-rex edit
+            // may still be under way, and would write the world it read
+            // over this one (its `open_reply` lost).
+            crate::control::dispatch::tests::World(world.clone()).put(json!({ "sessions": [], "hosts": { host: { "sessions": [], "open_delay": 1, "open_reply": reply } } }));
             let d = shared.lock().open(&Who::Owner, &format!("Gone early {reply}"), json!({})).unwrap();
             let on = format!("rex:{host}");
             let caller = start(&shared, "claude", "/tmp/m0-gone", Some("Fix it"), None, Some(&d), Some(&on));

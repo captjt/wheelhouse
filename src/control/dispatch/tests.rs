@@ -31,12 +31,26 @@ impl World {
     }
 
     pub(crate) fn edit(&self, f: impl FnOnce(&mut Value)) {
+        self.locked(|| {
+            let mut v = self.read();
+            f(&mut v);
+            v
+        });
+    }
+
+    /// The whole world, written under fake-rex's lock, as `edit` writes:
+    /// a fake-rex edit under way (its read, then its write) can't write
+    /// the world it read over this one.
+    pub(crate) fn put(&self, v: Value) {
+        self.locked(|| v);
+    }
+
+    fn locked(&self, f: impl FnOnce() -> Value) {
         let lock = PathBuf::from(format!("{}.lock", self.0.display()));
         while std::fs::create_dir(&lock).is_err() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut v = self.read();
-        f(&mut v);
+        let v = f();
         // Whole or not at all, as fake-rex writes it: a read never sees half.
         let tmp = PathBuf::from(format!("{}.edit", self.0.display()));
         std::fs::write(&tmp, v.to_string()).unwrap();
