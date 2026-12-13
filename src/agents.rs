@@ -63,7 +63,14 @@ pub struct Tracked {
     /// reports itself working while a background task runs (a dev server,
     /// a watcher), between turns too, and messages would wait for that.
     pub turn_ended: Option<String>,
+    /// When its run's attempt was last noted seen `current` (review m1-d1
+    /// r3a): at most every `OBSERVED_EVERY`.
+    observed: Option<std::time::Instant>,
 }
+
+/// How often a followed run's attempt is noted seen: well inside the
+/// stale window (`Tuning::stale_after_ms`, 30 s).
+const OBSERVED_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The time a grace counts by. Tests move it on (`pass`), each on its own
 /// thread, rather than wait.
@@ -126,7 +133,18 @@ pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
 
 impl Tracked {
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
-        Tracked { docket: docket.to_string(), app: app.to_string(), session, state: None, root: None, blocked_seen: None, missing: None, pending_prompt: None, turn_ended: None }
+        Tracked {
+            docket: docket.to_string(),
+            app: app.to_string(),
+            session,
+            state: None,
+            root: None,
+            blocked_seen: None,
+            missing: None,
+            pending_prompt: None,
+            turn_ended: None,
+            observed: None,
+        }
     }
 }
 
@@ -398,9 +416,52 @@ pub fn tick(core: &mut Core) {
             say!("agents: release {b}: {e:#}");
         }
     }
+    observe(core);
     // A pane shown gone matters only while an agent's docket tracks it.
     let Core { mirror, agents, .. } = core;
     mirror.gone.retain(|b| agents.by_block.contains_key(b));
+}
+
+/// Review m1-d1 r3a (§3.4): a run's attempt that runs, whose pane this
+/// tracker follows and a complete read shows, is seen `current`. Noted at
+/// most every `OBSERVED_EVERY`; a read ages it past the stale window. Not
+/// a change to the attempt: no revision, no record.
+fn observe(core: &mut Core) {
+    use crate::mirror::Coverage;
+    let now = std::time::Instant::now();
+    let shown = |core: &Core, b: &str| {
+        core.mirror
+            .panes
+            .get(b)
+            .is_some_and(|p| p.is_agent() && p.coverage == Coverage::Complete && core.mirror.sessions.get(&p.session_id).is_none_or(|s| s.coverage != Coverage::Failed))
+    };
+    let due: Vec<String> = core
+        .agents
+        .by_block
+        .iter()
+        .filter(|(b, t)| t.missing.is_none() && t.observed.is_none_or(|at| now.duration_since(at) >= OBSERVED_EVERY) && shown(core, b))
+        .map(|(b, _)| b.clone())
+        .collect();
+    for b in due {
+        if let Some(t) = core.agents.by_block.get_mut(&b) {
+            t.observed = Some(now);
+        }
+        let Some((_, _, a)) = binding_of(core, &b) else { continue };
+        if !a.kind.tracker_owned() || !matches!(a.phase, crate::execution::state::AttemptPhase::Running | crate::execution::state::AttemptPhase::Waiting) {
+            continue;
+        }
+        let at = crate::time::now_ms();
+        let noted = core.store.write(|tx| {
+            tx.conn().execute(
+                "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
+                rusqlite::params![a.run_id.hex(), a.n, at],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = noted {
+            say!("runs: {}.{} couldn't be noted seen: {e:#}", a.run_id.short(), a.n);
+        }
+    }
 }
 
 fn agent_ref(core: &Core, p: &Pane) -> AgentRef {

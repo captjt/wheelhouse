@@ -297,16 +297,22 @@ struct RunView {
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
     let res = read(&shared, |c| {
         let id = find_run(c, &run)?;
-        let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        let attempts = cs::attempts(c, id)?;
-        let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
-        let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-        Ok(RunView { run: r.state(states), permitted })
+        cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
+        view(c, id)
     });
     match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(as_api(e)),
     }
+}
+
+/// A run with its attempts and what's allowed now.
+fn view(c: &Connection, id: RunId) -> Result<RunView> {
+    let r = cs::run(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))?;
+    let attempts = cs::attempts(c, id)?;
+    let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
+    let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
+    Ok(RunView { run: r.state(states), permitted })
 }
 
 /// What a command may do to a run now (§9.2's `permitted`), in its order.
@@ -615,9 +621,10 @@ fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
 }
 
 /// The 200's body: the run as it is now, with its attempts.
+/// With its `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client
+/// needn't read the run again (review m1-d1 r3a).
 fn answer(c: &Connection, run: RunId) -> Result<String> {
-    let st = cs::run_state(c, run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
-    Ok(serde_json::to_string(&json!({ "run": st }))?)
+    Ok(serde_json::to_string(&json!({ "run": view(c, run)? }))?)
 }
 
 /// Keep a command's answer by its ID (`exec_owner_commands`).

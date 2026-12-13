@@ -1089,6 +1089,27 @@ fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
 
 // ==== Review m1-d1 r3a (round 4) ====
 
+/// M2-E's line 2: a running embedded attempt whose pane the tracker follows,
+/// shown by a complete read, is seen `current` (§3.4), not `unknown:
+/// unreconciled`; once nothing has refreshed that within the stale window,
+/// it's unknown again.
+#[test]
+fn r4_a_followed_running_attempt_is_seen_current() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f5", "block:ob1");
+    shown(&mut core, "block:ob1", &acc.docket);
+    followed(&mut core);
+    tick(&mut core);
+    let c = core.store.conn();
+    let r = cs::run(c, acc.run).unwrap().unwrap();
+    let st = cs::attempt_state(c, &r, &cs::attempt(c, me).unwrap().unwrap()).unwrap();
+    assert!(matches!(st.observation, crate::execution::state::Observation::Current { age_ms } if age_ms < 30_000), "{:?}", st.observation);
+    // Read past the stale window with nothing since: unknown again.
+    c.execute("UPDATE exec_attempts SET obs_at = ?3 WHERE run_id = ?1 AND n = ?2", rusqlite::params![me.run.hex(), me.n, crate::time::ms_ago(31)]).unwrap();
+    let st = cs::attempt_state(c, &r, &cs::attempt(c, me).unwrap().unwrap()).unwrap();
+    assert!(matches!(st.observation, crate::execution::state::Observation::Unknown { .. }), "{:?}", st.observation);
+}
+
 /// V12 (the lead's; M2-E's scratch case): a docket with a running run and
 /// a quarantined one. The running one is canceled, and its pane goes: the
 /// tracker ends it, but the docket isn't closed (`done`), as the other run

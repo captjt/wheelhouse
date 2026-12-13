@@ -171,7 +171,7 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
         // then resolved, or marked lost; a retry would start it again.
         if a.reason == Some(crate::execution::codes::ReasonCode::Stalled) && r.desired == crate::execution::state::Desired::Cancel && stalled_stopping(core, &r, &a) {
             out.push(json!({
-                "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "at": a.updated_at,
+                "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "alias": run, "at": a.updated_at,
                 "text": format!("{attempt} stalled while stopping: close its pane and resolve it, or mark it lost"),
                 "actions": [format!("wh run show {run}"), format!("wh run resolve {run} --as canceled --reason TEXT"), format!("wh run mark-lost {run} --reason TEXT")],
             }));
@@ -188,7 +188,7 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
             }
         };
         out.push(json!({
-            "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "text": text, "at": a.updated_at,
+            "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "alias": run, "text": text, "at": a.updated_at,
             "actions": [format!("wh run show {run}"), format!("wh run retry {run} --supersede"), format!("wh run mark-lost {run} --reason TEXT")],
         }));
     }
@@ -297,6 +297,18 @@ mod tests {
     /// with its three actions, in `wh attention`'s list and the Inbox's;
     /// it says it stalled while uncertain, or starting; it's gone once the
     /// attempt is marked lost.
+    /// Review m1-d1 r3a (M2-E's line 3): a quarantined run's attention
+    /// item carries its alias beside its ID, so the web and the phone show
+    /// it with no second read.
+    #[test]
+    fn r4_a_quarantined_runs_attention_item_names_its_alias() {
+        let mut c = crate::control::admit::tests::core();
+        let (acc, _) = crate::control::api::tests::quarantined(&mut c, "d799ea38df6c4621924c0e6580551bf0", "block:136");
+        let states = c.store.states().unwrap();
+        let item = attention(&c, &states).into_iter().find(|a| a["kind"] == "quarantined").unwrap();
+        assert_eq!((item["run"].as_str(), item["alias"].as_str()), (Some(acc.run.hex().as_str()), Some(acc.alias.as_str())));
+    }
+
     #[test]
     fn a_quarantined_attempt_needs_its_owner() {
         use crate::control::admit::tests::{core, registered};

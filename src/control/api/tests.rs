@@ -623,7 +623,11 @@ async fn a_cancel_goes_to_the_dispatcher_once() {
     for k in ["run", "alias", "docket", "created_at", "updated_at", "spec_digest"] {
         want[k] = v["run"][k].clone();
     }
-    assert_eq!(v["run"], want, "canceled.json's run: canceled, ended, revision 2");
+    // The answer's run carries `permitted` too (review m1-d1 r3a), which
+    // canceled.json doesn't give yet: a canceled run permits nothing.
+    let mut got = v["run"].clone();
+    assert_eq!(got.as_object_mut().unwrap().remove("permitted"), Some(json!([])));
+    assert_eq!(got, want, "canceled.json's run: canceled, ended, revision 2");
     assert_eq!(
         *hub.d.cancels.lock().unwrap(),
         [Cancel { run: acc.run, expected_revision: 1, expected_attempt: None, reason: None, keep_pane: false }],
@@ -1132,4 +1136,21 @@ fn the_quarantined_list_is_served_by_the_partial_index() {
     let plan: Vec<String> = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
     assert!(plan.iter().any(|p| p.contains("USING INDEX exec_attempts_active")), "{plan:?}");
     assert!(!plan.iter().any(|p| p == "SCAN exec_attempts"), "{plan:?}");
+}
+
+/// Review m1-d1 r3a (M2-E's line 1): a command's answer carries the run's
+/// `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client needn't
+/// read the run again.
+#[tokio::test]
+async fn r4_a_commands_answer_carries_permitted() {
+    let mut c = core();
+    let (acc, _) = quarantined(&mut c, REQ, "block:135");
+    let hub = Hub::new(c);
+    let uri = format!("/api/v1/runs/{}/commands", acc.run.hex());
+    let rev = revision(&hub, acc.run);
+    let (st, _, v) = hub.post(&uri, json!({ "command_id": "e4000000000000000000000000000001", "action": "mark_lost", "expected_revision": rev, "reason": "gone" })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, one) = hub.get(&format!("/api/v1/runs/{}", acc.run.hex())).await;
+    assert_eq!(v["run"]["permitted"], one["permitted"], "the same as GET's");
+    assert_eq!(v["run"]["permitted"], json!(["retry"]), "{v}");
 }
