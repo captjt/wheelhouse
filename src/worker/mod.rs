@@ -229,7 +229,7 @@ impl Worker {
                 }
             }
             let held: Vec<(String, ControlId, AttemptRef)> = open_launches(t)?.into_iter().filter_map(|l| Some((l.block()?.to_string(), l.control, l.attempt))).collect();
-            t.settle_deliveries()?;
+            deliver::settle_at_boot(t)?;
             Ok(held)
         })?;
         // Each with whom it's held for (B6): a remote control plane's is

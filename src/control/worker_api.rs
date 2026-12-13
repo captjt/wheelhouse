@@ -554,6 +554,12 @@ impl Links {
         lock(&self.0.sessions).get(&worker) == Some(&session)
     }
 
+    /// Whether `worker` registered with this control plane this boot (M2-D:
+    /// live input goes only to a worker that's linked now).
+    pub fn registered(&self, worker: WorkerId) -> bool {
+        lock(&self.0.sessions).contains_key(&worker)
+    }
+
     /// An owner revoked `worker`: whatever was found of it is forgotten.
     pub fn forget(&self, worker: WorkerId) {
         lock(&self.0.sessions).remove(&worker);
