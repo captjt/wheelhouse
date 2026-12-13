@@ -425,6 +425,7 @@ fn ls(docket: Option<String>, all: bool, json_out: bool) -> Result<()> {
         q.push_str(&format!("&docket={}", seg(&crate::normalize(d))));
     }
     let mut runs: Vec<Value> = Vec::new();
+    let mut elsewhere: Vec<Value> = Vec::new();
     let mut after: Option<String> = None;
     // Every page, to a few thousand runs.
     for _ in 0..20 {
@@ -437,22 +438,43 @@ fn ls(docket: Option<String>, all: bool, json_out: bool) -> Result<()> {
             return Err(refused(&a, json_out));
         }
         runs.extend(a.body["runs"].as_array().cloned().unwrap_or_default());
+        elsewhere.extend(a.body["elsewhere"].as_array().cloned().unwrap_or_default());
         match a.body["next"].as_str() {
             Some(n) => after = Some(n.to_string()),
             None => break,
         }
     }
     if json_out {
-        println!("{}", json!({ "runs": runs, "next": Value::Null }));
+        let mut v = json!({ "runs": runs, "next": Value::Null });
+        if !elsewhere.is_empty() {
+            v["elsewhere"] = json!(elsewhere);
+        }
+        println!("{v}");
         return Ok(());
     }
-    if runs.is_empty() {
+    if runs.is_empty() && elsewhere.is_empty() {
         println!("{}", if all { "No runs yet." } else { "No live runs. wh run ls --all shows every one." });
     }
     for r in &runs {
         println!("{}", ls_line(r));
     }
+    if !elsewhere.is_empty() {
+        println!("Placed on this Mac by another control plane (wh run show RUN asks it):");
+        for e in &elsewhere {
+            println!("{}", elsewhere_line(e));
+        }
+    }
     Ok(())
+}
+
+/// A run another control plane placed on this Mac, as its worker's journal
+/// has it (S9): run and attempt, state, whose, pane, since.
+pub fn elsewhere_line(e: &Value) -> String {
+    let run = e["run"].as_str().unwrap_or("?");
+    let id = format!("{}.{}", run.get(..8).unwrap_or(run), e["attempt"].as_u64().unwrap_or(1));
+    let when = e["since"].as_str().and_then(|t| t.get(..16)).map(|t| t.replace('T', " ")).unwrap_or_default();
+    let pane = e["pane"].as_str().map(|p| format!(" · pane {p}")).unwrap_or_default();
+    format!("  {id:<10} {:<9} on {}{pane} · since {when}", e["state"].as_str().unwrap_or("?"), e["name"].as_str().unwrap_or("?"))
 }
 
 /// One run in `wh run ls`: alias, status, role, worker, last change.
@@ -903,7 +925,9 @@ pub fn started_line(v: &Value, label: &str) -> String {
         1 => ", beside 1 other agent".into(),
         n => format!(", beside {n} other agents"),
     };
-    format!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
+    // A start this Mac sent the Studio (S9): its docket is the Studio's.
+    let whose = v["control"].as_str().map(|c| format!(" (on {c})")).unwrap_or_default();
+    format!("{label} started in {}{whose}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
 }
 
 /// What `wh start` says of a start whose outcome isn't known (§7.2's 502):
@@ -1002,6 +1026,18 @@ mod tests {
     fn a_started_agent_reads_as_before() {
         assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "D-3", "others": 0 }), "Claude Code"), "Claude Code started in D-3: D-3");
         assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "x", "others": 2, "run": "r" }), "Codex"), "Codex started in D-3: x, beside 2 other agents");
+        // One this Mac sent the Studio (S9): its docket is the Studio's.
+        assert_eq!(
+            started_line(&json!({ "docket": "S-4", "pane": "wheelhouse/S-4", "others": 0, "control": "studio" }), "Claude Code"),
+            "Claude Code started in S-4 (on studio): wheelhouse/S-4"
+        );
+    }
+
+    /// S9: a run another control plane placed here, as `wh run ls` lists it.
+    #[test]
+    fn a_run_placed_here_by_the_studio_reads_as_its() {
+        let e = json!({ "control": "ab", "name": "studio", "run": "0123456789abcdef0123456789abcdef", "attempt": 1, "pane": "wheelhouse/S-4", "state": "running", "since": "2026-12-13T10:20:30.000Z" });
+        assert_eq!(elsewhere_line(&e), "  01234567.1 running   on studio · pane wheelhouse/S-4 · since 2026-12-13 10:20");
     }
 
     /// `wh run show` and `ls` say what the API gives: stalled.json's run.

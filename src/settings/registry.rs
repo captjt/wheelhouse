@@ -180,6 +180,19 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
+    // ---- Fleet v2: a second control plane for this Mac's worker (docs/fleet-v2.md §11, S9) ----
+    Setting {
+        key: "execution.control",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Studio control plane",
+        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500). It adds that link beside this Mac's own control plane and never replaces it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here; wh run show and wh run cancel reach the Studio for its runs. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
     Setting {
         key: "prices",
         store: Store::Settings,
@@ -2762,12 +2775,30 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
             None => Ok(()),
         },
+        ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
+            bad(format!("{u:?} isn't a control plane's URL: https://studio.<tailnet>.ts.net:7500, or http:// for one on this Mac"))
+        }
         ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },
         _ => Ok(()),
     }
+}
+
+/// `execution.control` as it's compared with a worker's pins: an http or
+/// https URL with a host, without a trailing slash; None for anything else.
+pub fn control_url(u: &str) -> Option<String> {
+    let u = u.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let ok = !rest.is_empty() && !rest.contains(['/', '?', '#', '@']) && !rest.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| u.to_string())
+}
+
+/// `execution.control` from what Settings set: the Studio's URL, when one is
+/// set and reads as one (S9).
+pub fn control_from(set: &Value) -> Option<String> {
+    set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
 
 pub fn validate_patch(patch: &serde_json::Map<String, Value>) -> Result<ValidatedPatch, SettingsError> {

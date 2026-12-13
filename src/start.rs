@@ -595,6 +595,21 @@ pub(crate) async fn request_within(
     }
     let (bin, _) = program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
+    // S9 (§11): on a Mac whose worker serves the Studio too, a start for a
+    // docket this hub doesn't write (a new one included) is the Studio's:
+    // sent there as a run with this request's ID, and answered as this
+    // route answers once its agent runs here, on this Mac's worker. A
+    // basic host's start and a Herdr one stay here.
+    if host == Host::Local
+        && crate::runtime::spawn_kind() != crate::runtime::Kind::Herdr
+        && let Some(s) = crate::control::forward::studio(shared)
+    {
+        let raw = crate::control::normalize::raw_of_legacy(b);
+        if crate::control::forward::goes_there(&shared.lock(), &raw.target, raw.placement.as_ref()) {
+            let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
+            return crate::control::forward::start(&s, b, request, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        }
+    }
     // As M0 took it: an empty docket is refused as one that isn't there.
     let docket = b.docket.as_deref();
     // Outside the run model (§7.2, N9): Herdr, a shared docket; and, as the

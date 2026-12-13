@@ -1012,7 +1012,15 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
         }
     };
     match w.enroll(&b.server, &b.code, b.name.as_deref(), Some(&own)).await {
-        Ok(p) => axum::Json(json!({ "pin": p })).into_response(),
+        Ok(p) => {
+            // S9 (§11): `execution.control` names it, beside this hub's own
+            // control plane: the starts that are its go there from now on.
+            let set = crate::control::forward::set_control(&shared, Some(&p.endpoint));
+            if let Err(e) = &set {
+                say!("worker: enrolled, but execution.control wasn't set: {e:#}");
+            }
+            axum::Json(json!({ "pin": p, "control_set": set.is_ok() })).into_response()
+        }
         Err(e) => {
             let status = match e.downcast_ref::<Refused>() {
                 Some(r) => StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -1038,6 +1046,15 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
     let b: LeaveBody = if body.is_empty() { LeaveBody::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
     match w.leave_with(b.control, b.new_key) {
         Ok((p, key)) => {
+            // `execution.control` named the control plane left: cleared.
+            let named = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
+            if let Some(left) = &p
+                && named.is_some()
+                && named == crate::settings::registry::control_url(&left.endpoint)
+                && let Err(e) = crate::control::forward::set_control(&shared, None)
+            {
+                say!("worker: left {}, but execution.control still names it: {e:#}", left.endpoint);
+            }
             // This hub's own control plane checks its worker's receipts by
             // the key it enrolled: the new one, from now on.
             if key.is_some()
@@ -1058,4 +1075,4 @@ mod r3;
 #[cfg(test)]
 mod r4;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
