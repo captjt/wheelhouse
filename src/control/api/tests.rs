@@ -214,12 +214,8 @@ async fn a_submit_is_accepted_replayed_and_refused_under_another_intent() {
     assert!(h.get("x-wh-replayed").is_none());
     let (docket, created) = (v["run"]["docket"].as_str().unwrap().to_string(), v["run"]["created_at"].as_str().unwrap().to_string());
     let f = fixture("success");
-    let want = f["response"]["body_bytes"]
-        .as_str()
-        .unwrap()
-        .replace("7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", &run)
-        .replace("D-57", &docket)
-        .replace("2026-12-12T18:04:11.120Z", &created);
+    let want =
+        f["response"]["body_bytes"].as_str().unwrap().replace("7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", &run).replace("D-57", &docket).replace("2026-12-12T18:04:11.120Z", &created);
     assert_eq!(b, want, "success.json's 202, byte for byte");
 
     let r = fixture("replayed");

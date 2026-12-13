@@ -1389,8 +1389,11 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
         runs.insert(alias, (run, d, demand(d, alias), arrived));
     }
     assert_eq!(runs.len(), aliases.as_object().unwrap().len());
+    for (alias, (_, d, _, _)) in &runs {
+        assert_eq!(d["waited_ms"].as_u64(), Some(0), "{alias}: as it enters the queue");
+    }
 
-    let mut last_in_demand: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut offered: BTreeSet<&str> = BTreeSet::new();
     let (mut clock, mut fair) = (0, BTreeMap::new());
     for p in f["passes"].as_array().unwrap() {
         let n = p["pass"].as_u64().unwrap();
@@ -1401,12 +1404,32 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
         for a in p["ended_before"].as_array().unwrap() {
             assert!(runs.contains_key(s(a, "ended_before")));
         }
+        // Its own demand (M3-A r1): every run arrived by now and not offered
+        // before, in queue order, each `waited_ms` now − its arrival (§18.2).
+        let mut asked = vec![];
+        for d in p["demand"].as_array().unwrap() {
+            let run = id(&d["run"], "run", RunId::parse);
+            let alias = s(&aliases[run.hex()], "alias");
+            let (_, given, _, arrived) = &runs[alias];
+            assert_eq!(d["waited_ms"].as_u64(), Some(at - arrived), "pass {n}: {alias}'s wait");
+            let (mut d, mut given) = (d.clone(), (*given).clone());
+            d.as_object_mut().unwrap().remove("waited_ms");
+            given.as_object_mut().unwrap().remove("waited_ms");
+            assert_eq!(d, given, "pass {n}: {alias} as it entered the queue, but for its wait");
+            asked.push(alias);
+        }
+        let due: Vec<&str> = runs.iter().filter(|(a, r)| r.3 <= at && !offered.contains(*a)).map(|(a, _)| *a).collect();
+        let mut sorted = asked.clone();
+        sorted.sort_by_key(|a| runs[a].1["queue_seq"].as_u64());
+        assert_eq!(asked, sorted, "pass {n}: in queue order");
+        sorted.sort();
+        assert_eq!(sorted, due, "pass {n}: what has arrived and wasn't offered before");
         // The runs that wait, each at its effective priority by §18.6's aging.
         let effective = p["effective"].as_object().unwrap();
         for (alias, e) in effective {
             let (_, _, spec, arrived) = &runs[alias.as_str()];
             assert_eq!(round::<Priority>(e, "effective"), aged(spec.priority, at - arrived, tuning), "pass {n}: {alias}");
-            last_in_demand.insert(alias.as_str(), at);
+            assert!(asked.contains(&alias.as_str()), "pass {n}: {alias} is in its demand");
         }
         let waits = p["waits"].as_array().unwrap();
         let more: u64 = waits.iter().filter_map(|w| w.get("more")).map(|m| m.as_u64().unwrap()).sum();
@@ -1448,17 +1471,12 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
                     assert!(rank.key() > rival.key(), "pass {n}: {alias} goes to the lower tie");
                 }
             }
-            last_in_demand.insert(alias, at);
+            assert!(asked.contains(&alias), "pass {n}: {alias} is in its demand");
+            offered.insert(alias);
             clock += 1;
             fair.insert(flow(d, spec), clock);
         }
         assert_eq!((p["fair"]["clock"].as_u64(), served(&p["fair"]["served"])), (Some(clock), fair.clone()), "pass {n}: §18.6's clock and served");
-    }
-    // Each demand's `waited_ms` is its wait at the last pass it was in. The
-    // fixture doesn't say so: the given demand isn't one moment's (§18.2's
-    // `waited_ms` is now − queued_at), so a replay recomputes it per pass.
-    for (alias, (_, d, _, arrived)) in &runs {
-        assert_eq!(d["waited_ms"].as_u64(), Some(last_in_demand[alias] - arrived), "{alias}");
     }
 }
 
@@ -1837,18 +1855,38 @@ fn m3_feed_orders_changes_by_seq() {
         token = page.page.clone();
     }
     assert!(token.is_none(), "the last page has no token");
-    // Gap: §21.3 serves every worker not removed, but the snapshot shows mbp
-    // only. The studio (a member of pool mac) and mini (removed at 1346, after
-    // the cursor) are live at 1342, so completeness isn't checked, only order.
-    // Gap: the run's spec_digest is vector A's, a folder run pinned to the
-    // studio, yet its attempt runs on mbp (§18.3 row 3, §18.5).
     assert!(order.is_sorted(), "run, worker, pool, docket, each by id: {order:?}");
+    // §21.3: every worker not removed at the cursor (mini is removed only at 1348).
+    let workers: Vec<&str> = order.iter().filter(|(_, k)| k.starts_with("worker:")).map(|(_, k)| k.as_str()).collect();
+    assert_eq!(workers, ["worker:5f0c2a9be1d84f7aa0c3e6d1b2f49a77", "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3", "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"]);
+    // The run's spec agrees with where it runs: its digest, an auto placement, its repo as its project.
+    let spec: RunSpec = round(&g["run_spec"], "RunSpec");
+    let run_object = snapshot_run.as_ref().unwrap().object.as_ref().unwrap();
+    assert_eq!(run_object["spec_digest"].as_str(), Some(spec_digest(&spec).as_str()), "D-12/r2's spec_digest is its spec's");
+    assert!(matches!(spec.placement, super::spec::Placement::Auto { .. }), "placed auto, so it may run on mbp");
+    assert_eq!(run_object["project"], "repo:acme/api");
+    // A WorkerView's runtimes are its RuntimeCaps' (§23.2), its backend its create key's.
+    for p in f["snapshot"].as_array().unwrap().iter().chain(f["changes"].as_array().unwrap()) {
+        let items = p["response"]["body"]["items"].as_array().or_else(|| p["response"]["body"]["changes"].as_array()).cloned().unwrap_or_default();
+        for c in items.iter().filter(|c| c["subject"]["kind"] == "worker" && !c["object"].is_null()) {
+            let w: WorkerView = round(&c["object"], "WorkerView");
+            let caps = w.capabilities.as_ref().expect("a worker's capabilities, in full");
+            assert_eq!(w.runtimes.len(), caps.runtimes.len());
+            for (r, cap) in w.runtimes.iter().zip(&caps.runtimes) {
+                assert_eq!((&r.instance, &r.boot), (&cap.instance, &cap.boot), "{}: a runtime is its RuntimeCap's", w.label);
+                let api = cap.create_idempotency == super::worker::CreateIdempotency::ServerLifetime;
+                assert_eq!(r.backend, if api { "api" } else { "cli" }, "{}", w.label);
+            }
+            assert_eq!(caps.limits.disk_free_mb % 1024, 0, "{}: Limits says whole GiB (M3-A r1)", w.label);
+        }
+    }
 
-    // The rows written after it, in order. They predate r2-N3 (a known gap):
-    // under §21.7 the attempt's observation change also writes a worker row,
-    // and mbp's drain a `pool:mac` row, so the rows aren't checked against
-    // the triggers. The changes page is checked against these rows as given.
+    // The rows written after it, in order, as §21.7's triggers write them:
+    // the attempt's observation change writes the run's row and mbp's (r2-N3),
+    // and mbp's drain writes pool mac's too.
     let rows = f["writes_after"].as_array().unwrap();
+    let triggers: Vec<&str> = rows.iter().map(|r| r["trigger"].as_str().unwrap()).collect();
+    assert_eq!(triggers, ["exec_changes_attempt", "exec_changes_attempt", "exec_changes_worker", "exec_changes_worker", "exec_changes_worker", "exec_changes_worker"]);
     let mut newest = at_snapshot;
     for r in rows {
         let row = &r["row"];
@@ -1858,7 +1896,7 @@ fn m3_feed_orders_changes_by_seq() {
         assert_ne!(subject, Subject::Other);
         round::<ChangeOp>(&row["op"], "op");
         assert_eq!(row["docket"].is_null(), !matches!(subject, Subject::Run { .. }), "a run's row carries its docket");
-        let table = ["exec_runs_revision", "exec_workers_revision"].iter().find_map(|k| r.get(*k)).expect("the table's revision");
+        let table = ["exec_runs_revision", "exec_workers_revision", "exec_pools_revision"].iter().find_map(|k| r.get(*k)).expect("the table's revision");
         assert_eq!(&row["revision"], table, "a row is written at its subject's revision");
     }
 
