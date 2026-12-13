@@ -958,4 +958,8 @@ async fn checks(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
 }
 
 #[cfg(test)]
+mod r2;
+#[cfg(test)]
+mod r2_api;
+#[cfg(test)]
 mod tests;
