@@ -452,6 +452,8 @@ export function AttentionIcon({ kind, size = 14 }: { kind: string; size?: number
       return <LiveIcon state="idle" size={size} />;
     case "word":
       return wrap("word", <IconCheck size={size} />);
+    case "quarantined":
+      return wrap("quarantined", <IconPause size={size} />);
     default:
       return <LiveIcon state="idle" size={size} />;
   }
