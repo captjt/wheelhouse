@@ -773,8 +773,12 @@ pub fn show_text(r: &Value) -> String {
     if r["desired"] == "cancel" && r["status"] != "ended" {
         out.push_str("    canceling\n");
     }
-    if let Some(t) = r["queue"]["text"].as_str() {
-        out.push_str(&format!("    waiting: {t}\n"));
+    // §23.1: the placement's one line and its stage (M3-B's `placement`);
+    // a run that has none says what its queue says.
+    match (r["placement"]["text"].as_str(), r["queue"]["text"].as_str()) {
+        (Some(t), _) => out.push_str(&format!("    {t} ({})\n", r["placement"]["stage"].as_str().unwrap_or("?").replace('_', " "))),
+        (None, Some(t)) => out.push_str(&format!("    waiting: {t}\n")),
+        (None, None) => {}
     }
     for a in r["attempts"].as_array().into_iter().flatten() {
         let mut line = format!("  {}  {}", s(&a["alias"]), words(&a["phase"]));
@@ -1852,5 +1856,8 @@ mod tests {
             "D-61/r1  uncertain  (run 6f8a0c2e, revision 9)\n    agent on D-61, requested 2026-12-12 20:00:00.000Z\n  D-61/r1.1  quarantined on mbp\n      why: stalled\n      seen: unknown: coverage failed\n  can: retry, resolve, mark-lost\n"
         );
         assert_eq!(ls_line(&r), "D-61/r1    uncertain          agent    mbp      2026-12-12 20:00");
+        // With M3's placement: its line and stage.
+        r["placement"] = m3("placement")["explanation"].clone();
+        assert!(show_text(&r).contains("\n    Waiting · other runs took the free slots first this pass (queue)\n"), "{}", show_text(&r));
     }
 }
