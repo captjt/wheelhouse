@@ -676,6 +676,26 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerPid {
     }
 }
 
+/// 429 `admission_pressure`, with `retry_after_ms` in its `ApiError`.
+fn too_fast(ms: u64) -> Response {
+    let e = ApiError {
+        code: ErrorCode::AdmissionPressure,
+        message: "This run's hooks come too fast: it waits a moment.".into(),
+        retry: ErrorCode::AdmissionPressure.retry(),
+        correlation: super::journal::random_id().short(),
+        revision: None,
+        run: None,
+        docket: None,
+        retry_after_ms: Some(ms.max(100)),
+    };
+    (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": e }))).into_response()
+}
+
+#[cfg(test)]
+pub fn too_fast_for_tests(ms: u64) -> Response {
+    too_fast(ms)
+}
+
 /// Hooks from one binding: 20 a second, 200 at once (nits).
 static HOOKS: std::sync::LazyLock<crate::control::agent_api::Rates> = std::sync::LazyLock::new(Default::default);
 
@@ -777,11 +797,7 @@ impl Agents {
                     return (StatusCode::OK, Json(json!({ "ignored": "not the pane's own agent" }))).into_response();
                 }
                 if let Err(ms) = HOOKS.take(l.binding, "hook", 20.0, 200.0) {
-                    let mut r = agent_error(ErrorCode::AdmissionPressure, "This run's hooks come too fast: it waits a moment.");
-                    if let Ok(v) = axum::http::HeaderValue::from_str(&ms.to_string()) {
-                        r.headers_mut().insert("retry-after-ms", v);
-                    }
-                    return r;
+                    return too_fast(ms);
                 }
                 self.hook(&l, &bytes)
             }

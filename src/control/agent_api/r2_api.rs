@@ -93,3 +93,12 @@ fn r2_nit_a_bindings_rate_is_its_own() {
     assert!(wait > 0 && wait <= 1000, "{wait}");
     r.take(two, "note", 1.0, 3.0).unwrap();
 }
+
+/// Nit: a hook over its binding's rate is 429 with `retry_after_ms`.
+#[tokio::test]
+async fn r2_nit_too_fast_says_when_to_try_again() {
+    let r = crate::worker::local::too_fast_for_tests(250);
+    assert_eq!(r.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+    let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!((v["error"]["code"].as_str(), v["error"]["retry_after_ms"].as_u64()), (Some("admission_pressure"), Some(250)));
+}
