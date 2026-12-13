@@ -1042,4 +1042,4 @@ mod r3;
 #[cfg(test)]
 mod r4;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -764,3 +764,6 @@ async fn checks(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
         Err(e) => bad(e),
     }
 }
+
+#[cfg(test)]
+mod tests;
