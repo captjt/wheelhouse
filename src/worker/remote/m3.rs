@@ -217,3 +217,122 @@ async fn a_rotation_is_refused_with_two_pins_and_a_moved_command_is_applied_once
     let fresh = wire::WireCommand { cmd_seq: 2, command: crate::execution::ids::CommandId(cs::new_id()), ..cmd };
     assert!(!b.w.moved_command(pin.control, &fresh).unwrap());
 }
+
+// ---- review r1 ----------------------------------------------------------------------------
+
+/// The events journaled for `control` and not acked, as JSON.
+fn unacked(b: &super::tests::Mac, control: ControlId) -> Vec<Value> {
+    b.w.journal(|j| j.unacked(control)).unwrap().iter().map(|e| serde_json::from_str(&e.bytes).unwrap()).collect()
+}
+
+/// Review r1 B1 (the reviewer's probe): an Offer the worker applied under
+/// enrollment 1, moved by a rotation to enrollment 2 (same command ID,
+/// cmd_seq 1), goes through `apply` again: it's journaled at its new place
+/// and not applied twice (no second reservation, no permanent decline).
+#[tokio::test]
+async fn r1_b1_a_moved_offer_through_apply_is_applied_once() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, _a, b, _pin) = pair("r1-moved-offer").await;
+    // A control plane with no link here: its events stay unacked, to read back.
+    let control = ControlId(cs::new_id());
+    let o = offer(RoleKind::Agent, WorkspaceSpec::Folder { path: "/Users/you/git/api".into() });
+    let cmd = wire::WireCommand {
+        cmd_seq: 7,
+        command: crate::execution::ids::CommandId(cs::new_id()),
+        lane: Lane::Run,
+        attempt: Some(o.attempt),
+        expected_revision: None,
+        body: wire::Command::Offer(o.clone()),
+    };
+    b.w.apply(control, &cmd).await.unwrap();
+    let before = unacked(&b, control);
+    assert!(before.iter().any(|e| e["type"] == "reserved"), "{before:?}");
+    b.w.journal(|j| j.retire(control, 1)).unwrap();
+    let moved = wire::WireCommand { cmd_seq: 1, ..cmd.clone() };
+    b.w.apply(control, &moved).await.unwrap();
+    assert_eq!(unacked(&b, control), before, "nothing new: not applied twice");
+    assert_eq!(b.w.read(|t| t.command(control, &moved)).unwrap().as_deref(), Some("accepted"), "journaled at its new place");
+    assert_eq!(b.w.journal(|j| j.commands_acked(control)).unwrap(), 1);
+}
+
+/// Review r1 B1 on two hubs: a run goes Running on mbp; its Offer,
+/// Prepare, Bind and Activate, journaled there, never had their acks reach
+/// the control plane (pending again), so the rotation moves all four to
+/// the new enrollment (cmd_seq 1 to 4). Through `apply`, each is
+/// journaled at its new place and applied once: no second pane, no
+/// decline, no refused activation; the attempt keeps running and ends.
+#[tokio::test]
+async fn r1_b1_commands_a_rotation_moved_are_applied_once() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-moved").await;
+    let run = a.submit(pin.worker, &b.work, "Moved, never twice");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let panes = b.world.blocks(None).len();
+    let code = rotate_code(&a, "mbp");
+    let p = b.w.prepare_rotation(None, &code).unwrap();
+    let moved = a.shared.lock().store.write(|tx| Ok(tx.conn().execute("UPDATE exec_outbox SET state = 'pending' WHERE run_id = ?1 AND n = 1", [run.hex()])?)).unwrap();
+    assert!(moved >= 4, "Offer, Prepare, Bind and Activate: {moved}");
+    crate::control::enroll::enroll(&a.shared, &p.enroll).unwrap();
+    let sent = b.w.finish_rotation().await.unwrap();
+    assert!(matches!(sent, Sent::Rotated(_)), "{sent:?}");
+    b.until("the moved commands are acknowledged", || {
+        let core = a.shared.lock();
+        let pending: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_outbox WHERE run_id = ?1 AND state = 'pending'", [run.hex()], |r| r.get(0)).unwrap();
+        pending == 0
+    })
+    .await;
+    // Their bodies say their new places; the worker journaled each there.
+    let kinds: Vec<String> = cs::outbox_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 })
+        .unwrap()
+        .iter()
+        .map(|c| serde_json::to_value(&c.body).unwrap()["type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(["offer", "prepare", "bind", "activate"].iter().all(|k| kinds.iter().any(|x| x == k)), "{kinds:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let events: Vec<String> = {
+        let core = a.shared.lock();
+        let mut st = core.store.conn().prepare("SELECT bytes FROM exec_events WHERE stream = ?1 ORDER BY seq").unwrap();
+        st.query_map([format!("attempt:{run}.1")], |r| r.get::<_, String>(0)).unwrap().map(|x| x.unwrap()).collect()
+    };
+    let count = |t: &str| events.iter().filter(|e| e.contains(&format!("\"type\":\"{t}\""))).count();
+    assert_eq!((count("declined"), count("activation_refused"), count("bound"), count("reserved")), (0, 0, 1, 1), "each applied once: {events:#?}");
+    assert_eq!(b.world.blocks(None).len(), panes, "no second pane");
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
+    let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
+    b.quit(&block);
+    until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
+    assert_eq!(a.attempt(run, 1).outcome, Some(crate::execution::codes::Outcome::Exited));
+}
+
+/// Review r1 B1 and S4 (§19.2, M3r1-S12): through `apply`, an Offer the
+/// grant doesn't allow is declined for the grant's reason, never
+/// permanently; one it allows is reserved.
+#[tokio::test]
+async fn r1_an_offer_outside_the_grant_is_declined_through_apply_never_permanently() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, _a, b, _pin) = pair("r1-grant").await;
+    let control = ControlId(cs::new_id());
+    let grant: crate::execution::worker::Grant = serde_json::from_value(json!({ "revision": 1, "roles": ["agent"], "max_slots": 4, "trust": "owner" })).unwrap();
+    b.w.set_grant(control, grant);
+    let mut seq = 0;
+    let mut send = |o: &wire::Offer| {
+        seq += 1;
+        wire::WireCommand {
+            cmd_seq: seq,
+            command: crate::execution::ids::CommandId(cs::new_id()),
+            lane: Lane::Run,
+            attempt: Some(o.attempt),
+            expected_revision: None,
+            body: wire::Command::Offer(o.clone()),
+        }
+    };
+    let reviewer = offer(RoleKind::Reviewer, WorkspaceSpec::Folder { path: "/Users/you/git/api".into() });
+    b.w.apply(control, &send(&reviewer)).await.unwrap();
+    let mut agent = offer(RoleKind::Agent, WorkspaceSpec::Folder { path: "/Users/you/git/web".into() });
+    agent.workspace_key = WorkspaceKey("folder:web".into());
+    b.w.apply(control, &send(&agent)).await.unwrap();
+    let ev = unacked(&b, control);
+    let declined = ev.iter().find(|e| e["type"] == "declined").expect("declined");
+    assert_eq!((declined["reason"].as_str(), declined["permanent"].as_bool()), (Some("grant_role"), Some(false)), "{declined}");
+    assert_eq!(ev.iter().filter(|e| e["type"] == "reserved").count(), 1, "the agent's is reserved: {ev:?}");
+}
