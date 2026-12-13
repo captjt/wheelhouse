@@ -23,6 +23,22 @@ drop_agent() { host_world "$1" --arg b "$2" '.sessions[0].windows[0].blocks |= m
 docket_of() { api "$(base "$1")/api/state" | jq -r --arg b "$2" '.agents[] | select(.block == $b) | .docket'; }
 took() { db "$1" "SELECT path || ' ' || branch FROM fleet_work WHERE docket = '$2' AND way = 'took' ORDER BY rowid DESC LIMIT 1"; }
 writer() { api "$(base "$1")/api/dockets/$2" | jq -r '.docket.writer + " " + (.docket.written_here | tostring)'; }
+# Until a hub has taken a docket's work in N times. A take-in under way
+# (git, and the fetch from the other Mac) is what it waits on, not the
+# clock: its time isn't counted, up to the fetch's own 300 s. One that
+# failed fails here, with its why, rather than waiting out a retry.
+work_in() { # hub docket n what
+  local h=$1 d=$2 n=$3 what=$4 w quiet=0 all=0
+  while [ "$quiet" -lt 60 ] && [ "$all" -lt 600 ]; do
+    [ "$(db "$h" "SELECT count(*) FROM fleet_work WHERE docket = '$d' AND way = 'took'")" = "$n" ] && return 0
+    w=$(api "$(base "$h")/api/dockets/$d/work" 2>/dev/null || echo '{}')
+    if jq -e '(.pending.tries // 0) >= 1' <<<"$w" >/dev/null 2>&1; then fail "$what: its take-in failed: $(jq -r '.pending.why' <<<"$w")"; fi
+    jq -e '.pending.running == true' <<<"$w" >/dev/null 2>&1 || quiet=$((quiet + 1))
+    all=$((all + 1))
+    sleep 0.5
+  done
+  fail "$what: $(api "$(base "$h")/api/dockets/$d/work" 2>/dev/null | jq -c .pending)"
+}
 
 step "a docket's pen: refused while an agent works it here, then given to the studio with its work"
 # Where git says a folder is: the scratch folder with its links resolved.
@@ -68,7 +84,7 @@ drop_agent mbp block:agent-pen
 until_ "mbp's agent is still on $PD" sh -c "! curl -fsS $(base mbp)/api/dockets/$PD | jq -e '.docket.agents | any(.on)'"
 as mbp "$wh" pen give "$PD" >"$t/give" 2>&1 || fail "wh pen give $PD: $(cat "$t/give")"
 grep -q "pen went to studio" "$t/give" && grep -q "kept as it was: $t/mbp/api" "$t/give" || fail "wh pen give said: $(cat "$t/give")"
-until_ "the studio didn't take $PD's work in: $(as studio "$wh" pen work "$PD" 2>&1)" sh -c "[ -n \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT 1 FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" ]"
+work_in studio "$PD" 1 "the studio didn't take $PD's work in"
 read -r spath sbranch <<<"$(took studio "$PD")"
 [ "$spath" = "$real_t/studio/api-$PD" ] && [ "$sbranch" = "wh/$PD" ] || fail "taken in at $spath on $sbranch"
 [ "$(cat "$spath/x")" = "$(printf '1\nnot committed')" ] && [ "$(cat "$spath/y")" = "not pushed" ] || fail "the work in $spath: $(gitq -C "$spath" status --porcelain)"
@@ -86,7 +102,7 @@ code=$(try -X POST "$(base mbp)/api/dockets/$PD/set" -d '{"title": "renamed on m
 [ "$code" != 200 ] || fail "mbp renamed a docket the studio writes"
 printf '1\nchanged on the studio\n' >"$spath/x"
 as studio "$wh" pen give "$PD" >"$t/give" 2>&1 || fail "wh pen give $PD on the studio: $(cat "$t/give")"
-until_ "mbp didn't take $PD's work back" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 1 ]"
+work_in mbp "$PD" 1 "mbp didn't take $PD's work back"
 [ "$(took mbp "$PD")" = "$t/mbp/api feat/pen" ] || fail "taken back at $(took mbp "$PD")"
 [ "$(cat "$t/mbp/api/x")" = "$(printf '1\nchanged on the studio')" ] || fail "mbp's worktree: $(cat "$t/mbp/api/x")"
 [ ! -e "$t/mbp/api-$PD" ] || fail "a second worktree on mbp"
@@ -96,12 +112,12 @@ ok "written on the studio and read on mbp, mbp's rename refused; back in $t/mbp/
 step "asked for from the studio; never passed to a Mac that's asleep; every record verifies"
 as studio "$wh" pen ask "$PD" >"$t/ask" 2>&1 || fail "wh pen ask $PD: $(cat "$t/ask")"
 until_ "the studio doesn't write $PD after asking" sh -c "[ \"\$(curl -fsS $(base studio)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
-until_ "the studio didn't take $PD's work in again" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 2 ]"
+work_in studio "$PD" 2 "the studio didn't take $PD's work in again"
 [ "$(took studio "$PD")" = "$spath wh/$PD" ] || fail "asked for, taken in at $(took studio "$PD")"
 as studio "$wh" pen give "$PD" >/dev/null 2>&1 || fail "given back from the studio"
 until_ "mbp doesn't write $PD again" sh -c "[ \"\$(curl -fsS $(base mbp)/api/dockets/$PD | jq -r '.docket.written_here')\" = true ]"
 # Its pen goes nowhere from mbp until the work it brought is in.
-until_ "mbp didn't take $PD's work back again" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT count(*) FROM fleet_work WHERE docket = '$PD' AND way = 'took'\")\" = 2 ]"
+work_in mbp "$PD" 2 "mbp didn't take $PD's work back again"
 as mbp "$wh" pen work "$PD" >"$t/work" 2>&1 || fail "wh pen work $PD: $(cat "$t/work")"
 grep -q "^Taken in from studio .*: $t/mbp/api on feat/pen" "$t/work" && ! grep -q "Still to come" "$t/work" || fail "wh pen work $PD on mbp said: $(cat "$t/work")"
 stop studio
