@@ -1825,6 +1825,35 @@ mod tests {
             assert_eq!(asked, 1);
         }
 
+        /// V11b (review m1-d1 r2): the cancel, then the create's reply (A31s),
+        /// and the close after the commit fails (as a restart between the two
+        /// would leave it): the pane stays, its agent running. The sweep
+        /// issues the close again; the tracker then ends it `canceled`, once,
+        /// with no pane left on mini.
+        #[tokio::test]
+        async fn r3_v11b_a_close_that_failed_after_a31s_goes_again_on_the_sweep() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("v11b").await;
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(true));
+            let (run, d) = submit(&h, "Its close fails after a cancel");
+            let block = held_pane(&h).await;
+            cancel(&h, run);
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["hold_reply"] = json!(false);
+                v["hosts"]["mini"]["fail_close"] = json!(1);
+            });
+            h.until("A31s, and its close failed", || h.world.read()["hosts"]["mini"]["fail_close"] == 0).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(h.world.blocks(Some("mini")).len(), 1, "the pane stays, its close failed");
+            assert_eq!(attempt(&h, run).phase, AttemptPhase::Stopping);
+            let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), std::time::Instant::now());
+            let s = crate::control::liveness::sweep(&h.shared, &mut st, std::time::Instant::now()).await;
+            assert_eq!(s.closed, [AttemptRef { run, n: 1 }]);
+            assert!(h.world.blocks(Some("mini")).is_empty(), "closed again");
+            crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+            ended_once(&h, run, &d);
+        }
+
         /// A basic run accepted and placed (A30) on a hub with no loop: its
         /// create is the test's to run.
         fn placed() -> (Shared, crate::control::accept::Accepted) {

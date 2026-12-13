@@ -200,6 +200,10 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         Edge::A26 | Edge::A33 => {
             let mut d = observed("quarantined");
             d["reason"] = reason(next.reason);
+            // V11: stalled while stopping, for the attention item to say.
+            if a.phase == AttemptPhase::Stopping {
+                d["was"] = Value::String("stopping".into());
+            }
             put(tx, s, entry("observed", d, Vec::new()), true)?;
         }
         Edge::A16 | Edge::A17 | Edge::A17w => {

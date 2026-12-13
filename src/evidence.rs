@@ -167,6 +167,16 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
     for (r, a) in held {
         let Some(st) = states.iter().find(|s| s.id == r.docket) else { continue };
         let (run, attempt) = (r.alias(), format!("{}.{}", r.alias(), a.n));
+        // V11b: stalled while stopping (its run canceled): its pane closed,
+        // then resolved, or marked lost; a retry would start it again.
+        if a.reason == Some(crate::execution::codes::ReasonCode::Stalled) && r.desired == crate::execution::state::Desired::Cancel && stalled_stopping(core, &r, &a) {
+            out.push(json!({
+                "docket": r.docket, "title": st.title, "kind": "quarantined", "run": r.run_id.hex(), "at": a.updated_at,
+                "text": format!("{attempt} stalled while stopping: close its pane and resolve it, or mark it lost"),
+                "actions": [format!("wh run show {run}"), format!("wh run resolve {run} --as canceled --reason TEXT"), format!("wh run mark-lost {run} --reason TEXT")],
+            }));
+            continue;
+        }
         let text = match a.reason {
             Some(crate::execution::codes::ReasonCode::Stalled) => {
                 let was = if stalled_uncertain(core, &r, &a) { "while uncertain" } else { "starting" };
@@ -183,6 +193,35 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
         }));
     }
     out
+}
+
+/// Whether a stalled attempt stalled in Stopping (V11b): its A33 entry
+/// says `was: stopping`. Read once per attempt revision, and kept.
+fn stalled_stopping(core: &Core, r: &crate::control::store::RunRow, a: &crate::control::store::AttemptRow) -> bool {
+    type Kept = std::collections::HashMap<crate::execution::ids::AttemptRef, (u64, bool)>;
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
+    let me = a.attempt_ref();
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some((rev, was)) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(&me)
+        && *rev == a.revision
+    {
+        return *was;
+    }
+    let run = r.run_id.hex();
+    let was = core.store.entries(&r.docket).ok().is_some_and(|entries| {
+        entries
+            .iter()
+            .rev()
+            .filter_map(|s| s.entry().ok())
+            .find(|e| e.kind == "observed" && e.data["event"] == "quarantined" && e.data["run"] == run.as_str() && e.data["attempt"].as_u64() == Some(a.n as u64))
+            .is_some_and(|e| e.data["was"] == "stopping")
+    });
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    kept.insert(me, (a.revision, was));
+    was
 }
 
 /// Whether a stalled attempt was uncertain when it stalled (A33 leaves

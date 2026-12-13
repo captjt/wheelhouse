@@ -120,6 +120,8 @@ pub struct Swept {
     pub moved: Vec<(AttemptRef, Edge)>,
     /// Attempts A33 quarantined.
     pub quarantined: Vec<AttemptRef>,
+    /// Basic or attached attempts in Stopping whose close went again (V11b).
+    pub closed: Vec<AttemptRef>,
 }
 
 impl Sweep {
@@ -143,8 +145,9 @@ impl Sweep {
             if s.phase != a.phase || s.revision != a.revision {
                 *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
             }
+            // V11b: Stopping is bounded as Starting is.
             let stall = match a.phase {
-                AttemptPhase::Starting => self.settings.starting_stall,
+                AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
                 _ => self.settings.unknown_stall,
             };
             if now.saturating_duration_since(s.since) < stall {
@@ -167,12 +170,13 @@ impl Sweep {
     }
 }
 
-/// The current attempts in Starting or Unknown, with their runs.
+/// The current attempts in Starting, Unknown or Stopping (V11b), with
+/// their runs.
 fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     let c = core.store.conn();
     let mut st = c.prepare(
         "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
-         WHERE a.phase IN ('starting', 'unknown') ORDER BY a.run_id, a.n",
+         WHERE a.phase IN ('starting', 'unknown', 'stopping') ORDER BY a.run_id, a.n",
     )?;
     let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
@@ -189,6 +193,20 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
 /// still where they were.
 pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     let mut out = Swept::default();
+    // V11b: a basic or attached attempt in Stopping whose pane is live gets
+    // its close again, on every sweep (the first at boot), until the
+    // tracker ends it: a close that failed, or a restart between the
+    // cancel's commit and its close, never leaves its agent running.
+    let closes = stuck_closes(&shared.lock()).unwrap_or_else(|e| {
+        say!("runs: the stopping attempts couldn't be read: {e:#}");
+        Vec::new()
+    });
+    for (a, session, block) in closes {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {a}'s pane {block} didn't close again: {e:#}");
+        }
+        out.closed.push(a);
+    }
     let (due, control) = {
         let core = shared.lock();
         let due = st.due(&core, now).unwrap_or_else(|e| {
@@ -211,6 +229,9 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
                 Some(c) => (st.pass)(c, d.attempt).await,
                 None => Ran::No,
             },
+            // A basic or attached attempt in Stopping: its pass is the close
+            // this sweep issued again (V11b).
+            AttemptKind::Basic | AttemptKind::Attached if d.phase == AttemptPhase::Stopping => Ran::Found(None),
             // A basic attempt has no journal: its way back is its pane found
             // by its label (A31a, V1), which the pass looks for once more.
             AttemptKind::Basic => {
@@ -238,6 +259,21 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
     }
     out
+}
+
+/// V11b: the basic and attached attempts in Stopping whose binding is live
+/// with a block: (attempt, session, block), to close again.
+fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
+    let mut out = Vec::new();
+    for (_, a) in waiting(core)? {
+        if a.phase != AttemptPhase::Stopping || !matches!(a.kind, AttemptKind::Basic | AttemptKind::Attached) {
+            continue;
+        }
+        if let Some((session, block)) = super::dispatch::live_pane(core.store.conn(), a.attempt_ref())? {
+            out.push((a.attempt_ref(), session, block));
+        }
+    }
+    Ok(out)
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as
