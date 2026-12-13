@@ -229,8 +229,10 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         }
         d["worker"] = Value::String(worker_label.clone());
         // An agent starting refuses on a pen that's away (N1): never queued.
-        // A start under way when the cancel committed (A20a, A31s, V10) queues instead.
-        put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s))?;
+        // A start under way when the cancel committed (A20a, A31s, V10) queues
+        // instead, as does a canceled run's pane adopted to close it (V11e).
+        let canceled = step.edge == Edge::A31a && run.desired == crate::execution::state::Desired::Cancel;
+        put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s) || canceled)?;
     }
     if ended {
         let end = fx.end.as_ref().expect("checked above");

@@ -1036,3 +1036,28 @@ fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() 
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a adopted its pane");
     assert_eq!(core.agents.by_block.get("block:bu1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "on its own docket");
 }
+
+/// V11e (review m1-d1 r2, reviewer A's probe 3): a canceled basic run
+/// whose create's outcome is unknown (here A20u; a forced give's cancel
+/// during the create leaves A31us, the same), its docket's pen away. Its
+/// pane turns up: adopted (A31a) whatever the pen, so it's closed, its
+/// claim queued for the pen (V2). Before, it wasn't adopted, and nothing
+/// closed it.
+#[test]
+fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let dir = std::env::temp_dir().join(format!("wh-test-v11e-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let (acc, me) = basic_unknown_run(&mut core, "efefefefefefefefefefefefefefefef", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
+    on_host(&mut core, "mini", "block:pe1", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a, to close it");
+    assert_eq!(core.agents.by_block.get("block:pe1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "followed, so its close ends it");
+    let q = crate::control::record_outbox::queued(core.store.conn(), &acc.docket).unwrap();
+    assert!(q.iter().any(|x| x.kind == "claim"), "its claim waits for the pen: {:?}", q.iter().map(|x| &x.kind).collect::<Vec<_>>());
+}

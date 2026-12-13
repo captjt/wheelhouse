@@ -564,18 +564,21 @@ fn basic_label(core: &Core, run: &cs::RunRow) -> Option<String> {
 /// create's outcome unknown) and whose pane is one named `names` on
 /// `host`'s Rex: the tracker adopts that pane by its label (A31a). Only on
 /// a docket this hub writes now: an agent starting there can't wait for
-/// its pen (N1).
+/// its pen (N1). A canceled run's is adopted whatever the pen, to close it
+/// (V11e): its claim and its end wait for the pen (V2).
 fn basic_unknown(core: &Core, docket: &str, names: &[String], host: &str, runtime: crate::runtime::Kind) -> Option<(cs::RunRow, cs::AttemptRow)> {
-    if runtime != crate::runtime::Kind::Rex || !core.writable(docket) {
+    if runtime != crate::runtime::Kind::Rex {
         return None;
     }
+    let writable = core.writable(docket);
     let c = core.store.conn();
     let runs = cs::runs_on(c, docket).ok()?;
     runs.into_iter().find_map(|r| {
         let a = cs::attempt(c, crate::execution::ids::AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
         let on = matches!(r.spec().ok()?.placement, crate::execution::spec::Placement::Basic { host: h } if h == host);
         let named = basic_label(core, &r).is_some_and(|l| names.contains(&l));
-        (a.kind == AttemptKind::Basic && a.phase == crate::execution::state::AttemptPhase::Unknown && on && named).then_some((r, a))
+        let canceled = r.desired == crate::execution::state::Desired::Cancel;
+        (a.kind == AttemptKind::Basic && a.phase == crate::execution::state::AttemptPhase::Unknown && on && named && (writable || canceled)).then_some((r, a))
     })
 }
 
