@@ -65,6 +65,20 @@
   min-width: 28px;
   text-align: right;
 }
+/* A long worker label gives way, with an ellipsis; the alias, status and age never do. */
+.run-top > .run-alias,
+.run-top > .run-chip,
+.run-top > .run-when,
+.worker-top > .run-chip,
+.worker-top > .run-when {
+  flex-shrink: 0;
+}
+.run-top > .run-worker,
+.worker-top > .worker-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .run-why {
   color: var(--text-2);
   font-size: 12.5px;
@@ -199,6 +213,13 @@
 .run-none {
   margin: 14px 0 0;
 }
+.run-why-not {
+  margin: 8px 0 0;
+}
+.run-said .btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
 .run-form {
   margin-top: 14px;
   padding-top: 12px;
@@ -259,6 +280,10 @@
 .att-quarantined {
   color: var(--error);
   background: var(--danger-tint);
+}
+.att-run-there {
+  display: block;
+  margin-top: 6px;
 }
 .att-run-actions {
   display: flex;
