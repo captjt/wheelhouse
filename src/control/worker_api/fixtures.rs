@@ -94,7 +94,7 @@ fn who() -> Authed {
 }
 
 /// S-61/r1, as exchange.json's run: vector A pinned to mbp, its Launch the
-/// fixture's (the token, and `WH_RUN`, `WH_BINDING`, `WH_SOCKET`).
+/// fixture's (its token, and the run's, binding's and socket's variables).
 fn s61(shared: &Shared, x: &Value) {
     let launch: wire::Launch =
         serde_json::from_value(serde_json::from_str::<Value>(x["exchanges"][3]["response_bytes"].as_str().unwrap()).unwrap()["commands"][0]["body"]["body"]["launch"].clone())
