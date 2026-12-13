@@ -36,7 +36,7 @@ pub fn of(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value> {
         let head: String = req[0].1.head.chars().take(7).collect();
         let names: Vec<String> = req.iter().map(|(n, _)| format!("`{n}`")).collect();
         let at = req.iter().map(|(_, c)| c.at.clone()).max().unwrap_or_default();
-        let seq = entries.iter().rev().find(|(_, e)| e.kind == "check").map(|(s, _)| *s);
+        let seq = entries.iter().rev().find(|(_, e)| e.kind == "check" && e.data.get("reported_by").is_none()).map(|(s, _)| *s);
         out.push(json!({ "how": "witnessed", "what": format!("{} passed at {head}", names.join(", ")), "seq": seq, "at": at }));
     }
     for (seq, e) in entries.iter().rev() {
@@ -69,6 +69,8 @@ pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
             let mut d = e.data.clone();
             d["seq"] = json!(seq);
             d["at"] = json!(e.at);
+            // Witnessed, or said: a remote run's worker reported it (S1).
+            d["mark"] = json!(crate::record::mark(e));
             if let Some(n) = d["name"].as_str() {
                 last.insert(n.to_string(), d);
             }

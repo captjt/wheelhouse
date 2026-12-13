@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// The stand-in agent: it runs, as its own children, each command the
 /// test leaves in its run's queue, in order, and keeps what each printed.
 /// One queue per run (`WH_RUN`), so two runs' agents never share one.
-fn driver(b: &Mac) {
+pub(crate) fn driver(b: &Mac) {
     let q = b.dir.0.join("q");
     std::fs::create_dir_all(&q).unwrap();
     let script = format!(
@@ -46,18 +46,18 @@ done
 }
 
 /// A run's pane, as the test drives its stand-in agent.
-struct Pane {
+pub(crate) struct Pane {
     q: PathBuf,
     n: usize,
 }
 
 impl Pane {
-    fn of(b: &Mac, run: RunId) -> Pane {
+    pub(crate) fn of(b: &Mac, run: RunId) -> Pane {
         Pane { q: b.dir.0.join("q").join(run.hex()), n: 0 }
     }
 
     /// Run `script` in the pane, as the agent's child: its exit, stdout, stderr.
-    async fn sh(&mut self, script: &str) -> (i32, String, String) {
+    pub(crate) async fn sh(&mut self, script: &str) -> (i32, String, String) {
         let i = self.n;
         self.n += 1;
         std::fs::create_dir_all(&self.q).unwrap();
@@ -77,12 +77,12 @@ impl Pane {
     }
 
     /// `wh ARGS` in the pane: the real CLI, from the agent.
-    async fn wh(&mut self, args: &str) -> (i32, String, String) {
+    pub(crate) async fn wh(&mut self, args: &str) -> (i32, String, String) {
         self.sh(&format!("'{}' {args}", wh_bin().display())).await
     }
 
     /// `wh ARGS`, which must succeed: its stdout.
-    async fn ok(&mut self, args: &str) -> String {
+    pub(crate) async fn ok(&mut self, args: &str) -> String {
         let (rc, out, err) = self.wh(args).await;
         assert_eq!(rc, 0, "wh {args}: {err}{out}");
         out
@@ -90,7 +90,7 @@ impl Pane {
 }
 
 /// A real PNG's header, as the images module reads one: `w` by `h`.
-fn png(w: u32, h: u32, salt: u8) -> Vec<u8> {
+pub(crate) fn png(w: u32, h: u32, salt: u8) -> Vec<u8> {
     let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
     b.extend(w.to_be_bytes());
     b.extend(h.to_be_bytes());
@@ -98,31 +98,42 @@ fn png(w: u32, h: u32, salt: u8) -> Vec<u8> {
     b
 }
 
-fn sha(b: &[u8]) -> String {
+pub(crate) fn sha(b: &[u8]) -> String {
     format!("sha256:{}", crate::record::hex::encode(&sha2::Sha256::digest(b)))
 }
 
-fn git_repo(dir: &Path) {
-    for args in [vec!["init", "-q"], vec!["-c", "user.name=Dana", "-c", "user.email=dana@acme.test", "commit", "-q", "--allow-empty", "-m", "start"]] {
+/// A repo whose origin is acme/api: what the run's folder's memories are
+/// (its worker reads it, M2-C r1, S4).
+pub(crate) fn git_repo(dir: &Path) {
+    for args in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", "git@github.com:acme/api.git"],
+        vec!["-c", "user.name=Dana", "-c", "user.email=dana@acme.test", "commit", "-q", "--allow-empty", "-m", "start"],
+    ] {
         let ok = std::process::Command::new("git").args(&args).current_dir(dir).status().unwrap().success();
         assert!(ok, "git {args:?}");
     }
 }
 
-fn owner() -> Caller {
+pub(crate) fn owner() -> Caller {
     Caller { addr: ME.into(), block: None, session: None, who: Who::Owner }
 }
 
 /// The run's binding on the Studio, live.
-fn bound(a: &Plane, run: RunId) -> cs::BindingRow {
+pub(crate) fn bound(a: &Plane, run: RunId) -> cs::BindingRow {
     cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap()
 }
 
-fn token_of(b: &Mac, run: RunId) -> String {
+/// The pid of the process in `block`: the run's agent (its wrapper's, after exec).
+pub(crate) fn agent_pid(b: &Mac, block: &str) -> i32 {
+    b.world.blocks(None).into_iter().find(|x| x["block_id"] == block).and_then(|x| x["pid"].as_i64()).expect("the pane runs a process") as i32
+}
+
+pub(crate) fn token_of(b: &Mac, run: RunId) -> String {
     std::fs::read_to_string(b.w.run_dir(AttemptRef { run, n: 1 }).unwrap().join("token")).unwrap()
 }
 
-async fn until(what: &str, mut f: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut f: impl FnMut() -> bool) {
     for _ in 0..400 {
         if f() {
             return;
@@ -133,7 +144,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// One request over a unix socket, from this process: not a run's pane.
-async fn raw(sock: &Path, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+pub(crate) async fn raw(sock: &Path, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
     let req = format!(
@@ -347,10 +358,13 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     assert!(!a.shared.lock().agents.by_block.contains_key(&block), "a remote block never enters the tracker");
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "mbp's hub makes no docket for the run's pane");
     // A hook that reached mbp's hub without the run's token (a Rex restore
-    // lost the pane's variables): the worker makes it the same event.
-    assert!(!b.w.remote_hook("block:nobody", "Stop", "claude-code", &json!({})).unwrap(), "no run holds that pane");
+    // lost the pane's variables): the worker makes it the same event, for
+    // a process in the pane (its agent's own here), never for this test's.
+    let agent_pid = agent_pid(&b, &block);
+    assert!(!b.w.remote_hook("block:nobody", agent_pid, "Stop", "claude-code", &json!({})).await.unwrap(), "no run holds that pane");
     let said = json!({ "session_id": "s-1", "last_assistant_message": "Back after a restore." });
-    assert!(b.w.remote_hook(&block, "Stop", "claude-code", &said).unwrap());
+    assert!(b.w.remote_hook(&block, std::process::id() as i32, "Stop", "claude-code", &said).await.is_err(), "not from the pane");
+    assert!(b.w.remote_hook(&block, agent_pid, "Stop", "claude-code", &said).await.unwrap());
     until("its second turn", || entries(&a, &docket).iter().any(|x| x.kind == "turn" && x.body.as_deref() == Some("Back after a restore."))).await;
     // The other shape a worker may send: the payload whole, under `payload`.
     let control = a.shared.lock().store.conn().query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |r| r.get::<_, String>(0)).unwrap();
@@ -360,13 +374,13 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     until("the nested hook's turn", || entries(&a, &docket).iter().any(|x| x.kind == "turn" && x.body.as_deref() == Some("Nested, as the partition sends it."))).await;
     // `/clear`: another session in the pane ends the attempt, new_session.
     let token = token_of(&b, run);
-    assert!(check(a.shared.lock().store.conn(), token.trim(), None).unwrap().is_ok());
+    assert!(check(a.shared.lock().store.conn(), token.trim(), Some(pin.worker)).unwrap().is_ok());
     assert_eq!(p.sh(&hook("SessionStart", json!({ "session_id": "s-2", "source": "clear" }))).await.0, 0);
     until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
     let at = a.attempt(run, 1);
     assert_eq!((at.outcome, at.end_reason), (Some(crate::execution::codes::Outcome::Exited), Some(crate::execution::codes::ReasonCode::NewSession)));
     assert!(!entries(&a, &docket).iter().any(|x| x.kind == "claim" && x.data["session"] == "s-2"), "the new session isn't the run's");
-    let refused = check(a.shared.lock().store.conn(), token.trim(), None).unwrap().unwrap_err();
+    let refused = check(a.shared.lock().store.conn(), token.trim(), Some(pin.worker)).unwrap().unwrap_err();
     assert_eq!(refused.code, ErrorCode::Unauthenticated, "its token died with it: {}", refused.message);
 }
 
@@ -417,15 +431,19 @@ async fn t10_only_the_runs_own_pane_and_token_reach_the_studio() {
     let dump: String = a.shared.lock().store.conn().query_row("SELECT group_concat(token_id || hash || scope || expires_at) FROM exec_tokens", [], |r| r.get(0)).unwrap();
     assert!(!dump.contains(token.trim()), "the secret isn't kept");
     let activation = cs::activation_of(a.shared.lock().store.conn(), binding).unwrap().unwrap().0;
-    let again = claim(a.shared.lock().store.conn(), pin.worker, activation).unwrap().unwrap_err();
-    assert_eq!(again.code, ErrorCode::Gone, "a second claim is 410");
+    let other_hash = hash("whrun1_someoneelsessecretsomeoneelsessecretsomeo");
+    let again = claim(a.shared.lock().store.conn(), pin.worker, &ClaimReq { activation, generation: 1, hash: other_hash }).unwrap().unwrap_err();
+    assert_eq!(again.code, ErrorCode::Gone, "another hash for a claimed binding and generation is 410");
 
-    // Straight to the Studio with the bearer (a sandbox's way): a docket in
-    // the body is ignored, and nothing outside §9.6's routes is there.
+    // From the pane, raw: a docket in the body is ignored.
+    let raw_note = format!(
+        "curl -s --unix-socket \"$WH_SOCKET\" -H \"Authorization: Bearer $(cat \"$WH_RUN_TOKEN_FILE\")\" -H 'Content-Type: application/json' -d '{}' http://localhost/agent/v1/note",
+        json!({ "body": "Scoped by its token.", "docket": docket2 })
+    );
+    let (rc, out, err) = p.sh(&raw_note).await;
+    assert_eq!(rc, 0, "{out}{err}");
+    assert!(entries(&a, &docket).iter().any(|x| x.body.as_deref() == Some("Scoped by its token.")), "{out}");
     let client = reqwest::Client::new();
-    let res = client.post(format!("{}/agent/v1/note", a.url())).bearer_auth(token.trim()).json(&json!({ "body": "Scoped by its token.", "docket": docket2 })).send().await.unwrap();
-    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
-    assert!(entries(&a, &docket).iter().any(|x| x.body.as_deref() == Some("Scoped by its token.")));
     assert!(!entries(&a, &docket2).iter().any(|x| x.body.as_deref() == Some("Scoped by its token.")), "never the docket the body named");
     for path in ["approve", "deny", "pick", "settings", "pen", "start", "cancel", "publish", "runs", "dockets/S-1/approve"] {
         let res = client.post(format!("{}/agent/v1/{path}", a.url())).bearer_auth(token.trim()).json(&json!({})).send().await.unwrap();
@@ -433,18 +451,20 @@ async fn t10_only_the_runs_own_pane_and_token_reach_the_studio() {
     }
     let res = client.get(format!("{}/agent/v1/brief", a.url())).send().await.unwrap();
     assert_eq!(res.status(), 401, "no token, no brief");
+    let res = client.get(format!("{}/agent/v1/brief", a.url())).bearer_auth(token.trim()).send().await.unwrap();
+    assert_eq!(res.status(), 401, "a host worker's run's token alone, without its worker, is refused (B1)");
 
     // Renewed while its binding lives; expired; dead with a new generation.
     let c = || a.shared.lock();
     c().store.conn().execute("UPDATE exec_tokens SET expires_at = ?1", [crate::time::ms_ago(-3600)]).unwrap();
-    assert!(check(c().store.conn(), token.trim(), None).unwrap().is_ok());
+    assert!(check(c().store.conn(), token.trim(), Some(pin.worker)).unwrap().is_ok());
     let renewed: String = c().store.conn().query_row("SELECT expires_at FROM exec_tokens WHERE hash = ?1", [hash(token.trim())], |r| r.get(0)).unwrap();
     assert!(renewed > crate::time::ms_ago(-11 * 3600), "renewed to 12 hours: {renewed}");
     c().store.conn().execute("UPDATE exec_tokens SET expires_at = ?1 WHERE hash = ?2", params![crate::time::ms_ago(60), hash(token.trim())]).unwrap();
-    assert!(check(c().store.conn(), token.trim(), None).unwrap().unwrap_err().message.contains("expired"));
+    assert!(check(c().store.conn(), token.trim(), Some(pin.worker)).unwrap().unwrap_err().message.contains("expired"));
     c().store.conn().execute("UPDATE exec_tokens SET expires_at = ?1 WHERE hash = ?2", params![crate::time::ms_ago(-3600), hash(token.trim())]).unwrap();
     c().store.conn().execute("UPDATE exec_bindings SET generation = generation + 1 WHERE binding_id = ?1", [binding.hex()]).unwrap();
-    assert!(check(c().store.conn(), token.trim(), None).unwrap().is_err(), "a newer generation revokes it");
+    assert!(check(c().store.conn(), token.trim(), Some(pin.worker)).unwrap().is_err(), "a newer generation revokes it");
     let revoked: Option<String> = c().store.conn().query_row("SELECT revoked_at FROM exec_tokens WHERE hash = ?1", [hash(token.trim())], |r| r.get(0)).unwrap();
     assert!(revoked.is_some());
     // Through another worker than its run's: refused.
@@ -453,6 +473,6 @@ async fn t10_only_the_runs_own_pane_and_token_reach_the_studio() {
     assert_eq!(check(c().store.conn(), token2.trim(), Some(other_worker)).unwrap().unwrap_err().code, ErrorCode::Forbidden);
     // The sweep revokes a token whose attempt ended.
     c().store.conn().execute("UPDATE exec_attempts SET phase = 'ended' WHERE run_id = ?1", [run2.hex()]).unwrap();
-    let (revoked, _) = sweep(c().store.conn(), |_| true).unwrap();
+    let revoked = sweep(c().store.conn()).unwrap();
     assert_eq!(revoked, 1);
 }

@@ -307,9 +307,9 @@ pub fn passed_at(specs: &[CheckSpec], entries: &[Entry], head: &str) -> std::res
     if why.is_empty() { Ok(()) } else { Err(why.join(", ")) }
 }
 
-/// The entries of one run.
+/// The witnessed entries of one run: never a reported one (M2-C r1, S1).
 pub fn of_run<'a>(entries: &'a [Entry], run: &str) -> Vec<&'a Entry> {
-    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run).collect()
+    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run && e.data.get("reported_by").is_none()).collect()
 }
 
 /// The last lines of a check's output, for a prompt or a gate.

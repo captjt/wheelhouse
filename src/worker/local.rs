@@ -100,7 +100,11 @@ const DUPLICATE: &str = "Another pane already holds this launch: this one gets n
 /// §8.3 step 2. Void: 410, and the worker closes the pane. Another pane or
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
-async fn register(State(w): State<Worker>, Json(b): Json<RegisterBody>) -> Response {
+async fn register(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<RegisterBody>) -> Response {
+    // The pid it names is the caller's own, as the kernel says (M2-C r1).
+    if peer.is_some_and(|p| p != b.pid as i32) {
+        return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own.");
+    }
     match w.register(&b) {
         Ok(r) => r,
         Err(e) => failed(e),
@@ -158,7 +162,16 @@ impl Worker {
 
 /// §8.3 steps 3 and 4: the same `Launch` to the same registered wrapper,
 /// consumed once (V6: never for a void launch).
-async fn activate(State(w): State<Worker>, Json(b): Json<ActivateBody>) -> Response {
+async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
+    // Only the registered wrapper, or a process under it, asks for its
+    // Launch (M2-C r1).
+    if let Some(p) = peer
+        && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
+        && let Some(r) = &l.registered
+        && !descends(&ancestry().await, p, r.pid as i32)
+    {
+        return error(ErrorCode::Forbidden, "This launch's Launch goes to its own wrapper.");
+    }
     let until = tokio::time::Instant::now() + w.settings.activate_hold;
     loop {
         let notified = w.activations.notified();
@@ -219,7 +232,7 @@ impl Worker {
             launch.env.insert("WH_BINDING".into(), l.binding.hex());
             launch.env.remove(TOKEN_FILE);
             if launch.token {
-                match self.run_token(&l, a.activation).await {
+                match self.run_token(&l).await {
                     Ok(Some(file)) => {
                         launch.env.insert(TOKEN_FILE.into(), file.to_string_lossy().into_owned());
                     }
@@ -417,34 +430,61 @@ impl Worker {
         Ok(base.join("runs").join(format!("{}.{}", a.run, a.n)))
     }
 
-    /// §10.7 step 1: the run's token, claimed once and written to
-    /// `<run dir>/token` (0600). One already written (a wrapper that asked
-    /// again, a restart) is used again. `None` when the control plane says
-    /// it was claimed before and its secret isn't here: the agent runs
-    /// without one. An error when it can't be reached: ask again.
-    pub async fn run_token(&self, l: &super::journal::Launch, activation: crate::execution::ids::ActivationId) -> anyhow::Result<Option<std::path::PathBuf>> {
+    /// The secret of a launch's run token, minted by this worker for its
+    /// binding and generation (V15): made again whenever it's needed,
+    /// never stored, never read back from the agent's file.
+    pub fn run_secret(&self, l: &super::journal::Launch) -> String {
+        crate::control::agent_api::mint(&self.signer.key(), l.control, l.binding, l.generation)
+    }
+
+    /// §10.7 step 1 (V15): claim the launch's token (its hash only) and
+    /// write the secret to `<run dir>/token` (0600). A claim is idempotent,
+    /// so a reply lost on its way, or a restart, only claims it again.
+    /// `None` when the control plane refuses it: the agent runs without
+    /// one. An error when it can't be reached: ask again.
+    pub async fn run_token(&self, l: &super::journal::Launch) -> anyhow::Result<Option<std::path::PathBuf>> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _one = CLAIMING.lock().await;
+        if !self.claim_token(l, true).await? {
+            return Ok(None);
+        }
+        let secret = self.run_secret(l);
         let dir = self.run_dir(l.attempt)?;
         let file = dir.join("token");
-        if std::fs::read_to_string(&file).is_ok_and(|s| crate::control::agent_api::is_secret(s.trim())) {
+        if std::fs::read_to_string(&file).is_ok_and(|s| s.trim() == secret) {
             return Ok(Some(file));
         }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let tmp = dir.join(format!("token.{}", crate::control::store::new_id().short()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(secret.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &file)?;
+        Ok(Some(file))
+    }
+
+    /// Claim, or renew, the launch's token at its generation: at its
+    /// activation (`now`), and before an agent's request once the last
+    /// claim is older than `RENEW_AFTER` (a live run's token is renewed
+    /// only by its worker, B2). True when the control plane holds it.
+    pub async fn claim_token(&self, l: &super::journal::Launch, now: bool) -> anyhow::Result<bool> {
+        let key = (self.worker, l.binding, l.generation);
+        if !now && claimed(|m| m.get(&key).is_some_and(|t| t.elapsed() < RENEW_AFTER)) {
+            return Ok(true);
+        }
+        let activation = l.activation.as_ref().map(|a| a.activation).ok_or_else(|| anyhow::anyhow!("{} isn't activated", l.attempt))?;
         let pin = self.pins()?.into_iter().find(|p| p.control == l.control).ok_or_else(|| anyhow::anyhow!("{}'s control plane isn't pinned here", l.attempt))?;
         let session = self.link(l.control).session.ok_or_else(|| anyhow::anyhow!("the link to {} isn't registered", pin.endpoint))?;
-        let body = serde_json::to_vec(&json!({ "activation": activation }))?;
-        let (status, headers, bytes) = signed(self, &pin, "POST", "/worker/v1/tokens/claim", body, None, std::time::Duration::from_secs(30)).await?;
+        let req = crate::control::agent_api::ClaimReq { activation, generation: l.generation, hash: crate::control::agent_api::hash(&self.run_secret(l)) };
+        let (status, headers, bytes) = signed(self, &pin, "POST", "/worker/v1/tokens/claim", serde_json::to_vec(&req)?, None, std::time::Duration::from_secs(30)).await?;
         match status {
             200 => {}
-            410 => {
-                say!("worker: {}'s run token was claimed before and isn't here: its agent runs without one", l.attempt);
-                return Ok(None);
-            }
             s if s >= 500 || s == 429 || s == 401 => anyhow::bail!("the control plane answered {s}"),
             s => {
-                say!("worker: {}'s run token was refused ({s}): its agent runs without one", l.attempt);
-                return Ok(None);
+                say!("worker: {}'s run token was refused ({s}): {}", l.attempt, crate::client::agent_error(&bytes));
+                return Ok(false);
             }
         }
         // Signed as an exchange's reply is (S4), for this link's session.
@@ -454,19 +494,44 @@ impl Worker {
             "a token's reply the pinned control key didn't sign: refused"
         );
         let c: crate::control::agent_api::Claimed = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(crate::control::agent_api::is_secret(&c.secret) && c.scope.binding == l.binding, "a token's reply for another binding: refused");
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let tmp = dir.join("token.new");
-        let _ = std::fs::remove_file(&tmp);
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(c.secret.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &file)?;
-        Ok(Some(file))
+        anyhow::ensure!(c.scope.binding == l.binding && c.scope.generation == l.generation, "a token's reply for another binding: refused");
+        claimed(|m| m.insert(key, std::time::Instant::now()));
+        Ok(true)
     }
+
+    /// S7: the token file of every run that isn't live here goes: one that
+    /// ended or stopped, and, at boot, one from before it. A run's other
+    /// files (its fetched images) stay. What this boot kept for such a run
+    /// (its claims, its check runs) goes too.
+    pub fn prune_run_tokens(&self) {
+        let Ok(live) = self.read(super::open_launches) else { return };
+        let live: std::collections::HashSet<String> = live.iter().map(|l| format!("{}.{}", l.attempt.run, l.attempt.n)).collect();
+        let Ok(base) = self.journal(|j| Ok(j.path().parent().map(|p| p.join("runs")))) else { return };
+        let Some(base) = base else { return };
+        let Ok(dirs) = std::fs::read_dir(&base) else { return };
+        for d in dirs.flatten() {
+            let name = d.file_name().to_string_lossy().into_owned();
+            if !live.contains(&name) {
+                let _ = std::fs::remove_file(d.path().join("token"));
+            }
+        }
+        check_runs(|m| m.retain(|k, _| live.iter().any(|a| k.starts_with(&format!("{a}-")))));
+        let me = self.worker;
+        let open: std::collections::HashSet<crate::execution::ids::BindingId> =
+            self.read(super::open_launches).map(|l| l.into_iter().map(|l| l.binding).collect()).unwrap_or_default();
+        claimed(|m| m.retain(|(w, b, _), _| *w != me || open.contains(b)));
+    }
+}
+
+/// How long a claim stands before an agent's request claims it again,
+/// renewing the token (half its 12 hours).
+const RENEW_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+type Claims = std::collections::HashMap<(crate::execution::ids::WorkerId, crate::execution::ids::BindingId, u32), std::time::Instant>;
+static CLAIMED: std::sync::Mutex<Option<Claims>> = std::sync::Mutex::new(None);
+
+fn claimed<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
+    f(CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
 }
 
 impl Worker {
@@ -499,10 +564,18 @@ impl Worker {
     /// made its `Hook` event, as `/agent/v1/hook` makes one. For a hook that
     /// reached this hub without its run's token (a Rex restore lost the
     /// pane's variables), which `agents::hook` routes here by the partition
-    /// (B6, M2-B). False when no remote run holds the pane.
-    pub fn remote_hook(&self, block: &str, event: &str, agent: &str, payload: &Value) -> anyhow::Result<bool> {
+    /// (B6, M2-B). `peer` is the caller's process, from the socket: it must
+    /// be in the pane, under its foreground process (M2-C r1, S3); a body's
+    /// block alone is never enough. False when no remote run holds the pane.
+    pub async fn remote_hook(&self, block: &str, peer: i32, event: &str, agent: &str, payload: &Value) -> anyhow::Result<bool> {
         let l = self.read(super::open_launches)?.into_iter().find(|l| l.ran() && l.block() == Some(block) && self.is_remote(l.control));
         let Some(l) = l else { return Ok(false) };
+        let fg = match self.observe.pane(block) {
+            super::observe::Seen::Here(v) => v.pid,
+            _ => None,
+        };
+        let anc = ancestry().await;
+        anyhow::ensure!(fg.is_some_and(|f| descends(&anc, peer, f as i32)), "this process isn't in {block}: a hook for a pane comes from that pane");
         self.hook_event(&l, event, agent, payload)?;
         Ok(true)
     }
@@ -536,18 +609,75 @@ pub(crate) async fn signed(
     Ok((status, headers, res.bytes().await?))
 }
 
-/// A process's parent, for every process now (`ps`, as `hooks` reads it).
-async fn parents() -> std::collections::HashMap<i32, i32> {
-    let out = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).kill_on_drop(true).output()).await;
+/// Every process now: its parent and its name (`ps`, as `hooks` reads it).
+type Ancestry = std::collections::HashMap<i32, (i32, String)>;
+
+async fn ancestry() -> Ancestry {
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,comm="]).kill_on_drop(true).output()).await;
     let Ok(Ok(out)) = out else { return Default::default() };
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
             let mut it = l.split_whitespace();
-            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            let pid = it.next()?.parse().ok()?;
+            let ppid = it.next()?.parse().ok()?;
+            let comm = it.collect::<Vec<_>>().join(" ");
+            let name = comm.rsplit('/').next().unwrap_or(&comm).trim_start_matches('-').to_string();
+            Some((pid, (ppid, name)))
         })
         .collect()
 }
+
+/// Whether `pid` is `ancestor`, or descends from it.
+fn descends(anc: &Ancestry, pid: i32, ancestor: i32) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p == ancestor {
+            return true;
+        }
+        match anc.get(&p) {
+            Some(&(pp, _)) if pp > 1 && pp != p => p = pp,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a hook from `peer` is the pane's own agent's: the nearest
+/// process above it that isn't a shell is the agent (`agent`, the
+/// registered wrapper's pid after its exec). A hook from an agent the
+/// pane's agent runs (a `claude -p` from a tool) isn't: it never ends the
+/// run, nor speaks for it.
+fn own_agents_hook(anc: &Ancestry, peer: i32, agent: i32) -> bool {
+    const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "env"];
+    let mut p = match anc.get(&peer) {
+        Some(&(pp, _)) => pp,
+        None => return false,
+    };
+    for _ in 0..64 {
+        if p == agent {
+            return true;
+        }
+        match anc.get(&p) {
+            Some((pp, name)) if SHELLS.contains(&name.as_str()) && *pp > 1 => p = *pp,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The peer's pid, when the socket was served with it (`serve`).
+pub struct PeerPid(pub Option<i32>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerPid {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(PeerPid(parts.extensions.get::<axum::extract::ConnectInfo<Peer>>().and_then(|c| c.0.pid)))
+    }
+}
+
+/// Hooks from one binding: 20 a second, 200 at once (nits).
+static HOOKS: std::sync::LazyLock<crate::control::agent_api::Rates> = std::sync::LazyLock::new(Default::default);
 
 /// What a run's check did, kept for `wh check --wait` (this boot only).
 #[derive(Clone, Default)]
@@ -603,25 +733,26 @@ impl Agents {
         let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0).unwrap_or_default();
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
-        let Ok(bytes) = axum::body::to_bytes(body, crate::control::agent_api::BODY_MAX).await else {
-            return agent_error(ErrorCode::Malformed, "The request's body is too large.");
-        };
-        let launch = match peer.pid {
-            Some(pid) => self.launch_of(pid).await,
-            None => None,
-        };
+        // Who's asking first, from the kernel; only then the body (S5).
+        let anc = ancestry().await;
+        let launch = peer.pid.and_then(|pid| self.launch_of(pid, &anc));
+        let limit = crate::control::agent_api::body_limit(&path);
         let Some(l) = launch else {
             // A hook from a pane that's no run's now (its attempt ended on a
-            // new session, B3): this hub's own tracker takes it, as any.
+            // new session, B3): this hub's own tracker takes it, as any, but
+            // only from a process in that pane (S3).
             if path == "/agent/v1/hook"
-                && let Some(hub) = &self.hub
+                && let (Some(hub), Some(pid)) = (&self.hub, peer.pid)
+                && let Ok(bytes) = axum::body::to_bytes(body, limit).await
             {
-                return legacy_hook(hub, &bytes);
+                return legacy_hook(hub, pid, &anc, &bytes);
             }
             return agent_error(ErrorCode::Forbidden, "This process isn't in a Wheelhouse run's pane: a run's token works only from its own pane.");
         };
-        // The token the caller read from its run's file: this pane's run's,
-        // never another's.
+        // The token the caller read from its run's file must be this pane's
+        // run's. Never more than that: what goes on is the launch's own
+        // token, which this worker mints (B1, V15), never the caller's.
+        let own = self.w.run_secret(&l);
         let bearer = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)
@@ -630,40 +761,87 @@ impl Agents {
             .map(str::trim)
             .unwrap_or_default()
             .to_string();
-        let mine = self.w.run_dir(l.attempt).ok().and_then(|d| std::fs::read_to_string(d.join("token")).ok()).map(|s| s.trim().to_string());
-        if mine.as_deref().is_none_or(|m| m.is_empty() || m != bearer) {
+        if bearer != own {
             return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
         }
+        let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
+            return agent_error(ErrorCode::Malformed, "The request's body is too large for that route.");
+        };
         let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or(&path).to_string();
         match (parts.method.as_str(), path.as_str()) {
-            ("POST", "/agent/v1/hook") => self.hook(&l, &bytes),
-            ("POST", "/agent/v1/share") => self.share(&l, &bearer, &bytes).await,
-            ("POST", "/agent/v1/share/stop") => self.share_stop(&l, &bearer, &bytes).await,
-            ("POST", "/agent/v1/checks") => self.checks(&l, &bearer),
-            ("GET", p) if p.starts_with("/agent/v1/checks/") => check_state(&p["/agent/v1/checks/".len()..]),
+            ("POST", "/agent/v1/hook") => {
+                // Only the pane's own agent's hooks speak for the run: one
+                // from an agent it runs (a `claude -p` from a tool) is left.
+                let agent = l.registered.as_ref().map_or(0, |r| r.pid as i32);
+                if !peer.pid.is_some_and(|p| own_agents_hook(&anc, p, agent)) {
+                    return (StatusCode::OK, Json(json!({ "ignored": "not the pane's own agent" }))).into_response();
+                }
+                if let Err(ms) = HOOKS.take(l.binding, "hook", 20.0, 200.0) {
+                    let mut r = agent_error(ErrorCode::AdmissionPressure, "This run's hooks come too fast: it waits a moment.");
+                    if let Ok(v) = axum::http::HeaderValue::from_str(&ms.to_string()) {
+                        r.headers_mut().insert("retry-after-ms", v);
+                    }
+                    return r;
+                }
+                self.hook(&l, &bytes)
+            }
+            ("POST", "/agent/v1/share") => self.share(&l, &own, &bytes).await,
+            ("POST", "/agent/v1/share/stop") => self.share_stop(&l, &own, &bytes).await,
+            ("POST", "/agent/v1/checks") => self.checks(&l, &own),
+            ("GET", p) if p.starts_with("/agent/v1/checks/") => {
+                // Only this run's own check runs.
+                let run = &p["/agent/v1/checks/".len()..];
+                if !run.starts_with(&format!("{}-", l.attempt)) {
+                    return agent_error(ErrorCode::NotFound, "No check run of that name for this run.");
+                }
+                check_state(run)
+            }
             _ => {
+                // The token is the control plane's while its binding lives:
+                // claimed again (renewed) by this worker when it's due.
+                if let Err(e) = self.w.claim_token(&l, false).await {
+                    say!("worker: renewing {}'s run token: {e:#}", l.attempt);
+                }
+                // Recall and remember are the run's repo's, as this worker
+                // reads it from the run's folder (S4): never the caller's.
+                let body = if matches!(path.as_str(), "/agent/v1/recall" | "/agent/v1/memory") { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
                 // A wait holds as long as it asked, then some.
                 let secs = if path == "/agent/v1/messages/wait" {
                     parts.uri.query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("timeout=")).and_then(|t| t.parse::<u64>().ok())).unwrap_or(300).min(900) + 30
                 } else {
                     150
                 };
-                self.forward(&l, &bearer, parts.method.as_str(), &pq, bytes.to_vec(), std::time::Duration::from_secs(secs)).await
+                self.forward(&l, &own, parts.method.as_str(), &pq, body, std::time::Duration::from_secs(secs)).await
             }
         }
+    }
+
+    /// A recall's or memory's body, its `repo` the run's folder's (what
+    /// `git` says its origin is, here) and `all` dropped (S4).
+    async fn run_repo_body(&self, l: &super::journal::Launch, bytes: &[u8]) -> Vec<u8> {
+        let mut v: Value = serde_json::from_slice(bytes).unwrap_or_else(|_| json!({}));
+        let cwd = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd));
+        let repo = match cwd {
+            Some(c) => tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c)).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("repo".into(), repo.map_or(Value::Null, Value::String));
+            o.remove("all");
+        }
+        serde_json::to_vec(&v).unwrap_or_default()
     }
 
     /// The live remote launch whose agent `pid` is, or descends from (the
     /// peer-pid check): the registered wrapper's pid is the agent's after
     /// its exec, and its pane still shows it in the foreground.
-    async fn launch_of(&self, pid: i32) -> Option<super::journal::Launch> {
+    fn launch_of(&self, pid: i32, anc: &Ancestry) -> Option<super::journal::Launch> {
         let launches: Vec<super::journal::Launch> =
             self.w.read(super::open_launches).ok()?.into_iter().filter(|l| l.ran() && self.w.is_remote(l.control) && l.registered.is_some()).collect();
         if launches.is_empty() {
             return None;
         }
         let by_pid: std::collections::HashMap<i32, &super::journal::Launch> = launches.iter().filter_map(|l| l.registered.as_ref().map(|r| (r.pid as i32, l))).collect();
-        let parents = parents().await;
         let mut p = pid;
         for _ in 0..64 {
             if let Some(l) = by_pid.get(&p) {
@@ -679,8 +857,8 @@ impl Agents {
                     _ => Some((*l).clone()),
                 };
             }
-            match parents.get(&p) {
-                Some(&pp) if pp > 1 && pp != p => p = pp,
+            match anc.get(&p) {
+                Some(&(pp, _)) if pp > 1 && pp != p => p = pp,
                 _ => return None,
             }
         }
@@ -688,9 +866,7 @@ impl Agents {
     }
 
     /// §10.7 step 3: a hook becomes a `Hook` event on the attempt's stream,
-    /// after its `Started`. A `SessionStart` with a session other than the
-    /// pane's first ends the attempt, as `/clear` ends a local one (B3): its
-    /// `Ended` follows, and the pane is this Mac's own again.
+    /// after its `Started` (`Worker::hook_event`).
     fn hook(&self, l: &super::journal::Launch, body: &[u8]) -> Response {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let Some(event) = v["event"].as_str().filter(|e| !e.is_empty() && e.len() <= 64) else {
@@ -868,10 +1044,16 @@ fn check_state(run: &str) -> Response {
     }
 }
 
-/// A hook from a pane that holds no run now: as `/api/hook` takes one.
-fn legacy_hook(hub: &crate::hub::Shared, body: &[u8]) -> Response {
+/// A hook from a pane that holds no run now: as `/api/hook` takes one, only
+/// from a process in the pane it names, under its foreground process (S3):
+/// a body's block alone is never enough.
+fn legacy_hook(hub: &crate::hub::Shared, peer: i32, anc: &Ancestry, body: &[u8]) -> Response {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else { return (StatusCode::OK, Json(json!({}))).into_response() };
+    let fg = hub.lock().mirror.panes.get(block).and_then(|p| p.pid);
+    if !fg.is_some_and(|f| descends(anc, peer, f as i32)) {
+        return agent_error(ErrorCode::Forbidden, "This process isn't in that pane: a hook for a pane comes from that pane.");
+    }
     let agent = v["agent"].as_str().unwrap_or("claude-code");
     let done = crate::agents::hook(&mut hub.lock(), event, agent, block, &v["payload"]);
     match done {

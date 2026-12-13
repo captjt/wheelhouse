@@ -264,12 +264,12 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             }
             let block = agent.block.clone();
             let entry = if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
-                put(tx, s, &agent.docket, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?
+                put(tx, s, &agent, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?
             } else {
-                let n = put(tx, s, &agent.docket, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": null }))?;
+                let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": null }))?;
                 let untitled = tx.state(&agent.docket)?.is_some_and(|st| st.title_source == "pane");
                 if untitled && let Some(title) = crate::agents::title_from(prompt) {
-                    put(tx, s, &agent.docket, "set", &Who::Hub, None, json!({ "title": title, "title_source": "prompt" }))?;
+                    put(tx, s, &agent, "set", &Who::Hub, None, json!({ "title": title, "title_source": "prompt" }))?;
                 }
                 n
             };
@@ -299,7 +299,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             });
             let Some(msg) = msg else { return Ok(None) };
             let block = agent.block.clone();
-            Ok(Some(put(tx, s, &agent.docket, "turn", &Who::Hub, Some(msg), json!({ "state": "done", "summary": summary, "block": block }))?))
+            Ok(Some(put(tx, s, &agent, "turn", &Who::Hub, Some(msg), json!({ "state": "done", "summary": summary, "block": block }))?))
         }
         _ => Ok(None),
     }
@@ -317,11 +317,15 @@ fn claim(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &mut Agent, session: &str, 
     let (Some(run), Some(b)) = (cs::run(c, agent.run)?, cs::binding(c, agent.binding)?) else { anyhow::bail!("{} has no binding", agent.attempt) };
     let started = super::admit::remote_claim(c, &run, &b, agent.worker)?;
     agent.session = Some(session.to_string());
-    put(tx, s, &agent.docket, "claim", &Who::Hub, None, json!({ "session": session, "source": source, "agent": started["agent"] }))
+    put(tx, s, agent, "claim", &Who::Hub, None, json!({ "session": session, "source": source, "agent": started["agent"] }))
 }
 
-fn put(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value) -> Result<String> {
-    let st = s.sign(tx, docket, kind, who, body, data, Vec::new())?;
+/// One entry of a remote hook's, as `agents::hook` writes it, plus
+/// `reported_by`: it rests on the worker's report, so it's marked said,
+/// never witnessed, whatever its actor (M2-C r1, S2).
+fn put(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &Agent, kind: &str, who: &Who, body: Option<String>, mut data: Value) -> Result<String> {
+    data["reported_by"] = json!({ "worker": agent.worker, "label": agent.worker_label });
+    let st = s.sign(tx, &agent.docket, kind, who, body, data, Vec::new())?;
     Ok(tx.append_staged(&st)?.id)
 }
 

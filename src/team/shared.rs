@@ -249,6 +249,10 @@ fn looks_secret(t: &str) -> Option<String> {
         ("lin_api_", 30, "a Linear key"),
         ("glpat-", 20, "a GitLab token"),
         ("tskey-", 20, "a Tailscale key"),
+        // Wheelhouse's own: a run token, an invite, a sandbox credential.
+        ("whrun1_", 30, "a Wheelhouse run token"),
+        ("whinv1_", 30, "a Wheelhouse invite"),
+        ("whsbx1.", 30, "a Wheelhouse sandbox credential"),
     ];
     for (p, min, what) in PREFIXES {
         let mut rest = t;

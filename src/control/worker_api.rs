@@ -753,20 +753,17 @@ fn signed(status: StatusCode, key: &Key, control: ControlId, session: SessionId,
     res
 }
 
-#[derive(Deserialize)]
-struct ClaimReq {
-    activation: crate::execution::ids::ActivationId,
-}
-
-/// `POST /worker/v1/tokens/claim {activation}` (§10.1, §10.7 step 1): a
-/// run token, once per activation (`control::agent_api::claim`), then 410
-/// `gone`. Its reply is signed as an exchange's is, for the session the
-/// worker registered with on this boot.
+/// `POST /worker/v1/tokens/claim {activation, generation, hash}` (§10.1,
+/// §10.7 step 1, V15): the hash of the secret the worker minted, kept for
+/// that binding and generation (`control::agent_api::claim`); the same
+/// hash again is the same token, renewed, and another is 410 `gone`. Its
+/// reply is signed as an exchange's is, for the session the worker
+/// registered with on this boot.
 async fn tokens_claim_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
     if let Err(r) = body_ok(&named, &body) {
         return r;
     }
-    let req: ClaimReq = match serde_json::from_slice(&body) {
+    let req: super::agent_api::ClaimReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a token claim: {e}."))),
     };
@@ -775,7 +772,7 @@ async fn tokens_claim_route(State(shared): State<Shared>, Extension(who): Extens
         return deny(unauthenticated("Register first: a token is claimed in a session.").into());
     };
     let mut core = shared.lock();
-    let claimed = super::agent_api::claim(core.store.conn(), who.worker, req.activation);
+    let claimed = super::agent_api::claim(core.store.conn(), who.worker, &req);
     let key = match enroll::control_key(&mut core) {
         Ok(k) => k,
         Err(e) => return deny(unavailable("the control key", &e).into()),

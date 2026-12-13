@@ -646,6 +646,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&principal])?;
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+                // Its runs' tokens die with it (M2-C r1, B2).
+                crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 revoked(tx, s, worker)?;
                 release_duplicates(tx.conn(), worker, &at)?;
             }

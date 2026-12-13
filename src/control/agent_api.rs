@@ -39,7 +39,7 @@ use super::accept::api_error;
 use super::live::{self, Agent};
 use super::store as cs;
 use crate::execution::codes::{ApiError, ErrorCode};
-use crate::execution::ids::{ActivationId, TokenId, WorkerId};
+use crate::execution::ids::{ActivationId, BindingId, ControlId, TokenId, WorkerId};
 use crate::execution::spec::{AgentGrant, RUN_TOKEN_PREFIX, RunScope};
 use crate::execution::state::AttemptPhase;
 use crate::hub::{Shared, Who};
@@ -53,11 +53,16 @@ pub const BODY_MAX: usize = crate::artifacts::MAX * 4 / 3 + (1 << 20);
 
 // ---- tokens (§3.12) ----------------------------------------------------------------------
 
-/// A new run token's secret: `whrun1_` and 43 characters of unpadded
-/// base64url (32 random bytes).
-pub fn new_secret() -> String {
+/// A run token's secret, as a worker mints it (§10.7, V15): `whrun1_` and
+/// 43 characters of unpadded base64url, 32 bytes only that worker's key can
+/// make: the SHA-256 of its Ed25519 signature (deterministic, RFC 8032)
+/// over the binding and generation. The worker can make it again at any
+/// time, so it never stores it, and never reads it back from the agent's
+/// file; the control plane never sees it, only its hash.
+pub fn mint(key: &crate::record::keys::Key, control: ControlId, binding: BindingId, generation: u32) -> String {
     use base64::Engine;
-    format!("{RUN_TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::record::keys::random32()))
+    let sig = key.sign(format!("wh-run-token/v1\n{control}\n{binding}\n{generation}").as_bytes());
+    format!("{RUN_TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&sig)))
 }
 
 /// What's kept of a secret: its SHA-256, as lowercase hex.
@@ -70,11 +75,23 @@ pub fn is_secret(s: &str) -> bool {
     s.strip_prefix(RUN_TOKEN_PREFIX).is_some_and(|r| r.len() == 43 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
-/// A claimed token, as the claim's reply carries it (§10.1).
+fn is_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A claim (§10.1, V15): for the binding an activation was issued for, at
+/// one generation, the hash of the secret its worker minted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClaimReq {
+    pub activation: ActivationId,
+    pub generation: u32,
+    pub hash: String,
+}
+
+/// A claimed token, as the claim's reply carries it: never the secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Claimed {
     pub token: TokenId,
-    pub secret: String,
     pub expires_at: String,
     pub scope: RunScope,
 }
@@ -85,13 +102,18 @@ pub fn grants() -> BTreeSet<AgentGrant> {
     [Brief, Recall, Remember, Note, Send, Reply, Wait, Attach, Images, Hook, Share, Checks].into_iter().collect()
 }
 
-/// `POST /worker/v1/tokens/claim` (§10.7 step 1): the token for the binding
-/// an activation was issued for, made now, once. The activation must be
-/// issued or consumed, for an attempt `worker` holds that hasn't ended. A
-/// second claim, from anyone, is 410 `gone`: the secret is never shown
-/// twice, and only its hash is kept.
-pub fn claim(c: &Connection, worker: WorkerId, activation: ActivationId) -> Result<std::result::Result<Claimed, ApiError>> {
-    let Some((binding, state)) = cs::activation(c, activation)? else {
+/// `POST /worker/v1/tokens/claim` (§10.7 step 1, V15). The activation must
+/// be issued or consumed, for an attempt `worker` holds that hasn't ended,
+/// and `generation` its binding's now. A claim is keyed by `(binding,
+/// generation)`: the same hash again is the same token, renewed (a reply
+/// lost on its way is harmless, and a worker renews a live run's token
+/// this way); another hash is 410 `gone`. A claim for a newer generation
+/// (after a rebound, A29) is a new token, and the older ones are revoked.
+pub fn claim(c: &Connection, worker: WorkerId, req: &ClaimReq) -> Result<std::result::Result<Claimed, ApiError>> {
+    if !is_hash(&req.hash) {
+        return Ok(Err(api_error(ErrorCode::Malformed, "A claim names its secret's SHA-256, as lowercase hex.")));
+    }
+    let Some((binding, state)) = cs::activation(c, req.activation)? else {
         return Ok(Err(api_error(ErrorCode::NotFound, "No activation has that ID.")));
     };
     if !matches!(state.as_str(), "issued" | "consumed") {
@@ -102,17 +124,35 @@ pub fn claim(c: &Connection, worker: WorkerId, activation: ActivationId) -> Resu
     if a.worker_id != Some(worker) || b.worker_id != worker {
         return Ok(Err(api_error(ErrorCode::Forbidden, "That activation is another worker's.")));
     }
-    if a.phase == AttemptPhase::Ended {
+    if a.phase == AttemptPhase::Ended || b.state == crate::execution::binding::BindingState::Released {
         return Ok(Err(api_error(ErrorCode::Gone, "That attempt ended: it has no token.")));
     }
-    let claimed: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_tokens WHERE binding_id = ?1)", [binding.hex()], |r| r.get(0))?;
-    if claimed {
-        return Ok(Err(api_error(ErrorCode::Gone, "This activation's token was claimed already.")));
+    if req.generation != b.generation {
+        let mut e = api_error(ErrorCode::StaleRevision, format!("That binding is at generation {} now.", b.generation));
+        e.revision = Some(u64::from(b.generation));
+        return Ok(Err(e));
+    }
+    let now = crate::time::now_ms();
+    let expires_at = crate::time::ms_ago(-TOKEN_TTL_SECS);
+    let had: Option<(String, String, String, Option<String>)> = c
+        .query_row("SELECT token_id, hash, scope, revoked_at FROM exec_tokens WHERE binding_id = ?1 AND generation = ?2", params![binding.hex(), b.generation], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    if let Some((token, h, scope, revoked)) = had {
+        if h != req.hash || revoked.is_some() {
+            return Ok(Err(api_error(ErrorCode::Gone, "This binding's token at this generation was claimed already.")));
+        }
+        let token = TokenId::parse(&token)?;
+        let mut scope: RunScope = serde_json::from_str(&scope)?;
+        scope.expires_at = expires_at.clone();
+        c.execute("UPDATE exec_tokens SET expires_at = ?2, scope = ?3 WHERE token_id = ?1", params![token.hex(), expires_at, serde_json::to_string(&scope)?])?;
+        return Ok(Ok(Claimed { token, expires_at, scope }));
     }
     let Some(run) = cs::run(c, b.run_id)? else { return Ok(Err(api_error(ErrorCode::NotFound, "That activation's run is gone."))) };
-    let secret = new_secret();
+    // Its older generations' tokens die with the generation (§9.6).
+    c.execute("UPDATE exec_tokens SET revoked_at = ?2 WHERE binding_id = ?1 AND generation < ?3 AND revoked_at IS NULL", params![binding.hex(), now, b.generation])?;
     let token = TokenId(cs::new_id());
-    let expires_at = crate::time::ms_ago(-TOKEN_TTL_SECS);
     let scope = RunScope {
         run: run.run_id,
         attempt: a.n,
@@ -125,9 +165,9 @@ pub fn claim(c: &Connection, worker: WorkerId, activation: ActivationId) -> Resu
     };
     c.execute(
         "INSERT INTO exec_tokens (token_id, hash, run_id, n, binding_id, generation, scope, expires_at, claimed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![token.hex(), hash(&secret), run.run_id.hex(), a.n, binding.hex(), b.generation, serde_json::to_string(&scope)?, expires_at, crate::time::now_ms()],
+        params![token.hex(), req.hash, run.run_id.hex(), a.n, binding.hex(), b.generation, serde_json::to_string(&scope)?, expires_at, now],
     )?;
-    Ok(Ok(Claimed { token, secret, expires_at, scope }))
+    Ok(Ok(Claimed { token, expires_at, scope }))
 }
 
 /// A token that checked: whose agent, and what it may do.
@@ -150,24 +190,33 @@ fn refused(msg: &str) -> ApiError {
     api_error(ErrorCode::Unauthenticated, msg)
 }
 
+/// When `worker` was last enrolled: a token claimed before it is the old
+/// enrollment's (B2).
+fn enrolled_at(c: &Connection, worker: WorkerId) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT MAX(at) FROM exec_audit WHERE action = 'enroll' AND subject = ?1", [cs::worker_principal(worker)], |r| r.get(0)).optional()?.flatten())
+}
+
 /// §10.2's managed-agent row: `exec_tokens` by hash, not revoked, not
 /// expired, its binding's generation current and its attempt not ended
-/// (either revokes it now). Through a worker (`via`), the token must be
-/// for a run on that worker. One with less than `RENEW_UNDER_SECS` left is
-/// renewed, as its binding lives.
+/// (either revokes it now), and its worker neither revoked nor enrolled
+/// again since the claim (B2). A host worker's run is reached only
+/// through that worker (`via`, B1): bearer-only use is a sandbox's
+/// (M5). A token with less than `RENEW_UNDER_SECS` left is renewed, only
+/// on a request its worker signed while `active` or `draining`.
 pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std::result::Result<Ctx, ApiError>> {
     if !is_secret(secret) {
         return Ok(Err(refused("That isn't a run token.")));
     }
-    let row: Option<(String, String, u32, String, String, Option<String>)> = c
-        .query_row("SELECT token_id, binding_id, generation, scope, expires_at, revoked_at FROM exec_tokens WHERE hash = ?1", [hash(secret)], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, u32, String, String, Option<String>, Option<String>)> = c
+        .query_row("SELECT token_id, binding_id, generation, scope, expires_at, revoked_at, claimed_at FROM exec_tokens WHERE hash = ?1", [hash(secret)], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })
         .optional()?;
-    let Some((token, binding, generation, scope, expires_at, revoked_at)) = row else { return Ok(Err(refused("This run token isn't known here."))) };
+    let Some((token, binding, generation, scope, expires_at, revoked_at, claimed_at)) = row else { return Ok(Err(refused("This run token isn't known here."))) };
     let token = TokenId::parse(&token)?;
     if revoked_at.is_some() {
-        return Ok(Err(refused("This run token was revoked: its run ended, or its agent's session moved on.")));
+        return Ok(Err(refused("This run token was revoked: its run ended, its agent's session moved on, or its worker was revoked.")));
     }
     let now = crate::time::now_ms();
     if expires_at < now {
@@ -184,12 +233,27 @@ pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std:
         revoke(c, token, &now)?;
         return Ok(Err(refused("This run token was revoked: its run ended, or its agent's session moved on.")));
     }
-    if via.is_some_and(|w| w != agent.worker) {
-        return Ok(Err(api_error(ErrorCode::Forbidden, "This run token is for a run on another worker.")));
+    let Some(w) = cs::worker(c, agent.worker)? else {
+        revoke(c, token, &now)?;
+        return Ok(Err(refused("This run token's worker is gone.")));
+    };
+    let again = enrolled_at(c, agent.worker)?.is_some_and(|at| claimed_at.as_deref().is_none_or(|cl| at.as_str() > cl));
+    if w.state == "revoked" || again {
+        revoke(c, token, &now)?;
+        return Ok(Err(refused("This run token's worker was revoked or enrolled again: its runs' tokens died with it.")));
     }
-    let scope: RunScope = serde_json::from_str(&scope)?;
-    if expires_at < crate::time::ms_ago(-RENEW_UNDER_SECS) {
-        c.execute("UPDATE exec_tokens SET expires_at = ?2 WHERE token_id = ?1", params![token.hex(), crate::time::ms_ago(-TOKEN_TTL_SECS)])?;
+    match via {
+        Some(v) if v != agent.worker => return Ok(Err(api_error(ErrorCode::Forbidden, "This run token is for a run on another worker."))),
+        Some(_) => {}
+        // B1: a Mac's run is reached only through its worker, which knows
+        // whose pane is asking; never by the bearer alone.
+        None if w.kind != "sandbox" => return Ok(Err(refused("A run on a Mac's worker reaches the control plane through that worker, never by its token alone."))),
+        None => {}
+    }
+    let mut scope: RunScope = serde_json::from_str(&scope)?;
+    if via.is_some() && matches!(w.state.as_str(), "active" | "draining") && expires_at < crate::time::ms_ago(-RENEW_UNDER_SECS) {
+        scope.expires_at = crate::time::ms_ago(-TOKEN_TTL_SECS);
+        c.execute("UPDATE exec_tokens SET expires_at = ?2, scope = ?3 WHERE token_id = ?1", params![token.hex(), scope.expires_at, serde_json::to_string(&scope)?])?;
     }
     Ok(Ok(Ctx { token, scope, agent, via }))
 }
@@ -199,49 +263,96 @@ fn revoke(c: &Connection, token: TokenId, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// The sweep: tokens whose attempt ended, or whose binding's generation
-/// moved on or was released, are revoked; the rest are renewed while their
-/// worker is in touch (its binding lives). Returns (revoked, renewed).
-pub fn sweep(c: &Connection, reachable: impl Fn(WorkerId) -> bool) -> Result<(usize, usize)> {
+/// A worker revoked (or enrolled again): every token of its runs dies now
+/// (B2). Returns how many.
+pub fn revoke_worker(c: &Connection, worker: WorkerId, at: &str) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE exec_tokens SET revoked_at = ?2 WHERE revoked_at IS NULL AND binding_id IN (SELECT binding_id FROM exec_bindings WHERE worker_id = ?1)",
+        params![worker.hex(), at],
+    )?)
+}
+
+/// The sweep: tokens whose attempt ended, whose binding's generation moved
+/// on or was released, or whose worker was revoked or enrolled again, are
+/// revoked. Nothing is renewed here: only a request its worker signed
+/// renews one (B2). Returns how many it revoked.
+pub fn sweep(c: &Connection) -> Result<usize> {
     let mut st = c.prepare(
-        "SELECT t.token_id, t.generation, t.expires_at, b.generation, b.state, b.worker_id, a.phase FROM exec_tokens t
+        "SELECT t.token_id, t.generation, t.claimed_at, b.generation, b.state, b.worker_id, a.phase, w.state FROM exec_tokens t
          LEFT JOIN exec_bindings b ON b.binding_id = t.binding_id
          LEFT JOIN exec_attempts a ON a.run_id = t.run_id AND a.n = t.n
+         LEFT JOIN exec_workers w ON w.worker_id = b.worker_id
          WHERE t.revoked_at IS NULL",
     )?;
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(String, u32, String, Option<u32>, Option<String>, Option<String>, Option<String>)> =
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(String, u32, Option<String>, Option<u32>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
     let now = crate::time::now_ms();
-    let (mut revoked, mut renewed) = (0, 0);
-    for (token, generation, expires_at, bgen, bstate, worker, phase) in rows {
+    let mut revoked = 0;
+    for (token, generation, claimed_at, bgen, bstate, worker, phase, wstate) in rows {
         let token = TokenId::parse(&token)?;
-        let ended = phase.as_deref().is_none_or(|p| p == "ended") || bstate.as_deref().is_none_or(|s| s == "released") || bgen != Some(generation);
-        if ended {
+        let again = match worker.as_deref().and_then(|w| WorkerId::parse(w).ok()) {
+            Some(w) => enrolled_at(c, w)?.is_some_and(|at| claimed_at.as_deref().is_none_or(|cl| at.as_str() > cl)),
+            None => true,
+        };
+        let dead = phase.as_deref().is_none_or(|p| p == "ended")
+            || bstate.as_deref().is_none_or(|s| s == "released")
+            || bgen != Some(generation)
+            || wstate.as_deref().is_none_or(|s| s == "revoked")
+            || again;
+        if dead {
             revoke(c, token, &now)?;
             revoked += 1;
-            continue;
-        }
-        let near = expires_at < crate::time::ms_ago(-RENEW_UNDER_SECS);
-        if near && expires_at >= now && worker.as_deref().and_then(|w| WorkerId::parse(w).ok()).is_some_and(&reachable) {
-            c.execute("UPDATE exec_tokens SET expires_at = ?2 WHERE token_id = ?1", params![token.hex(), crate::time::ms_ago(-TOKEN_TTL_SECS)])?;
-            renewed += 1;
         }
     }
-    Ok((revoked, renewed))
+    Ok(revoked)
 }
 
-/// The token sweep, supervised in `serve`: once a minute.
+/// The token sweep, supervised in `serve`: once a minute. It also lets go
+/// of the views of remote bindings that ended (`control::live`).
 pub async fn run(shared: Shared) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let core = shared.lock();
-        let links = core.workers.clone();
-        let stale = Duration::from_millis(u64::from(crate::execution::wire::Tuning::default().stale_after_ms));
-        if let Err(e) = sweep(core.store.conn(), |w| links.since(w) < stale) {
+        if let Err(e) = sweep(core.store.conn()) {
             say!("run tokens: the sweep failed: {e:#}");
         }
+        let gone: Vec<BindingId> = core.live.all().into_iter().map(|(b, _)| b).filter(|b| live::agent(core.store.conn(), *b).ok().flatten().is_none_or(|a| !a.live())).collect();
+        for b in gone {
+            core.live.forget(b);
+        }
     }
+}
+
+/// A per-binding rate (nits): at most `burst` at once, refilled at `per_s`.
+#[derive(Default)]
+pub struct Rates(std::sync::Mutex<std::collections::HashMap<(BindingId, &'static str), Bucket>>);
+
+/// A rate's tokens left, and when they were counted.
+type Bucket = (f64, std::time::Instant);
+
+impl Rates {
+    /// Take one of `what` for `b`, or how long to wait for one.
+    pub fn take(&self, b: BindingId, what: &'static str, per_s: f64, burst: f64) -> std::result::Result<(), u64> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (tokens, at) = m.entry((b, what)).or_insert((burst, std::time::Instant::now()));
+        *tokens = (*tokens + at.elapsed().as_secs_f64() * per_s).min(burst);
+        *at = std::time::Instant::now();
+        if *tokens < 1.0 {
+            return Err((((1.0 - *tokens) / per_s) * 1000.0).ceil() as u64);
+        }
+        *tokens -= 1.0;
+        Ok(())
+    }
+}
+
+/// Notes from one binding: 2 a second, 30 at once.
+static NOTES: std::sync::LazyLock<Rates> = std::sync::LazyLock::new(Rates::default);
+
+fn slow(ms: u64) -> Response {
+    let mut e = api_error(ErrorCode::AdmissionPressure, "This run writes too fast: it waits a moment.");
+    e.retry_after_ms = Some(ms.max(100));
+    error(e)
 }
 
 // ---- the routes (§9.6) ---------------------------------------------------------------------
@@ -273,8 +384,22 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         // Nothing else is here: no approve, deny, pick, Settings, pen,
         // start, cancel or publish, and never the web app's page.
         .route("/agent/v1/{*rest}", axum::routing::any(not_here))
-        .layer(DefaultBodyLimit::max(BODY_MAX))
+        // The body is read in `auth`, after the token, by its route's limit.
+        .layer(DefaultBodyLimit::disable())
 }
+
+/// The most of a body each route reads (S5): `wh attach`'s file for
+/// `artifacts`, a check's output for `checks`, and little for the rest.
+pub fn body_limit(path: &str) -> usize {
+    match path {
+        "/agent/v1/artifacts" => BODY_MAX,
+        "/agent/v1/checks" => 1 << 20,
+        _ => SMALL_BODY,
+    }
+}
+
+/// What every route but `artifacts` and `checks` reads at most.
+pub const SMALL_BODY: usize = 256 << 10;
 
 async fn not_here() -> Response {
     error(api_error(ErrorCode::NotFound, "An agent's token reaches brief, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else."))
@@ -297,8 +422,9 @@ fn failed(e: anyhow::Error) -> Response {
 }
 
 /// The bearer token, and a worker's signature when the request came
-/// through one: checked before any handler runs. A signed request's body
-/// must be the one its `x-wh-content-sha256` names (V14g).
+/// through one: both checked from the headers, before any of the body is
+/// read (S5). The body is then read, up to its route's limit, and a signed
+/// request's must be the one its `x-wh-content-sha256` names (V14g).
 async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (parts, body) = req.into_parts();
     let bearer = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).map(str::to_string);
@@ -311,16 +437,6 @@ async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: a
     } else {
         None
     };
-    let bytes = match axum::body::to_bytes(body, BODY_MAX).await {
-        Ok(b) => b,
-        Err(_) => return error(api_error(ErrorCode::Malformed, "The request's body is too large.")),
-    };
-    if via.is_some() {
-        let named = parts.headers.get(crate::execution::wire::CONTENT_SHA256).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        if super::worker_api::body_hash(&bytes) != named {
-            return error(api_error(ErrorCode::Malformed, "The body isn't the one its x-wh-content-sha256 names."));
-        }
-    }
     let ctx = {
         let core = shared.lock();
         check(core.store.conn(), &bearer, via.as_ref().map(|a| a.worker))
@@ -330,6 +446,16 @@ async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: a
         Ok(Err(e)) => return error(e),
         Err(e) => return failed(e),
     };
+    let bytes = match axum::body::to_bytes(body, body_limit(parts.uri.path())).await {
+        Ok(b) => b,
+        Err(_) => return error(api_error(ErrorCode::Malformed, "The request's body is too large for that route.")),
+    };
+    if via.is_some() {
+        let named = parts.headers.get(crate::execution::wire::CONTENT_SHA256).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if super::worker_api::body_hash(&bytes) != named {
+            return error(api_error(ErrorCode::Malformed, "The body isn't the one its x-wh-content-sha256 names."));
+        }
+    }
     let mut req = axum::extract::Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(ctx);
     next.run(req).await
@@ -370,15 +496,38 @@ struct RecallReq {
     mode: Option<String>,
 }
 
-/// `POST /agent/v1/recall`: memory, as `wh recall` reads it.
+/// The run's repo (S4): its Git workspace's, from the spec; else what its
+/// worker read from the run's own folder and put in the body it signed
+/// (the control plane can't see a folder on another Mac). A caller's own
+/// `repo` never reaches here through a worker, which writes it itself.
+fn run_repo(shared: &Shared, ctx: &Ctx, body_repo: Option<&str>) -> Option<String> {
+    let spec = cs::run(shared.lock().store.conn(), ctx.agent.run).ok().flatten().and_then(|r| r.spec().ok());
+    if let Some(crate::execution::spec::WorkspaceSpec::Git { repo, .. }) = spec.map(|s| s.workspace) {
+        return Some(repo);
+    }
+    ctx.via.and(body_repo.map(str::trim).filter(|r| crate::memory::valid_repo(r)).map(str::to_string))
+}
+
+/// `POST /agent/v1/recall`: memory, as `wh recall` reads it, from the run's
+/// repo only (S4): an `id` of another repo's is not found, and `all` (the
+/// memories not yet accepted) is a person's.
 async fn recall(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<RecallReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Recall) {
         return r;
     }
-    if r.id.is_none() && r.repo.as_deref().is_none_or(|x| x.trim().is_empty()) {
-        return error(api_error(ErrorCode::Malformed, "Which repo? Give --repo, or run it in the repo's folder."));
+    if r.all {
+        return error(api_error(ErrorCode::Forbidden, "A run's wh recalls what's handed out: the memories waiting for you are yours to read."));
     }
-    let req = crate::server::MemoryRecall { query: r.query, id: r.id, repo: r.repo, cwd: None, limit: r.limit, all: r.all, block: None, mode: r.mode };
+    let Some(repo) = run_repo(&shared, &ctx, r.repo.as_deref()) else {
+        return error(api_error(ErrorCode::Malformed, "This run's folder isn't a repo Wheelhouse knows: it has no memories to recall."));
+    };
+    if let Some(id) = r.id.as_deref() {
+        let theirs = crate::memory::get(shared.lock().store.conn(), id).ok().flatten().is_some_and(|m| m.repo == repo);
+        if !theirs {
+            return error(api_error(ErrorCode::NotFound, format!("No memory {id} in {repo}.")));
+        }
+    }
+    let req = crate::server::MemoryRecall { query: r.query, id: r.id, repo: Some(repo), cwd: None, limit: r.limit, all: false, block: None, mode: r.mode };
     match crate::server::memory_recall(State(shared), axum::Json(req)).await {
         Ok(v) => v.into_response(),
         Err((s, axum::Json(v))) => error(api_error(code_of(s), v["error"].as_str().unwrap_or("recall failed"))),
@@ -401,9 +550,12 @@ async fn memory(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     if let Err(r) = grant(&ctx, AgentGrant::Remember) {
         return r;
     }
-    if !crate::memory::valid_repo(w.repo.trim()) {
-        return error(api_error(ErrorCode::Malformed, "Which repo? Give --repo, or run it in the repo's folder."));
-    }
+    // A proposal for the run's own repo, whatever the body named (S4).
+    let Some(repo) = run_repo(&shared, &ctx, Some(&w.repo)) else {
+        return error(api_error(ErrorCode::Malformed, "This run's folder isn't a repo Wheelhouse knows: it has nowhere to keep a memory."));
+    };
+    let mut w = w;
+    w.repo = repo;
     let done = {
         let mut core = shared.lock();
         crate::memory::remember(&mut core, &ctx.agent.who(), w)
@@ -426,6 +578,9 @@ struct NoteReq {
 async fn note(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<NoteReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Note) {
         return r;
+    }
+    if let Err(ms) = NOTES.take(ctx.agent.binding, "note", 2.0, 30.0) {
+        return slow(ms);
     }
     let body = r.body.trim();
     if body.is_empty() {
@@ -454,12 +609,33 @@ async fn send(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     if let Err(r) = grant(&ctx, AgentGrant::Send) {
         return r;
     }
+    if let Err(ms) = NOTES.take(ctx.agent.binding, "note", 2.0, 30.0) {
+        return slow(ms);
+    }
     let mut core = shared.lock();
+    if let Err(e) = may_message(&core, &ctx, &r.to) {
+        return error(e);
+    }
     let from = ctx.agent.caller();
     match crate::messages::send_on(&mut core, &from, Some(&ctx.agent.docket), &r.to, r.subject, &r.body, r.options, Value::Null) {
         Ok(m) => (StatusCode::OK, axum::Json(crate::messages::view(&core, &m))).into_response(),
         Err(e) => bad(e),
     }
+}
+
+/// B3: a run's `wh` reaches you, its own docket (`@D-12`), and the agents
+/// on its own docket by their address; nothing else.
+fn may_message(core: &crate::hub::Core, ctx: &Ctx, to: &str) -> std::result::Result<(), ApiError> {
+    let to = to.trim();
+    let own = &ctx.agent.docket;
+    let ok = if to == crate::messages::ME {
+        true
+    } else if to.starts_with('@') {
+        crate::messages::docket_addr(to, &core.fleet).is_some_and(|d| d == *own)
+    } else {
+        crate::messages::resolve(core, to, None).is_ok_and(|p| crate::agents::docket_of(core, &p.block_id).as_deref() == Some(own.as_str()))
+    };
+    if ok { Ok(()) } else { Err(api_error(ErrorCode::Forbidden, format!("This run's wh reaches its own docket ({own}) and you: message other dockets from the Studio."))) }
 }
 
 #[derive(Deserialize)]
@@ -477,6 +653,12 @@ async fn reply(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
         return r;
     }
     let mut core = shared.lock();
+    // Its own messages, by its binding's key, never by the address it shows (B3).
+    let key = live::message_key(ctx.agent.binding);
+    let mine = core.store.message(n).ok().flatten().is_some_and(|m| m.to_block.as_deref() == Some(key.as_str()) || m.from_block.as_deref() == Some(key.as_str()));
+    if !mine {
+        return error(api_error(ErrorCode::NotFound, format!("#{n} isn't to or from this run's agent.")));
+    }
     let from = ctx.agent.caller();
     match crate::messages::reply(&mut core, &from, n, &r.body, r.choice.as_deref()) {
         Ok(m) => (StatusCode::OK, axum::Json(crate::messages::view(&core, &m))).into_response(),
@@ -512,10 +694,16 @@ async fn wait(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Quer
                 };
             }
         }
-        if tokio::time::timeout_at(deadline, rx.recv()).await.is_err() {
-            let mut e = api_error(ErrorCode::Unavailable, "Nothing came before the timeout.");
-            e.retry_after_ms = None;
-            return (StatusCode::REQUEST_TIMEOUT, axum::Json(json!({ "error": e }))).into_response();
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            // A message, or messages missed (lagged): read again.
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            // The hub's events are gone (it's stopping): never spin on them.
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return error(api_error(ErrorCode::Unavailable, "The control plane is stopping: wait again.")),
+            Err(_) => {
+                let mut e = api_error(ErrorCode::Unavailable, "Nothing came before the timeout.");
+                e.retry_after_ms = None;
+                return (StatusCode::REQUEST_TIMEOUT, axum::Json(json!({ "error": e }))).into_response();
+            }
         }
     }
 }
@@ -590,6 +778,10 @@ struct HookReq {
 async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<HookReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Hook) {
         return r;
+    }
+    // A Mac's worker sends hooks as events on the run's stream (§10.7 step 3).
+    if ctx.via.is_some() {
+        return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
     let mut core = shared.lock();
     let live = core.live.clone();
