@@ -573,3 +573,48 @@ async fn a_quarantined_worker_stays_quarantined_through_a_rotation() {
     let inspect: i64 = q(&shared, "SELECT COUNT(*) FROM exec_outbox WHERE state = 'pending' AND json_extract(body, '$.body.type') = 'inspect'");
     assert!(inspect >= 1, "its live attempt is inspected");
 }
+
+/// Review r1 N7: revoking a worker marks its unused rotation invite dead
+/// (`used_by: revoked`), so its code can't rotate anything.
+#[tokio::test]
+async fn a_revoke_marks_its_rotation_invite_dead() {
+    let shared = studio();
+    let i = enroll::invite(&shared, serde_json::from_value(json!({ "label": "mbp", "rotate": true })).unwrap()).unwrap();
+    let cmd: enroll::WorkerCommand = serde_json::from_value(json!({ "command_id": cs::new_id(), "action": "revoke", "expected_enrollment": 1, "reason": "lost" })).unwrap();
+    enroll::command(&shared, WORKER, &cmd).unwrap();
+    let (used_at, used_by): (Option<String>, Option<String>) =
+        shared.lock().store.conn().query_row("SELECT used_at, used_by FROM exec_invites WHERE invite_id = ?1", [i.invite.hex()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(used_at.is_some());
+    assert_eq!(used_by.as_deref(), Some("revoked"));
+}
+
+/// Review r1 N4: an exchange counts its pending commands from the list it
+/// read, and reads the stopped streams (a scan of the worker's events) at
+/// most every `STOPPED_EVERY` on the hub's clock, not on every reply.
+#[tokio::test]
+async fn the_stopped_streams_are_read_at_most_every_ten_seconds() {
+    let clock = Arc::new(FakeClock::at("2026-12-13T10:00:00.000Z"));
+    let shared = hub_on(clock.clone());
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let w = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
+    let links = shared.lock().workers.clone();
+    shared
+        .lock()
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at)
+                 VALUES (?1, 'attempt:x.1!conflict', 3, ?2, 'sha256:00', '{}', 'conflict', 'stream_conflict', '2026-12-13T10:00:00.000Z')",
+                params![cs::worker_principal(c.worker), cs::new_id().hex()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let exchange_now = || send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0)));
+    let (status, _, _) = exchange_now().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(links.link(c.worker).unwrap().streams_stopped, 0, "not read again yet");
+    clock.advance(STOPPED_EVERY.as_millis() as u64);
+    exchange_now().await;
+    assert_eq!(links.link(c.worker).unwrap().streams_stopped, 1, "read again after ten seconds");
+}

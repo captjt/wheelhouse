@@ -195,3 +195,26 @@ fn names_and_project_patterns_follow_the_rules() {
     assert!(!repo_allowed(&p(&["acme/web"]), "acme/api"));
     assert!(!repo_allowed(&p(&[]), "acme/api"), "no pattern allows no repo");
 }
+
+/// Review r1 N6: a pool an unused invite names isn't removed (its worker
+/// would enroll into nothing), until the invite expires; and a pool made
+/// again under a name a live grant still names (left by an older build) is
+/// refused, so it never takes that worker in unasked.
+#[tokio::test]
+async fn a_pool_an_invite_or_a_live_grant_names_is_kept_and_not_made_again() {
+    let shared = hub();
+    call(&shared, "PUT", "/api/v1/pools/gpu", json!({ "command_id": cs::new_id() })).await;
+    let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": "mini", "grant": { "pools": ["gpu"] } })).unwrap();
+    crate::control::enroll::invite(&shared, req).unwrap();
+    let (s, v) = call(&shared, "DELETE", "/api/v1/pools/gpu", json!({ "command_id": cs::new_id(), "expected_revision": 1 })).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("invalid_state")));
+    assert!(v["error"]["message"].as_str().unwrap().contains("mini"), "{v}");
+    shared.lock().store.write(|tx| Ok(tx.conn().execute("UPDATE exec_invites SET expires_at = '2026-01-01T00:00:00.000Z'", [])?)).unwrap();
+    let (s, _) = call(&shared, "DELETE", "/api/v1/pools/gpu", json!({ "command_id": cs::new_id(), "expected_revision": 1 })).await;
+    assert_eq!(s, StatusCode::OK, "expired: it goes");
+    // A live grant naming a pool there isn't (an older build's): no re-create under it.
+    member(&shared, "mbp", &["mac"]);
+    let (s, v) = call(&shared, "PUT", "/api/v1/pools/mac", json!({ "command_id": cs::new_id() })).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("invalid_state")));
+    assert!(v["error"]["message"].as_str().unwrap().contains("mbp"), "{v}");
+}

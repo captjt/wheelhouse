@@ -451,6 +451,8 @@ struct LinkFacts {
     features: BTreeSet<String>,
     commands_pending: u32,
     streams_stopped: u32,
+    /// When `streams_stopped` was read (`mono_ms`).
+    stopped_at: u64,
     inventory_rev: u64,
     registered_at: String,
 }
@@ -774,12 +776,24 @@ impl Links {
         f.grant_sent = Some(revision);
     }
 
-    /// The counts a link's view shows, as of `w`'s last exchange.
-    fn counted(&self, w: WorkerId, pending: u32, stopped: u32) {
+    /// The counts a link's view shows: its pending commands as of its last
+    /// exchange, and its stopped streams when they were read again.
+    fn counted(&self, w: WorkerId, pending: u32, stopped: Option<u32>) {
+        let now = self.now();
         if let Some(l) = lock(&self.0.facts).get_mut(&w).and_then(|f| f.link.as_mut()) {
             l.commands_pending = pending;
-            l.streams_stopped = stopped;
+            if let Some(n) = stopped {
+                l.streams_stopped = n;
+                l.stopped_at = now;
+            }
         }
+    }
+
+    /// Whether `w`'s stopped streams are due a read: at most every
+    /// `STOPPED_EVERY` on an exchange, not on every one (review r1 N4).
+    fn stopped_due(&self, w: WorkerId) -> bool {
+        let now = self.now();
+        lock(&self.0.facts).get(&w).and_then(|f| f.link.as_ref()).is_some_and(|l| now.saturating_sub(l.stopped_at) >= STOPPED_EVERY.as_millis() as u64)
     }
 
     #[cfg(test)]
@@ -870,13 +884,22 @@ impl LinkSource for Links {
     }
 }
 
-/// What a worker's link view counts, read under the lock: its commands
-/// not acknowledged, and its streams a conflict stopped.
+/// How often an exchange reads a worker's stopped streams again (review r1 N4).
+pub const STOPPED_EVERY: Duration = Duration::from_secs(10);
+
+/// What a worker's link view counts, read under the lock at its Register:
+/// its commands not acknowledged, and its streams a conflict stopped.
 fn link_counts(c: &rusqlite::Connection, w: WorkerId) -> Result<(u32, u32)> {
     let principal = cs::worker_principal(w);
     let pending: i64 = c.query_row("SELECT COUNT(*) FROM exec_outbox WHERE principal = ?1 AND state = 'pending'", [&principal], |r| r.get(0))?;
-    let stopped: i64 = c.query_row("SELECT COUNT(*) FROM exec_events WHERE principal = ?1 AND stream LIKE '%!conflict'", [&principal], |r| r.get(0))?;
-    Ok((pending.clamp(0, u32::MAX as i64) as u32, stopped.clamp(0, u32::MAX as i64) as u32))
+    Ok((pending.clamp(0, u32::MAX as i64) as u32, stopped_streams(c, w)?))
+}
+
+/// The streams a conflict stopped on `w`: their markers in `exec_events`
+/// (a scan of its events, so not on every exchange: `stopped_due`).
+fn stopped_streams(c: &rusqlite::Connection, w: WorkerId) -> Result<u32> {
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM exec_events WHERE principal = ?1 AND stream LIKE '%!conflict'", [cs::worker_principal(w)], |r| r.get(0))?;
+    Ok(n.clamp(0, u32::MAX as i64) as u32)
 }
 
 /// §20.1: a refused register waits `500 + 250 × min(6, refused)` ms, where
@@ -1217,6 +1240,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             features: features.clone(),
             commands_pending: pending,
             streams_stopped: stopped,
+            stopped_at: links.now(),
             inventory_rev: r.inventory.revision,
             registered_at: at.clone(),
         };
@@ -1511,9 +1535,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
                 .optional()
                 .map_err(|e| Deny::from(unavailable("reading a worker", &e.into())))?;
             grant = st.as_ref().and_then(|(_, _, g)| serde_json::from_str(g).ok());
-            if let Ok((pending, stopped)) = link_counts(c, who.worker) {
-                links.counted(who.worker, pending, stopped);
-            }
+            // The pending count is the list just read; the stopped streams
+            // are read again at most every STOPPED_EVERY (review r1 N4).
+            let stopped = if links.stopped_due(who.worker) { stopped_streams(c, who.worker).ok() } else { None };
+            links.counted(who.worker, pending.len().min(u32::MAX as usize) as u32, stopped);
             let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
             let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)

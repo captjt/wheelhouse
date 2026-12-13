@@ -263,6 +263,16 @@ pub fn put(shared: &Shared, name: &str, req: &PutPool) -> std::result::Result<St
         match (req.expected_revision, now) {
             (None, Some(n)) => return Err(stale(name, None, n)),
             (None, None) => {
+                // Made again under an old name: never with a live grant that
+                // named the old one, which would join it unasked (review r1
+                // N6). A removal waits for those, so this guards only what
+                // an older build left.
+                let named = named_by(c, name)?;
+                let invites = invited(c, name, &at)?;
+                if !named.is_empty() || !invites.is_empty() {
+                    let who = named.iter().chain(&invites).cloned().collect::<Vec<_>>().join(", ");
+                    return Err(refused(ErrorCode::InvalidState, format!("Grants still name a pool {name} from before ({who}): change them first, or pick another name.")));
+                }
                 let generation: u64 =
                     c.query_row("SELECT v FROM meta WHERE k = ?1", [META_POOL_GEN], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
                 c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_POOL_GEN, generation.to_string()])?;
@@ -307,8 +317,9 @@ pub fn put(shared: &Shared, name: &str, req: &PutPool) -> std::result::Result<St
 
 /// What keeps a pool: its members (workers not revoked whose grant names
 /// it) and its live runs (placed by it, not ended), as a person reads them.
-fn holding(c: &Connection, name: &str) -> Result<(Vec<String>, Vec<String>)> {
+fn holding(c: &Connection, name: &str, at: &str) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
     let members = views::pool_view(c, name)?.map(|p| p.members.into_iter().map(|m| m.label).collect()).unwrap_or_default();
+    let invites = invited(c, name, at)?;
     let mut st = c.prepare(
         "SELECT run_id FROM exec_runs WHERE status <> 'ended' AND json_valid(spec)
            AND json_extract(spec, '$.placement.mode') = 'pool' AND json_extract(spec, '$.placement.pool') = ?1 ORDER BY created_at",
@@ -321,11 +332,31 @@ fn holding(c: &Connection, name: &str) -> Result<(Vec<String>, Vec<String>)> {
             runs.push(r.alias());
         }
     }
-    Ok((members, runs))
+    Ok((members, runs, invites))
 }
 
-/// §19.6's `DELETE`: only a pool with no members and no live runs, at the
-/// revision named. The answer is `{removed: name}`, as JSON.
+/// The labels of the unused, unexpired invites whose grant names `name`
+/// (review r1 N6): the worker each would enroll joins the pool.
+fn invited(c: &Connection, name: &str, at: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT label FROM exec_invites WHERE used_at IS NULL AND expires_at > ?2 AND json_valid(grant_json)
+           AND EXISTS (SELECT 1 FROM json_each(grant_json, '$.pools') WHERE value = ?1) ORDER BY label",
+    )?;
+    Ok(st.query_map(params![name, at], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Workers not revoked whose grant names `name`, by label: none once a
+/// pool is removed, since its removal waits for them (review r1 N6).
+fn named_by(c: &Connection, name: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT label FROM exec_workers WHERE state <> 'revoked' AND json_valid(grant_json)
+           AND EXISTS (SELECT 1 FROM json_each(grant_json, '$.pools') WHERE value = ?1) ORDER BY label",
+    )?;
+    Ok(st.query_map([name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// §19.6's `DELETE`: only a pool with no members, no live runs and no
+/// unused invite naming it, at the revision named. The answer is `{removed: name}`, as JSON.
 pub fn delete(shared: &Shared, name: &str, req: &DeletePool) -> std::result::Result<String, ApiError> {
     let digest = digest(&json!({ "remove": name, "expected_revision": req.expected_revision }));
     let subject = format!("pool:{name}");
@@ -340,14 +371,17 @@ pub fn delete(shared: &Shared, name: &str, req: &DeletePool) -> std::result::Res
         if now != req.expected_revision {
             return Err(stale(name, Some(req.expected_revision), now));
         }
-        let (members, runs) = holding(c, name)?;
-        if !members.is_empty() || !runs.is_empty() {
+        let (members, runs, invites) = holding(c, name, &at)?;
+        if !members.is_empty() || !runs.is_empty() || !invites.is_empty() {
             let mut why = Vec::new();
             if !members.is_empty() {
                 why.push(format!("its members {} (change their grants first)", members.join(", ")));
             }
             if !runs.is_empty() {
                 why.push(format!("its live runs {} (let them end, or cancel them)", runs.join(", ")));
+            }
+            if !invites.is_empty() {
+                why.push(format!("unused invites for {} that name it (let them expire)", invites.join(", ")));
             }
             return Err(refused(ErrorCode::InvalidState, format!("Pool {name} can't be removed while it has {}.", why.join(" and "))));
         }

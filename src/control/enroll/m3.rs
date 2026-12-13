@@ -223,3 +223,23 @@ async fn a_revoke_releases_the_held_attempts_on_its_worker() {
         .unwrap();
     assert!(free);
 }
+
+/// Review r1 N6: a grant change looks up only the pools it adds: one the
+/// worker keeps passes (a removal waits for its members), one it adds
+/// that isn't there is 422.
+#[tokio::test]
+async fn a_grant_change_checks_only_the_pools_it_adds() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    // An older build's grant naming a pool this store doesn't have.
+    shared
+        .lock()
+        .store
+        .write(|tx| Ok(tx.conn().execute("UPDATE exec_workers SET grant_json = json_set(grant_json, '$.pools', json('[\"old\"]')) WHERE worker_id = ?1", [c.worker.hex()])?))
+        .unwrap();
+    command(&shared, "mbp", &grant_cmd(1, json!({ "labels": ["gpu"] }))).unwrap();
+    assert_eq!(grant_of(&shared, c.worker).pools, ["old".to_string()].into(), "kept, and not looked up");
+    let e = command(&shared, "mbp", &grant_cmd(1, json!({ "pools": ["old", "nope"] }))).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidSpec);
+    assert!(e.message.contains("nope") && !e.message.contains("old"), "{}", e.message);
+}

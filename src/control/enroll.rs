@@ -419,8 +419,10 @@ impl GrantChange {
 /// What a grant may name, checked before it's kept (§19.2–§19.4): project
 /// patterns `*`, `owner/*` or `owner/name`, label names by the pool rule,
 /// at least one role, and pools this control plane defined (422
-/// `invalid_spec` for any of them).
-pub fn check_grant(c: &Connection, g: &Grant) -> Result<()> {
+/// `invalid_spec` for any of them). Only the pools it adds to `had` are
+/// looked up (review r1 N6): one it keeps can't have been removed while
+/// it was named.
+pub fn check_grant(c: &Connection, g: &Grant, had: &BTreeSet<String>) -> Result<()> {
     if let Some(p) = super::pools::bad_pattern(&g.projects) {
         return Err(refused(ErrorCode::InvalidSpec, format!("{p:?} isn't a project pattern: use *, owner/* or owner/name.")));
     }
@@ -430,7 +432,8 @@ pub fn check_grant(c: &Connection, g: &Grant) -> Result<()> {
     if g.roles.is_empty() {
         return Err(refused(ErrorCode::InvalidSpec, "A grant allows at least one role."));
     }
-    let unknown = super::pools::unknown(c, &g.pools)?;
+    let added: BTreeSet<String> = g.pools.difference(had).cloned().collect();
+    let unknown = super::pools::unknown(c, &added)?;
     if !unknown.is_empty() {
         return Err(refused(ErrorCode::InvalidSpec, format!("There's no pool {}: make it first (wh pools set {}).", unknown.join(", "), unknown[0])));
     }
@@ -499,7 +502,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
             if given {
                 // §19.4: an invite names pools that exist, and labels and
                 // patterns as a grant command does.
-                check_grant(c, &grant)?;
+                check_grant(c, &grant, &BTreeSet::new())?;
             }
             if req.rotate {
                 let w = rotation_invite(c, &label, &at)?;
@@ -1017,7 +1020,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 let was: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
                 let was: Grant = serde_json::from_str(&was).map_err(|e| anyhow!("{}'s grant isn't one: {e}", row.label))?;
                 let now = change.apply(&was);
-                check_grant(c, &now)?;
+                check_grant(c, &now, &was.pools)?;
                 c.execute("UPDATE exec_workers SET grant_json = ?2, updated_at = ?3 WHERE worker_id = ?1", params![worker.hex(), serde_json::to_string(&now)?, at])?;
             }
             (WorkerAction::Revoke, _) => {
@@ -1028,6 +1031,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&principal])?;
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+                // Its rotation invite dies with it (review r1 N7).
+                c.execute("UPDATE exec_invites SET used_at = ?2, used_by = 'revoked' WHERE rotates = ?1 AND used_at IS NULL", params![worker.hex(), at])?;
                 revoked(tx, s, worker)?;
                 // M3r1-S7: revoking fences its runtime instance, which is
                 // isolation proof: every held attempt on it lets go of its
