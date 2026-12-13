@@ -975,3 +975,21 @@ fn a_settle_keeps_the_workspace_while_its_pane_outlives_the_attempt() {
     .unwrap();
     assert_eq!(settle_of(&shared.lock(), me), Some(wire::WorkspaceDisposition::Retained));
 }
+
+/// S2 (the reviewer's probe): a suspended attempt that leaves Suspended by
+/// an edge other than waking is charged its slot again when its new phase
+/// charges one: a conflict takes it to Quarantined (A26), and a
+/// Quarantined attempt is never a free slot (§18.7). (At `35b5e4a` only
+/// A17 and A17w charged it again: Quarantined held no slot.)
+#[test]
+fn leaving_suspended_for_any_charging_phase_charges_the_slot_again() {
+    let mut core = core();
+    let (_, me, _) = running(&mut core, "6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e", "block:p1");
+    let slot = cs::slot_class(worker());
+    let b = send(&mut core, me, &[EventBody::Suspended { wake: crate::execution::state::WakePolicy::OnDemand }]);
+    assert_eq!(cs::charged(core.store.conn(), &slot).unwrap(), 0, "A16: slot released");
+    // A conflicting event at the same seq: A26, Suspended -> Quarantined.
+    batch(&mut core, &principal(), &[event(me, b.taken[0].seq, &EventBody::Woken)]).unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
+    assert_eq!(cs::charged(core.store.conn(), &slot).unwrap(), 1, "Quarantined: charged");
+}

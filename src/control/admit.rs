@@ -153,12 +153,14 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
     // §18.7, §18.9: a suspended agent is no load, so A16 releases its slot
-    // and keeps its permits and workspace; waking it (A17, A17w) charges
-    // the slot again, whatever else its worker took meanwhile.
+    // and keeps its permits and workspace. Any edge out of Suspended to a
+    // phase that charges a slot (woken: A17, A17w; Unknown: A22;
+    // Quarantined: A26; Stopping: A20) charges it again, whatever else its
+    // worker took meanwhile: Unknown and Quarantined are never a free slot.
     if let Some(w) = a.worker_id {
         if step.edge == Edge::A16 {
             cs::release_class(c, me, &cs::slot_class(w), &at)?;
-        } else if matches!(step.edge, Edge::A17 | Edge::A17w) {
+        } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended && step.to.charges_slot() {
             let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
             cs::allocate(c, me, &cs::slot_class(w), slots, "claimed", &at)?;
         }
