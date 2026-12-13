@@ -1170,11 +1170,11 @@ fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reaso
         return Ok((true, !draining));
     }
     let spec = run.spec()?;
-    let now = crate::time::now_ms();
+    let now = crate::time::now_ms(); // only for `declined`'s ages, which this doesn't read
     let mut excluded: std::collections::BTreeSet<WorkerId> = super::dispatch::declined(c, run, &now)?.into_iter().filter(|d| d.permanent).map(|d| d.worker).collect();
     excluded.insert(worker);
-    let workers = super::dispatch::snapshot(c)?.workers;
-    Ok(if crate::scheduler::any_other(&workers, &spec, &excluded) { (true, false) } else { (false, true) })
+    let (workers, pools) = super::dispatch::candidates(c)?;
+    Ok(if crate::scheduler::any_other(&workers, &pools, &spec, &excluded) { (true, false) } else { (false, true) })
 }
 
 /// A remote worker's receipt, checked (§4.2 A19): it names this attempt and

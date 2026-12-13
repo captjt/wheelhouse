@@ -4232,12 +4232,12 @@ impl Rank {
 | `fair_share` | `Waiting · other runs took the free slots first this pass` |
 | `project_cap` | `Waiting · <project> has <n> runs live, its limit` |
 | `not_in_pool` | `Waiting · no worker in pool <pool> can take it` |
-| `missing_tool`, `missing_agent`, `os_mismatch`, `missing_feature` | `Waiting · no worker has <what>` (the first missing thing) |
+| `missing_tool`, `missing_agent`, `os_mismatch`, `missing_feature` | `Waiting · no worker has <what>` (the first missing thing on the labelled candidate: a tool `rust`; a label `the label gpu`; an app with its model `Claude Code with opus`, without one `Claude Code`; a platform `linux`; a feature by its name) (M3-B r1) |
 | `no_source` | `Waiting · no worker has <repo> checked out` |
 | `unsupported_mode` | `Waiting · no worker prepares <mode> workspaces` |
 | `worker_unreachable` | `Waiting · <label> isn't reporting` (the only candidate) |
 | `withdrawn` | `Waiting · taken back from <label>, which stopped reporting` (until the next pass places it, §18.8) |
-| `grant_project`, `grant_role` | `Waiting · no worker is allowed <repo or role>` |
+| `grant_project`, `grant_role` | `Waiting · no worker is allowed <repo or role>`: the repo (`acme/api`), or the role's runs (`builder runs`) (M3-B r1) |
 | `disk_low` | `Waiting · <label> is low on disk (<n> MB free)` |
 | `no_eligible_worker` | `Waiting · no worker can take it now` |
 | `declined_here` | `Waiting · <label> turned it down <n> min ago; no other worker can take it now` |
@@ -4257,7 +4257,7 @@ impl Rank {
 
 **What it never says (WH-FLEET §7 step 6).** No other run's docket, repo or title; `fair_share` names none. Labels are the owner's own workers. A run token can't read any of it (§9.6: no route).
 
-**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code, the dispatcher's current `Facts` and its `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote (when its class changed, V17: the capacity codes are one class), so `RunState` alone says why in one line, possibly with an older capacity code or older numbers; the explanation's `code` is always the live one. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24): `scheduler::preview`, with `run`, `revision` and `status` none.
+**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code, the dispatcher's current `Facts` and its `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote (when its class changed, V17: the capacity codes are one class), so `RunState` alone says why in one line, possibly with an older capacity code or older numbers; the explanation's `code` is always the live one. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24): `scheduler::preview`, with `run`, `revision` and `status` none. Where it would start, its text is `Would start on <label> · <how> · <free> of <slots> free` (`<how>`: the placement note's words; `no slot limit` for unlimited slots), as §24.2 shows; on a held docket it's held, with the docket's stored reason (M3-B r1).
 
 ```rust
 // src/execution/placement.rs (M3r1-S16): one choice in a client's placement picker (§24.1).
@@ -5120,7 +5120,7 @@ One table, used by the CLI's messages, `wh doctor`, the web's attention items an
 | Queued, pinned to an absent worker | `Waiting · pinned to mbp, which isn't reporting` | the worker registers | wake it, or cancel and start elsewhere |
 | Queued, no slot, reserve, preparing full | stage `capacity` | attempts end | wait; raise `execution.slots` |
 | Queued, account full | `Waiting · the claude account is at its limit (6 of 6)` | an attempt on it ends | wait; raise the account's `max` |
-| Queued, fair share | `Waiting · other projects take their turn first` | its turn | nothing |
+| Queued, fair share | `Waiting · other runs took the free slots first this pass` (§18.10's words) | its turn | nothing |
 | Queued, pen away | as S8 | the pen comes back | `wh pen ask` |
 | Offered to a worker that went quiet | stage `preparation`, observation `unreachable` | A3w withdraws it after 2 min (not a pin), or the worker answers | nothing; a pin waits for its worker |
 | Provider queued | stage `provider`, `position` | the provider reserves | nothing, or cancel |
@@ -5999,7 +5999,7 @@ Every route is on the existing listeners with their checks (§9.1); reads go thr
 | Method and path | M | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/runs/{run}/placement` | M3 | | **200** `Explanation` (§18.10) | 404 |
-| `POST /api/v1/placement/preview` | M3 | `{spec: RawRunSpec}` | **200** `Explanation` for a run not made | 400, 422 as `POST /api/v1/runs` |
+| `POST /api/v1/placement/preview` | M3 | `{spec: RawRunSpec}` | **200** `Explanation` for a run not made | 400, 422 as `POST /api/v1/runs`; 409 `runtime_enrolled` for a basic host whose Rex is an enrolled worker's (S10) |
 | `GET /api/v1/placement/targets?docket=` | M3 | | **200** `PlacementTargets` (§18.10, M3r1-S16) | |
 | `GET /api/v1/snapshot` | M3 | | **200** `SnapshotPage` (§21.3) | 400; 410 `cursor_expired` |
 | `GET /api/v1/changes` | M3 | | **200** `ChangesPage` (§21.4) | 400; 410 `cursor_expired` |

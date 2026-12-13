@@ -169,6 +169,9 @@ pub struct Runs {
     held: BTreeMap<String, (ReasonCode, u64)>,
     /// What fairness remembers between passes (§18.6): memory only.
     pub fair: scheduler::Fair,
+    /// When each flow in `fair.served` last placed a run (`Clock::mono_ms`):
+    /// a flow with nothing queued is forgotten an hour after it.
+    fair_at: BTreeMap<scheduler::FlowKey, u64>,
     /// Passes run this boot.
     pub pass: u64,
     /// For a test: how long since each worker's last exchange, in place of
@@ -239,6 +242,15 @@ impl Runs {
     /// The dockets a run is held for now, with each hold's code.
     pub fn held(&self) -> BTreeMap<String, ReasonCode> {
         self.held.iter().map(|(d, (c, _))| (d.clone(), *c)).collect()
+    }
+
+    /// `Fair.served` keeps only flows with queued runs, or that placed a run
+    /// in the last hour: it doesn't grow with every project ever seen.
+    pub fn prune_fair(&mut self, queued: &BTreeSet<scheduler::FlowKey>, now_ms: u64) {
+        let fair_at = &self.fair_at;
+        self.fair.served.retain(|flow, _| queued.contains(flow) || fair_at.get(flow).is_some_and(|at| now_ms.saturating_sub(*at) < FAIR_FOR_MS));
+        let served = &self.fair.served;
+        self.fair_at.retain(|flow, _| served.contains_key(flow));
     }
 
     /// A `docket` event for a held docket: its runs are planned again.
@@ -362,7 +374,8 @@ pub fn submit_spec(
     policy: PolicyInput,
     hosts: &BTreeMap<String, String>,
 ) -> Result<Accepted, ApiError> {
-    normalize::refresh_checkouts();
+    let now = shared.lock().clock.mono_ms();
+    normalize::refresh_checkouts(now);
     submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
 }
 
@@ -527,6 +540,9 @@ pub struct LinkFacts {
 /// How long a hold on a docket lasts with no `docket` event for it (§18.1).
 pub const HELD_FOR_MS: u64 = 60_000;
 
+/// How long `Fair` remembers a flow with nothing queued after it last placed a run.
+pub const FAIR_FOR_MS: u64 = 3_600_000;
+
 /// Step 1's copy: the clock, the embedded link, every remote worker's
 /// link, the held dockets and `Fair`.
 pub fn facts(core: &Core) -> Facts {
@@ -583,14 +599,61 @@ pub struct Settings {
     pub stale_after_ms: u64,
 }
 
+/// The last settings read whole: what a failed read keeps.
+static LAST_GOOD: std::sync::Mutex<Option<crate::settings::registry::ExecutionSettings>> = std::sync::Mutex::new(None);
+
+/// The execution settings from a read of the file, kept as the last good
+/// ones; or, when the read failed, the last good ones (the defaults when
+/// there are none). An `execution.accounts` set but unreadable keeps the
+/// last good accounts.
+fn settings_or_last(read: Result<Value>, last: &mut Option<crate::settings::registry::ExecutionSettings>) -> crate::settings::registry::ExecutionSettings {
+    match read {
+        Ok(v) => {
+            let mut exec = crate::settings::registry::execution_settings_from(&v);
+            let set = v.pointer("/execution/accounts").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if set && exec.accounts.is_empty() {
+                say!("runs: execution.accounts doesn't read: the last good accounts stand");
+                exec.accounts = last.as_ref().map(|l| l.accounts.clone()).unwrap_or_default();
+            }
+            *last = Some(exec.clone());
+            exec
+        }
+        Err(e) => {
+            say!("runs: the settings can't be read ({e:#}): the last good ones stand");
+            last.clone().unwrap_or_else(|| crate::settings::registry::execution_settings_from(&serde_json::json!({})))
+        }
+    }
+}
+
 impl Settings {
-    /// Settings as they're set now (read once per pass).
+    /// Settings as they're set now, read from the file: off the hub lock,
+    /// once before a pass's step 1 and once before its step 4. A file that
+    /// can't be read or parsed keeps the last good settings, and so does an
+    /// `execution.accounts` that doesn't read: falling back to the defaults
+    /// would place offers with no permits.
     pub fn now() -> Self {
+        let stale_after_ms = u64::from(wire::Tuning::default().stale_after_ms);
         #[cfg(test)]
         if let Some(exec) = tests::m3::SETTINGS.with(|s| s.borrow().clone()) {
-            return Settings { exec, stale_after_ms: u64::from(wire::Tuning::default().stale_after_ms) };
+            return Settings { exec, stale_after_ms };
         }
-        Settings { exec: crate::settings::registry::execution_settings(), stale_after_ms: u64::from(wire::Tuning::default().stale_after_ms) }
+        let mut last = LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner());
+        let exec = settings_or_last(crate::settings::load(), &mut last);
+        Settings { exec, stale_after_ms }
+    }
+
+    /// The last settings read, with no file read (under the hub lock: the
+    /// fast path, the submit's check); the file's when none was read yet.
+    pub fn last() -> Self {
+        #[cfg(test)]
+        if tests::m3::SETTINGS.with(|s| s.borrow().is_some()) {
+            return Self::now();
+        }
+        let had = LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match had {
+            Some(exec) => Settings { exec, stale_after_ms: u64::from(wire::Tuning::default().stale_after_ms) },
+            None => Self::now(),
+        }
     }
 }
 
@@ -617,7 +680,7 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
         fair: Default::default(),
         pass: 0,
     };
-    snapshot_of(c, &f, &Settings::now())
+    snapshot_of(c, &f, &Settings::last())
 }
 
 /// Step 2 (§18.1): the snapshot and the demand from one read transaction,
@@ -630,81 +693,11 @@ pub fn snapshot_on(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<
 }
 
 fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snapshot> {
-    use crate::execution::worker::{Capabilities, Grant, TrustClass};
     let embedded = cs::embedded_worker(c)?;
     let charges = cs::charges(c)?;
     let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
-    let preparing: BTreeMap<String, u32> = c
-        .prepare("SELECT worker_id, COUNT(*) FROM exec_attempts WHERE phase IN ('offered', 'reserved', 'preparing') AND worker_id IS NOT NULL GROUP BY worker_id")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut st = c.prepare(
-        "SELECT worker_id, kind, label, state, enrollment, revision, grant_json, capabilities, minor FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id",
-    )?;
-    type Row = (String, String, String, String, u32, i64, String, Option<String>, i64);
-    let rows: Vec<Row> =
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<rusqlite::Result<_>>()?;
-    let mut workers = Vec::new();
-    for (id, kind, label, state, enrollment, revision, grant, caps, minor) in rows {
-        let worker = WorkerId::parse(&id).map_err(|e| anyhow!("{id}: {e}"))?;
-        let kind: crate::execution::worker::WorkerKind = cs::parse(&kind)?;
-        // A grant that doesn't read allows nothing (it's the owner's to fix).
-        let grant: Grant = serde_json::from_str(&grant).unwrap_or(Grant {
-            revision: 0,
-            projects: Default::default(),
-            roles: Default::default(),
-            pools: Default::default(),
-            max_slots: 1,
-            trust: TrustClass::Sandbox,
-            labels: Default::default(),
-        });
-        let caps: Option<Capabilities> = caps.as_deref().and_then(|c| serde_json::from_str(c).ok());
-        let link = f.links.get(&worker);
-        let reachable = match kind {
-            crate::execution::worker::WorkerKind::Embedded => f.embedded_linked,
-            _ => link.is_some_and(|l| l.since_last_exchange_ms < s.stale_after_ms),
-        };
-        let capacity = link.and_then(|l| l.capacity.as_ref());
-        let features = match link.filter(|l| !l.features.is_empty()) {
-            Some(l) => l.features.clone(),
-            None => caps.as_ref().map(|k| k.features.iter().filter(|x| super::worker_api::FEATURES.contains(&x.as_str())).cloned().collect()).unwrap_or_default(),
-        };
-        workers.push(Candidate {
-            worker,
-            label,
-            kind,
-            state: cs::parse(&state).unwrap_or(WorkerState::Quarantined),
-            enrollment,
-            revision: u64::try_from(revision).unwrap_or(0),
-            reachable,
-            slots: scheduler::effective_slots(grant.max_slots, caps.as_ref().map(|k| k.limits.slots)),
-            charged: charge(&cs::slot_class(worker)),
-            unmanaged: capacity.map_or(0, |c| c.unmanaged_agents),
-            preparing: preparing.get(&id).copied().unwrap_or(0),
-            disk_free_mb: capacity.map(|c| c.disk_free_mb).filter(|n| *n > 0).or_else(|| caps.as_ref().map(|k| k.limits.disk_free_mb).filter(|n| *n > 0)),
-            repos: caps.as_ref().map(|k| k.workspace.repos.clone()).unwrap_or_default(),
-            minor: u16::try_from(minor).unwrap_or(0).max(link.map_or(0, |l| l.minor)),
-            features,
-            grant,
-            caps,
-        });
-    }
-    let mut st = c.prepare("SELECT name, generation, revision, projects, roles FROM exec_pools ORDER BY name")?;
-    let host_pools = st
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|(name, generation, revision, projects, roles)| {
-            let pool = scheduler::HostPool {
-                name: name.clone(),
-                generation: u64::try_from(generation).unwrap_or(0),
-                revision: u64::try_from(revision).unwrap_or(0),
-                projects: serde_json::from_str(&projects).unwrap_or_default(),
-                roles: serde_json::from_str(&roles).unwrap_or_default(),
-            };
-            (name, pool)
-        })
-        .collect();
+    let workers = workers_of(c, f, s.stale_after_ms, &charges)?;
+    let host_pools = host_pools_of(c)?;
     let accounts = s
         .exec
         .accounts
@@ -746,6 +739,139 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
         declined_for_ms: e.declined_for_ms,
     };
     Ok(Snapshot { embedded, workers, pools: Vec::new(), host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, tuning })
+}
+
+/// Every worker not revoked, as a candidate: its grant, capabilities and
+/// effective slots from its row, its charges from `charges`, its link from
+/// `f` (reachable within `stale_after_ms`; the embedded worker, linked).
+fn workers_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &BTreeMap<String, u64>) -> Result<Vec<Candidate>> {
+    use crate::execution::worker::{Capabilities, Grant, TrustClass};
+    let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
+    let preparing: BTreeMap<String, u32> = c
+        .prepare("SELECT worker_id, COUNT(*) FROM exec_attempts WHERE phase IN ('offered', 'reserved', 'preparing') AND worker_id IS NOT NULL GROUP BY worker_id")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut st = c.prepare(
+        "SELECT worker_id, kind, label, state, enrollment, revision, grant_json, capabilities, minor FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id",
+    )?;
+    type Row = (String, String, String, String, u32, i64, String, Option<String>, i64);
+    let rows: Vec<Row> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut workers = Vec::new();
+    for (id, kind, label, state, enrollment, revision, grant, caps, minor) in rows {
+        let worker = WorkerId::parse(&id).map_err(|e| anyhow!("{id}: {e}"))?;
+        let kind: crate::execution::worker::WorkerKind = cs::parse(&kind)?;
+        // A grant that doesn't read allows nothing (it's the owner's to fix).
+        let grant: Grant = serde_json::from_str(&grant).unwrap_or(Grant {
+            revision: 0,
+            projects: Default::default(),
+            roles: Default::default(),
+            pools: Default::default(),
+            max_slots: 1,
+            trust: TrustClass::Sandbox,
+            labels: Default::default(),
+        });
+        // Capabilities that don't decode are restrictive (rows 7 to 11 fail),
+        // never permissive: said once per worker.
+        let caps: Option<Capabilities> = match caps.as_deref().map(serde_json::from_str::<Capabilities>) {
+            None => None,
+            Some(Ok(k)) => Some(k),
+            Some(Err(e)) => {
+                if UNREADABLE.lock().unwrap_or_else(|x| x.into_inner()).insert(worker) {
+                    say!("runs: {label}'s capabilities don't read ({e}): it takes nothing until it registers again");
+                }
+                Some(nothing_capable())
+            }
+        };
+        let link = f.links.get(&worker);
+        let reachable = match kind {
+            crate::execution::worker::WorkerKind::Embedded => f.embedded_linked,
+            _ => link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms),
+        };
+        let capacity = link.and_then(|l| l.capacity.as_ref());
+        let features = match link.filter(|l| !l.features.is_empty()) {
+            Some(l) => l.features.clone(),
+            None => caps.as_ref().map(|k| k.features.iter().filter(|x| super::worker_api::FEATURES.contains(&x.as_str())).cloned().collect()).unwrap_or_default(),
+        };
+        workers.push(Candidate {
+            worker,
+            label,
+            kind,
+            state: cs::parse(&state).unwrap_or(WorkerState::Quarantined),
+            enrollment,
+            revision: u64::try_from(revision).unwrap_or(0),
+            reachable,
+            slots: scheduler::effective_slots(grant.max_slots, caps.as_ref().map(|k| k.limits.slots)),
+            charged: charge(&cs::slot_class(worker)),
+            unmanaged: capacity.map_or(0, |c| c.unmanaged_agents),
+            preparing: preparing.get(&id).copied().unwrap_or(0),
+            disk_free_mb: capacity.map(|c| c.disk_free_mb).filter(|n| *n > 0).or_else(|| caps.as_ref().map(|k| k.limits.disk_free_mb).filter(|n| *n > 0)),
+            repos: caps.as_ref().map(|k| k.workspace.repos.clone()).unwrap_or_default(),
+            minor: u16::try_from(minor).unwrap_or(0).max(link.map_or(0, |l| l.minor)),
+            features,
+            grant,
+            caps,
+        });
+    }
+    Ok(workers)
+}
+
+/// Workers whose capabilities didn't read, said once.
+static UNREADABLE: std::sync::Mutex<BTreeSet<WorkerId>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Capabilities that allow nothing: what a worker's that don't decode count as.
+fn nothing_capable() -> crate::execution::worker::Capabilities {
+    use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+    Capabilities {
+        protocol: ProtocolRange { major: wire::PROTOCOL_MAJOR, minor_min: 0, minor_max: 0 },
+        features: BTreeSet::new(),
+        os: String::new(),
+        arch: String::new(),
+        runtimes: Vec::new(),
+        agents: Vec::new(),
+        tools: BTreeSet::new(),
+        workspace: WorkspaceCaps { folder: false, modes: BTreeSet::new(), local_clone: false, bundles: false, repos: BTreeSet::new() },
+        limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+        ephemeral: false,
+    }
+}
+
+/// The host pools (§19.1), by name.
+fn host_pools_of(c: &rusqlite::Connection) -> Result<BTreeMap<String, scheduler::HostPool>> {
+    let mut st = c.prepare("SELECT name, generation, revision, projects, roles FROM exec_pools ORDER BY name")?;
+    let host_pools: BTreeMap<String, scheduler::HostPool> = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(name, generation, revision, projects, roles)| {
+            let pool = scheduler::HostPool {
+                name: name.clone(),
+                generation: u64::try_from(generation).unwrap_or(0),
+                revision: u64::try_from(revision).unwrap_or(0),
+                projects: serde_json::from_str(&projects).unwrap_or_default(),
+                roles: serde_json::from_str(&roles).unwrap_or_default(),
+            };
+            (name, pool)
+        })
+        .collect();
+    Ok(host_pools)
+}
+
+/// The workers and host pools as `scheduler::any_other` reads them, with
+/// no settings and no link facts (rows 1 and 3 to 11 don't read them): for
+/// admission's per-worker permanent failure (§18.3).
+pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<String, scheduler::HostPool>)> {
+    let f = Facts {
+        clock: Arc::new(crate::clock::SystemClock),
+        now_mono_ms: 0,
+        now: String::new(),
+        embedded_linked: true,
+        links: BTreeMap::new(),
+        held: BTreeMap::new(),
+        fair: Default::default(),
+        pass: 0,
+    };
+    Ok((workers_of(c, &f, 0, &cs::charges(c)?)?, host_pools_of(c)?))
 }
 
 /// Every queued run the plan may take, oldest place first.
@@ -847,7 +973,11 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
 /// back, and its run requeued uncounted, keeping its place (or, from
 /// Stopping, ended canceled). A pin keeps its offer. The runs it moved.
 pub fn withdraw(core: &mut Core, clock: &dyn Clock) -> Result<Vec<RunId>> {
-    let settings = Settings::now();
+    withdraw_with(core, clock, &Settings::last())
+}
+
+/// `withdraw`, with the settings the pass read before its lock.
+pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) -> Result<Vec<RunId>> {
     let limit = settings.stale_after_ms.saturating_add(settings.exec.withdraw_after_ms);
     let rows: Vec<(String, u32, String, String, String, String)> = core
         .store
@@ -1012,8 +1142,13 @@ fn skip(why: &'static str) -> anyhow::Error {
 /// writes nothing (the pen hold excepted, as a wait); a database error
 /// stops the commit.
 pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts) -> Result<Committed> {
-    // Accounts from the settings as they are now, not the plan's (M3r1-S2c).
-    let accounts = Settings::now().exec.accounts;
+    let accounts = if plan.offers.is_empty() { Vec::new() } else { Settings::last().exec.accounts };
+    commit_plan_with(core, plan, snap, facts, &accounts)
+}
+
+/// `commit_plan`, with the accounts as set now (M3r1-S2c, not the plan's),
+/// read off the lock before it (and not at all with nothing to offer).
+pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts, accounts: &[crate::settings::registry::AccountSetting]) -> Result<Committed> {
     let at = facts.now.clone();
     // Each offer's fairness clock, as the plan counted it from `Fair`'s.
     let base = facts.fair.clock;
@@ -1021,7 +1156,7 @@ pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts)
     let (done, _) = core.commit(&[Who::Hub], |tx, s| {
         let mut out = Committed::default();
         for (j, o) in plan.offers.iter().enumerate() {
-            match tx.savepoint(|tx| offer_in(tx, s, o, snap, facts, &accounts, &at)) {
+            match tx.savepoint(|tx| offer_in(tx, s, o, snap, facts, accounts, &at)) {
                 Ok(p) => {
                     if !matches!(p, Placed::Nothing) {
                         out.served.push((o.flow.clone(), base + j as u64 + 1));
@@ -1311,6 +1446,7 @@ fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
     // its flow's previous value, and the clock moves by what was placed.
     for (flow, at) in done.served {
         core.runs.fair.clock = core.runs.fair.clock.max(at);
+        core.runs.fair_at.insert(flow.clone(), now);
         core.runs.fair.served.insert(flow, at);
     }
     if offered {
@@ -1326,7 +1462,7 @@ fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
 /// at submit, §18.1). A run on a held docket waits for a pass.
 pub fn place(core: &mut Core, run: RunId) -> Result<()> {
     let f = facts(core);
-    let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::now())?;
+    let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::last())?;
     let demand: Vec<Demand> = demand.into_iter().filter(|d| d.run == run).collect();
     if demand.is_empty() {
         return Ok(());
@@ -1427,6 +1563,8 @@ fn prepare(core: &mut Core) -> Result<bool> {
 /// placed under it again. Returns the basic creates to run, and the dockets
 /// a run is held for.
 pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
+    // The settings, read before step 1's lock.
+    let settings = Settings::now();
     // 1. Withdraw what's stuck, then copy the facts. Nothing is planned
     // until the embedded worker's link has registered on this boot (§18.7:
     // no queue opens on a half-read budget); what's placed is still driven.
@@ -1437,15 +1575,14 @@ pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
         let now = core.clock.mono_ms();
         core.runs.held.retain(|_, (_, at)| now.saturating_sub(*at) < HELD_FOR_MS);
         let clock = core.clock.clone();
-        if let Err(e) = withdraw(&mut core, clock.as_ref()) {
+        if let Err(e) = withdraw_with(&mut core, clock.as_ref(), &settings) {
             say!("runs: withdrawing offers: {e:#}");
         }
         (facts(&core), core.store.readers(), ready)
     };
     // 2. The snapshot and the demand, on a reader (under the lock for a store in memory).
     let planned = ready.then(|| {
-        let settings = Settings::now();
-        normalize::refresh_checkouts();
+        normalize::refresh_checkouts(f.now_mono_ms);
         let read = match readers.read(|c| snapshot_on(c, &f, &settings)) {
             Ok(Some(x)) => Ok(x),
             Ok(None) => snapshot_on(shared.lock().store.conn(), &f, &settings),
@@ -1454,16 +1591,26 @@ pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
         // 3. The plan, pure.
         read.map(|(snap, demand)| {
             let plan = scheduler::plan(&snap, &demand, &f.fair);
-            (snap, plan)
+            let flows: BTreeSet<scheduler::FlowKey> = demand.iter().map(|d| scheduler::FlowKey { project: d.project.clone(), role: d.spec.role.kind }).collect();
+            (snap, plan, flows)
         })
     });
+    // The accounts as set now, read before step 4's lock, and only with something to offer.
+    let accounts = match &planned {
+        Some(Ok((_, plan, _))) if !plan.offers.is_empty() => Settings::now().exec.accounts,
+        _ => Vec::new(),
+    };
     // 4 and 5. Commit it; drive what's placed.
     let mut core = shared.lock();
     match planned {
-        Some(Ok((snap, plan))) => match commit_plan(&mut core, &plan, &snap, &f) {
-            Ok(done) => after_commit(&mut core, done, &f),
-            Err(e) => say!("runs: committing the plan: {e:#}"),
-        },
+        Some(Ok((snap, plan, flows))) => {
+            match commit_plan_with(&mut core, &plan, &snap, &f, &accounts) {
+                Ok(done) => after_commit(&mut core, done, &f),
+                Err(e) => say!("runs: committing the plan: {e:#}"),
+            }
+            let now = core.clock.mono_ms();
+            core.runs.prune_fair(&flows, now);
+        }
         Some(Err(e)) => say!("runs: reading the queue: {e:#}"),
         None => {}
     }
@@ -1724,6 +1871,7 @@ fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Resul
     {
         say!("runs: {block}'s turn before its cancel: {e:#}");
     }
+    let now = core.clock.wall();
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
         // The command's row is in this commit: a duplicate that raced past
@@ -1741,7 +1889,7 @@ fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Resul
         }
         let Some(r) = cs::run(c, run)? else { return Err(Refused(api_error(ErrorCode::NotFound, format!("There's no run {run}."))).into()) };
         let mut after = After::default();
-        cancel_tx(tx, s, &r, by, req, signer.as_ref().map(|x| x as &dyn SignReceipt), &mut after)?;
+        cancel_tx(tx, s, &r, by, req, signer.as_ref().map(|x| x as &dyn SignReceipt), &mut after, &now)?;
         let state = cs::run_state(tx.conn(), run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
         let kept = match &req.command {
             Some(cmd) => Some((api::keep(tx.conn(), run, cmd)?, false)),
@@ -1759,9 +1907,19 @@ fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Resul
 }
 
 /// The cancel itself, inside the caller's transaction.
-fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &Submitter, req: &Cancel, receipts: Option<&dyn SignReceipt>, after: &mut After) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cancel_tx(
+    tx: &mut Tx<'_>,
+    s: &mut crate::hub::Signer<'_>,
+    r: &RunRow,
+    by: &Submitter,
+    req: &Cancel,
+    receipts: Option<&dyn SignReceipt>,
+    after: &mut After,
+    at: &str,
+) -> Result<()> {
     let c = tx.conn();
-    let at = crate::time::now_ms();
+    let at = at.to_string();
     if let Some(want) = req.expected_revision
         && want != r.revision
     {
@@ -1893,7 +2051,7 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
         want = cs::put_run(c, r, &want, &at)?;
     }
     let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
-    let applied = admit::apply(tx, s, &want, &a, step, Effects { reason: Some(reason_code), by: Some(who), ..Default::default() })?;
+    let applied = admit::apply(tx, s, &want, &a, step, Effects { reason: Some(reason_code), by: Some(who), at: Some(at.clone()), ..Default::default() })?;
     if a.kind.dispatched()
         && let Some(w) = a.worker_id
     {

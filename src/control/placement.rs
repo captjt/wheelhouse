@@ -318,6 +318,7 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
         worker: None,
         pool: None,
         label: "Auto".into(),
+        // As for a pool: some worker reachable and active.
         reachable: snap.workers.iter().any(|c| c.reachable && c.state == WorkerState::Active),
         slots: None,
         members: Vec::new(),
@@ -352,7 +353,7 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             worker: None,
             pool: Some(name.clone()),
             label: name.clone(),
-            reachable: members.iter().any(|c| c.reachable),
+            reachable: members.iter().any(|c| c.reachable && c.state == WorkerState::Active),
             slots: None,
             note: if members.len() == 1 { "1 worker".into() } else { format!("{} workers", members.len()) },
             members: members.iter().map(|c| c.label.clone()).collect(),

@@ -240,7 +240,7 @@ fn one_mac(w: &WorkspaceSpec, p: Placement, ctx: &Ctx) -> Result<Placement, ApiE
     match (w, p) {
         (WorkspaceSpec::Folder { .. }, Placement::Auto { requires }) => match ctx.worker {
             Some(worker) => Ok(Placement::Pin { worker, requires }),
-            None => Err(invalid("A folder is on one Mac: pin the run to it.")),
+            None => Err(invalid("A folder is on one Mac: start it from the Mac that has the folder, or pin the run to it.")),
         },
         (WorkspaceSpec::Folder { .. }, Placement::Pool { .. }) => Err(invalid("A folder is on one Mac: pin the run to it.")),
         (_, p) => Ok(p),
@@ -270,30 +270,44 @@ pub fn checkouts() -> Vec<(String, std::path::PathBuf)> {
     CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
-/// What `refresh_checkouts` read last, and when.
+/// What `refresh_checkouts` read last, and when (`Clock::mono_ms`).
 type Checkouts = Vec<(String, std::path::PathBuf)>;
-static CHECKOUTS: std::sync::Mutex<Option<(std::time::Instant, Checkouts)>> = std::sync::Mutex::new(None);
+static CHECKOUTS: std::sync::Mutex<Option<(u64, Checkouts)>> = std::sync::Mutex::new(None);
 
 /// Load Build's and Review's checkouts again, unless they were in the last
-/// minute: off the hub lock (the dispatcher's pass, a submit).
-pub fn refresh_checkouts() {
-    let fresh = CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60));
+/// minute (`now_ms`, the hub clock's `mono_ms`): off the hub lock (the
+/// dispatcher's pass, a submit, the legacy start route). A config that
+/// doesn't load isn't cached: the last list stands, and the next call
+/// tries again. A run's project key is fixed at accept, so a change here
+/// reaches only runs accepted after it.
+pub fn refresh_checkouts(now_ms: u64) {
+    let fresh = CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| now_ms.saturating_sub(*at) < 60_000 && *at <= now_ms);
     if fresh {
         return;
     }
-    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
-    if let Ok(c) = crate::build::config::load() {
-        out.extend(c.repos.into_iter().map(|(slug, r)| (slug, r.checkout)));
+    let mut out: Checkouts = Vec::new();
+    match crate::build::config::load() {
+        Ok(c) => out.extend(c.repos.into_iter().map(|(slug, r)| (slug, r.checkout))),
+        Err(e) => {
+            say!("runs: Build's config doesn't load ({e:#}): project keys use the checkouts read before");
+            return;
+        }
     }
-    if let Ok(c) = crate::review::config::load() {
-        for (slug, r) in c.repos {
-            if !out.iter().any(|(s, _)| *s == slug) {
-                out.push((slug, r.checkout));
+    match crate::review::config::load() {
+        Ok(c) => {
+            for (slug, r) in c.repos {
+                if !out.iter().any(|(s, _)| *s == slug) {
+                    out.push((slug, r.checkout));
+                }
             }
+        }
+        Err(e) => {
+            say!("runs: Review's config doesn't load ({e:#}): project keys use the checkouts read before");
+            return;
         }
     }
     let out = out.into_iter().map(|(slug, c)| (slug, std::fs::canonicalize(&c).unwrap_or(c))).collect();
-    *CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), out));
+    *CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms, out));
 }
 
 /// A folder on this endpoint's worker: `~` expanded with `Ctx.home`, then

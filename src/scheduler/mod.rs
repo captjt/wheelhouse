@@ -773,21 +773,19 @@ fn d_pool(d: &Demand) -> Option<String> {
 }
 
 /// §18.3: rows 1 and 3 to 11 pass for a worker not in `excluded` (r2
-/// notes): whether a per-worker permanent failure leaves the run another
-/// candidate, so its requeue is uncounted (M3r1-S3). A pin has none.
-pub fn any_other(workers: &[Candidate], spec: &RunSpec, excluded: &BTreeSet<WorkerId>) -> bool {
+/// notes), a named host pool's roles and projects included: whether a
+/// per-worker permanent failure leaves the run another candidate, so its
+/// requeue is uncounted (M3r1-S3). A pin has none.
+pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec: &RunSpec, excluded: &BTreeSet<WorkerId>) -> bool {
     if matches!(spec.placement, Placement::Pin { .. } | Placement::Basic { .. }) {
         return false;
     }
     let embedded = workers.iter().find(|c| c.kind == WorkerKind::Embedded).map(|c| c.worker);
-    workers.iter().filter(|c| !excluded.contains(&c.worker)).any(|c| {
-        // A pool's own narrowing needs the snapshot: the grant's membership is enough here.
-        let pool = match &spec.placement {
-            Placement::Pool { pool, .. } => Some(HostPool { name: pool.clone(), generation: 0, revision: 0, projects: BTreeSet::new(), roles: BTreeSet::new() }),
-            _ => None,
-        };
-        state_row(c).is_none() && grant_and_caps(spec, c, pool.as_ref(), embedded, &BTreeSet::new(), false, None).is_empty()
-    })
+    let pool = match &spec.placement {
+        Placement::Pool { pool, .. } => pools.get(pool),
+        _ => None,
+    };
+    workers.iter().filter(|c| !excluded.contains(&c.worker)).any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None).is_empty())
 }
 
 // ---- the plan (§18.6) ----------------------------------------------------------------
@@ -1315,7 +1313,15 @@ pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
                 (stage_of(code), Some(code), text, None)
             }
         },
-        (Some(b), _) => (Stage::Queue, None, format!("Would start on {}", note_for(d, &snap.workers[b.i], &seen, b).text), Some(b.i)),
+        (Some(b), _) => {
+            // §24.2: "Would start on studio · checkout here · 6 of 8 free".
+            let c = &snap.workers[b.i];
+            let note = note_for(d, c, &seen, b);
+            let how: Vec<&str> = note.text.split(" · ").skip(1).collect();
+            let room = if unlimited(c.slots) { "no slot limit".to_string() } else { format!("{} of {} free", c.slots.saturating_sub(p.load.used(snap, b.i)), c.slots) };
+            let text = std::iter::once(format!("Would start on {}", c.label)).chain(how.iter().map(|w| w.to_string())).chain(std::iter::once(room)).collect::<Vec<_>>().join(" · ");
+            (Stage::Queue, None, text, Some(b.i))
+        }
         (None, _) => {
             let (code, text) = why(snap, d, &seen, &p.load);
             (stage_of(code), Some(code), text, None)

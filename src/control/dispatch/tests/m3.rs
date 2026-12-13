@@ -36,7 +36,9 @@ fn host(core: &mut Core, n: u8, label: &str, slots: u32, repos: &[&str]) -> Work
     caps.runtimes[0].instance = format!("host-{label}");
     let grant =
         json!({ "revision": 1, "projects": ["acme/*"], "roles": ["agent", "reviewer", "checker", "builder", "helper"], "pools": ["mac"], "max_slots": slots, "trust": "owner" });
-    let key = crate::record::Key::from_seed("worker", &[n | 1; 32]).unwrap().keyid();
+    let mut seed = [n; 32];
+    seed[31] = 0x5a;
+    let key = crate::record::Key::from_seed("worker", &seed).unwrap().keyid();
     let at = crate::time::now_ms();
     // The test hub's embedded worker is labeled `mbp`; it's the Studio here.
     core.store.conn().execute("UPDATE exec_workers SET label = 'studio' WHERE kind = 'embedded' AND label = ?1", [label]).unwrap();
@@ -1158,4 +1160,93 @@ fn a_request_accepted_before_m3_replays_through_submit() {
     let (shared, _) = accepted(false);
     let e = submit(&shared, &Submitter::Owner, req(), Origin::Api, PolicyInput::start()).unwrap_err();
     assert!(matches!(e.code, ErrorCode::RequestConflict | ErrorCode::InvalidSpec), "after m3_at, M3's rules: {e:?}");
+}
+
+/// P02's shape (simulated, §29.3; with M3-Q): 50 workers of 4 slots and
+/// 100 queued runs across 10 projects and two roles. One pass (snapshot on
+/// the store, plan, commit) offers 64, the budget, keeping each worker's
+/// interactive reserve; its time is printed.
+#[test]
+fn a_pass_at_p02s_size() {
+    let mut core = at::core();
+    let repos: Vec<String> = (0..10).map(|p| format!("acme/p{p}")).collect();
+    let refs: Vec<&str> = repos.iter().map(String::as_str).collect();
+    for n in 0..50u8 {
+        host(&mut core, 0x10 + n, &format!("w{n}"), 4, &refs);
+    }
+    for k in 0..100u32 {
+        let mut s = git(&repos[(k % 10) as usize], auto());
+        s.priority = crate::execution::spec::Priority::Normal;
+        if k % 2 == 0 {
+            s.role = crate::execution::spec::RoleSpec { kind: crate::execution::spec::RoleKind::Reviewer, instance: Some(format!("review:{k}")), label: None, round: None };
+        }
+        queued(&mut core, s, &format!("{:032x}", 0xf0000 + k));
+    }
+    let shared = Shared::new(core);
+    let t = std::time::Instant::now();
+    let _ = pass(&shared);
+    let took = t.elapsed();
+    let core = shared.lock();
+    let offered = count(&core, "SELECT COUNT(*) FROM exec_attempts WHERE phase = 'offered'");
+    eprintln!("P02 (simulated): one pass over 100 queued runs on 50 workers of 4 slots: {offered} offers in {took:?}");
+    assert_eq!(offered, 64, "the budget");
+    let most = count(&core, "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) AS n FROM exec_attempts WHERE phase = 'offered' GROUP BY worker_id)");
+    assert!(most <= 3, "each worker keeps its reserved slot: {most}");
+}
+
+/// Nit: a settings file that can't be read keeps the last good settings,
+/// and so does an `execution.accounts` that doesn't read; never the
+/// defaults, whose empty accounts would place offers with no permits.
+#[test]
+fn a_bad_settings_read_keeps_the_last_good_settings() {
+    let mut last = None;
+    let good = json!({ "execution": { "accounts": [{ "name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 2 }], "max_preparing": 3 } });
+    let s = settings_or_last(Ok(good), &mut last);
+    assert_eq!((s.accounts.len(), s.max_preparing), (1, 3));
+    let s = settings_or_last(Err(anyhow!("settings.json isn't JSON")), &mut last);
+    assert_eq!((s.accounts.len(), s.max_preparing), (1, 3), "the last good, whole");
+    let s = settings_or_last(Ok(json!({ "execution": { "accounts": [{ "name": "claude", "max": "lots" }] } })), &mut last);
+    assert_eq!(s.accounts.len(), 1, "accounts that don't read keep the last good accounts");
+    let s = settings_or_last(Err(anyhow!("gone")), &mut None);
+    assert!(s.accounts.is_empty(), "with none read yet, the defaults");
+}
+
+/// Nit: capabilities that don't decode are restrictive (rows 7 to 11 fail),
+/// said once, never permissive as unknown capabilities are.
+#[test]
+fn capabilities_that_dont_read_take_nothing() {
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let mut spec = at::spec_a();
+    spec.placement = Placement::Pin { worker: mbp, requires: Default::default() };
+    let run = queued(&mut core, spec, "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4");
+    core.store.conn().execute("UPDATE exec_workers SET capabilities = '{\"not\": \"capabilities\"}' WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+    let f = facts(&core);
+    let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+    let d = demand.iter().find(|d| d.run == run).unwrap();
+    let c = snap.workers.iter().find(|c| c.worker == mbp).unwrap();
+    assert!(c.caps.is_some(), "known, and empty");
+    let codes = crate::scheduler::eligible(&snap, d, c).unwrap_err();
+    assert!(codes.contains(&ReasonCode::MissingAgent) && codes.contains(&ReasonCode::RuntimeUnavailable) && codes.contains(&ReasonCode::UnsupportedMode), "{codes:?}");
+    // With no capabilities at all (never registered with them): judged by its grant.
+    core.store.conn().execute("UPDATE exec_workers SET capabilities = NULL WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+    let (snap, _) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+    let c = snap.workers.iter().find(|c| c.worker == mbp).unwrap();
+    assert_eq!(crate::scheduler::eligible(&snap, d, c), Ok(()));
+}
+
+/// Nit: `Fair.served` keeps only flows with queued runs, or that placed a
+/// run in the last hour.
+#[test]
+fn fairness_forgets_a_quiet_flow_after_an_hour() {
+    let mut runs = Runs::default();
+    let flow = |p: &str| crate::scheduler::FlowKey { project: crate::scheduler::ProjectKey(p.into()), role: crate::execution::spec::RoleKind::Agent };
+    for (p, at) in [("repo:a", 1), ("repo:b", 2), ("repo:c", 3)] {
+        runs.fair.served.insert(flow(p), at);
+        runs.fair_at.insert(flow(p), 0);
+    }
+    runs.fair_at.insert(flow("repo:c"), 3_000_000);
+    runs.prune_fair(&[flow("repo:a")].into(), FAIR_FOR_MS + 10);
+    assert_eq!(runs.fair.served.keys().cloned().collect::<Vec<_>>(), [flow("repo:a"), flow("repo:c")], "a: queued; c: placed within the hour; b: gone");
+    assert_eq!(runs.fair_at.len(), 2);
 }

@@ -595,17 +595,26 @@ fn an_unknown_pool_is_refused_before_accept() {
 fn any_other_is_rows_1_and_3_to_11() {
     let mut ws = vec![worker(1, 4), worker(2, 4)];
     let spec = git_spec("acme/api", auto(), Priority::Interactive);
-    assert!(any_other(&ws, &spec, &[wid(2)].into()));
+    assert!(any_other(&ws, &BTreeMap::new(), &spec, &[wid(2)].into()));
     ws[0].charged = 4;
     ws[0].reachable = false;
-    assert!(any_other(&ws, &spec, &[wid(2)].into()), "slots and reachability aren't asked");
+    assert!(any_other(&ws, &BTreeMap::new(), &spec, &[wid(2)].into()), "slots and reachability aren't asked");
     ws[0].state = WorkerState::Draining;
-    assert!(!any_other(&ws, &spec, &[wid(2)].into()));
+    assert!(!any_other(&ws, &BTreeMap::new(), &spec, &[wid(2)].into()));
     ws[0].state = WorkerState::Active;
     ws[0].repos.clear();
-    assert!(!any_other(&ws, &spec, &[wid(2)].into()));
+    assert!(!any_other(&ws, &BTreeMap::new(), &spec, &[wid(2)].into()));
     let pin = git_spec("acme/api", Placement::Pin { worker: wid(2), requires: BTreeSet::new() }, Priority::Interactive);
-    assert!(!any_other(&[worker(1, 4), worker(2, 4)], &pin, &[wid(2)].into()), "a pin has no other");
+    assert!(!any_other(&[worker(1, 4), worker(2, 4)], &BTreeMap::new(), &pin, &[wid(2)].into()), "a pin has no other");
+    // A host pool's roles and projects narrow it too.
+    let pools = BTreeMap::from([("mac".to_string(), HostPool { name: "mac".into(), generation: 1, revision: 1, projects: BTreeSet::new(), roles: [RoleKind::Reviewer].into() })]);
+    let in_pool = git_spec("acme/api", Placement::Pool { pool: "mac".into(), requires: BTreeSet::new() }, Priority::Interactive);
+    let ws = vec![worker(1, 4), worker(2, 4)];
+    assert!(!any_other(&ws, &pools, &in_pool, &[wid(2)].into()), "the pool takes reviewers only");
+    let mut reviewer = in_pool.clone();
+    reviewer.role.kind = RoleKind::Reviewer;
+    assert!(any_other(&ws, &pools, &reviewer, &[wid(2)].into()));
+    assert!(!any_other(&ws, &BTreeMap::new(), &reviewer, &[wid(2)].into()), "a pool nobody defined: no candidate");
 }
 
 /// `eligible_pool` (M3: types and unit tests only, M3r1-S19).
@@ -654,18 +663,30 @@ fn eligible_pool_checks_the_provider_and_its_offer() {
     assert_eq!(codes(eligible_pool(&s, &auto_run, &p)), [ReasonCode::NotInPool], "auto never spends a sandbox");
 }
 
-/// §18.2: `src/scheduler/` imports `crate::execution` and `sha2` only.
+/// §18.2: `src/scheduler/` imports `crate::execution` and `sha2` only, and
+/// nothing in it keeps time, reaches settings or the clock, or iterates a
+/// hash map (whose order would make a plan depend on more than its input).
 #[test]
 fn the_scheduler_imports_execution_and_sha2_only() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scheduler");
-    for name in ["mod.rs"] {
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".rs")).collect();
+    names.sort();
+    assert!(names.contains(&"mod.rs".to_string()) && names.contains(&"tests.rs".to_string()), "{names:?}");
+    for name in &names {
         let src = std::fs::read_to_string(dir.join(name)).unwrap();
-        for line in src.lines().filter(|l| l.trim_start().starts_with("use ")) {
-            let path = line.trim_start().trim_start_matches("use ").trim();
-            let ok = ["std::", "crate::execution::", "sha2::", "super::"].iter().any(|p| path.starts_with(p));
-            assert!(ok, "{name}: {line}");
+        if name == "mod.rs" {
+            for line in src.lines().filter(|l| l.trim_start().starts_with("use ")) {
+                let path = line.trim_start().trim_start_matches("use ").trim();
+                let ok = ["std::collections::", "crate::execution::", "sha2::", "super::"].iter().any(|p| path.starts_with(p));
+                assert!(ok, "{name}: {line}");
+            }
+            assert!(!src.contains("crate::control") && !src.contains("crate::store") && !src.contains("rusqlite") && !src.contains("tokio"), "{name} reaches outside");
         }
-        assert!(!src.contains("crate::control") && !src.contains("crate::store") && !src.contains("rusqlite") && !src.contains("tokio"), "{name} reaches outside");
+        // Built so a test's own words don't trip it.
+        for bad in [["std", "::time"], ["Hash", "Map"], ["Hash", "Set"], ["crate::", "settings"], ["crate::", "clock"]] {
+            let bad = bad.concat();
+            assert!(!src.contains(&bad), "{name} names {bad}");
+        }
     }
 }
 
@@ -752,7 +773,7 @@ fn plan_properties_over_a_thousand_worlds() {
         let (s, demand) = world(seed);
         let fair = Fair::default();
         let p = plan(&s, &demand, &fair);
-        assert_eq!(plan_key(&p), plan_of(&s, &demand, &fair), "seed {seed}: deterministic");
+        assert_eq!(format!("{p:?}"), format!("{:?}", plan(&s, &demand, &fair)), "seed {seed}: deterministic, the whole plan");
         assert!(p.offers.len() as u32 <= s.tuning.max_offers_per_pass, "seed {seed}: bounded");
         assert_eq!(p.offers.len() + p.waits.len(), demand.len(), "seed {seed}: every run decided");
         let after = after(&s, &p);
@@ -912,32 +933,6 @@ fn waits_say_why_in_section_18_10s_words() {
     assert_eq!(one(&ps, &pool), Some((ReasonCode::NotInPool, "Waiting · no worker in pool gpu can take it".into())));
 }
 
-/// P02's shape (simulated, §29.3): 50 workers of 4 slots, 100 queued runs
-/// across 10 projects and two roles. One plan places 64 (the budget), each
-/// worker's slots respected, well inside a pass; its time is printed.
-#[test]
-fn a_plan_at_p02s_size_is_quick() {
-    let mut s = snap_of((1..=50u8).map(|n| worker(n, 4)).collect());
-    for c in &mut s.workers {
-        c.repos = (0..10).map(|p| format!("acme/p{p}")).collect();
-    }
-    let demand: Vec<Demand> = (1..=100u32)
-        .map(|k| {
-            let mut d = demand(k, &format!("acme/p{}", k % 10), Priority::Normal);
-            d.spec.role.kind = if k % 2 == 0 { RoleKind::Reviewer } else { RoleKind::Agent };
-            d
-        })
-        .collect();
-    let t = std::time::Instant::now();
-    let p = plan(&s, &demand, &Fair::default());
-    let took = t.elapsed();
-    eprintln!("P02 (simulated): plan of 100 runs on 50 workers: {} offers in {took:?}", p.offers.len());
-    assert_eq!(p.offers.len(), 64, "the budget");
-    let a = after(&s, &p);
-    assert!(a.workers.iter().all(|c| c.charged <= 3), "the interactive reserve kept on every worker");
-    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-}
-
 /// S4 (the reviewer's P1): `os_mismatch`'s words name the platform
 /// requirement that fails on the candidate, not the first in the list.
 /// (At `35b5e4a`, `arch:aarch64` and `os:linux` on a macOS arm64 worker
@@ -952,4 +947,16 @@ fn os_mismatch_names_the_requirement_that_fails() {
     d.spec.placement = Placement::Auto { requires: ["arch:x86_64".to_string(), "os:macos".to_string()].into() };
     let p = plan(&s, std::slice::from_ref(&d), &Fair::default());
     assert_eq!(p.waits[0].text, "Waiting · no worker has x86_64");
+}
+
+/// Nit: the preview where it would start says §24.2's line: the worker,
+/// the placement note's words, and the room it has.
+#[test]
+fn a_preview_says_where_it_would_start_and_the_room_there() {
+    let mut s = snap_of(vec![worker(1, 4)]);
+    s.workers[0].charged = 1;
+    let p = preview(&s, &demand(1, "acme/api", Priority::Interactive), &Fair::default());
+    assert_eq!((p.stage, p.code, p.text.as_str()), (Stage::Queue, None, "Would start on w1 · the only worker · checkout here · 3 of 4 free"));
+    let open = snap_of(vec![worker(1, u32::MAX)]);
+    assert_eq!(preview(&open, &demand(1, "acme/api", Priority::Interactive), &Fair::default()).text, "Would start on w1 · the only worker · checkout here · no slot limit");
 }
