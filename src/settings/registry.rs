@@ -187,7 +187,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Studio control plane",
-        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500). It adds that link beside this Mac's own control plane and never replaces it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here; wh run show and wh run cancel reach the Studio for its runs. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
         section: "Agents",
         access: Access::Edit,
         restart: false,
