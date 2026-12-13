@@ -199,7 +199,7 @@ async fn r3_v14h_a_code_for_its_own_hub_is_refused_before_it_is_sent() {
     let b = Mac::new("r3-own").await;
     let code = a.invite("mbp");
     let key = crate::control::enroll::control_key(&mut a.shared.lock()).unwrap().keyid();
-    let own = Own { control: None, fingerprint: crate::control::enroll::fingerprint(&key) };
+    let own = Own { control: None, fingerprint: crate::control::enroll::fingerprint(&key), prefix: None };
     let e = b.w.enroll(&a.url(), &code, Some("mbp"), Some(&own)).await.unwrap_err();
     assert!(e.to_string().contains("own control plane"), "{e:#}");
     assert!(b.w.pins().unwrap().is_empty());
@@ -220,6 +220,12 @@ async fn r3_n1_dropped_events_are_acked_and_never_sent_again() {
     b.until("its link stops", || b.w.link(pin.control).state == "stopped").await;
     let me = AttemptRef { run, n: 1 };
     b.w.emit(pin.control, me, Lane::Telemetry, EventBody::Preparing { lease_ms: 1000 }).unwrap();
+    // M2-B r1, S3: a revoked control plane is left only once its runs here
+    // have ended: its agent quits, and the worker ends it (spooled).
+    let block = cs::binding_of(a.shared.lock().store.conn(), me).unwrap().unwrap().block.unwrap();
+    assert!(b.w.leave(Some(pin.control)).is_err(), "left with its run live here");
+    b.quit(&block);
+    b.until("its run ends here", || b.w.read(crate::worker::open_launches).unwrap().is_empty()).await;
     b.w.leave(Some(pin.control)).unwrap();
     let pin2 = b.w.enroll(&a.url(), &a.invite("mbp2"), Some("mbp2"), None).await.unwrap();
     assert_ne!(pin2.worker, pin.worker);

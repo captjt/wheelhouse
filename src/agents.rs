@@ -187,6 +187,10 @@ pub fn load(core: &mut Core) -> Result<()> {
     // On a shared docket, only this hub's own agents are its to follow: a
     // teammate's are on their Mac.
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
+    // Claims on panes this Mac's worker holds for another control plane: a
+    // hub that ran before the partition was checked (M2-A) may have adopted
+    // them. Released below, once, with a note naming the run (M2-B r1).
+    let mut theirs: Vec<(String, String, crate::worker::partition::Held)> = Vec::new();
     for st in core.store.states()? {
         if !st.is_open() || matches!(st.protocol.as_str(), "review" | "build") || core.store.build_task(&st.id)?.is_some() {
             continue;
@@ -199,7 +203,11 @@ pub fn load(core: &mut Core) -> Result<()> {
             // reports its end (B1, B6; M2-A r1). Nor is one this Mac's
             // worker holds for another control plane (B6, §11): the
             // partition is rebuilt before this runs (N8).
-            if remote_bound(core, &st.id, &a.agent.block) || served_elsewhere(core, &a.agent.block).is_some() {
+            if remote_bound(core, &st.id, &a.agent.block) {
+                continue;
+            }
+            if let Some(h) = served_elsewhere(core, &a.agent.block) {
+                theirs.push((st.id.clone(), a.agent.block.clone(), h));
                 continue;
             }
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
@@ -208,6 +216,21 @@ pub fn load(core: &mut Core) -> Result<()> {
             // An agent on a Rex host stays that host's, even before its follower connects.
             crate::runtime::note_host(&a.agent.block, &a.agent.host);
             core.agents.by_block.insert(a.agent.block.clone(), Tracked::on(&st.id, &a.agent.app, a.session.clone()));
+        }
+    }
+    for (docket, block, h) in theirs {
+        if !core.writable(&docket) {
+            continue;
+        }
+        let name = elsewhere_name(core, &h);
+        let reason = format!("its pane runs {name}'s run {}", h.attempt);
+        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None).and_then(|_| {
+            let body = format!("{block} runs {name}'s run {} ({}). It's {name}'s, not this docket's: it left here.", h.attempt, h.attempt.run.short());
+            core.append(&docket, "note", &Who::Hub, Some(body), json!({ "block": block, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n })).map(|_| ())
+        });
+        match res {
+            Ok(()) => say!("agents: {docket}: {block} is {name}'s run {}, not this docket's: let go", h.attempt),
+            Err(e) => say!("agents: {docket}: {block} is {name}'s run, and its claim here couldn't be let go: {e:#}"),
         }
     }
     Ok(())
@@ -344,8 +367,12 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             // 1. Its binding: on its run's docket, whose claim is on the
             //    record already (A11, A31, A31a, A32). A pending one's
             //    wrapper isn't an agent: it waits for its activation.
-            if let Some((b, run, _)) = binding_of(core, block) {
-                if b.state != crate::execution::binding::BindingState::Pending {
+            //    A remote attempt's pane is its worker's, never this
+            //    tracker's, even when this hub can see it (it follows that
+            //    Rex as a basic host, before the skip or after a revoke):
+            //    `control::live` keeps it (B6; M2-B r1, S2).
+            if let Some((b, run, at)) = binding_of(core, block) {
+                if b.state != crate::execution::binding::BindingState::Pending && at.kind.tracker_owned() {
                     adopt(core, &run.docket, &a, None);
                     return status(core, &p);
                 }
@@ -395,8 +422,21 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
 /// `worker::Partition` holds `block` for, when that's another control
 /// plane's link. Read from the partition's memory, never the journal, so
 /// it's safe under the hub lock (its lock is a leaf).
+///
+/// The partition is the booted worker's (`core.runs.partition`, set by
+/// `worker::boot_into` before `agents::load`), or the installed worker's
+/// (M2-B r1, S1).
 pub fn served_elsewhere(core: &Core, block: &str) -> Option<crate::worker::partition::Held> {
-    core.runs.worker.as_ref()?.partition.remote(block)
+    partition_of(core)?.remote(block)
+}
+
+fn partition_of(core: &Core) -> Option<&crate::worker::Partition> {
+    core.runs.partition.as_ref().or_else(|| core.runs.worker.as_ref().map(|w| &w.partition))
+}
+
+/// The control plane's name a pane is held for, as its pin gives it.
+pub fn elsewhere_name(core: &Core, h: &crate::worker::partition::Held) -> String {
+    partition_of(core).and_then(|p| p.name(h.control)).unwrap_or_else(|| h.control.short())
 }
 
 /// Why a pane-keyed legacy route leaves `block` alone (B6, §11): the
@@ -404,7 +444,7 @@ pub fn served_elsewhere(core: &Core, block: &str) -> Option<crate::worker::parti
 /// input comes only through that control plane's `Deliver`.
 pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
     let h = served_elsewhere(core, block)?;
-    let name = core.runs.worker.as_ref().and_then(|w| w.partition.name(h.control)).unwrap_or_else(|| h.control.short());
+    let name = elsewhere_name(core, &h);
     Some(format!("this pane runs {} for {name}, and it's {name}'s to drive: wh run show {} says how it's doing", h.attempt, h.attempt.run.short()))
 }
 
@@ -1705,8 +1745,9 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
         // A pane bound to a run is on its run's docket, never one of its
         // own (B2, §7.3). One whose wrapper isn't activated yet is the
         // run's admission's to track: nothing is written for it before.
-        if let Some((b, run, _)) = binding_of(core, block) {
-            if b.state == crate::execution::binding::BindingState::Pending {
+        if let Some((b, run, at)) = binding_of(core, block) {
+            // A remote attempt's hooks reach its worker (B6): never this tracker.
+            if b.state == crate::execution::binding::BindingState::Pending || !at.kind.tracker_owned() {
                 return Ok(json!({ "docket": run.docket }));
             }
             adopt(core, &run.docket, &a, None);

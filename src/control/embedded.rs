@@ -43,17 +43,22 @@ const FEATURES: [&str; 1] = ["activation.exec_gate"];
 /// the dispatcher takes it, and `/exec` admits through this hub. Without
 /// it, starts take the legacy path.
 pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
-    {
+    let control = {
         let mut core = shared.lock();
         let label = core.fleet.node().unwrap_or("this-mac").to_string();
         let key = w.signer.keyid();
         let at = crate::time::now_ms();
-        core.store.write(|tx| {
-            cs::control_id(tx.conn())?;
-            cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at)
+        let control = core.store.write(|tx| {
+            let control = cs::control_id(tx.conn())?;
+            cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at)?;
+            Ok(control)
         })?;
         core.runs.worker = Some(w.clone());
-    }
+        control
+    };
+    // Every other control plane is remote to it (M2-B r1, S3). Its
+    // journal, never under the hub lock (§8.1).
+    w.set_own_control(control)?;
     w.set_admit(Arc::new(HubAdmit(shared.clone())));
     Ok(())
 }

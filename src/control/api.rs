@@ -223,16 +223,13 @@ async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<d
     };
     // S9 (§11): a run for a docket this hub doesn't write is the Studio's,
     // when this Mac's worker serves one: sent there with its request ID. A
-    // request this hub took already is its own, and replays here.
-    if let Some(s) = super::forward::studio(&shared) {
-        let there = {
-            let core = shared.lock();
-            let mine = super::dispatch::replay_of(&core, &super::dispatch::Submitter::Owner, req.request_id).ok().flatten().is_some();
-            !mine && super::forward::goes_there(&core, &req.spec.target, req.spec.placement.as_ref())
-        };
-        if there {
-            return super::forward::submit(&s, req).await;
-        }
+    // request this hub took already is its own, and replays here; one sent
+    // there before goes there again, or, the Studio not reached, is never
+    // started here (M2-B r1, N6).
+    match super::forward::route(&shared, Some(req.request_id), true, &req.spec.target, req.spec.placement.as_ref()) {
+        super::forward::Route::Here => {}
+        super::forward::Route::There(s) => return super::forward::submit(&shared, &s, req).await,
+        super::forward::Route::Refuse(e) => return error(e),
     }
     let sh = shared.clone();
     let res = tokio::task::spawn_blocking(move || d.submit(&sh, req).map_err(Box::new)).await;
@@ -314,7 +311,14 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
         view(c, id)
     });
     match res {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            // An alias both hubs gave (a docket whose pen moved between them)
+            // is asked about, never guessed (M2-B r1, N6).
+            if let Some(refused) = two_runs(&shared, &run, v.run.run).await {
+                return error(refused);
+            }
+            Json(v).into_response()
+        }
         Err(e) => {
             let e = as_api(e);
             match (e.code, super::forward::studio(&shared)) {
@@ -324,6 +328,18 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
             }
         }
     }
+}
+
+/// When `name` is an alias and the Studio has a run by it too: the refusal
+/// that asks which one is meant (M2-B r1, N6). Asked only for an alias, and
+/// only while this Mac's worker serves a Studio.
+async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> {
+    if !name.contains('/') {
+        return None;
+    }
+    let s = super::forward::studio(shared)?;
+    let there = super::forward::also_there(&s, name).await?;
+    (there != here.hex()).then(|| super::forward::two_runs(&s, name.trim(), &here.hex(), &there))
 }
 
 /// A run with its attempts and what's allowed now.
@@ -536,14 +552,23 @@ impl CommandBody {
 async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
     // S9: a command for a run this hub doesn't have goes to the Studio, as
     // it was sent (`wh run cancel` and the rest).
-    if let Some(s) = super::forward::studio(&shared)
-        && let Err(e) = read(&shared, |c| {
+    if let Some(s) = super::forward::studio(&shared) {
+        let here = read(&shared, |c| {
             let id = find_run(c, &run)?;
             cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))
         })
-        && as_api(e).code == ErrorCode::NotFound
-    {
-        return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;
+        .map_err(as_api);
+        match here {
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;
+            }
+            Ok(r) => {
+                if let Some(refused) = two_runs(&shared, &run, r.run_id).await {
+                    return error(refused);
+                }
+            }
+            Err(_) => {}
+        }
     }
     let cmd: CommandBody = match serde_json::from_slice(&body) {
         Ok(c) => c,

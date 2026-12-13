@@ -35,8 +35,9 @@ impl Worker {
                     Some(a) => {
                         self.reconcile_one(control, a).await;
                     }
+                    // Its own control plane's launches only (S9; M2-B r1, N2).
                     None => {
-                        self.sweep(super::recover::Pass::One).await;
+                        self.sweep_for(Some(control), super::recover::Pass::One).await;
                     }
                 }
             }
@@ -56,7 +57,8 @@ impl Worker {
                     // Kept in the journal, so a restart is still drained (M2-A r1).
                     self.journal(|j| if drain { j.set_meta("draining", "1") } else { j.forget_meta("draining").map(|_| ()) })?;
                 }
-                let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().map(|l| l.attempt).collect()))?;
+                // Its own control plane's attempts only (S9; M2-B r1, N1).
+                let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().filter(|l| l.control == control).map(|l| l.attempt).collect()))?;
                 self.tx(|t| {
                     t.put_command(control, cmd, "accepted")?;
                     t.event(control, &Stream::Principal, Lane::Control, &EventBody::Drained { active })
@@ -95,7 +97,9 @@ impl Worker {
     /// offering the last slot at once get one reservation between them;
     /// unmanaged agents count too. No limit in M1 and M2 (§8.2).
     fn offer(&self, control: ControlId, cmd: &WireCommand, o: &Offer) -> Result<()> {
-        let stopped = self.mem(|m| m.draining || m.revoked) || self.remote_stopped(control);
+        // Drained or revoked per link (S9; M2-B r1, N3): this hub's own
+        // control plane's drain never refuses another's offers.
+        let stopped = if self.is_remote(control) { self.remote_stopped(control) } else { self.mem(|m| m.draining || m.revoked) };
         // §10.8: a full outbox takes no new work; control and terminal events go on.
         let full = self.outbox_full(control);
         // Read before the journal's lock: the mirror is the hub's (§5.4).

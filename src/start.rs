@@ -600,14 +600,25 @@ pub(crate) async fn request_within(
     // sent there as a run with this request's ID, and answered as this
     // route answers once its agent runs here, on this Mac's worker. A
     // basic host's start and a Herdr one stay here.
-    if host == Host::Local
-        && crate::runtime::spawn_kind() != crate::runtime::Kind::Herdr
-        && let Some(s) = crate::control::forward::studio(shared)
+    // A request ID sent there before goes there again, or, the Studio not
+    // reached, is never started here (M2-B r1, N6).
     {
+        use crate::control::forward::{self, Route};
         let raw = crate::control::normalize::raw_of_legacy(b);
-        if crate::control::forward::goes_there(&shared.lock(), &raw.target, raw.placement.as_ref()) {
-            let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
-            return crate::control::forward::start(&s, b, request, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let there_ok = host == Host::Local && crate::runtime::spawn_kind() != crate::runtime::Kind::Herdr;
+        match forward::route(shared, request, there_ok, &raw.target, raw.placement.as_ref()) {
+            Route::Here => {}
+            Route::There(s) => {
+                let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
+                return forward::start(shared, &s, b, request, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+            }
+            Route::Refuse(e) => {
+                let mut body = json!({ "error": e.message.trim_end_matches('.'), "code": "outcome_unknown" });
+                if let Some(r) = request {
+                    body["request_id"] = json!(r.hex());
+                }
+                return Err(Answer { status: 502, body });
+            }
         }
     }
     // As M0 took it: an empty docket is refused as one that isn't there.

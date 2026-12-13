@@ -1239,24 +1239,25 @@ pub fn entry_host_id(h: &Value) -> Option<&str> {
     h["host_id"].as_str().or_else(|| h["host"]["host_id"].as_str()).filter(|i| !i.is_empty())
 }
 
-/// The label of the live worker (not this hub's embedded one) that drives
-/// the Rex installation `instance`, if one does (S10).
+/// Which workers' Rex installations are theirs, never a basic host here
+/// (§11, S10): every live worker's but this hub's own embedded one (whose
+/// Rex is this Mac's), and a revoked one's while any attempt it ran hasn't
+/// ended: its agents may still run there (M2-B r1, S2).
+const ENROLLED: &str = "w.kind <> 'embedded' AND (w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended'))";
+
+/// The label of the worker that drives the Rex installation `instance`, if
+/// one does ([`ENROLLED`]).
 pub fn enrolled_worker(c: &rusqlite::Connection, instance: &str) -> Option<String> {
-    c.query_row(
-        "SELECT w.label FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1 AND w.state <> 'revoked' AND w.kind <> 'embedded'",
-        [instance],
-        |r| r.get(0),
-    )
-    .ok()
+    c.query_row(&format!("SELECT w.label FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1 AND {ENROLLED}"), [instance], |r| r.get(0))
+        .ok()
 }
 
-/// The Rex installations enrolled workers drive (`exec_runtimes`), never
-/// followed here as basic hosts (§11): every live worker's but this hub's
-/// own embedded one, whose Rex is this Mac's. A store that can't be read
-/// gives none, as before M2.
+/// The Rex installations enrolled workers drive (`exec_runtimes`,
+/// [`ENROLLED`]), never followed here as basic hosts. A store that can't be
+/// read gives none, as before M2.
 pub fn enrolled_instances(c: &rusqlite::Connection) -> BTreeSet<String> {
     let read = || -> rusqlite::Result<BTreeSet<String>> {
-        let mut st = c.prepare("SELECT r.instance FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE w.state <> 'revoked' AND w.kind <> 'embedded'")?;
+        let mut st = c.prepare(&format!("SELECT r.instance FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE {ENROLLED}"))?;
         st.query_map([], |r| r.get::<_, String>(0))?.collect()
     };
     read().unwrap_or_default()

@@ -67,6 +67,10 @@ pub struct Pin {
     /// Why it stopped: revoked, or enrolled again elsewhere (a 401 to its Register).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
+    /// The control plane's fleet node id (`studio`), as its `/api/fleet`
+    /// said at enrollment, when it said one (M2-B r1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 impl Pin {
@@ -82,14 +86,21 @@ impl Pin {
         if let Some(s) = &self.stopped {
             j.set_meta(&format!("{p}stopped"), s)?;
         }
+        if let Some(n) = &self.node {
+            j.set_meta(&format!("{p}node"), n)?;
+        }
         Ok(())
     }
 
     /// The control plane's name, as the laptop's clients label its runs
-    /// (S9): its endpoint's first host label (`studio` of
+    /// (S9): its fleet node id when it said one at enrollment, else its
+    /// endpoint's first host label (`studio` of
     /// `https://studio.<tailnet>.ts.net:7500`), or the host and port for
     /// an address.
     pub fn name(&self) -> String {
+        if let Some(n) = self.node.as_deref().filter(|n| crate::fleet::node_ok(n)) {
+            return n.to_string();
+        }
         let rest = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |(_, r)| r);
         let host = rest.split(['/', '?']).next().unwrap_or(rest);
         let bare = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
@@ -121,15 +132,28 @@ impl Pin {
                 label: f.get("label").cloned().unwrap_or_default(),
                 authority: f.get("authority").and_then(|e| e.parse().ok()).unwrap_or(1),
                 stopped: f.get("stopped").cloned(),
+                node: f.get("node").cloned(),
             });
         }
         Ok(out)
     }
 }
 
-/// Whether `control` is pinned in this journal: a remote control plane's.
+/// Whether `control` is pinned in this journal.
 pub(super) fn pinned(j: &super::journal::Journal, control: ControlId) -> bool {
     j.meta(&format!("{META}{control}.endpoint")).ok().flatten().is_some()
+}
+
+/// The `wj_meta` key naming the control plane this worker is embedded in.
+const OWN: &str = "own_control";
+
+/// Whether `control` is remote as this journal knows: not its own control
+/// plane, once it knows that one; else pinned (M2-B r1, S3).
+pub(super) fn remote_in(j: &super::journal::Journal, control: ControlId) -> bool {
+    match j.meta(OWN).ok().flatten() {
+        Some(own) => own != control.hex(),
+        None => pinned(j, control),
+    }
 }
 
 /// What the worker keeps in memory of its remote links.
@@ -180,15 +204,26 @@ impl Worker {
         self.journal(|j| Pin::all(j))
     }
 
-    /// Whether `control` is a remote control plane of this worker's (its
-    /// pin is in the journal), not the one it's embedded in.
+    /// Whether `control` is a remote control plane of this worker's: any but
+    /// the one it's embedded in (M2-B r1, S3), whether it's pinned now or
+    /// was left. A worker that hasn't met its own control plane yet (none
+    /// installed it) knows a remote one by its pin.
     pub fn is_remote(&self, control: ControlId) -> bool {
         if let Some(r) = lock(&self.remote.known).get(&control) {
             return *r;
         }
-        let r = self.journal(|j| j.meta(&format!("{META}{control}.endpoint"))).ok().flatten().is_some();
+        let r = self.journal(|j| Ok(remote_in(j, control))).unwrap_or(false);
         lock(&self.remote.known).insert(control, r);
         r
+    }
+
+    /// The control plane this worker is embedded in (`control::embedded::
+    /// install`): every other is remote. Kept in the journal, so a boot
+    /// knows it before the install (the partition's rebuild, N8).
+    pub fn set_own_control(&self, control: ControlId) -> Result<()> {
+        self.journal(|j| if j.meta(OWN)?.as_deref() == Some(control.hex().as_str()) { Ok(()) } else { j.set_meta(OWN, &control.hex()) })?;
+        lock(&self.remote.known).clear();
+        Ok(())
     }
 
     /// One link's state, as `wh worker status` shows it.
@@ -341,6 +376,22 @@ fn client() -> Result<reqwest::Client> {
 pub struct Own {
     pub control: Option<ControlId>,
     pub fingerprint: Option<String>,
+    /// This hub's docket prefix (`D`): a control plane with the same one
+    /// would make the same `D-12` mean two dockets (M2-B r1, N6).
+    pub prefix: Option<String>,
+}
+
+/// Who a control plane says it is (`GET /api/fleet`, as the owner): its
+/// node id and docket prefix. None when it can't be read; enrolling goes
+/// on then, and the enrollment itself says what's wrong.
+async fn fleet_of(endpoint: &str) -> Option<(Option<String>, String)> {
+    let res = client().ok()?.get(format!("{endpoint}/api/fleet")).header("x-wheelhouse", "1").timeout(Duration::from_secs(10)).send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let v: Value = res.json().await.ok()?;
+    let prefix = v["prefix"].as_str()?.to_string();
+    Some((v["node"].as_str().map(str::to_string), prefix))
 }
 
 /// The worker's own name, unless one is given: this Mac's short host name.
@@ -364,6 +415,18 @@ impl Worker {
         let code = code.trim();
         let endpoint = server.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(endpoint.starts_with("https://") || endpoint.starts_with("http://"), "the server is a URL: https://studio.<tailnet>.ts.net:7500");
+        // N6 (M2-B r1): a control plane whose dockets have this hub's
+        // prefix would make one name mean two dockets, and a start could go
+        // to the wrong one. Refused before the code is sent, so it isn't spent.
+        let theirs = fleet_of(&endpoint).await;
+        if let (Some((node, p)), Some(mine)) = (&theirs, own.and_then(|o| o.prefix.as_deref()))
+            && p == mine
+        {
+            let who = node.as_deref().unwrap_or(&endpoint);
+            bail!(
+                "{who} names its dockets {p}-, as this hub does: one name would mean two dockets. Give one hub another prefix first (on the Studio, as a new fleet node: fleet.prefix S). Nothing was sent, and the code is still good"
+            );
+        }
         let key = self.signer.keyid();
         let label = name.map(str::to_string).unwrap_or_else(default_label);
         let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()) };
@@ -412,7 +475,8 @@ impl Worker {
             );
         }
         let retired = had.as_ref().map_or(e.enrollment.saturating_sub(1), |p| p.enrollment);
-        let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None };
+        let node = theirs.and_then(|(n, _)| n);
+        let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None, node };
         self.journal(|j| {
             j.retire(pin.control, retired)?;
             pin.put(j)
@@ -478,18 +542,25 @@ impl Worker {
 
     fn leave_pin(&self, pin: &Pin) -> Result<()> {
         let live: Vec<AttemptRef> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter(|l| l.control == pin.control).map(|l| l.attempt).collect()))?;
-        // A control plane that stopped this worker (revoked it) can't be
-        // waited on: its runs here are reconciled if it's enrolled again.
-        if !live.is_empty() && pin.stopped.is_none() {
-            bail!(
-                "{} attempt(s) from {} haven't ended here ({}): finish or cancel them first",
-                live.len(),
-                pin.endpoint,
-                live.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-            );
+        // Never while its attempts are live here, even when it revoked this
+        // worker (M2-B r1, S3): their panes stay the worker's until their
+        // agents end, so this hub never takes a running agent as its own,
+        // and their end is said (spooled, for an enrollment again) rather
+        // than assumed.
+        if !live.is_empty() {
+            let list = live.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            match &pin.stopped {
+                None => bail!("{} attempt(s) from {} haven't ended here ({list}): finish or cancel them first", live.len(), pin.endpoint),
+                Some(why) => bail!(
+                    "{} attempt(s) from {} are still running here ({list}), and it stopped this worker ({why}), so it can't cancel them: quit their agents or close their panes (wh run ls lists them), then leave",
+                    live.len(),
+                    pin.endpoint
+                ),
+            }
         }
         self.journal(|j| j.forget_meta(&format!("{META}{}.", pin.control)))?;
-        lock(&self.remote.known).insert(pin.control, false);
+        // Still another control plane's, pinned or not (S3).
+        lock(&self.remote.known).remove(&pin.control);
         lock(&self.remote.links).remove(&pin.control);
         self.remote.changed.notify_waiters();
         say!("worker: left {}", pin.endpoint);
@@ -648,6 +719,7 @@ pub async fn run_installed(_shared: crate::hub::Shared) {
 /// when it's pinned and stopped when it's left. A link whose Register is
 /// refused 401 (revoked, or the worker enrolled again elsewhere) stops.
 pub async fn run(w: Worker) {
+    hint_routing(&w);
     let mut running = Running::default();
     let running = &mut running.0;
     loop {
@@ -676,6 +748,26 @@ pub async fn run(w: Worker) {
             _ = changed => {}
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
+    }
+}
+
+/// Once, as the links start: a worker enrolled with a control plane (under
+/// M2-A, before `wh worker enroll` set it) while `execution.control` names
+/// none keeps every start on this Mac. Said, with how to turn routing on
+/// (M2-B r1, N8).
+fn hint_routing(w: &Worker) {
+    let set = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
+    if set.is_some() {
+        return;
+    }
+    for p in w.pins().unwrap_or_default().into_iter().filter(|p| p.stopped.is_none()) {
+        say!(
+            "worker: enrolled with {} ({}), and execution.control isn't set, so new dockets and starts stay on this Mac. To make them {}'s: wh settings set execution.control {}",
+            p.name(),
+            p.endpoint,
+            p.name(),
+            p.endpoint
+        );
     }
 }
 
@@ -1009,6 +1101,7 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
                 .and_then(|c| ControlId::parse(&c).ok()),
             // Read, never made: a hub with no control key has none to match.
             fingerprint: core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).and_then(|k| enroll::fingerprint(&k.keyid())),
+            prefix: Some(core.fleet.prefix().to_string()),
         }
     };
     match w.enroll(&b.server, &b.code, b.name.as_deref(), Some(&own)).await {

@@ -682,6 +682,11 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 let links = core.workers.clone();
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
+                // The host follower looks again: a revoked worker's Rex is a
+                // basic host once its attempts have ended (M2-B r1, S2).
+                if cmd.action == WorkerAction::Revoke {
+                    core.link.foreign_changed.notify_one();
+                }
                 drop(core);
                 if cmd.action == WorkerAction::Revoke {
                     links.forget(worker);

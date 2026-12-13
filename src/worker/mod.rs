@@ -235,7 +235,7 @@ impl Worker {
         // Each with whom it's held for (B6): a remote control plane's is
         // the legacy hub's never, from before `agents::load` (N8).
         for (block, control, attempt) in held {
-            let remote = remote::pinned(&journal, control);
+            let remote = remote::remote_in(&journal, control);
             partition.hold(&block, partition::Held { control, attempt, remote });
         }
         for p in remote::Pin::all(&journal)? {
@@ -440,6 +440,21 @@ pub fn boot(state_dir: &Path) -> Result<Worker> {
     let w = Worker::open(&state_dir.join("worker"), settings, later, rex::RexAdapter::open(rex_setting))?;
     let _ = INSTALLED.set(w.clone());
     Ok(installed().unwrap_or(w))
+}
+
+/// `worker::boot`, then its partition made the hub's to read (`Core::runs`),
+/// all before `agents::load` (N8; M2-B r1, S1): the tracker never takes a
+/// pane this worker holds for another control plane, even before the
+/// control plane installs the worker.
+pub fn boot_into(core: &mut crate::hub::Core, state_dir: &Path) -> Result<Worker> {
+    let w = boot(state_dir)?;
+    expose(core, &w);
+    Ok(w)
+}
+
+/// The worker's partition, the hub's to read from now on (`Core::runs`).
+pub fn expose(core: &mut crate::hub::Core, w: &Worker) {
+    core.runs.partition = Some(w.partition.clone());
 }
 
 /// `worker::run_embedded` (§8.1): supervised in `serve` once the hub is

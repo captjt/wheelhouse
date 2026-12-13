@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::accept::api_error;
-use crate::execution::codes::ErrorCode;
+use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::{ControlId, RequestId, WorkerId};
 use crate::execution::spec::{RawPlacement, RawTarget, RunRequest, WorkspaceSpec};
 use crate::hub::{Core, Shared};
@@ -118,6 +118,84 @@ pub fn for_studio(mut req: RunRequest, s: &Studio) -> RunRequest {
     req
 }
 
+// ---- where a request goes -------------------------------------------------------------------
+
+/// Where a start or a run request goes (S9).
+pub enum Route {
+    /// This hub's own control plane.
+    Here,
+    /// The Studio's.
+    There(Studio),
+    /// Neither: its request ID went to a control plane this hub doesn't
+    /// reach now. Never started here a second time (M2-B r1, N6).
+    Refuse(ApiError),
+}
+
+/// Where a request goes: this hub's own when it took that request ID
+/// already; the Studio's when it went there before (sent again, the Studio
+/// answers it again), or when it's the Studio's now (`goes_there`; only when
+/// `there_ok`, so a basic host's or a Herdr start stays here); else here.
+pub fn route(shared: &Shared, request: Option<RequestId>, there_ok: bool, target: &RawTarget, placement: Option<&RawPlacement>) -> Route {
+    let studio = studio(shared);
+    let w = shared.lock().runs.worker.clone();
+    if let Some(r) = request {
+        if super::dispatch::replay_of(&shared.lock(), &super::dispatch::Submitter::Owner, r).ok().flatten().is_some() {
+            return Route::Here;
+        }
+        if let Some(c) = w.as_ref().and_then(|w| forwarded(w, r)) {
+            return match studio {
+                Some(s) if s.control == c => Route::There(s),
+                _ => Route::Refuse(api_error(
+                    ErrorCode::OutcomeUnknown,
+                    format!(
+                        "Request {} went to control plane {} before, and this Mac doesn't reach it now: its run is there, if it was taken. It isn't started here a second time.",
+                        r.short(),
+                        c.short()
+                    ),
+                )),
+            };
+        }
+    }
+    match studio {
+        Some(s) if there_ok && goes_there(&shared.lock(), target, placement) => Route::There(s),
+        _ => Route::Here,
+    }
+}
+
+/// The `wj_meta` prefix of the request IDs sent to another control plane.
+const FORWARDED: &str = "forwarded.";
+/// How long a request ID sent elsewhere is remembered here.
+const FORWARDED_FOR: u64 = 7 * 24 * 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Note that `request` went to `control`, before it's sent: the same ID
+/// again is never a run here (M2-B r1, N6). Older notes are let go.
+fn note_forwarded(shared: &Shared, request: RequestId, control: ControlId) {
+    let Some(w) = shared.lock().runs.worker.clone() else { return };
+    let now = unix_now();
+    let res = w.journal(|j| {
+        for (k, v) in j.metas(FORWARDED)? {
+            let at = v.split_once(' ').and_then(|(_, t)| t.parse::<u64>().ok()).unwrap_or(0);
+            if now.saturating_sub(at) > FORWARDED_FOR {
+                j.forget_meta(&k)?;
+            }
+        }
+        j.set_meta(&format!("{FORWARDED}{}", request.hex()), &format!("{} {now}", control.hex()))
+    });
+    if let Err(e) = res {
+        say!("runs: request {} went to another control plane, and that couldn't be noted here: {e:#}", request.short());
+    }
+}
+
+/// The control plane `request` was sent to, if it was.
+fn forwarded(w: &crate::worker::Worker, request: RequestId) -> Option<ControlId> {
+    let v = w.journal(|j| j.meta(&format!("{FORWARDED}{}", request.hex()))).ok().flatten()?;
+    ControlId::parse(v.split(' ').next()?).ok()
+}
+
 // ---- the relay ----------------------------------------------------------------------------
 
 fn client() -> anyhow::Result<reqwest::Client> {
@@ -126,40 +204,51 @@ fn client() -> anyhow::Result<reqwest::Client> {
 
 /// One call to the Studio's owner API, as the owner: over the tailnet, its
 /// `tailscale serve` names the owner's login; on loopback, a stand-in's.
-async fn call(s: &Studio, method: reqwest::Method, path: &str, body: Option<Vec<u8>>) -> Result<reqwest::Response, reqwest::Error> {
+/// `within`, when given, bounds this call (a poll's time left).
+async fn call(s: &Studio, method: reqwest::Method, path: &str, body: Option<Vec<u8>>, within: Option<Duration>) -> Result<reqwest::Response, reqwest::Error> {
     let mut rb = client().expect("an HTTP client").request(method, format!("{}{path}", s.url)).header("x-wheelhouse", "1");
     if let Some(b) = body {
         rb = rb.header(header::CONTENT_TYPE, "application/json").body(b);
     }
+    if let Some(t) = within {
+        rb = rb.timeout(t.max(Duration::from_millis(50)));
+    }
     rb.send().await
 }
 
-fn error(status: StatusCode, e: crate::execution::codes::ApiError) -> Response {
+fn error(status: StatusCode, e: ApiError) -> Response {
     (status, axum::Json(json!({ "error": e }))).into_response()
 }
 
-/// The Studio can't be reached: nothing was sent, so nothing happened there.
-fn unreached(s: &Studio, e: &reqwest::Error) -> crate::execution::codes::ApiError {
-    let mut a = api_error(ErrorCode::Unavailable, format!("{} ({}) isn't reached now: its runs wait until it's back. ({e})", s.name, s.url));
+/// The Studio can't be reached: nothing reached it, so nothing happened there.
+fn unreached(s: &Studio, why: &str) -> ApiError {
+    let mut a = api_error(ErrorCode::Unavailable, format!("{} ({}) isn't reached now: nothing was sent, and its work waits until it's back ({why}).", s.name, s.url));
     a.retry_after_ms = Some(5_000);
     a
 }
 
 /// The request went out and its answer didn't come back: it may have been
 /// taken. The same request ID again gets its first answer.
-fn unknown(s: &Studio, request: RequestId, e: &reqwest::Error) -> crate::execution::codes::ApiError {
+fn unknown(s: &Studio, request: RequestId, e: &reqwest::Error) -> ApiError {
     api_error(
         ErrorCode::OutcomeUnknown,
         format!("{}'s answer didn't come back ({e}): the run may have started there. Send the same request again (request {}) to see", s.name, request.short()),
     )
 }
 
-/// The Studio's answer, as it gave it: its status, body, `Location` and
-/// `x-wh-replayed`, and the control plane it came from.
+/// A 502 with no Wheelhouse answer in it: what `tailscale serve` says when
+/// the Studio's hub isn't there. Nothing reached Wheelhouse (M2-B r1, N7).
+fn gateway_only(status: u16, body: &[u8]) -> bool {
+    status == 502 && serde_json::from_slice::<Value>(body).ok().is_none_or(|v| v["error"]["code"].as_str().is_none() && v["code"].as_str().is_none())
+}
+
+/// The Studio's answer, as it gave it: its status, body, content type,
+/// `Location` and `x-wh-replayed`, and the control plane it came from. A
+/// gateway's bare 502 is the Studio not reached, nothing sent.
 async fn relay(s: &Studio, res: reqwest::Response) -> Response {
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut keep = Vec::new();
-    for h in [header::LOCATION.as_str(), "x-wh-replayed"] {
+    for h in [header::CONTENT_TYPE.as_str(), header::LOCATION.as_str(), "x-wh-replayed"] {
         if let Some(v) = res.headers().get(h).and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
             keep.push((h, v));
         }
@@ -168,7 +257,10 @@ async fn relay(s: &Studio, res: reqwest::Response) -> Response {
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_GATEWAY, api_error(ErrorCode::Unavailable, format!("{}'s answer was cut short: {e}", s.name))),
     };
-    let mut out = (status, [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response();
+    if gateway_only(status.as_u16(), &body) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unreached(s, "its gateway answered 502"));
+    }
+    let mut out = (status, body).into_response();
     for (h, v) in keep {
         out.headers_mut().insert(h, v);
     }
@@ -180,18 +272,19 @@ async fn relay(s: &Studio, res: reqwest::Response) -> Response {
 
 /// `POST /api/v1/runs` for the Studio: the request with its request ID,
 /// placed on this Mac's worker there (`for_studio`), and the 202 or the
-/// refusal back as the Studio gave it.
-pub async fn submit(s: &Studio, req: RunRequest) -> Response {
+/// refusal back as the Studio gave it. The request ID is noted here first.
+pub async fn submit(shared: &Shared, s: &Studio, req: RunRequest) -> Response {
     let request = req.request_id;
     let req = for_studio(req, s);
     let body = match serde_json::to_vec(&req) {
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, api_error(ErrorCode::Malformed, format!("{e}"))),
     };
+    note_forwarded(shared, request, s.control);
     say!("runs: request {} is {}'s: sent there", request.short(), s.name);
-    match call(s, reqwest::Method::POST, "/api/v1/runs", Some(body)).await {
+    match call(s, reqwest::Method::POST, "/api/v1/runs", Some(body), None).await {
         Ok(res) => relay(s, res).await,
-        Err(e) if e.is_connect() => error(StatusCode::SERVICE_UNAVAILABLE, unreached(s, &e)),
+        Err(e) if e.is_connect() => error(StatusCode::SERVICE_UNAVAILABLE, unreached(s, &e.to_string())),
         Err(e) => error(StatusCode::BAD_GATEWAY, unknown(s, request, &e)),
     }
 }
@@ -199,13 +292,91 @@ pub async fn submit(s: &Studio, req: RunRequest) -> Response {
 /// A GET or a command for a run that isn't this hub's: the Studio's answer.
 pub async fn run_call(s: &Studio, method: reqwest::Method, path: &str, body: Option<Vec<u8>>) -> Response {
     let write = method != reqwest::Method::GET;
-    match call(s, method, path, body).await {
+    match call(s, method, path, body, None).await {
         Ok(res) => relay(s, res).await,
-        Err(e) if e.is_connect() || !write => error(StatusCode::SERVICE_UNAVAILABLE, unreached(s, &e)),
+        Err(e) if e.is_connect() || !write => error(StatusCode::SERVICE_UNAVAILABLE, unreached(s, &e.to_string())),
         Err(e) => error(
             StatusCode::BAD_GATEWAY,
             api_error(ErrorCode::OutcomeUnknown, format!("{}'s answer didn't come back ({e}): the command may have been taken there. Look before asking again", s.name)),
         ),
+    }
+}
+
+/// Whether the Studio has a run by this name too (an alias both hubs gave:
+/// a docket whose pen moved between them): its ID. None when it hasn't,
+/// or can't be asked now (M2-B r1, N6).
+pub async fn also_there(s: &Studio, name: &str) -> Option<String> {
+    let res = call(s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(name)), None, Some(Duration::from_secs(5))).await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let v: Value = res.json().await.ok()?;
+    v["run"].as_str().map(str::to_string)
+}
+
+/// The refusal for an alias both hubs gave.
+pub fn two_runs(s: &Studio, name: &str, here: &str, there: &str) -> ApiError {
+    api_error(
+        ErrorCode::Malformed,
+        format!("{name} names two runs: this Mac's (run {}) and {}'s (run {}). Name the one you mean by its ID.", &here[..here.len().min(8)], s.name, &there[..there.len().min(8)]),
+    )
+}
+
+/// A new docket (`wh new`, the apps' New docket, from a title or a Linear
+/// issue) for the Studio, when `execution.control` is set: made there, so
+/// it's an `S-` docket, as a start's is (the lead, M2-B r1). Its answer
+/// comes back with `control`, the Studio's name. Not reached: refused, saying
+/// so: there's no detached mode (D2).
+pub async fn new_docket(s: &Studio, path: &str, body: &Value) -> (StatusCode, Value) {
+    let bytes = serde_json::to_vec(body).unwrap_or_default();
+    say!("dockets: a new docket is {}'s: made there", s.name);
+    let unreachable = |why: String| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": format!("{} ({}) isn't reached now, and new dockets are made there: nothing was made. Try again once it's back ({why})", s.name, s.url), "code": "unavailable" }),
+        )
+    };
+    let res = match call(s, reqwest::Method::POST, path, Some(bytes), None).await {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return unreachable(e.to_string()),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": format!("{}'s answer didn't come back ({e}): the docket may have been made there. Look there before making another", s.name), "code": "outcome_unknown" }),
+            );
+        }
+    };
+    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let raw = res.bytes().await.unwrap_or_default();
+    if gateway_only(status.as_u16(), &raw) {
+        return unreachable("its gateway answered 502".into());
+    }
+    let mut v: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&raw) }));
+    if status.is_success() && v.is_object() {
+        v["control"] = json!(s.name);
+    }
+    (status, v)
+}
+
+/// A docket-scoped write for a docket this hub doesn't have, when it's the
+/// Studio's (a note on the docket the Studio just made for this Mac):
+/// sent there as the owner.
+pub async fn docket_write(s: &Studio, path: &str, body: &Value) -> (StatusCode, Value) {
+    let bytes = serde_json::to_vec(body).unwrap_or_default();
+    match call(s, reqwest::Method::POST, path, Some(bytes), None).await {
+        Ok(res) => {
+            let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let raw = res.bytes().await.unwrap_or_default();
+            if gateway_only(status.as_u16(), &raw) {
+                return (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": format!("{} isn't reached now: nothing was sent", s.name), "code": "unavailable" }));
+            }
+            let mut v: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&raw) }));
+            if status.is_success() && v.is_object() {
+                v["control"] = json!(s.name);
+            }
+            (status, v)
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": format!("{} isn't reached now ({e})", s.name), "code": "unavailable" })),
     }
 }
 
@@ -214,11 +385,14 @@ pub async fn run_call(s: &Studio, method: reqwest::Method, path: &str, body: Opt
 /// run followed there until its agent runs, and answered as the legacy
 /// route answers: `{docket, block, pane, others, run, attempt,
 /// request_id}`, plus `control`, the Studio's name. 400 with its code if
-/// the Studio refuses it or it ends unstarted; 502 `outcome_unknown` if it
-/// isn't running within `wait`, or the answer didn't come back.
-pub async fn start(s: &Studio, b: &super::normalize::Legacy, request: RequestId, wait: Duration) -> Result<Value, crate::start::Answer> {
+/// the Studio refuses it or it ends unstarted; 400 `unavailable` if it
+/// isn't reached (nothing sent); 502 `outcome_unknown` if it isn't running
+/// within `wait`, or the answer didn't come back. Each poll gets the time
+/// left, never more.
+pub async fn start(shared: &Shared, s: &Studio, b: &super::normalize::Legacy, request: RequestId, wait: Duration) -> Result<Value, crate::start::Answer> {
     use crate::start::Answer;
     let deadline = tokio::time::Instant::now() + wait;
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let raw = super::normalize::raw_of_legacy(b);
     let req = for_studio(RunRequest { v: 1, request_id: request, spec: raw, requires: Default::default(), supersede: None }, s);
     let ids = |mut v: Value, docket: Option<&str>, run: Option<&str>| {
@@ -232,18 +406,23 @@ pub async fn start(s: &Studio, b: &super::normalize::Legacy, request: RequestId,
         v["control"] = json!(s.name);
         v
     };
-    let unknown = |error: String, docket: Option<&str>, run: Option<&str>| Answer { status: 502, body: ids(json!({ "error": error, "code": "outcome_unknown" }), docket, run) };
+    let unknown_answer =
+        |error: String, docket: Option<&str>, run: Option<&str>| Answer { status: 502, body: ids(json!({ "error": error, "code": "outcome_unknown" }), docket, run) };
+    let unreached_answer = |why: String| Answer { status: 400, body: ids(json!({ "error": unreached(s, &why).message.trim_end_matches('.'), "code": "unavailable" }), None, None) };
     let body = serde_json::to_vec(&req).map_err(|e| Answer { status: 400, body: json!({ "error": format!("{e}"), "code": "malformed" }) })?;
+    note_forwarded(shared, request, s.control);
     say!("runs: wh start's request {} is {}'s: sent there", request.short(), s.name);
-    let res = match call(s, reqwest::Method::POST, "/api/v1/runs", Some(body)).await {
+    let res = match call(s, reqwest::Method::POST, "/api/v1/runs", Some(body), Some(left())).await {
         Ok(r) => r,
-        Err(e) if e.is_connect() => {
-            return Err(Answer { status: 400, body: ids(json!({ "error": unreached(s, &e).message.trim_end_matches('.'), "code": "unavailable" }), None, None) });
-        }
-        Err(e) => return Err(unknown(unknown_words(s, request, &e), None, None)),
+        Err(e) if e.is_connect() => return Err(unreached_answer(e.to_string())),
+        Err(e) => return Err(unknown_answer(unknown(s, request, &e).message, None, None)),
     };
     let status = res.status().as_u16();
-    let v: Value = res.json().await.unwrap_or(Value::Null);
+    let raw = res.bytes().await.unwrap_or_default();
+    if gateway_only(status, &raw) {
+        return Err(unreached_answer("its gateway answered 502".into()));
+    }
+    let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
         let e = &v["error"];
         let code = e["code"].as_str().unwrap_or("unavailable");
@@ -281,7 +460,7 @@ pub async fn start(s: &Studio, b: &super::normalize::Legacy, request: RequestId,
                 });
             }
             "uncertain" => {
-                return Err(unknown(
+                return Err(unknown_answer(
                     format!("{docket} stays open on {}: its agent may have started. Look before starting another: wh run show {alias}", s.name),
                     Some(&docket),
                     Some(&run),
@@ -289,25 +468,21 @@ pub async fn start(s: &Studio, b: &super::normalize::Legacy, request: RequestId,
             }
             _ => {}
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(unknown(
+        if left().is_zero() {
+            return Err(unknown_answer(
                 format!("{docket}'s agent wasn't running on {} in {} s ({st}): it may still start. Look before starting another: wh run show {alias}", s.name, wait.as_secs()),
                 Some(&docket),
                 Some(&run),
             ));
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(r) = call(s, reqwest::Method::GET, &path, None).await
+        tokio::time::sleep(Duration::from_millis(250).min(left())).await;
+        if let Ok(r) = call(s, reqwest::Method::GET, &path, None, Some(left())).await
             && r.status().is_success()
             && let Ok(now) = r.json::<Value>().await
         {
             last = now;
         }
     }
-}
-
-fn unknown_words(s: &Studio, request: RequestId, e: &reqwest::Error) -> String {
-    unknown(s, request, e).message
 }
 
 #[cfg(test)]

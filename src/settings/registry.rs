@@ -2776,7 +2776,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             None => Ok(()),
         },
         ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
-            bad(format!("{u:?} isn't a control plane's URL: https://studio.<tailnet>.ts.net:7500, or http:// for one on this Mac"))
+            bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
         }
         ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),

@@ -105,6 +105,14 @@ impl Partition {
 impl Worker {
     /// Hold a launch's block for its control plane.
     pub(crate) fn hold_block(&self, control: ControlId, attempt: AttemptRef, block: &str) {
+        let remote = self.held_as(control);
+        self.partition.hold(block, Held { control, attempt, remote });
+    }
+
+    /// Whether a block held for `control` is a remote control plane's, with
+    /// its name kept for the legacy routes. Reads the journal: never under
+    /// its lock.
+    fn held_as(&self, control: ControlId) -> bool {
         let remote = self.is_remote(control);
         if remote
             && !self.partition.named(control)
@@ -112,7 +120,7 @@ impl Worker {
         {
             self.partition.set_name(control, p.name());
         }
-        self.partition.hold(block, Held { control, attempt, remote });
+        remote
     }
 
     /// A launch's end let go of its block: an embedded one's at once; a
@@ -130,9 +138,18 @@ impl Worker {
     /// to acknowledge is let go.
     pub(crate) fn refresh_partition(&self, open: &[Launch]) {
         for l in open {
-            if let Some(b) = l.block() {
-                self.hold_block(l.control, l.attempt, b);
-            }
+            let Some(b) = l.block() else { continue };
+            let remote = self.held_as(l.control);
+            // Held only while it's still open, as read under the journal's
+            // lock: an end or a Settle that let go of it since `open` was
+            // read isn't undone (M2-B r1, N4). The partition's lock is a
+            // leaf, so taking it here takes nothing else.
+            let _ = self.read(|t| {
+                if still_open(t, l)? {
+                    self.partition.hold(b, Held { control: l.control, attempt: l.attempt, remote });
+                }
+                Ok(())
+            });
         }
         for (block, h) in self.partition.remotes() {
             if open.iter().any(|l| l.block() == Some(block.as_str())) {
@@ -153,6 +170,15 @@ impl Worker {
         self.emit(h.control, h.attempt, Lane::Run, hook_event(event, agent, payload))?;
         Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }))
     }
+}
+
+/// Whether `l` is still open as `t` reads it: its binding's newest spawn,
+/// not void, its reservation still held (as `open_launches` keeps it).
+fn still_open(t: &super::journal::Tx<'_>, l: &Launch) -> Result<bool> {
+    use crate::execution::journal::ReservationState::{Held as Kept, Launched, Preparing};
+    let newest = t.latest_launch(l.binding)?.is_some_and(|x| x.spawn == l.spawn && x.void.is_none());
+    let held = t.reservation_of(l.control, l.attempt)?.is_none_or(|r| matches!(r.state, Kept | Preparing | Launched));
+    Ok(newest && held)
 }
 
 /// The most a hook's payload takes of an event (§10.8's 64 KiB, with room
