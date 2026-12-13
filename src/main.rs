@@ -807,6 +807,21 @@ fn main() {
         Some(Cmd::Review { action, args, force, peer_away, drop_repos, json }) => {
             review_cmd(action.as_deref().unwrap_or("status"), &args, force, Move { peer_away, drop_repos }, json)
         }
+        Some(Cmd::Share { port, title, ask, options, stop }) if client::run_token().is_some() => {
+            // A remote run's pane: the preview opens on its worker (WH-FLEET §9 step 4).
+            if stop {
+                client::agent_json("POST", "share/stop", Some(&json!({ "port": port }))).map(|v| println!("stopped {} preview(s)", v["stopped"]))
+            } else {
+                let port = port.ok_or_else(|| anyhow::anyhow!("which port? wh share 5173"));
+                port.and_then(|p| {
+                    client::agent_json_within("POST", "share", Some(&json!({ "port": p, "title": title, "ask": ask, "options": options })), std::time::Duration::from_secs(60))
+                })
+                .map(|v| {
+                    println!("#{} in the user's inbox: {}", v["message"], v["url"].as_str().unwrap_or("?"));
+                    println!("their answer comes back as a reply: wh wait --thread {}", v["message"]);
+                })
+            }
+        }
         Some(Cmd::Share { port, title, ask, options, stop }) => {
             let block = crate::runtime::pane_from_env();
             if stop {
@@ -856,6 +871,10 @@ fn main() {
         Some(Cmd::Whoami) => client::json("GET", &format!("/api/whoami{}", block_q("?")), None).map(|v| {
             println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
         }),
+        Some(Cmd::Note { text, .. }) if client::run_token().is_some() => {
+            // A remote run's pane: its run's docket, whichever was named (§9.6).
+            client::agent_json("POST", "note", Some(&json!({ "body": text }))).map(|v| println!("{}", placed(v["docket"].as_str().unwrap_or("?"), &v)))
+        }
         Some(Cmd::Note { docket, text }) => {
             let block = crate::runtime::pane_from_env();
             let d = normalize(&docket);
@@ -1060,6 +1079,9 @@ fn print_team(v: &Value) {
 
 /// `wh check D-12`: start its checks; with --wait, print how they went.
 fn check(d: &str, wait: bool) -> Result<()> {
+    if client::run_token().is_some() {
+        return check_here(wait);
+    }
     let v = client::json("POST", &format!("/api/dockets/{d}/check"), Some(&json!({})))?;
     let run = v["run"].as_str().unwrap_or("").to_string();
     let names: Vec<String> = v["checks"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -1095,6 +1117,48 @@ fn check(d: &str, wait: bool) -> Result<()> {
     }
     if failed {
         anyhow::bail!("a required check failed");
+    }
+    Ok(())
+}
+
+/// `wh check` from a remote run's pane: the checks run on its worker, which
+/// holds the checkout, and are reported to the run's control plane as
+/// *reported*, never witnessed (§10.7 step 4).
+fn check_here(wait: bool) -> Result<()> {
+    let v = client::agent_json("POST", "checks", Some(&json!({})))?;
+    let run = v["run"].as_str().unwrap_or("").to_string();
+    let names: Vec<String> = v["checks"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    println!("running {} here (reported, not witnessed)", names.join(", "));
+    if !wait {
+        return Ok(());
+    }
+    let mut failed = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let s = client::agent_json("GET", &format!("checks/{}", enc(&run)), None)?;
+        if s["running"] == true {
+            continue;
+        }
+        if let Some(e) = s["error"].as_str() {
+            bail!("the checks stopped: {e}");
+        }
+        for c in s["results"].as_array().into_iter().flatten() {
+            let ok = c["ok"] == true;
+            failed |= !ok && c["required"] != false;
+            println!(
+                "  {} {:<10} {}  ({} ms){}{}",
+                if ok { "✓" } else { "✗" },
+                c["name"].as_str().unwrap_or(""),
+                c["command"].as_str().unwrap_or(""),
+                c["ms"],
+                if c["required"] == false { " · optional" } else { "" },
+                if c["reported"] == true { "" } else { " · not reported yet" }
+            );
+        }
+        break;
+    }
+    if failed {
+        bail!("a required check failed");
     }
     Ok(())
 }
@@ -1801,7 +1865,11 @@ fn msg_line(v: &Value) -> String {
 fn msg_send(to: &str, subject: Option<String>, options: Vec<String>, text: Option<String>) -> Result<()> {
     let body = text_or_stdin(text)?;
     let block = crate::runtime::pane_from_env();
-    let v = client::json("POST", "/api/messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body, "block": block })))?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("POST", "messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body })))?
+    } else {
+        client::json("POST", "/api/messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body, "block": block })))?
+    };
     let state = if v["status"] == "open" { "in your inbox" } else { "queued: it goes in when that agent is between turns" };
     println!("#{} to {}: {state}", v["id"], v["to"].as_str().unwrap_or(to));
     Ok(())
@@ -1810,7 +1878,11 @@ fn msg_send(to: &str, subject: Option<String>, options: Vec<String>, text: Optio
 fn msg_reply(n: i64, choice: Option<String>, text: Option<String>) -> Result<()> {
     let body = text_or_stdin(text)?;
     let block = crate::runtime::pane_from_env();
-    let v = client::json("POST", &format!("/api/messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice, "block": block })))?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("POST", &format!("messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice })))?
+    } else {
+        client::json("POST", &format!("/api/messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice, "block": block })))?
+    };
     println!("#{} to {}{}", v["id"], v["to"].as_str().unwrap_or("?"), v["choice"].as_str().map(|c| format!(" (chose {c})")).unwrap_or_default());
     Ok(())
 }
@@ -1874,18 +1946,24 @@ fn msg_read(n: i64, as_json: bool) -> Result<()> {
 }
 
 fn msg_wait(thread: Option<i64>, timeout: u64, as_json: bool) -> Result<()> {
-    let mut q = format!("/api/messages/wait?timeout={timeout}");
+    let token = client::run_token().is_some();
+    let mut q = format!("{}?timeout={timeout}", if token { "messages/wait" } else { "/api/messages/wait" });
     if let Some(t) = thread {
         q.push_str(&format!("&thread={t}"));
     }
-    q.push_str(&block_q("&"));
-    let (status, bytes) = client::call("GET", &q, None, std::time::Duration::from_secs(timeout + 15))?;
+    let (status, bytes) = if token {
+        // Through the worker and on to the run's control plane: more room.
+        client::agent("GET", &q, None, std::time::Duration::from_secs(timeout + 45))?
+    } else {
+        q.push_str(&block_q("&"));
+        client::call("GET", &q, None, std::time::Duration::from_secs(timeout + 15))?
+    };
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if status == 408 {
         bail!("nothing came within {timeout}s");
     }
     if !(200..300).contains(&status) {
-        bail!("{}", v["error"].as_str().unwrap_or("wait failed"));
+        bail!("{}", if token { client::agent_error(&bytes) } else { v["error"].as_str().unwrap_or("wait failed").to_string() });
     }
     print_msg(&v, as_json)
 }
@@ -1945,10 +2023,40 @@ fn docket_or_pane(docket: Option<String>, block: Option<&str>) -> Result<String>
     }
 }
 
+/// A remote run's pane's images: the list from its run's control plane,
+/// and each image's bytes written into the run's folder here, where its
+/// agent can open them.
+fn images_here() -> Result<(String, Value)> {
+    let mut v = client::agent_json("GET", "images", None)?;
+    let d = v["docket"].as_str().unwrap_or("?").to_string();
+    let dir = client::run_dir().ok_or_else(|| anyhow::anyhow!("this pane's run has no folder"))?.join("images");
+    for a in v["images"].as_array_mut().into_iter().flatten() {
+        let (Some(digest), Some(name)) = (a["digest"].as_str().map(str::to_string), a["name"].as_str().map(str::to_string)) else { continue };
+        let hex = digest.trim_start_matches("sha256:").chars().take(12).collect::<String>();
+        let path = dir.join(format!("{hex}-{}", artifacts::clean_name(&name)));
+        if !path.exists() {
+            let (status, bytes) = client::agent("GET", &format!("images/{}", enc(&digest)), None, std::time::Duration::from_secs(60))?;
+            if !(200..300).contains(&status) {
+                a["missing"] = json!(client::agent_error(&bytes));
+                continue;
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&path, &bytes)?;
+        }
+        a["path"] = json!(path.display().to_string());
+    }
+    Ok((d, v))
+}
+
 fn images(docket: Option<String>, as_json: bool) -> Result<()> {
-    let block = crate::runtime::pane_from_env();
-    let d = docket_or_pane(docket, block.as_deref())?;
-    let v = client::json("GET", &format!("/api/dockets/{d}/images"), None)?;
+    let (d, v) = if client::run_token().is_some() {
+        images_here()?
+    } else {
+        let block = crate::runtime::pane_from_env();
+        let d = docket_or_pane(docket, block.as_deref())?;
+        let v = client::json("GET", &format!("/api/dockets/{d}/images"), None)?;
+        (d, v)
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&v["images"])?);
         return Ok(());
@@ -1988,7 +2096,9 @@ fn images(docket: Option<String>, as_json: bool) -> Result<()> {
 fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Option<String>) -> Result<()> {
     use base64::Engine;
     let block = crate::runtime::pane_from_env();
-    let d = docket_or_pane(docket, block.as_deref())?;
+    let token = client::run_token().is_some();
+    // A remote run's pane attaches to its run's docket, whichever was named (§9.6).
+    let d = if token { String::new() } else { docket_or_pane(docket, block.as_deref())? };
     let against = against.map(|a| a.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow::anyhow!("--against takes an image's number, like 12"))).transpose()?;
     let body = if what.starts_with("https://") {
         json!({ "url": what, "title": title, "block": block })
@@ -1999,9 +2109,14 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         json!({ "name": name, "content": base64::engine::general_purpose::STANDARD.encode(&bytes), "title": title, "block": block, "against": against })
     };
-    let (status, out) = client::call("POST", &format!("/api/dockets/{d}/artifacts"), Some(&body), std::time::Duration::from_secs(120))?;
+    let (status, out) = if token {
+        client::agent("POST", "artifacts", Some(&body), std::time::Duration::from_secs(150))?
+    } else {
+        client::call("POST", &format!("/api/dockets/{d}/artifacts"), Some(&body), std::time::Duration::from_secs(120))?
+    };
     let v: Value = serde_json::from_slice(&out).unwrap_or_default();
-    anyhow::ensure!((200..300).contains(&status), "{}", v["error"].as_str().unwrap_or("the hub refused it"));
+    anyhow::ensure!((200..300).contains(&status), "{}", if token { client::agent_error(&out) } else { v["error"].as_str().unwrap_or("the hub refused it").to_string() });
+    let d = if token { v["docket"].as_str().unwrap_or("?").to_string() } else { d };
     if v["new"].as_bool() == Some(true) {
         println!("{d} #{}: kept", v["seq"]);
     } else {
@@ -2011,6 +2126,13 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
 }
 
 fn brief(d: Option<String>) -> Result<()> {
+    // A remote run's pane: its run's brief, whichever was named (§9.6).
+    if client::run_token().is_some() {
+        let (status, bytes) = client::agent("GET", "brief", None, std::time::Duration::from_secs(30))?;
+        anyhow::ensure!((200..300).contains(&status), "{}", client::agent_error(&bytes));
+        print!("{}", String::from_utf8_lossy(&bytes));
+        return Ok(());
+    }
     let path = match d {
         Some(d) => format!("/api/dockets/{d}/brief{}", block_q("?")),
         None => {
