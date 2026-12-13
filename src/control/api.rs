@@ -185,10 +185,18 @@ fn as_api(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// `{"error": ApiError}` with its status (§9.4).
+/// `{"error": ApiError}` with its status (§9.4); a 429 says when to try
+/// again in `retry-after` too, in whole seconds (§20.3).
 fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(json!({ "error": e }))).into_response()
+    let wait = (status == StatusCode::TOO_MANY_REQUESTS).then_some(e.retry_after_ms).flatten();
+    let mut res = (status, Json(json!({ "error": e }))).into_response();
+    if let Some(ms) = wait
+        && let Ok(v) = HeaderValue::from_str(&crate::control::admission::retry_after_secs(ms).to_string())
+    {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
 }
 
 /// A JSON body, exact bytes.

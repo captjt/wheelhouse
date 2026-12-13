@@ -334,6 +334,9 @@ pub fn submit_spec(
     policy: PolicyInput,
     hosts: &BTreeMap<String, String>,
 ) -> Result<Accepted, ApiError> {
+    // §20.1 (M3-F's line): run admission's limits, after normalization,
+    // off the hub lock. A replay passes.
+    crate::control::admission::admit(shared, &by.principal(), request, &spec)?;
     submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
 }
 

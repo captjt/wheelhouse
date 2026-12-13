@@ -126,11 +126,22 @@ impl Drop for TestDir {
 }
 
 #[derive(Clone)]
-pub struct Shared(Arc<Mutex<Core>>);
+pub struct Shared {
+    core: Arc<Mutex<Core>>,
+    /// Run admission's token buckets (docs/fleet-v2.md §20.1): behind their
+    /// own leaf lock, never taken under the hub lock (S6).
+    admission: Arc<crate::control::admission::Admission>,
+}
 
 impl Shared {
     pub fn new(core: Core) -> Self {
-        Shared(Arc::new(Mutex::new(core)))
+        let admission = Arc::new(crate::control::admission::Admission::new(core.clock.clone()));
+        Shared { core: Arc::new(Mutex::new(core)), admission }
+    }
+
+    /// Run admission's limits and buckets (§20.1), taken without the hub lock.
+    pub fn admission(&self) -> &crate::control::admission::Admission {
+        &self.admission
     }
 
     /// The hub, to itself. Everything waits while it's held (an agent's
@@ -140,7 +151,7 @@ impl Shared {
     pub fn lock(&self) -> CoreGuard<'_> {
         let at = std::panic::Location::caller();
         let asked = std::time::Instant::now();
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let waited = asked.elapsed();
         if waited >= slow_lock() {
             say!("waited {} ms for the hub's lock at {at}", waited.as_millis());

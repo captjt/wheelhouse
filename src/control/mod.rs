@@ -31,8 +31,10 @@
 //! - `compact`: the feed's floor and the event store's tombstones and
 //!   stream floors (§21.5, §21.6, M3).
 //! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
+//! - `admission`: run admission limits, the 429 and its wait (§20, M3).
 
 pub mod accept;
+pub mod admission;
 pub mod admit;
 pub mod agent_tx;
 pub mod api;

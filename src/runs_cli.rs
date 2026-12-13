@@ -254,6 +254,7 @@ fn exit(code: i32, msg: Option<String>) -> anyhow::Error {
 }
 
 /// A hub's answer: its status and body.
+#[derive(Debug)]
 struct Answer {
     status: u16,
     body: Value,
@@ -367,7 +368,12 @@ pub fn run(cmd: RunCmd) -> Result<()> {
             let body = json!({ "v": 1, "request_id": id, "spec": spec });
             // Its first 8 characters, whatever was typed (review r1, E7).
             let short: String = id.chars().take(8).collect();
-            let a = ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs"))?;
+            let a = busy_retry(
+                || ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs")),
+                &id,
+                json_out,
+                |ms| std::thread::sleep(Duration::from_millis(ms)),
+            )?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }
@@ -407,6 +413,48 @@ pub fn run(cmd: RunCmd) -> Result<()> {
         RunCmd::Retry { run, supersede, json: json_out } => command(&run, json!({ "action": "retry", "supersede": supersede }), "Retry it now?", json_out),
         RunCmd::Resolve { run, as_, reason, json: json_out } => command(&run, json!({ "action": "resolve", "as": as_, "reason": reason }), "Resolve it now?", json_out),
         RunCmd::MarkLost { run, reason, json: json_out } => command(&run, json!({ "action": "mark_lost", "reason": reason }), "Mark it lost now?", json_out),
+    }
+}
+
+/// How long `wh run start` and `wh start` keep sending a request that
+/// was answered 429 (§20.3).
+pub const BUSY_FOR: Duration = Duration::from_secs(30);
+
+/// How long a 429 asks to wait: `retry_after_ms` in the owner API's
+/// error, or in the legacy route's body.
+fn retry_ms(body: &Value) -> Option<u64> {
+    body["error"]["retry_after_ms"].as_u64().or_else(|| body["retry_after_ms"].as_u64())
+}
+
+/// §20.3: on a 429, wait what it asks and send the same request again (the
+/// same request ID), for up to [`BUSY_FOR`] in all, saying `Wheelhouse is
+/// busy: trying again in 6 s`. Still busy: exit 2 with the request ID. Any
+/// other answer is the caller's. `wait` sleeps (a test's doesn't).
+fn busy_retry(mut send: impl FnMut() -> Result<Answer>, request: &str, json_out: bool, mut wait: impl FnMut(u64)) -> Result<Answer> {
+    let mut waited = 0u64;
+    loop {
+        let a = send()?;
+        if a.status != 429 {
+            return Ok(a);
+        }
+        let ms = retry_ms(&a.body).unwrap_or(1000).max(1);
+        if Duration::from_millis(waited + ms) > BUSY_FOR {
+            if json_out {
+                println!("{}", a.body);
+            }
+            let short: String = request.chars().take(8).collect();
+            return Err(exit(
+                2,
+                (!json_out).then(|| {
+                    format!("{}\nWheelhouse was busy for {} s: request {short} wasn't taken. Try again later with --request-id {request}", a.message(), BUSY_FOR.as_secs())
+                }),
+            ));
+        }
+        if !json_out {
+            eprintln!("Wheelhouse is busy: trying again in {} s", ms.div_ceil(1000));
+        }
+        wait(ms);
+        waited += ms;
     }
 }
 
@@ -897,16 +945,17 @@ pub fn start(body: &Value, label: &str) -> Result<()> {
     let id = new_id();
     let short = id[..8].to_string();
     // Longer than Rex may take to open the pane (30 s), so its outcome is
-    // said here, not a timeout.
-    let res = client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50));
-    let (status, bytes) = match res {
-        Ok(x) => x,
-        Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => {
-            return Err(exit(3, Some(format!("{e}. The agent may have started: request {short}; wh run ls shows the runs"))));
+    // said here, not a timeout. A 429 is sent again with the same request
+    // ID (§20.3).
+    let send = || -> Result<Answer> {
+        match client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50)) {
+            Ok((status, bytes)) => Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())) }),
+            Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => Err(exit(3, Some(format!("{e}. The agent may have started: request {short}; wh run ls shows the runs")))),
+            Err(e) => Err(e),
         }
-        Err(e) => return Err(e),
     };
-    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    let a = busy_retry(send, &id, false, |ms| std::thread::sleep(Duration::from_millis(ms)))?;
+    let (status, v) = (a.status, a.body);
     if (200..300).contains(&status) {
         println!("{}", started_line(&v, label));
         return Ok(());
@@ -971,6 +1020,41 @@ mod tests {
         ] {
             assert_eq!(exit_code(status, code), want, "{status} {code}");
         }
+    }
+
+    /// §20.3's callers: a 429 is sent again after its wait with the same
+    /// request, until it's taken or 30 s have gone; then exit 2 naming the
+    /// request. Both routes' shapes give the wait.
+    #[test]
+    fn a_busy_hub_is_asked_again_for_up_to_30_s() {
+        let busy = |ms: u64| Answer {
+            status: 429,
+            body: json!({ "error": { "code": "admission_pressure", "message": "Wheelhouse has 1000 runs waiting: try again in a few seconds.", "retry_after_ms": ms } }),
+        };
+        let legacy = |ms: u64| Answer {
+            status: 429,
+            body: json!({ "error": "acme/api has 200 runs waiting: try again in a few seconds", "code": "admission_pressure", "retry_after_ms": ms }),
+        };
+        let mut answers = vec![busy(5412), legacy(5088), busy(162), Answer { status: 202, body: json!({ "run": {} }) }].into_iter();
+        let mut waits = Vec::new();
+        let a = busy_retry(|| Ok(answers.next().unwrap()), "6029fe570537de3c5d8c36888c560915", true, |ms| waits.push(ms)).unwrap();
+        assert_eq!((a.status, waits), (202, vec![5412, 5088, 162]));
+
+        let mut sent = 0;
+        let mut waits = Vec::new();
+        let e = busy_retry(
+            || {
+                sent += 1;
+                Ok(busy(6000))
+            },
+            "6029fe570537de3c5d8c36888c560915",
+            false,
+            |ms| waits.push(ms),
+        )
+        .unwrap_err();
+        let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
+        assert_eq!((*code, waits.iter().sum::<u64>(), sent), (2, 30_000, 6));
+        assert!(msg.as_deref().unwrap().ends_with("request 6029fe57 wasn't taken. Try again later with --request-id 6029fe570537de3c5d8c36888c560915"), "{msg:?}");
     }
 
     /// §7.2: a 502 `outcome_unknown` says the hub's words, the request ID

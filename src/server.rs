@@ -2272,15 +2272,29 @@ async fn whoami(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
 /// caller's `x-wh-request-id` replays one start; without it, each request
 /// is its own. 200 as today, plus `run`, `attempt` and `request_id`; 400
 /// `{error, code}`; 502 `outcome_unknown`.
-async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> ApiResult {
+async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> Response {
     let request = match headers.get("x-wh-request-id") {
         None => None,
         Some(v) => match v.to_str().ok().map(str::trim).and_then(|s| crate::execution::ids::RequestId::parse(s).ok()) {
             Some(id) => Some(id),
-            None => return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" })))),
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" }))).into_response();
+            }
         },
     };
-    crate::start::request(&shared, &req, request).await.map(Json).map_err(|a| (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(a.body)))
+    match crate::start::request(&shared, &req, request).await {
+        Ok(v) => Json(v).into_response(),
+        Err(a) => {
+            let mut res = (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(&a.body)).into_response();
+            // Admission's 429 says when to try again (§20.3).
+            if let Some(ms) = a.body["retry_after_ms"].as_u64()
+                && let Ok(v) = header::HeaderValue::from_str(&crate::control::admission::retry_after_secs(ms).to_string())
+            {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+    }
 }
 
 #[derive(Deserialize)]
