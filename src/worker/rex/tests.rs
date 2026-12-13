@@ -19,6 +19,8 @@ fn quick() -> Waits {
         enter: [Duration::from_millis(5); 3],
         backoff: Duration::from_millis(20),
         capture: Duration::from_secs(5),
+        connect: Duration::from_secs(5),
+        join: Duration::from_millis(200),
     }
 }
 
@@ -74,7 +76,7 @@ async fn every_operation_goes_through_rex_rs() {
     a.refresh().await.unwrap();
     let cap = a.capability();
     assert_eq!((cap.instance.as_str(), cap.boot.as_str()), ("host-m3c", "rex-boot-1"));
-    assert!(matches!(cap.create_idempotency, CreateIdempotency::ServerLifetime), "Api creates with Rex's key (§8.4)");
+    assert!(matches!(cap.create_idempotency, CreateIdempotency::None), "no key claimed until the creates send one (M3-C r1 S1)");
 
     // create: in a session that's there, a tab of its own, with the key.
     let argv = argv();
@@ -123,22 +125,25 @@ async fn every_operation_goes_through_rex_rs() {
     let (ready, lines) = a.readiness("session:wh", "block:ship", AgentApp::Codex).await;
     assert_eq!(ready, InputReadiness::Ready, "{lines:?}");
 
-    // type_text: read first, the paste as Rex's paste event, then Enter alone.
+    // type_text: read first, the paste as Rex's paste event, then Enter alone, as a key.
     assert_eq!(a.type_text("session:wh", "block:ship", "Fix the bug").await, Typed::Sent);
     let w = m.read();
     assert_eq!(w["pasted"], json!([{ "block": "block:ship", "text": "Fix the bug" }]));
-    assert_eq!(w["written"], json!([{ "block": "block:ship", "data": "\r" }]));
+    assert_eq!(
+        w["keys"].as_array().map(|k| k.iter().map(|k| (k["key"]["key"].as_str(), k["key"]["action"].as_str())).collect::<Vec<_>>()),
+        Some(vec![(Some("enter"), Some("press")), (Some("enter"), Some("release"))])
+    );
 
     // An agent mid-turn isn't typed into, and nothing is pasted.
     m.edit(|w| w["sessions"][0]["windows"][0]["blocks"][0]["records"][0]["state"] = json!("working"));
     assert!(matches!(a.type_text("session:wh", "block:ship", "Again").await, Typed::NotSent(_)));
     assert_eq!(m.read()["pasted"].as_array().unwrap().len(), 1);
 
-    // keys: each by its bytes, all known before any is pressed.
+    // keys: each as Rex's key event, all known before any is pressed.
     a.keys("session:wh", "block:ship", &["escape", "1", "enter"]).await.unwrap();
-    assert_eq!(m.read()["written"].as_array().unwrap()[1..].iter().map(|w| w["data"].as_str().unwrap()).collect::<Vec<_>>(), ["\x1b", "1", "\r"]);
+    assert_eq!(m.read()["keys"].as_array().unwrap().len(), 2 + 6);
     assert!(a.keys("session:wh", "block:ship", &["1", "hyper-f13"]).await.is_err());
-    assert_eq!(m.read()["written"].as_array().unwrap().len(), 4, "a key it doesn't know presses nothing");
+    assert_eq!(m.read()["keys"].as_array().unwrap().len(), 8, "a key it doesn't know presses nothing");
 
     // rename and close.
     a.rename("session:wh", "block:ship", "ship-2").await.unwrap();
@@ -392,7 +397,7 @@ async fn auto_is_the_api_when_rex_answers_else_the_cli() {
     let a = RexAdapter::with_waits(RexSetting::Auto, m.server.endpoint(), quick());
     a.choose().await;
     assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
-    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime));
+    assert!(matches!(a.backend(), RexBackend::Api(_)));
     let hello = &m.server.hellos()[0];
     assert_eq!((hello["client"]["name"].as_str(), hello["client"]["kind"].as_str()), (Some("wheelhouse-worker"), Some("wheelhouse")));
     assert!(!m.calls("session.attach_all").is_empty(), "every connection asks for every session's events");
@@ -441,7 +446,7 @@ async fn three_failed_reconnects_fall_back_to_the_cli_and_re_register() {
     let m = MockRex::start(world()).await;
     let a = Arc::new(RexAdapter::with_waits(RexSetting::Auto, m.server.endpoint(), quick()));
     a.choose().await;
-    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime));
+    assert!(matches!(a.backend(), RexBackend::Api(_)));
     let link = {
         let a = a.clone();
         tokio::spawn(async move { a.until_switched(std::future::pending::<Result<()>>()).await })
@@ -494,13 +499,14 @@ async fn a_create_key_is_the_bindings_and_spawns_on_the_api_only() {
 }
 
 #[test]
-fn the_wrappers_correlation_and_the_keys_bytes() {
+fn the_wrappers_correlation_and_the_keys_events() {
     assert_eq!(correlation_of(&argv()), Some(WRAPPER_CORRELATION));
     assert_eq!(correlation_of(&["claude".to_string()]), None);
-    assert_eq!(key_bytes("enter"), Some("\r"));
-    assert_eq!(key_bytes("escape"), Some("\x1b"));
-    assert_eq!(key_bytes("1"), Some("1"));
-    assert_eq!(key_bytes("f13"), None);
+    assert_eq!(key_event("enter"), Some(KeyEvent { key: "enter", text: "\r", codepoint: 13 }));
+    assert_eq!(key_event("escape"), Some(KeyEvent { key: "escape", text: "", codepoint: 27 }));
+    assert_eq!(key_event("7"), Some(KeyEvent { key: "digit_7", text: "7", codepoint: 55 }));
+    assert_eq!(key_event("up"), Some(KeyEvent { key: "arrow_up", text: "", codepoint: 0 }));
+    assert_eq!(key_event("f13"), None);
 }
 
 /// The Api backend on a real Rex: a scratch server of the test's own (its
@@ -529,12 +535,17 @@ async fn on_a_scratch_rex_server() {
     let argv = vec!["/bin/sleep".to_string(), "600".to_string()];
     let made_in = |o: &CreateOutcome| made(o).map(|(s, w, b)| (s.to_string(), w.map(str::to_string), b.to_string())).unwrap_or_else(|| panic!("{o:?}"));
     // A new session, a tab in it, and a split beside the first pane.
-    let (session, _, first) = made_in(&a.create(&req("wh-scratch", "D-1", &argv, &Place::Tab, None, Some("wh-scratch-1"))).await);
-    let (s2, w2, second) = made_in(&a.create(&req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some("wh-scratch-2"))).await);
+    // Keys new to this run: Rex dedupes a key across runs minutes apart,
+    // answering with the earlier call's ids even once that session is gone.
+    let run = crate::worker::journal::random_id().short();
+    let key = |n: u32| format!("wh-scratch-{run}-{n}");
+    let (k1, k2, k3) = (key(1), key(2), key(3));
+    let (session, _, first) = made_in(&a.create(&req("wh-scratch", "D-1", &argv, &Place::Tab, None, Some(&k1))).await);
+    let (s2, w2, second) = made_in(&a.create(&req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some(&k2))).await);
     assert_eq!(s2, session);
     assert!(w2.is_some());
     let beside = Place::Beside { anchor: BindingId(crate::worker::journal::random_id()), dir: "right".into() };
-    let (_, _, third) = made_in(&a.create(&req("wh-scratch", "D-3", &argv, &beside, Some(&first), Some("wh-scratch-3"))).await);
+    let (_, _, third) = made_in(&a.create(&req("wh-scratch", "D-3", &argv, &beside, Some(&first), Some(&k3))).await);
     let blocks = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
     let labels: BTreeMap<String, String> =
         blocks["blocks"].as_array().unwrap().iter().map(|b| (b["block_id"].as_str().unwrap().to_string(), b["label"].as_str().unwrap_or_default().to_string())).collect();
@@ -542,7 +553,7 @@ async fn on_a_scratch_rex_server() {
 
     // Rex's own dedupe (§22.5): the same call with the same key, a moment
     // later, makes nothing and answers the first call's pane.
-    let again = req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some("wh-scratch-2"));
+    let again = req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some(&k2));
     let replay = Call::of(&again, Some(&session)).unwrap().send(&c).await.unwrap();
     say!("scratch Rex: a create sent again with its key answered {replay:?}");
     let after = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
@@ -551,8 +562,8 @@ async fn on_a_scratch_rex_server() {
 
     // §22.5's look finds a pane by its name.
     let found = a.api.look(&c, &req("wh-scratch", "D-2", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap();
-    assert_eq!(found.as_ref().and_then(made).map(|(_, _, b)| b.to_string()), Some(second.clone()));
-    assert!(a.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap().is_none());
+    assert!(matches!(&found, Look::Found(o) if made(o).map(|(_, _, b)| b) == Some(second.as_str())), "found by its name");
+    assert!(matches!(a.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap(), Look::Absent));
 
     // Reads, typing and keys.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -603,6 +614,219 @@ async fn a_screen_larger_than_one_reply_is_read_in_parts() {
     assert!(m.calls(&format!("{}.blob_read", crate::mirror::TERMINAL)).len() > 1, "the rest read with blob_read");
 }
 
+/// S1: `RuntimeCap` says `server_lifetime` only when the worker's creates
+/// carry Rex's key, which M3-I's line in `worker::commands` passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_capability_claims_a_key_only_when_creates_send_one() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let sends = include_str!("../commands.rs").contains("rex.create_key(");
+    let claims = matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime);
+    assert_eq!(claims, sends, "the capability says what the creates do");
+}
+
+/// S2: a create that outlived its wait may still run on the server after
+/// its connection closed, so it's never sent again, even to the same
+/// instance after a look that shows nothing: Unknown, for §8.6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_that_outlived_its_wait_is_never_sent_again() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let server = m.server.clone();
+    m.server.on("session.new_window", move |_| {
+        // Past the 200 ms wait, then the connection drops: Rex may still make it.
+        std::thread::sleep(Duration::from_millis(400));
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-20", &argv, &Place::Tab, None, Some("wh-b20-1"))).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { .. }), "{o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1, "never sent again");
+}
+
+/// S3: the look takes a pane by its name only as the sweep does: one pane
+/// with that name, and no wrapper's record on it. Two panes with the name
+/// may be someone else's and ours: Unknown, never a guess.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_two_panes_share_is_never_taken_for_the_launchs() {
+    let mut w = world();
+    let theirs = json!({ "block_id": "block:theirs", "label": "D-21", "cwd": "/w", "process": "zsh", "records": [] });
+    w["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:theirs", "label": "D-21", "blocks": [theirs] }));
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+    let (server, world) = (m.server.clone(), m.world.clone());
+    m.server.on("session.new_window", move |p| {
+        let b = json!({ "block_id": "block:ours", "label": p["window_label"], "cwd": "/w", "process": "zsh", "records": [] });
+        world.lock().unwrap()["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:ours", "label": p["window_label"], "blocks": [b] }));
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-21", &argv, &Place::Tab, None, Some("wh-b21-1"))).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { .. }), "two panes named D-21: {o:?}");
+    assert_eq!(m.calls("session.new_window").len(), 1, "and never sent again");
+}
+
+/// S3: a pane named as the launch but carrying another launch's wrapper
+/// record isn't this launch's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_with_another_wrappers_record_is_never_taken_by_its_name() {
+    let mut w = world();
+    let other = json!({ "state": "working", "app": "wh", "title": "ffffffffffffffffffffffffffffffff" });
+    let b = json!({ "block_id": "block:other", "label": "D-22", "cwd": "/w", "process": "wh", "records": [other] });
+    w["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:other", "label": "D-22", "blocks": [b] }));
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+    let server = m.server.clone();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let world = m.world.clone();
+    m.server.on("session.new_window", move |p| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            server.drop_controls();
+            return Ok(json!({}));
+        }
+        let b = json!({ "block_id": "block:mine", "label": p["window_label"], "cwd": "/w", "process": "zsh", "records": [] });
+        world.lock().unwrap()["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:mine", "label": p["window_label"], "blocks": [b] }));
+        Ok(json!({ "window_id": "window:mine", "block_ids": ["block:mine"], "revision": 1 }))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-22", &argv, &Place::Tab, None, Some("wh-b22-1"))).await;
+    assert_ne!(made(&o).map(|(_, _, b)| b), Some("block:other"), "another launch's pane: {o:?}");
+}
+
+/// S4: keys go as Rex's key events, a press then a release, as `rex
+/// send-key` sends them (so a pane in the kitty keyboard protocol gets what
+/// the CLI would send), and so does the Enter after a paste.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_go_as_rex_send_key_sends_them() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    a.keys("session:wh", "block:ship", &["escape", "1", "enter"]).await.unwrap();
+    assert_eq!(a.type_text("session:wh", "block:ship", "Fix it").await, Typed::Sent);
+    let w = m.read();
+    assert!(w["written"].as_array().is_none_or(|a| a.is_empty()), "no raw bytes: {}", w["written"]);
+    let keys: Vec<(String, String, String, u64)> = w["keys"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|k| {
+            let e = &k["key"];
+            (
+                e["key"].as_str().unwrap_or_default().into(),
+                e["action"].as_str().unwrap_or_default().into(),
+                e["text"].as_str().unwrap_or_default().into(),
+                e["unshifted_codepoint"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let k = |key: &str, action: &str, text: &str, cp: u64| (key.to_string(), action.to_string(), text.to_string(), cp);
+    assert_eq!(
+        keys,
+        [
+            k("escape", "press", "", 27),
+            k("escape", "release", "", 27),
+            k("digit_1", "press", "1", 49),
+            k("digit_1", "release", "", 49),
+            k("enter", "press", "\r", 13),
+            k("enter", "release", "", 13),
+            // The Enter after the paste.
+            k("enter", "press", "\r", 13),
+            k("enter", "release", "", 13),
+        ]
+    );
+}
+
+/// N2: the Enter after a paste is tried again on a new connection when its
+/// connection dropped, as the CLI tries again with a new process; the
+/// paste is never sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_enter_after_a_paste_is_tried_again_on_a_new_connection() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (server, world) = (m.server.clone(), m.world.clone());
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = dropped.clone();
+    // The first Enter, however it's sent, loses its connection.
+    let enter = move |p: &Value, w: &mut Value| -> Result<Value, ::rex::ApiError> {
+        if !d2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            server.drop_controls();
+        }
+        let _ = p;
+        let _ = w;
+        Ok(json!({}))
+    };
+    let enter = Arc::new(enter);
+    let (e1, w1) = (enter.clone(), world.clone());
+    m.server.on(&format!("{}.write", crate::mirror::TERMINAL), move |p| e1(&p, &mut w1.lock().unwrap()));
+    let (e2, w2) = (enter.clone(), world.clone());
+    m.server.on("block.event", move |p| {
+        let mut w = w2.lock().unwrap();
+        if p["event"]["type"] == "paste" {
+            push_json(&mut w["pasted"], json!({ "block": p["block_id"], "text": p["event"]["payload"]["text"] }));
+            return Ok(json!({}));
+        }
+        e2(&p, &mut w)
+    });
+    assert_eq!(a.type_text("session:wh", "block:ship", "Fix it").await, Typed::Sent);
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "the first Enter's connection dropped");
+    assert_eq!(m.read()["pasted"].as_array().map(Vec::len), Some(1), "pasted once");
+}
+
+fn push_json(v: &mut Value, item: Value) {
+    match v.as_array_mut() {
+        Some(a) => a.push(item),
+        None => *v = json!([item]),
+    }
+}
+
+/// N4: a call never waits long behind a connect under way: it fails fast,
+/// and the connect goes on for the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_never_waits_long_behind_a_slow_connect() {
+    let m = MockRex::start(world()).await;
+    let a = Arc::new(api(&m).await);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, world) = (slow.clone(), m.world.clone());
+    m.server.on("server.status", move |_| {
+        if s2.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        let w = world.lock().unwrap();
+        Ok(json!({ "host_id": w["host_id"], "instance_id": w["instance_id"] }))
+    });
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    m.server.drop_controls();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = {
+        let a = a.clone();
+        tokio::spawn(async move { a.api_client().await.map(|c| c.is_some()) })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let since = std::time::Instant::now();
+    let second = a.records("session:wh", "block:ship").await;
+    let took = since.elapsed();
+    assert!(took < Duration::from_millis(900), "waited {took:?} behind the connect ({second:?})");
+    assert!(first.await.unwrap().is_ok_and(|on| on), "the connect itself goes on");
+}
+
+/// N5: a hard wait shorter than the soft one never panics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hard_wait_below_the_soft_one_never_panics() {
+    let m = MockRex::start(world()).await;
+    let waits = Waits { create: Duration::from_millis(300), create_hard: Duration::from_millis(100), ..quick() };
+    let a = RexAdapter::with_waits(RexSetting::Api, m.server.endpoint(), waits);
+    a.choose().await;
+    m.server.on("session.new_window", |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(json!({ "window_id": "window:late", "block_ids": ["block:late"], "revision": 1 }))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-23", &argv, &Place::Tab, None, Some("wh-b23-1"))).await;
+    assert!(matches!(o, CreateOutcome::Unknown { .. }), "{o:?}");
+}
+
 /// B1 on a scratch Rex: a pane with about 2 MB of output reads its last
 /// lines, and its readiness classifies (run as `on_a_scratch_rex_server`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -629,4 +853,95 @@ async fn on_a_scratch_rex_a_long_pane_reads() {
     assert_eq!(ready, InputReadiness::Ready, "{lines:?}");
     let c = a.api_client().await.unwrap().unwrap();
     api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
+}
+
+/// S4 on a scratch Rex: what a raw-mode program reads from the Api
+/// backend's keys is byte for byte what it reads from `rex send-key`, with
+/// the kitty keyboard protocol off, in mode 1, and in mode 31. `WH_REX`
+/// names the same server for the CLI. The program keeps the bytes as hex,
+/// one stream, since how many keys one `read` gets differs with timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a scratch Rex server at REX_SCRATCH_SERVER, and WH_REX naming it"]
+async fn on_a_scratch_rex_keys_are_what_rex_send_key_sends() {
+    let (Ok(at), Some(_)) = (std::env::var("REX_SCRATCH_SERVER"), std::env::var_os("WH_REX")) else { return };
+    let a = RexAdapter::with_endpoint(RexSetting::Api, ::rex::Endpoint::parse(&at).unwrap());
+    a.choose().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m3c-keys-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let echo = dir.0.join("echo.py");
+    std::fs::write(
+        &echo,
+        "import sys,tty,os\nmodes = sys.argv[1].encode().decode('unicode_escape').encode()\ntty.setraw(0)\nos.write(1, modes)\nos.write(1, b'ready\\r\\n')\nout = open(sys.argv[2], 'ab', buffering=0)\nwhile True:\n    out.write(os.read(0, 256).hex().encode())\n",
+    )
+    .unwrap();
+    // The worker's keys, and every other key `key_event` names.
+    let keys = ["enter", "escape", "1", "7", "tab", "backspace", "space", "up", "down", "right", "left"];
+    let mut session = None;
+    for (name, modes) in [("plain", ""), ("kitty1", "\\x1b[>1u"), ("kitty31", "\\x1b[>31u")] {
+        let out = dir.0.join(format!("{name}.txt"));
+        let argv = vec!["/usr/bin/python3".to_string(), "-u".to_string(), echo.display().to_string(), modes.to_string(), out.display().to_string()];
+        let o = a.create(&req("wh-scratch-keys", name, &argv, &Place::Tab, None, None)).await;
+        let (s, _, b) = made(&o).map(|(s, w, b)| (s.to_string(), w, b.to_string())).unwrap_or_else(|| panic!("{o:?}"));
+        session = Some(s.clone());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+        a.cli.send_keys(&s, &b, &keys).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cli = read(&out);
+        std::fs::write(&out, "").unwrap();
+        a.keys(&s, &b, &keys).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let api = read(&out);
+        say!("scratch Rex keys in {name}: rex send-key {cli:?}, the Api backend {api:?}");
+        assert!(!cli.is_empty(), "{name}: the program read the CLI's keys");
+        assert_eq!(api, cli, "{name}: the same bytes as rex send-key");
+    }
+    let c = a.api_client().await.unwrap().unwrap();
+    api_call(&c, "session.destroy", json!({ "session_id": session.unwrap() })).await.unwrap();
+}
+
+/// S1: Rex's key lasts as long as its server, claimed only on the Api
+/// backend whose creates send one.
+#[test]
+fn a_key_is_claimed_only_on_the_api_with_keys_sent() {
+    assert!(matches!(create_idempotency(true, true), CreateIdempotency::ServerLifetime));
+    assert!(matches!(create_idempotency(true, false), CreateIdempotency::None));
+    assert!(matches!(create_idempotency(false, true), CreateIdempotency::None));
+    assert!(matches!(create_idempotency(false, false), CreateIdempotency::None));
+}
+
+/// N3: a switch after the count was taken (the follower read the backend,
+/// then the switch landed, then it waited) ends the wait at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_since_the_count_was_taken_ends_the_wait_at_once() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let seen = a.switch_count();
+    a.set(!a.on_api(), "a switch in between".into());
+    let waited = tokio::time::timeout(Duration::from_millis(500), a.until_switched_from(seen, std::future::pending::<Result<()>>())).await;
+    assert!(waited.is_ok_and(|r| r.is_err()), "the switch in between ends the wait");
+    // No switch since: it waits for `f`.
+    let seen = a.switch_count();
+    assert_eq!(a.until_switched_from(seen, async { Ok(7) }).await.unwrap(), 7);
+}
+
+/// S3: a pane named as the launch but held for another launch (the
+/// worker's partition) isn't this launch's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_held_for_another_launch_is_never_taken_by_its_name() {
+    let mut w = world();
+    let b = json!({ "block_id": "block:held", "label": "D-24", "cwd": "/w", "process": "zsh", "records": [] });
+    w["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({ "window_id": "window:held", "label": "D-24", "blocks": [b] }));
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+    a.set_held(Arc::new(|b: &str| b == "block:held"));
+    let server = m.server.clone();
+    m.server.on("session.new_window", move |_| {
+        server.drop_controls();
+        Ok(json!({}))
+    });
+    let argv = argv();
+    let o = a.create(&req("wheelhouse", "D-24", &argv, &Place::Tab, None, None)).await;
+    assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("no key")), "not taken for its name: {o:?}");
 }

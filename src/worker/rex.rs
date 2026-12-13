@@ -83,6 +83,11 @@ pub struct Waits {
     pub backoff: Duration,
     /// A whole screen's read, in parts.
     pub capture: Duration,
+    /// A connect: rex-rs's handshake, `server.status` and `attach_all`.
+    pub connect: Duration,
+    /// How long a call waits for a connect another call started, before it
+    /// fails (M3-C r1 N4).
+    pub join: Duration,
 }
 
 impl Default for Waits {
@@ -94,6 +99,8 @@ impl Default for Waits {
             enter: [Duration::from_millis(150), Duration::from_millis(300), Duration::from_millis(600)],
             backoff: Duration::from_secs(1),
             capture: Duration::from_secs(60),
+            connect: Duration::from_secs(20),
+            join: Duration::from_secs(2),
         }
     }
 }
@@ -230,12 +237,30 @@ impl RexAdapter {
         self.switches.subscribe()
     }
 
+    /// How many switches there have been. Taken before what a switch would
+    /// change is read (the backend, the capability), it's what
+    /// [`RexAdapter::until_switched_from`] waits from.
+    pub fn switch_count(&self) -> u64 {
+        *self.switches.borrow()
+    }
+
     /// `f`, until it ends or the backend switches (§22.3). A switch is an
     /// error, so a link's supervisor registers again with the new
     /// `RuntimeCap`: one line where each link is pumped (M3-E's
-    /// `control::embedded::run` and `worker::remote::link_loop`).
+    /// `control::embedded::run` and `worker::remote::link_loop`). It counts
+    /// from now, before `f` first runs: a pump's register reads the
+    /// capability after it.
     pub async fn until_switched<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.until_switched_from(self.switch_count(), f).await
+    }
+
+    /// As `until_switched`, counting from `seen` (a `switch_count` taken
+    /// earlier): a switch since then ends it at once (M3-C r1 N3).
+    pub async fn until_switched_from<T>(&self, seen: u64, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         let mut rx = self.switches();
+        if *rx.borrow_and_update() != seen {
+            return Err(anyhow!("Rex's backend changed (now {})", self.in_use().why));
+        }
         tokio::select! {
             r = f => r,
             _ = rx.changed() => Err(anyhow!("Rex's backend changed (now {})", self.in_use().why)),
@@ -361,11 +386,17 @@ impl RexAdapter {
             version: String::new(),
             instance: ids.instance,
             boot: ids.boot,
-            // Api creates with Rex's key (§8.4 rule 1); the CLI can't.
-            create_idempotency: if self.on_api() { CreateIdempotency::ServerLifetime } else { CreateIdempotency::None },
+            // Rex's key, only once the creates carry it (§8.4 rule 1, M3-C r1 S1).
+            create_idempotency: create_idempotency(self.on_api(), KEYS_WIRED),
             coverage: true,
             input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode, AgentApp::Agy] },
         }
+    }
+
+    /// Which panes another launch holds, for §22.5's look (the worker's
+    /// partition). Unset, it's the installed worker's.
+    pub fn set_held(&self, held: Held) {
+        *self.api.0.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
     }
 
     /// The key a create of `binding`'s spawn `spawn` sends (§8.4 rule 1):
@@ -486,11 +517,14 @@ impl RexAdapter {
     /// Press keys in a pane, by the names `rex send-key` takes.
     pub async fn keys(&self, session: &str, block: &str, keys: &[&str]) -> Result<()> {
         match self.via().await? {
+            // Rex's key events, a press then a release, as `rex send-key`
+            // sends them: a program in the kitty keyboard protocol reads
+            // what the CLI would give it (M3-C r1 S4).
             Some(c) => {
                 // Every name is known before anything is pressed.
-                let data: Vec<&str> = keys.iter().map(|k| key_bytes(k).with_context(|| format!("no key named {k}"))).collect::<Result<_>>()?;
-                for d in data {
-                    api_block(&c, session, block, "write", json!({ "data": d })).await?;
+                let events: Vec<KeyEvent> = keys.iter().map(|k| key_event(k).with_context(|| format!("no key named {k}"))).collect::<Result<_>>()?;
+                for k in events {
+                    press(&c, session, block, k).await?;
                 }
                 Ok(())
             }
@@ -522,22 +556,66 @@ fn choose_again(setting: RexSetting, wh_rex: bool, on_api: bool, chosen_at: &str
     setting == RexSetting::Auto && !wh_rex && !on_api && !now.is_empty() && chosen_at != now
 }
 
-/// The bytes a key sends, by the names `rex send-key` takes. The worker
-/// presses only Enter, Escape and a digit (`approve::prompt_keys`).
-fn key_bytes(name: &str) -> Option<&str> {
-    Some(match name {
-        "enter" | "return" => "\r",
-        "escape" | "esc" => "\x1b",
-        "tab" => "\t",
-        "backspace" => "\x7f",
-        "space" => " ",
-        "up" => "\x1b[A",
-        "down" => "\x1b[B",
-        "right" => "\x1b[C",
-        "left" => "\x1b[D",
-        k if k.len() == 1 && k.bytes().all(|b| b.is_ascii_graphic()) => k,
-        _ => return None,
-    })
+/// A key as Rex's key event names it: its physical key, the text it types
+/// and the code point it types unshifted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyEvent {
+    key: &'static str,
+    text: &'static str,
+    codepoint: u32,
+}
+
+/// The key event for a key named as `rex send-key` takes it, with the
+/// fields it sends (seen on a scratch Rex: the same bytes reach a program
+/// with the kitty keyboard protocol off, in mode 1 and in mode 31). The
+/// worker presses Enter, Escape and digits (`approve::prompt_keys`).
+fn key_event(name: &str) -> Option<KeyEvent> {
+    const DIGITS: [&str; 10] = ["digit_0", "digit_1", "digit_2", "digit_3", "digit_4", "digit_5", "digit_6", "digit_7", "digit_8", "digit_9"];
+    const TEXT: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    let k = |key, text, codepoint| Some(KeyEvent { key, text, codepoint });
+    match name {
+        "enter" | "return" => k("enter", "\r", 13),
+        "escape" | "esc" => k("escape", "", 27),
+        "tab" => k("tab", "\t", 9),
+        "backspace" => k("backspace", "", 127),
+        "space" => k("space", " ", 32),
+        "up" => k("arrow_up", "", 0),
+        "down" => k("arrow_down", "", 0),
+        "right" => k("arrow_right", "", 0),
+        "left" => k("arrow_left", "", 0),
+        d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+            let i = usize::from(d.as_bytes()[0] - b'0');
+            k(DIGITS[i], TEXT[i], u32::from(d.as_bytes()[0]))
+        }
+        _ => None,
+    }
+}
+
+/// Press `k` in a pane, then release it, as `rex send-key` does. Once the
+/// press went in, the key is pressed: a release that fails changes nothing.
+async fn press(c: &::rex::Client, session: &str, block: &str, k: KeyEvent) -> Result<()> {
+    let event = |action: &str, text: &str| {
+        json!({ "session_id": session, "block_id": block, "event": { "type": "key", "payload": {
+            "key": k.key, "mods": "", "consumed_mods": "", "text": text, "unshifted_codepoint": k.codepoint, "composing": false, "action": action
+        } } })
+    };
+    api_call(c, "block.event", event("press", k.text)).await?;
+    if let Err(e) = api_call(c, "block.event", event("release", "")).await {
+        say!("worker: {}'s release in {block} didn't go in ({e:#}); it was pressed", k.key);
+    }
+    Ok(())
+}
+
+/// Whether the worker's creates carry Rex's key (§8.4 rule 1). It turns
+/// true in the change that makes `worker::commands` pass `create_key`'s
+/// key (M3-I's line): `RuntimeCap` claims `server_lifetime` only then (M3-C
+/// r1 S1), and a test holds the two together.
+pub const KEYS_WIRED: bool = false;
+
+/// What `RuntimeCap.create_idempotency` says: Rex's key lasts as long as
+/// its server, on the Api backend whose creates send one.
+fn create_idempotency(on_api: bool, keys: bool) -> CreateIdempotency {
+    if on_api && keys { CreateIdempotency::ServerLifetime } else { CreateIdempotency::None }
 }
 
 /// The ids of the sessions labeled `label` in a `session.list` answer.
@@ -600,23 +678,38 @@ fn refused(e: &::rex::Error) -> bool {
 #[derive(Clone)]
 pub struct ApiRex(Arc<ApiInner>);
 
+/// Whether another launch holds a pane: the worker's partition (§22.5's
+/// look takes no pane it holds, as the sweep doesn't).
+pub type Held = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A connect's outcome, once it's done: its error said, and whether Rex
+/// and rex-rs share no API revision (what `auto` falls back on, §22.3).
+type Connected = Option<std::result::Result<(), (String, bool)>>;
+
 struct ApiInner {
     endpoint: std::result::Result<::rex::Endpoint, String>,
     client: Mutex<Option<::rex::Client>>,
     /// Each create in flight: key → the server `instance_id` it was sent to (§22.5 step 3).
     keys: Mutex<BTreeMap<String, String>>,
-    /// One connect at a time, and when the next may be tried.
-    retry: tokio::sync::Mutex<Backoff>,
+    /// The names of the panes creates in flight are making, `session/label`,
+    /// with how many: a name two have is no proof of either (M3-C r1 S3).
+    names: Mutex<BTreeMap<String, usize>>,
+    /// The connect under way, if one is, and when the next may be tried.
+    conn: Mutex<Conn>,
     failures: std::sync::atomic::AtomicU32,
     last_error: Mutex<Option<String>>,
     ids: Arc<Mutex<RexIds>>,
+    /// Which panes another launch holds; the installed worker's partition when unset.
+    held: Mutex<Option<Held>>,
     waits: Waits,
 }
 
 #[derive(Default)]
-struct Backoff {
+struct Conn {
     wait: Option<Duration>,
     next: Option<Instant>,
+    /// The connect under way: no lock is held across it (M3-C r1 N4).
+    pending: Option<tokio::sync::watch::Receiver<Connected>>,
 }
 
 /// What one create call gives, before §22.5 reads it.
@@ -624,9 +717,22 @@ enum Sent {
     Made(CreateOutcome),
     Refused(String),
     /// The connection closed before the reply: maybe made (step 3).
-    Lost(String),
+    /// `outlived`: it was past its wait first, so it may still run there.
+    Lost {
+        why: String,
+        outlived: bool,
+    },
     /// Anything else that came after the request went in.
     Doubt(String),
+}
+
+/// What §22.5's look found, matched as the sweep matches (M3-C r1 S3).
+enum Look {
+    Found(CreateOutcome),
+    /// A complete read shows nothing this launch made.
+    Absent,
+    /// Something may be this launch's, and can't be told: never resent.
+    Ambiguous(String),
 }
 
 impl ApiRex {
@@ -635,10 +741,12 @@ impl ApiRex {
             endpoint,
             client: Mutex::new(None),
             keys: Mutex::new(BTreeMap::new()),
-            retry: tokio::sync::Mutex::new(Backoff::default()),
+            names: Mutex::new(BTreeMap::new()),
+            conn: Mutex::new(Conn::default()),
             failures: Default::default(),
             last_error: Mutex::new(None),
             ids,
+            held: Mutex::new(None),
             waits,
         }))
     }
@@ -662,6 +770,10 @@ impl ApiRex {
         self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn conn(&self) -> std::sync::MutexGuard<'_, Conn> {
+        self.0.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The open connection, or a new one. A reconnect keeps the client's
     /// id when the server still holds it (`Client::reconnect`), else it's a
     /// fresh connect. Each new connection reads `server.status` and asks for
@@ -674,39 +786,89 @@ impl ApiRex {
 
     /// As `connected`, with `now` trying at once, whatever the backoff
     /// says: the backend's choice (§22.3) is made on a fresh try.
+    ///
+    /// One connect at a time, run as a task of its own with no lock held
+    /// across it (M3-C r1 N4). The call that starts it waits for it, up to
+    /// `waits.connect`; a call that finds one under way waits `waits.join`
+    /// at most, then fails, and the connect goes on for the next.
     async fn connect(&self, now: bool) -> Result<::rex::Client> {
         if let Some(c) = self.current() {
             return Ok(c);
         }
-        let mut b = self.0.retry.lock().await;
-        if let Some(c) = self.current() {
-            return Ok(c);
+        let (mut rx, started) = {
+            let mut st = self.conn();
+            if let Some(c) = self.current() {
+                return Ok(c);
+            }
+            match st.pending.clone() {
+                Some(rx) => (rx, false),
+                None => {
+                    if let Some(at) = st.next
+                        && Instant::now() < at
+                        && !now
+                    {
+                        bail!("Rex's API isn't connected: {} (trying again in {:?})", self.last_error().unwrap_or_default(), at - Instant::now());
+                    }
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    st.pending = Some(rx.clone());
+                    let me = self.clone();
+                    tokio::spawn(async move { me.attempt(tx).await });
+                    (rx, true)
+                }
+            }
+        };
+        let wait = if started || now { self.0.waits.connect + Duration::from_secs(1) } else { self.0.waits.join };
+        let waited = tokio::time::timeout(wait, rx.wait_for(Option::is_some)).await.map(|r| r.map(|done| (*done).clone()));
+        let done: Connected = match waited {
+            Ok(Ok(done)) => done,
+            Ok(Err(_)) => {
+                // Its task is gone: the next call starts another.
+                let mut st = self.conn();
+                if st.pending.as_ref().is_some_and(|p| p.same_channel(&rx)) {
+                    st.pending = None;
+                }
+                bail!("the connect to Rex's API stopped");
+            }
+            Err(_) => bail!("Rex's API is still connecting, after {wait:?}"),
+        };
+        match done {
+            Some(Ok(())) => self.current().context("Rex's API connection closed as it opened"),
+            Some(Err((e, false))) => Err(anyhow!(e)),
+            Some(Err((e, true))) => Err(anyhow::Error::new(::rex::Error::NoCommonRevision(e))),
+            None => bail!("the connect to Rex's API said nothing"),
         }
-        if let Some(at) = b.next
-            && Instant::now() < at
-            && !now
-        {
-            bail!("Rex's API isn't connected: {} (trying again in {:?})", self.last_error().unwrap_or_default(), at - Instant::now());
-        }
+    }
+
+    /// One connect, bounded by `waits.connect`: its outcome noted, and the
+    /// backoff set from it.
+    async fn attempt(&self, tx: tokio::sync::watch::Sender<Connected>) {
         let old = self.0.client.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match self.open(old.as_ref()).await {
-            Ok((c, ids)) => {
-                *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
-                *self.0.ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
-                *self.0.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.0.failures.store(0, std::sync::atomic::Ordering::SeqCst);
-                *b = Backoff::default();
-                Ok(c)
+        let r = match tokio::time::timeout(self.0.waits.connect, self.open(old.as_ref())).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow!("connecting to Rex took over {:?}", self.0.waits.connect)),
+        };
+        let out = {
+            let mut st = self.conn();
+            st.pending = None;
+            match r {
+                Ok((c, ids)) => {
+                    *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                    *self.0.ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
+                    *self.0.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.0.failures.store(0, std::sync::atomic::Ordering::SeqCst);
+                    (st.wait, st.next) = (None, None);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.0.failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self.0.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+                    let wait = st.wait.map_or(self.0.waits.backoff, |w| (w * 2).min(Duration::from_secs(30)));
+                    (st.wait, st.next) = (Some(wait), Some(Instant::now() + wait));
+                    Err((format!("{e:#}"), no_common_revision(&e)))
+                }
             }
-            Err(e) => {
-                self.0.failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                *self.0.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
-                let wait = b.wait.map_or(self.0.waits.backoff, |w| (w * 2).min(Duration::from_secs(30)));
-                b.wait = Some(wait);
-                b.next = Some(Instant::now() + wait);
-                Err(e)
-            }
-        }
+        };
+        let _ = tx.send(Some(out));
     }
 
     async fn open(&self, old: Option<&::rex::Client>) -> Result<(::rex::Client, RexIds)> {
@@ -720,6 +882,21 @@ impl ApiRex {
         let ids = status_ids(&c, self.0.waits.call).await?;
         within(self.0.waits.call, c.call_raw("session.attach_all", json!({ "event_scope": "all" }))).await.context("Rex's session.attach_all")?;
         Ok((c, ids))
+    }
+
+    /// Which panes another launch holds.
+    fn held(&self) -> Held {
+        self.0.held.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(|b: &str| super::installed().is_some_and(|w| w.partition.contains(b))))
+    }
+
+    /// Note a create of the pane `name` starting (`true`) or ending.
+    fn naming(&self, name: &str, starts: bool) {
+        let mut names = self.0.names.lock().unwrap_or_else(|e| e.into_inner());
+        let n = names.entry(name.to_string()).or_insert(0);
+        *n = if starts { *n + 1 } else { n.saturating_sub(1) };
+        if *n == 0 {
+            names.remove(name);
+        }
     }
 
     /// A create (§22.2), with §22.5's rules for a reply that's lost: the key
@@ -738,15 +915,18 @@ impl ApiRex {
             Err(why) => return CreateOutcome::NotCreated { why },
         };
         let boot = self.0.ids.lock().unwrap_or_else(|e| e.into_inner()).boot.clone();
+        let name = format!("{}/{}", req.session_label, req.label);
         if let Some(k) = req.idempotency_key {
             self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).insert(k.to_string(), boot.clone());
         }
+        self.naming(&name, true);
         let outcome = match self.send(c, &call).await {
             Sent::Made(o) => o,
             Sent::Refused(why) => CreateOutcome::NotCreated { why },
             Sent::Doubt(why) => CreateOutcome::Unknown { why },
-            Sent::Lost(why) => self.after_loss(req, &call, session.as_deref(), &boot, why).await,
+            Sent::Lost { why, outlived } => self.after_loss(req, &call, session.as_deref(), &boot, why, !outlived).await,
         };
+        self.naming(&name, false);
         if let Some(k) = req.idempotency_key {
             self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).remove(k);
         }
@@ -755,16 +935,17 @@ impl ApiRex {
 
     /// One create call. Past `waits.create` it's still the reply or the
     /// connection's close that's waited for, never a resend (§22.5 step
-    /// 2), until `waits.create_hard`: then Unknown.
+    /// 2), until `waits.create_hard`: then Unknown. A call that went past
+    /// its wait is `outlived` when its connection then closes.
     async fn send(&self, c: &::rex::Client, call: &Call) -> Sent {
         let reply = call.send(c);
         tokio::pin!(reply);
-        let r = match tokio::time::timeout(self.0.waits.create, &mut reply).await {
-            Ok(r) => r,
+        let (r, outlived) = match tokio::time::timeout(self.0.waits.create, &mut reply).await {
+            Ok(r) => (r, false),
             Err(_) => {
-                say!("worker: Rex hasn't answered {} after {:?}; waiting for its answer, never sending it again meanwhile", call.name(), self.0.waits.create);
-                match tokio::time::timeout(self.0.waits.create_hard - self.0.waits.create, &mut reply).await {
-                    Ok(r) => r,
+                say!("worker: Rex hasn't answered {} after {:?}; waiting for its answer, never sending it again", call.name(), self.0.waits.create);
+                match tokio::time::timeout(self.0.waits.create_hard.saturating_sub(self.0.waits.create), &mut reply).await {
+                    Ok(r) => (r, true),
                     Err(_) => return Sent::Doubt(format!("{}: Rex didn't answer in {:?}, and the call may still finish", call.name(), self.0.waits.create_hard)),
                 }
             }
@@ -772,19 +953,21 @@ impl ApiRex {
         match r {
             Ok(made) => Sent::Made(made),
             Err(e) if refused(&e) => Sent::Refused(format!("{}: {e}", call.name())),
-            Err(e @ (::rex::Error::ConnectionLost(_) | ::rex::Error::Closed)) => Sent::Lost(format!("{}: {e}", call.name())),
+            Err(e @ (::rex::Error::ConnectionLost(_) | ::rex::Error::Closed)) => Sent::Lost { why: format!("{}: {e}", call.name()), outlived },
             Err(e) => Sent::Doubt(format!("{}: {e}", call.name())),
         }
     }
 
     /// §22.5 steps 3 and 4: the reply was lost with its connection. On the
-    /// same server, look first: a pane by the launch's name, or the
-    /// wrapper's record with its correlation, is the outcome. A complete
-    /// read that shows neither sends the same call with the same key, once:
-    /// never a call with no key, which Rex couldn't dedupe at all. Another
-    /// server (Rex restarted), a read that fails or a second failure:
-    /// Unknown, for §8.6's recovery to settle.
-    async fn after_loss(&self, req: &CreateReq<'_>, call: &Call, session: Option<&str>, boot: &str, why: String) -> CreateOutcome {
+    /// same server, look first: the pane by the wrapper's record with the
+    /// launch's correlation, or by its name as the sweep takes one, is the
+    /// outcome. A complete read that shows neither sends the same call with
+    /// the same key, once, and only when `may_resend`: never a call that
+    /// outlived its wait (it may still run on Rex, M3-C r1 S2), and never a
+    /// call with no key, which Rex couldn't dedupe at all. Another server
+    /// (Rex restarted), a read that fails, a look that can't tell, or a
+    /// second failure: Unknown, for §8.6's recovery to settle.
+    async fn after_loss(&self, req: &CreateReq<'_>, call: &Call, session: Option<&str>, boot: &str, why: String, may_resend: bool) -> CreateOutcome {
         let unknown = |more: String| CreateOutcome::Unknown { why: format!("{why}; {more}") };
         let c = match self.connected().await {
             Ok(c) => c,
@@ -798,9 +981,13 @@ impl ApiRex {
             return unknown(format!("Rex restarted ({boot} → {now}), so it's never sent again"));
         }
         match self.look(&c, req, session).await {
-            Ok(Some(found)) => return found,
-            Ok(None) => {}
+            Ok(Look::Found(found)) => return found,
+            Ok(Look::Absent) => {}
+            Ok(Look::Ambiguous(what)) => return unknown(format!("{what}, so it's never sent again")),
             Err(e) => return unknown(format!("the look for its pane failed ({e:#})")),
+        }
+        if !may_resend {
+            return unknown("it went past its wait first, and may still run on Rex: it's never sent again".into());
         }
         if req.idempotency_key.is_none() {
             return unknown("Rex shows no pane for it, and with no key it's never sent again".into());
@@ -808,47 +995,66 @@ impl ApiRex {
         say!("worker: {} lost its reply, and Rex shows no pane for it: sending it once more with the same key", call.name());
         match self.send(&c, call).await {
             Sent::Made(o) => o,
-            Sent::Refused(e) | Sent::Lost(e) | Sent::Doubt(e) => unknown(format!("sent again, it failed too ({e})")),
+            Sent::Refused(e) | Sent::Lost { why: e, .. } | Sent::Doubt(e) => unknown(format!("sent again, it failed too ({e})")),
         }
     }
 
-    /// The pane a create made, if a complete read shows one (§22.5 step
-    /// 3): in the target session (or, for a new session, any session with
-    /// its label), a pane named as the launch, or a pane whose `wh` record
-    /// has its correlation. `Err` when a read fails.
-    async fn look(&self, c: &::rex::Client, req: &CreateReq<'_>, session: Option<&str>) -> Result<Option<CreateOutcome>> {
+    /// What a complete read shows of a create (§22.5 step 3), matched as
+    /// the sweep matches a launch to a pane (`recover.rs`, `facts`; M3-C r1
+    /// S3). Read: every terminal pane of the target session (or, for a new
+    /// session, of each session with its label), with its status.
+    /// - The pane whose `wh` record has the launch's correlation is found.
+    /// - Else by its name (`session/label`), when only one pane has it and
+    ///   no other create in flight makes it (else it can't be told), and
+    ///   that pane isn't held for another launch and has no wrapper's record.
+    ///
+    /// `Err` when a read fails.
+    async fn look(&self, c: &::rex::Client, req: &CreateReq<'_>, session: Option<&str>) -> Result<Look> {
         let sessions = match session {
             Some(s) => vec![s.to_string()],
             None => session_labeled(&api_call(c, "session.list", json!({})).await?, req.session_label),
         };
         let correlation = correlation_of(req.argv);
+        let made = |sid: &str, b: &Value| CreateOutcome::Created {
+            session: sid.to_string(),
+            window: b["window_id"].as_str().map(str::to_string),
+            block: b["block_id"].as_str().unwrap_or_default().to_string(),
+        };
+        let mut named: Vec<(String, Value, Vec<Record>)> = Vec::new();
         for sid in sessions {
             let blocks = api_call(c, "session.list_blocks", json!({ "session_id": sid })).await?;
-            let blocks = blocks["blocks"].as_array().cloned().unwrap_or_default();
-            let made = |b: &Value| CreateOutcome::Created {
-                session: sid.clone(),
-                window: b["window_id"].as_str().map(str::to_string),
-                block: b["block_id"].as_str().unwrap_or_default().to_string(),
-            };
-            if let Some(b) = blocks.iter().find(|b| b["label"].as_str() == Some(req.label) && b["block_id"].as_str().is_some_and(|s| !s.is_empty())) {
-                return Ok(Some(made(b)));
-            }
-            let Some(corr) = correlation else { continue };
-            for b in blocks.iter().filter(|b| b["creator_name"].as_str() == Some(crate::mirror::TERMINAL)) {
-                let Some(id) = b["block_id"].as_str() else { continue };
+            for b in blocks["blocks"].as_array().into_iter().flatten().filter(|b| b["creator_name"].as_str() == Some(crate::mirror::TERMINAL)) {
+                let Some(id) = b["block_id"].as_str().filter(|s| !s.is_empty()) else { continue };
                 let records = records_of(&api_block(c, &sid, id, "program_status", json!({})).await?);
-                if records.iter().any(|r| r.is_wrapper() && r.title.as_deref() == Some(corr)) {
-                    return Ok(Some(made(b)));
+                if let Some(corr) = correlation
+                    && records.iter().any(|r| r.is_wrapper() && r.title.as_deref() == Some(corr))
+                {
+                    return Ok(Look::Found(made(&sid, b)));
+                }
+                if b["label"].as_str() == Some(req.label) {
+                    named.push((sid.clone(), b.clone(), records));
                 }
             }
         }
-        Ok(None)
+        let name = format!("{}/{}", req.session_label, req.label);
+        let others = self.0.names.lock().unwrap_or_else(|e| e.into_inner()).get(&name).copied().unwrap_or(0) > 1;
+        if named.len() > 1 || others {
+            let what = if others { "another create in flight makes it".to_string() } else { format!("{} panes have it", named.len()) };
+            return Ok(Look::Ambiguous(format!("its pane's name {name} can't be told by ({what})")));
+        }
+        let held = self.held();
+        Ok(match named.first() {
+            Some((sid, b, records)) if !held(b["block_id"].as_str().unwrap_or_default()) && !records.iter().any(|r| r.is_wrapper()) => Look::Found(made(sid, b)),
+            _ => Look::Absent,
+        })
     }
 
     /// Paste and press Enter (§22.2), as the CLI backend does: one text per
     /// pane at a time, read first (`check: true`), the paste as Rex's
     /// `block.event` (the terminal brackets it when the program asked), then
-    /// Enter alone, retried, never the paste twice.
+    /// Enter alone as Rex's key event (M3-C r1 S4), retried, never the
+    /// paste twice. A retry after a dropped connection goes on a new one, as
+    /// the CLI's is a new process (N2).
     async fn type_text(&self, c: &::rex::Client, session: &str, block: &str, text: &str) -> Typed {
         let _typing = match crate::runtime::Typing::wait(block).await {
             Ok(t) => t,
@@ -868,11 +1074,18 @@ impl ApiRex {
             Err(e) if refused(&e) => return Typed::NotSent(format!("block.event: {e}")),
             Err(e) => return Typed::Maybe(crate::runtime::MaybeTyped(format!("block.event: {e}")).to_string()),
         }
+        let enter = key_event("enter").expect("Enter is a key");
+        let mut c = c.clone();
         let mut last = String::new();
         for wait in self.0.waits.enter {
             tokio::time::sleep(wait).await;
-            match api_block(c, session, block, "write", json!({ "data": "\r" })).await {
-                Ok(_) => return Typed::Sent,
+            if c.is_closed()
+                && let Ok(fresh) = self.connected().await
+            {
+                c = fresh;
+            }
+            match press(&c, session, block, enter).await {
+                Ok(()) => return Typed::Sent,
                 Err(e) => last = format!("{e:#}"),
             }
         }
