@@ -413,14 +413,7 @@ impl Journal {
     /// the new enrollment's start at cmd_seq 1 and principal seq 1. Attempt
     /// streams go on.
     pub fn retire(&mut self, control: ControlId, enrollment: u32) -> Result<()> {
-        let old = format!("{control}#{enrollment}");
-        self.tx(|t| {
-            t.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
-            for table in ["wj_events", "wj_cursors"] {
-                t.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
-            }
-            Ok(())
-        })
+        self.tx(|t| t.retire(control, enrollment))
     }
 
     /// A new boot: its ID in `wj_meta` (§8.6 step 1).
@@ -664,6 +657,31 @@ pub enum NotReserved {
 }
 
 impl Tx<'_> {
+    /// `Journal::retire` inside a transaction of the caller's (a rotation
+    /// raises its pin in the same one, M3-E review r1 S1).
+    pub fn retire(&self, control: ControlId, enrollment: u32) -> Result<()> {
+        let old = format!("{control}#{enrollment}");
+        self.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
+        for table in ["wj_events", "wj_cursors"] {
+            self.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
+        }
+        Ok(())
+    }
+
+    /// `wj_meta` read, written and forgotten inside a transaction.
+    pub fn meta(&self, k: &str) -> Result<Option<String>> {
+        Ok(self.tx.query_row("SELECT v FROM wj_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, k: &str, v: &str) -> Result<()> {
+        self.tx.execute("INSERT INTO wj_meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [k, v])?;
+        Ok(())
+    }
+
+    pub fn forget_meta(&self, prefix: &str) -> Result<usize> {
+        Ok(self.tx.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
+    }
+
     // ---- commands and fences (§10.5, S4) ----
 
     /// The disposition a command got the first time, if it was seen.
@@ -671,6 +689,21 @@ impl Tx<'_> {
         Ok(self
             .tx
             .query_row("SELECT disposition FROM wj_commands WHERE control = ?1 AND command_id = ?2", params![control.hex(), command.command.hex()], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A command journaled under one of `control`'s retired enrollments
+    /// (`<control>#<n>`, V14c), by its ID: its disposition. A rotation
+    /// moves a live command to the new enrollment with its ID kept (§19.4),
+    /// and it's applied at most once.
+    pub fn retired_command(&self, control: ControlId, command: &WireCommand) -> Result<Option<String>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT disposition FROM wj_commands WHERE substr(control, 1, length(?1) + 1) = ?1 || '#' AND command_id = ?2 ORDER BY at DESC LIMIT 1",
+                params![control.hex(), command.command.hex()],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 

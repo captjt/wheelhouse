@@ -30,6 +30,7 @@
 //!   and the `changes` hint on `/api/events` (§21, M3).
 //! - `compact`: the feed's floor and the event store's tombstones and
 //!   stream floors (§21.5, §21.6, M3).
+//! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
 
 pub mod accept;
 pub mod admit;
@@ -44,6 +45,7 @@ pub mod enroll;
 pub mod forward;
 pub mod liveness;
 pub mod normalize;
+pub mod pools;
 pub mod record_outbox;
 pub mod store;
 pub mod views;

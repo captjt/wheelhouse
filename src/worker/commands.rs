@@ -31,6 +31,12 @@ impl Worker {
         if self.read(|t| t.command(control, cmd))?.is_some() {
             return Ok(());
         }
+        // A command a rotation moved to the new enrollment (§19.4) that was
+        // journaled under the old one: journaled again at its new cmd_seq,
+        // never applied twice (M3-E, review r1 B1).
+        if self.moved_command(control, cmd)? {
+            return Ok(());
+        }
         match &cmd.body {
             Command::Offer(o) => self.offer(control, cmd, o)?,
             Command::Prepare(p) => self.prepare(control, cmd, p)?,
@@ -128,6 +134,10 @@ impl Worker {
         if let Some(why) = &misfit {
             say!("worker: {}'s Offer is declined: {why}", o.attempt);
         }
+        // §19.2: judged by the grant this control plane last sent, applied
+        // before this reply's commands; a grant reason is never permanent
+        // (M3r1-S12; M3-E, review r1 B1).
+        let by_grant = self.grant_refuses(control, o);
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             let decline = |reason, permanent| t.event(control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason, permanent }).map(|_| false);
@@ -142,6 +152,9 @@ impl Worker {
             }
             if full {
                 return decline(ReasonCode::DiskLow, false);
+            }
+            if let Some(reason) = by_grant {
+                return decline(reason, false);
             }
             if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(self.settings.slots) {
                 return decline(ReasonCode::NoCapacity, false);

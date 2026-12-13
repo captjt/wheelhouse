@@ -157,13 +157,13 @@ async fn an_exec_failure_after_admission_ends_through_the_tracker() {
 }
 
 /// A test link to a hub whose worker is M1-B's test worker.
-fn link(shared: &Shared) -> Embedded {
+pub(super) fn link(shared: &Shared) -> Embedded {
     let mut core = shared.lock();
     let control = core.store.write(|tx| cs::control_id(tx.conn())).unwrap();
-    Embedded { shared: shared.clone(), control, worker: worker(), outbox: core.runs.outbox.clone() }
+    Embedded { shared: shared.clone(), control, worker: worker(), outbox: core.runs.outbox.clone(), w: None }
 }
 
-fn register(l: &Embedded, held: &[AttemptRef], written: Vec<StreamCursor>) -> Register {
+pub(super) fn register(l: &Embedded, held: &[AttemptRef], written: Vec<StreamCursor>) -> Register {
     let inventory: Inventory = serde_json::from_value(json!({
         "revision": 1,
         "runtimes": [{ "instance": "host-studio", "boot": "rex-boot-2", "coverage": { "coverage": "complete" }, "panes": [], "unmanaged": 0 }],
@@ -273,7 +273,7 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
     // Both journaled: acknowledged, and an idle exchange waits.
     let idle = ExchangeRequest { header: w.header.clone(), ack_commands: 2, events: Vec::new(), inventory: None, wait_ms: 5_000 };
     let waiting = tokio::spawn({
-        let l = Embedded { shared: l.shared.clone(), control: l.control, worker: l.worker, outbox: l.outbox.clone() };
+        let l = Embedded { shared: l.shared.clone(), control: l.control, worker: l.worker, outbox: l.outbox.clone(), w: None };
         async move { l.exchange(idle).await }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
