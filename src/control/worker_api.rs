@@ -1004,6 +1004,25 @@ pub fn inspect_seq(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptR
     Ok((cmd.cmd_seq, true))
 }
 
+/// A canceled run's live attempt on `worker`: its `Cancel` (closing its
+/// pane) queued again, unless one is pending for it already (V13a).
+fn cancel_again(c: &rusqlite::Connection, worker: WorkerId, a: &cs::AttemptRow, at: &str) -> Result<bool> {
+    let principal = cs::worker_principal(worker);
+    let me = a.attempt_ref();
+    let pending: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND run_id = ?2 AND n = ?3 AND json_extract(body, '$.body.type') = 'cancel')",
+        params![principal, me.run.hex(), me.n],
+        |r| r.get(0),
+    )?;
+    if pending {
+        return Ok(false);
+    }
+    let generation = cs::binding_of(c, me)?.map(|b| b.generation);
+    let body = Command::Cancel(wire::Cancel { attempt: me, generation, reason: ReasonCode::CanceledByOwner, close_pane: true });
+    cs::outbox_push(c, &principal, Lane::Control, Some(me), Some(a.revision), body, at)?;
+    Ok(true)
+}
+
 /// An Inspect for each of `worker`'s live attempts.
 fn inspect_all(c: &rusqlite::Connection, worker: WorkerId, at: &str) -> Result<()> {
     let mut st = c.prepare("SELECT run_id, n, revision FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'")?;
@@ -1067,7 +1086,13 @@ fn verdicts(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w: Wo
                     "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
                     params![attempt.run.hex(), attempt.n, at],
                 )?;
-                if run.desired == crate::execution::state::Desired::Cancel || run.current_n != Some(attempt.n) {
+                if run.desired == crate::execution::state::Desired::Cancel {
+                    // V13a: a cancel is a standing order. The Cancel the run
+                    // sent may have died with a revoke or an old enrollment
+                    // (V14c): it's issued again, beside the Stop.
+                    cancel_again(c, w, &a, at)?;
+                    Verdict::Stop
+                } else if run.current_n != Some(attempt.n) {
                     Verdict::Stop
                 } else if quarantined || !full || a.reason == Some(ReasonCode::StreamConflict) {
                     inspect(c, w, attempt, a.revision, at)?;
@@ -1297,6 +1322,18 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                 links.took_inventory(w, inv);
             }
         }
+    }
+    // Its live attempts are current as of now while its last complete
+    // inventory is fresh: the worker reconciles its own panes each tick and
+    // says what changed, so a quiet exchange is "nothing changed". Past
+    // `stale_after` with none, they age to unknown in the API's view, as an
+    // embedded one does once the tracker's read is old (M1-D1 r3a).
+    let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
+    if links.healthy_at(w).is_some_and(|t| t.elapsed() < stale) {
+        core.store.write(|tx| {
+            tx.conn().execute("UPDATE exec_attempts SET obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'current'", params![w.hex(), at])?;
+            Ok(())
+        })?;
     }
     // Events, with what was held past a hole: per stream in order.
     let mut events: Vec<WireEvent> = req.events.clone();
@@ -1574,5 +1611,7 @@ mod p03;
 mod r2;
 #[cfg(test)]
 mod r3;
+#[cfg(test)]
+mod r4;
 #[cfg(test)]
 pub(crate) mod tests;

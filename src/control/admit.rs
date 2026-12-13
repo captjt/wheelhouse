@@ -1009,10 +1009,15 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     if remote_start {
         remote_started(tx, s, &run, binding.as_ref())?;
     }
-    // A19's last Record step for a remote end: today's status rule, as the
-    // tracker's `release_as` applies it to an embedded one (M2-A).
-    if step.edge == Edge::A19 && a.kind == AttemptKind::Remote && matches!(applied.attempt.outcome, Some(Outcome::Exited | Outcome::Completed)) {
-        remote_done(tx, s, &run.docket)?;
+    // A remote end of an agent that ran (A19, and A21 or A21u with its
+    // process gone): the tracker's status rule for a release, the one the
+    // embedded path's A19t takes, V12's included (Proto-S4).
+    let ran = match &body {
+        EventBody::Stopped { process_gone, .. } => *process_gone,
+        _ => true,
+    };
+    if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
+        super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
     }
     follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
@@ -1081,25 +1086,6 @@ fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&
         let block = b.and_then(|b| b.block.clone()).unwrap_or_default();
         let n = s.sign(tx, &run.docket, "note", &Who::Owner, Some(p), json!({ "via": "prompt", "from": "wheelhouse", "block": block }), Vec::new())?;
         tx.append_staged(&n)?;
-    }
-    Ok(())
-}
-
-/// `agent_tx::release_as`'s status rule after a remote attempt's end: the
-/// last agent off a docket whose status is its own (not a Review's or a
-/// Build's) sets it done. Never queued for a pen that's away (§6.2).
-fn remote_done(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str) -> Result<()> {
-    if s.writable(tx, docket).is_err() {
-        return Ok(());
-    }
-    let st = tx.state(docket)?;
-    let build: bool = tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM build_tasks WHERE docket = ?1)", [docket], |r| r.get(0))?;
-    let ours = st.as_ref().is_none_or(|s| s.protocol != "review") && !build;
-    let last = st.as_ref().is_none_or(|s| s.agents_on().next().is_none());
-    let open = st.as_ref().is_some_and(|s| s.is_open());
-    if ours && last && open {
-        let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": "done" }), Vec::new())?;
-        tx.append_staged(&set)?;
     }
     Ok(())
 }

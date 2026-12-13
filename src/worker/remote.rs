@@ -804,10 +804,12 @@ impl Worker {
         if !self.is_remote(l.control) || !l.ran() {
             return Ok(None);
         }
-        // A cancel that asked to close its pane, not proven yet: again.
+        // A cancel that asked to close its pane, not proven yet: again, each
+        // pass, until it's gone. A standing order (V13a): its fence keeps
+        // `close_pane` in the journal, so a restart closes it again too.
         if l.fenced
             && !matches!(f.pane, Seen::Gone)
-            && self.mem(|m| m.remote_close.contains(&(l.binding, l.spawn)))
+            && (l.close_fenced || self.mem(|m| m.remote_close.contains(&(l.binding, l.spawn))))
             && let Some(block) = l.block()
             && self.close_with_proof(l.session(), block).await
         {
@@ -1031,5 +1033,7 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
 mod r2;
 #[cfg(test)]
 mod r3;
+#[cfg(test)]
+mod r4;
 #[cfg(test)]
 mod tests;
