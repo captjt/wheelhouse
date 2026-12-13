@@ -249,3 +249,42 @@ async fn a_pane_held_for_another_control_plane_is_never_the_legacy_hubs() {
     crate::agents::reconcile(&mut shared.lock(), [block.to_string()]);
     assert!(shared.lock().agents.by_block.contains_key(block), "an embedded hold is the tracker's");
 }
+
+/// §11, S10: the Studio doesn't follow an enrolled worker's Rex as a basic
+/// host. Followed while it's only in `rex hosts`, it's let go at once when
+/// a worker that drives it enrolls, and a basic start on it is refused;
+/// revoked, the worker's Rex is a basic host again.
+#[tokio::test]
+async fn an_enrolled_workers_rex_isnt_followed_as_a_basic_host() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let world = serde_json::json!({ "hosts": { "mac": { "this_machine": true, "sessions": [] }, "mini": { "home": "/srv", "sessions": [], "host_id": "host-mini" } } });
+    let h = crate::control::dispatch::tests::Scratch::new("m2b-hosts", world).await;
+    let followed = |h: &crate::control::dispatch::tests::Scratch| h.shared.lock().mirror.host_links.get("mini").is_some_and(|l| l.connected);
+    h.until("mini is followed as a basic host", || followed(&h)).await;
+    let worker = "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3";
+    {
+        let mut core = h.shared.lock();
+        core.store
+            .write(|tx| {
+                let at = crate::time::now_ms();
+                tx.conn().execute(
+                    "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'mini', 1, 'active', '{}', ?2, ?2)",
+                    [worker, &at],
+                )?;
+                tx.conn().execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mini', ?1, ?2)", [worker, &at])?;
+                Ok(())
+            })
+            .unwrap();
+        core.link.foreign_changed.notify_one();
+    }
+    h.until("mini is let go: its worker drives it", || !h.shared.lock().mirror.host_links.contains_key("mini")).await;
+    let (status, v) = h.post_start(serde_json::json!({ "app": "claude", "host": "rex:mini", "cwd": "/srv/app", "prompt": "One driver" }), None).await;
+    assert_eq!((status, v["code"].as_str()), (409, Some("runtime_enrolled")), "{v}");
+    // Revoked, it's a basic host again.
+    {
+        let mut core = h.shared.lock();
+        core.store.write(|tx| tx.conn().execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [worker]).map(|_| ()).map_err(Into::into)).unwrap();
+        core.link.foreign_changed.notify_one();
+    }
+    h.until("mini is followed again", || followed(&h)).await;
+}

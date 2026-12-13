@@ -637,6 +637,15 @@ pub(crate) async fn request_within(
     }
     if let Host::Rex(h) = &host {
         let link = shared.lock().mirror.host_links.get(h).cloned();
+        // S10, §11: an enrolled worker's Rex isn't followed here as a basic
+        // host; a start on it is refused, saying whose it is.
+        if !link.as_ref().is_some_and(|l| l.connected)
+            && let Some(id) = host_id(&host).await
+            && let Some(w) = crate::runtime::rex::enrolled_worker(shared.lock().store.conn(), &id)
+        {
+            let msg = format!("rex:{h}'s Rex is enrolled as {w}'s worker: one driver per Rex. Start the agent on that worker instead (wh run start --on {w})");
+            return Err(Answer { status: 409, body: json!({ "error": msg, "code": "runtime_enrolled" }) });
+        }
         match link {
             Some(l) if l.connected => {}
             Some(l) => {
