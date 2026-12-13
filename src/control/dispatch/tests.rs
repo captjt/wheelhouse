@@ -1206,3 +1206,176 @@ fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
     let _ = pass(&mut core);
     assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
 }
+
+// ==== M1-F: T12, a cancel at every phase ====
+
+/// The phases T12 cancels at (M1-F's brief, item 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum T12 {
+    Queued,
+    Offered,
+    Reserved,
+    Preparing,
+    /// Starting, the wrapper registered and waiting: its Activate withheld
+    /// while the docket is held (A10).
+    Waiting,
+    /// Starting after its Activate was issued, before the exec.
+    Activated,
+    Running,
+    /// Unknown: the create's outcome uncertain (A9).
+    Unknown,
+    Quarantined,
+}
+
+/// T12 (§14.2): a cancel at every phase, with `keep_pane` and `close_pane`,
+/// against the control plane, the embedded worker's answers played as §8
+/// gives them. Each run ends exactly once, `canceled`, and the pane is
+/// asked for as §7.3 says:
+/// - queued: R2, at once, with no runtime call;
+/// - offered to activated, and unknown: A20, then the worker's
+///   `Stopped {never_started}` (A21). An agent that never ran has nothing
+///   to keep, so its Cancel says `close_pane` either way, but for an
+///   unknown one, whose agent may run;
+/// - running, `keep_pane`: ended in the cancel's own commit (A19t, N3),
+///   the worker told to settle, never to close; `close_pane`: the worker
+///   closes it, and the tracker ends it as it goes (A19t);
+/// - quarantined: refused (A27 and A28 resolve it), and the owner's
+///   mark-lost then ends it once, `lost`.
+///
+/// A second cancel of the ended run is `already_ended`. Only an agent that
+/// ran has a claim and a release, one each.
+#[test]
+fn t12_a_cancel_at_every_phase_ends_once() {
+    use crate::control::admit::tests::{bound, core, offer, registered, reserved_and_prepared, send, spec_a, submission};
+    use crate::execution::wire::{EventBody, WorkspaceDisposition};
+    let phases = [T12::Queued, T12::Offered, T12::Reserved, T12::Preparing, T12::Waiting, T12::Activated, T12::Running, T12::Unknown, T12::Quarantined];
+    let mut i = 0;
+    for at in phases {
+        for pane in [Pane::Keep, Pane::Close] {
+            i += 1;
+            let what = format!("T12 {at:?}, {pane:?}");
+            let req = format!("{:032x}", 0x7120_0000_u64 + i);
+            let block = format!("block:t12-{i}");
+            let mut core = core();
+            let (acc, me) = match at {
+                T12::Queued => (accept::submit_in(&mut core, &submission(spec_a(), &req)).unwrap(), None),
+                T12::Offered | T12::Reserved | T12::Preparing => {
+                    let acc = accept::submit_in(&mut core, &submission(spec_a(), &req)).unwrap();
+                    let a = offer(&mut core, acc.run);
+                    let me = a.attempt_ref();
+                    if at != T12::Offered {
+                        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }]);
+                    }
+                    if at == T12::Preparing {
+                        send(&mut core, me, &[EventBody::Preparing { lease_ms: 60_000 }]);
+                    }
+                    (acc, Some(me))
+                }
+                T12::Waiting => {
+                    let (acc, me, bind) = reserved_and_prepared(&mut core, &req);
+                    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "T12" })).unwrap();
+                    send(&mut core, me, &[bound(&bind, &block), EventBody::Registered { binding: bind.binding, block: block.clone() }]);
+                    assert!(!commands(&core).iter().any(|c| matches!(c.body, Command::Activate(_))), "{what}: withheld");
+                    (acc, Some(me))
+                }
+                T12::Activated => {
+                    let (acc, me, _, _) = registered(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+                T12::Running => {
+                    let (acc, me, _) = running(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+                T12::Unknown => {
+                    let (acc, me, bind) = reserved_and_prepared(&mut core, &req);
+                    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "the reply was lost".into() }]);
+                    (acc, Some(me))
+                }
+                T12::Quarantined => {
+                    let (acc, me) = crate::control::api::tests::quarantined(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+            };
+            let want = match (at, me) {
+                (T12::Queued, _) => AttemptPhase::Ended,
+                (_, Some(me)) => cs::attempt(core.store.conn(), me).unwrap().unwrap().phase,
+                _ => unreachable!(),
+            };
+            let expected = match at {
+                T12::Queued => AttemptPhase::Ended,
+                T12::Offered => AttemptPhase::Offered,
+                T12::Reserved => AttemptPhase::Reserved,
+                T12::Preparing => AttemptPhase::Preparing,
+                T12::Waiting | T12::Activated => AttemptPhase::Starting,
+                T12::Running => AttemptPhase::Running,
+                T12::Unknown => AttemptPhase::Unknown,
+                T12::Quarantined => AttemptPhase::Quarantined,
+            };
+            assert_eq!(want, expected, "{what}: at its phase");
+            let before = commands(&core).len();
+            let res = cancel_locked(&mut core, &Submitter::Owner, acc.run, cancel_req(None, pane));
+            let sent: Vec<Command> = commands(&core).into_iter().skip(before).map(|c| c.body).collect();
+            let cancels: Vec<&wire::Cancel> = sent.iter().filter_map(|c| if let Command::Cancel(x) = c { Some(x) } else { None }).collect();
+            let mut outcome = Outcome::Canceled;
+            match at {
+                T12::Queued => {
+                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: R2");
+                    assert!(sent.is_empty(), "{what}: no runtime call");
+                }
+                T12::Running if pane == Pane::Keep => {
+                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: ended in its commit (N3)");
+                    assert!(cancels.is_empty(), "{what}: the worker isn't asked to stop it");
+                    assert!(sent.iter().any(|c| matches!(c, Command::Settle(s) if s.outcome == Outcome::Canceled)), "{what}: Settle");
+                    assert!(!core.agents.by_block.contains_key(&block), "{what}: the tracker let it go, the pane kept");
+                }
+                T12::Running => {
+                    assert_eq!(res.unwrap().status, RunStatus::Stopping, "{what}: A20");
+                    assert!(cancels.len() == 1 && cancels[0].close_pane, "{what}: {cancels:?}");
+                    // The worker closes it; the tracker ends it as it goes.
+                    crate::agents::gone_for_good(&mut core, &block);
+                }
+                T12::Quarantined => {
+                    let e = res.unwrap_err();
+                    assert_eq!(e.code, ErrorCode::InvalidState, "{what}: {e:?}");
+                    assert!(sent.is_empty(), "{what}");
+                    assert_ne!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "{what}: not by a cancel");
+                    // The owner marks it lost (A28), as the refusal says.
+                    let me = me.unwrap();
+                    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+                        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+                        let fx = Effects {
+                            end: Some(admit::End::new(Outcome::Lost, ReasonCode::Lost)),
+                            by: Some(s.owner().to_string()),
+                            hold: true,
+                            release: Some(json!({ "reason": "marked lost", "block": block })),
+                            ..Default::default()
+                        };
+                        admit::apply(tx, s, &r, &a, step, fx)
+                    })
+                    .unwrap();
+                    outcome = Outcome::Lost;
+                }
+                _ => {
+                    assert_eq!(res.unwrap().status, RunStatus::Stopping, "{what}: A20");
+                    let close = pane == Pane::Close || at != T12::Unknown;
+                    assert!(cancels.len() == 1 && cancels[0].close_pane == close, "{what}: close_pane {close}: {cancels:?}");
+                    send(&mut core, me.unwrap(), &[EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released }]);
+                }
+            }
+            let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+            assert_eq!((r.status, r.outcome), (RunStatus::Ended, Some(outcome)), "{what}: the run");
+            if let Some(me) = me {
+                let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+                assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(outcome)), "{what}: the attempt");
+            }
+            let e = entries(&core, &acc.docket);
+            assert_eq!(e.iter().filter(|x| x.kind == "observed" && x.data["event"] == "ended").count(), 1, "{what}: one run ended");
+            let ran = at == T12::Running || at == T12::Quarantined;
+            let n = |k: &str| e.iter().filter(|x| x.kind == k).count();
+            assert_eq!((n("claim"), n("release")), if ran { (1, 1) } else { (0, 0) }, "{what}: claims and releases");
+            let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, cancel_req(None, pane)).unwrap_err();
+            assert_eq!(again.code, ErrorCode::AlreadyEnded, "{what}: ended once");
+        }
+    }
+}
