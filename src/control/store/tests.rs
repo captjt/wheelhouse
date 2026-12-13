@@ -12,19 +12,19 @@ fn the_schema_is_section_5_2s() {
 use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, Target, WorkspaceSpec};
 use crate::record::DocketState;
 
-fn store() -> crate::store::Store {
+pub(super) fn store() -> crate::store::Store {
     crate::store::Store::in_memory().unwrap()
 }
 
-fn rid(n: u8) -> RunId {
+pub(super) fn rid(n: u8) -> RunId {
     RunId(Id128::from_bytes([n; 16]))
 }
 
-fn wid(n: u8) -> WorkerId {
+pub(super) fn wid(n: u8) -> WorkerId {
     WorkerId(Id128::from_bytes([n; 16]))
 }
 
-fn spec(instance: Option<&str>) -> RunSpec {
+pub(super) fn spec(instance: Option<&str>) -> RunSpec {
     RunSpec {
         v: 1,
         target: Target::NewDocket,
@@ -39,9 +39,9 @@ fn spec(instance: Option<&str>) -> RunSpec {
     }
 }
 
-const AT: &str = "2026-12-12T18:04:11.120Z";
+pub(super) const AT: &str = "2026-12-12T18:04:11.120Z";
 
-fn run_on(c: &Connection, run: RunId, docket: &str, instance: Option<&str>) -> Result<u32> {
+pub(super) fn run_on(c: &Connection, run: RunId, docket: &str, instance: Option<&str>) -> Result<u32> {
     let sp = spec(instance);
     let d = Digest::of(b"x");
     insert_run(
@@ -58,15 +58,17 @@ fn run_on(c: &Connection, run: RunId, docket: &str, instance: Option<&str>) -> R
             made_docket: false,
             parent_run: None,
             at: AT,
+            project: None,
+            origin_worker: None,
         },
     )
 }
 
-fn worker_row(c: &Connection, w: WorkerId) {
+pub(super) fn worker_row(c: &Connection, w: WorkerId) {
     enroll_embedded(c, w, "mbp", &format!("ed25519:{}", "ab".repeat(32)), AT).unwrap();
 }
 
-fn attempt_on(c: &Connection, run: RunId, n: u32, w: WorkerId, kind: AttemptKind, phase: AttemptPhase, ws: Option<&str>) -> Result<()> {
+pub(super) fn attempt_on(c: &Connection, run: RunId, n: u32, w: WorkerId, kind: AttemptKind, phase: AttemptPhase, ws: Option<&str>) -> Result<()> {
     let offer = kind.dispatched().then(|| OfferId(new_id()));
     insert_attempt(c, &NewAttempt { run_id: run, n, worker_id: w, kind, phase, offer_id: offer, workspace_key: ws, placement: None, at: AT })
 }
@@ -308,11 +310,11 @@ fn what_blocks_the_pen() {
 // ---- §5.7: migration from the three store fixtures ------------------------------------
 
 /// Where the store fixtures are: SQL, so a reviewer reads what's in them.
-fn fixtures() -> std::path::PathBuf {
+pub(super) fn fixtures() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/stores")
 }
 
-fn scratch(name: &str) -> crate::hub::TestDir {
+pub(super) fn scratch(name: &str) -> crate::hub::TestDir {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let d = std::env::temp_dir().join(format!("wh-test-control-{name}-{}-{n}", std::process::id()));
@@ -326,7 +328,6 @@ fn scratch(name: &str) -> crate::hub::TestDir {
 /// triggers, in one transaction whose foreign keys are checked at the end
 /// (the hub store enforces them). What a fixture holds.
 pub(crate) fn dump(c: &Connection) -> String {
-    use rusqlite::types::ValueRef;
     let mut st = c
         .prepare(
             "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
@@ -346,15 +347,7 @@ pub(crate) fn dump(c: &Connection) -> String {
         let n = rows.column_count();
         let mut q = rows.query([]).unwrap();
         while let Some(r) = q.next().unwrap() {
-            let vals: Vec<String> = (0..n)
-                .map(|i| match r.get_ref(i).unwrap() {
-                    ValueRef::Null => "NULL".to_string(),
-                    ValueRef::Integer(x) => x.to_string(),
-                    ValueRef::Real(x) => format!("{x:?}"),
-                    ValueRef::Text(t) => format!("'{}'", String::from_utf8_lossy(t).replace('\'', "''")),
-                    ValueRef::Blob(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
-                })
-                .collect();
+            let vals: Vec<String> = (0..n).map(|i| sql_value(r.get_ref(i).unwrap())).collect();
             out.push_str(&format!("INSERT INTO \"{name}\" VALUES({});\n", vals.join(",")));
         }
     }
@@ -363,6 +356,47 @@ pub(crate) fn dump(c: &Connection) -> String {
         out.push_str(";\n");
     }
     out.push_str("COMMIT;\n");
+    out
+}
+
+/// A value as SQL writes it.
+pub(super) fn sql_value(v: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => "NULL".to_string(),
+        ValueRef::Integer(x) => x.to_string(),
+        ValueRef::Real(x) => format!("{x:?}"),
+        ValueRef::Text(t) => format!("'{}'", String::from_utf8_lossy(t).replace('\'', "''")),
+        ValueRef::Blob(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+    }
+}
+
+/// Each control-plane table a store has, with its columns in order.
+fn exec_columns(c: &Connection) -> Vec<(String, Vec<String>)> {
+    let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'exec_%' ORDER BY name").unwrap();
+    let tables: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    tables
+        .into_iter()
+        .map(|t| {
+            let mut st = c.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid").unwrap();
+            let cols = st.query_map([&t], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            (t, cols)
+        })
+        .collect()
+}
+
+/// Every row of the tables and columns `cols` names, as a dump writes it:
+/// what a store held before a migration added columns and tables.
+fn exec_rows_in(c: &Connection, cols: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (t, cs) in cols {
+        let mut st = c.prepare(&format!("SELECT {} FROM \"{t}\" ORDER BY rowid", cs.join(", "))).unwrap();
+        let mut q = st.query([]).unwrap();
+        while let Some(r) = q.next().unwrap() {
+            let vals: Vec<String> = (0..cs.len()).map(|i| sql_value(r.get_ref(i).unwrap())).collect();
+            out.push(format!("INSERT INTO \"{t}\" VALUES({});", vals.join(",")));
+        }
+    }
     out
 }
 
@@ -404,7 +438,7 @@ fn entries_of(c: &Connection) -> Vec<String> {
 }
 
 /// Every control-plane row, as a dump writes it.
-fn exec_rows(c: &Connection) -> Vec<String> {
+pub(super) fn exec_rows(c: &Connection) -> Vec<String> {
     dump(c).lines().filter(|l| l.starts_with("INSERT INTO \"exec_")).map(str::to_string).collect()
 }
 
@@ -572,6 +606,33 @@ fn by_hand() -> String {
     out
 }
 
+/// What an M2 store adds to M1's (§29.2: `migrate_m3` on an M2 store): an
+/// enrolled host from a used invite, a remote run running on it with its
+/// binding, slot, acked command, cursor and audit. M2 changed no table, so
+/// its rows are M1's statements' rows.
+const M2_ROWS: &str = r#"
+INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, used_at, used_by, created_at)
+  VALUES ('b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1', 'sha256:5e0f', 'host', 'laptop', '{"revision":1,"roles":["agent"],"max_slots":4,"trust":"owner"}',
+          '2026-12-13T18:00:00.000Z', '2026-12-12T18:10:00.000Z', 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', '2026-12-12T18:00:00.000Z');
+INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, boot_id, connection, session_id, inventory_rev, commands_acked, last_seen_at, created_at, updated_at)
+  VALUES ('a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'host', 'laptop', 'ed25519:1c8e4f02d77a0b33d9e2c4f6a8b0d2e4f6a8c0e2a4b6c8d0e2f4a6b8c0d2e4f6', 1, 'active',
+          '{"revision":1,"roles":["agent"],"max_slots":4,"trust":"owner"}', '{"os":"macos"}', 'b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0', 3, 'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0', 12, 2,
+          '2026-12-12T18:20:00.000Z', '2026-12-12T18:10:00.000Z', '2026-12-12T18:20:00.000Z');
+INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+  VALUES ('30303030303030303030303030303030', 'D-30', 1, 'agent', '{"workspace":{"kind":"folder","path":"/Users/you/git/web"},"priority":"normal"}',
+          'sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881', '{}', 'owner', 'api', 'run', 'running', 6, 1, '2026-12-12T18:11:00.000Z', '2026-12-12T18:12:00.000Z');
+INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, boot_id, phase, revision, activation, kind, offer_id, workspace_key, obs_quality, obs_at, created_at, updated_at)
+  VALUES ('30303030303030303030303030303030', 1, 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 1, 'b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0', 'running', 6, 'required', 'remote',
+          'd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1', 'folder:/Users/you/git/web', 'current', '2026-12-12T18:20:00.000Z', '2026-12-12T18:11:00.000Z', '2026-12-12T18:12:00.000Z');
+INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, session, block, label, activation, correlation, state, created_at, updated_at)
+  VALUES ('e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1', '30303030303030303030303030303030', 1, 1, 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'rex', 'laptop-rex', 'wheelhouse', 'blk-30', 'D-30',
+          'required', 'f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1', 'live', '2026-12-12T18:11:30.000Z', '2026-12-12T18:12:00.000Z');
+INSERT INTO exec_allocations VALUES ('30303030303030303030303030303030', 1, 'slot:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 1, 'claimed', '2026-12-12T18:11:10.000Z');
+INSERT INTO exec_outbox VALUES ('worker:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 1, 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3', 'run', '30303030303030303030303030303030', 1, '{}', 'acked', '2026-12-12T18:11:00.000Z');
+INSERT INTO exec_cursors VALUES ('worker:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'attempt:30303030303030303030303030303030.1', 4);
+INSERT INTO exec_audit VALUES ('2026-12-12T18:10:00.000Z', 'owner', 'enroll', 'worker:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', NULL);
+"#;
+
 /// Writes the fixtures again: `STORE_FIXTURE_3CEA05B=<a wheelhouse.db
 /// that build made>` for the first (scripts in the fixtures' README), and
 /// the other two from this build. Run by hand, with --ignored.
@@ -595,9 +656,10 @@ fn write_the_store_fixtures() {
 }
 
 /// §5.7, T19: a store from 3cea05b (no exec_*), an M1 store with runs in
-/// every phase, and one partly upgraded by hand each open, twice, keep every
-/// entry byte, keep every control row, and converge on the schema a new
-/// store has.
+/// every phase, one partly upgraded by hand, and (M3, §29.2) an M2 store
+/// each open, twice, keep every entry byte, keep every control row and
+/// column, and converge on the schema a new store has; M3's migration
+/// writes no change row, and a second open changes nothing.
 #[test]
 fn a_store_opens_from_every_fixture_and_converges() {
     let fresh = {
@@ -606,11 +668,15 @@ fn a_store_opens_from_every_fixture_and_converges() {
         shape(s.conn())
     };
     assert!(fresh.iter().any(|l| l.starts_with("table exec_record_outbox")), "a new store has the control plane's tables");
-    for name in ["3cea05b", "m1", "partial"] {
-        let sql = std::fs::read_to_string(fixtures().join(format!("{name}.sql"))).unwrap_or_else(|e| panic!("{name}.sql: {e}"));
+    for name in ["3cea05b", "m1", "partial", "m2"] {
+        let file = if name == "m2" { "m1" } else { name };
+        let mut sql = std::fs::read_to_string(fixtures().join(format!("{file}.sql"))).unwrap_or_else(|e| panic!("{file}.sql: {e}"));
+        if name == "m2" {
+            sql = sql.replace("COMMIT;\n", &format!("{M2_ROWS}COMMIT;\n"));
+        }
         let d = scratch(name);
         let path = d.join("wheelhouse.db");
-        let (entries, rows) = {
+        let (entries, rows, cols) = {
             let c = Connection::open(&path).unwrap();
             c.execute_batch(&sql).unwrap();
             if name == "3cea05b" {
@@ -619,14 +685,24 @@ fn a_store_opens_from_every_fixture_and_converges() {
             if name == "partial" {
                 assert!(shape(&c).iter().any(|l| l.starts_with("table exec_runs")) && !shape(&c).iter().any(|l| l.starts_with("table exec_attempts")), "partly");
             }
-            (entries_of(&c), exec_rows(&c))
+            (entries_of(&c), exec_rows(&c), exec_columns(&c))
         };
+        // What the first open made, M3's additions included (§29.2).
+        let mut migrated: Option<Vec<String>> = None;
         assert!(entries.len() >= 5, "{name}: {} entries", entries.len());
         for round in 1..=2 {
             let s = crate::store::Store::open(&path).unwrap_or_else(|e| panic!("{name}, open {round}: {e:#}"));
             let c = s.conn();
             assert_eq!(entries_of(c), entries, "{name}, open {round}: every entry byte kept");
-            assert_eq!(exec_rows(c), rows, "{name}, open {round}: every control row kept");
+            // M3 adds columns and tables: every row and column there before is kept.
+            assert_eq!(exec_rows_in(c, &cols), rows, "{name}, open {round}: every control row kept");
+            let all = exec_rows(c);
+            match &migrated {
+                None => migrated = Some(all),
+                Some(first) => assert_eq!(&all, first, "{name}, open {round}: a second open changes nothing"),
+            }
+            let changes: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes", [], |r| r.get(0)).unwrap();
+            assert_eq!(changes, 0, "{name}, open {round}: the migration writes no change row");
             assert_eq!(shape(c), fresh, "{name}, open {round}: the same schema as a new store");
             assert_eq!(crate::fleet::tables::unclassed(c).unwrap(), Vec::<String>::new());
         }

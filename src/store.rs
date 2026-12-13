@@ -65,6 +65,9 @@ pub struct Store {
     /// PR (hundreds, most finished long ago) was most of what that cost.
     /// `put_review_pr` writes through.
     review: std::sync::Mutex<Option<ReviewRows>>,
+    /// Notified after each commit (docs/fleet-v2.md §21.7): the change
+    /// feed's long poll arms itself on it before it reads (§21.4).
+    changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Review's PRs by (repo, number, key): the order the table is read in.
@@ -171,6 +174,16 @@ impl Readers {
         }
         out.map(Some)
     }
+}
+
+/// What `Store::restore_from` did: the store's new feed epoch, its new
+/// authority and its new instance.
+#[allow(dead_code)] // `wh store restore` (M3-F) shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub epoch: String,
+    pub authority: u64,
+    pub instance: String,
 }
 
 /// The most entries `insert_ordered_batch` takes at once: a workspace's
@@ -635,6 +648,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     // one transaction, each made only if it isn't there. Older builds
     // ignore them.
     conn.execute_batch(crate::control::store::SCHEMA).context("making the control plane's tables")?;
+    // M3's columns, tables and triggers (docs/fleet-v2.md §18.12, §21.7),
+    // right after them, in one transaction of their own.
+    crate::control::store::migrate_m3(conn, &crate::time::now_ms())?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;
@@ -841,12 +857,24 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         let own = own_strand(&conn)?;
+        // A store copied from a backup isn't the one the file beside it
+        // names: its feed's cursors are made stale before anything is
+        // served (docs/fleet-v2.md §21.5).
+        let beside = path.parent().unwrap_or(Path::new(".")).join(crate::control::store::STORE_INSTANCE_FILE);
+        if let crate::control::store::Instance::Rotated { epoch, authority } = crate::control::store::check_instance(&conn, &beside)? {
+            say!(
+                "{} isn't the store {} names: a copy, or restored. Its change feed starts again (epoch {epoch}), and its authority is now {authority}.",
+                path.display(),
+                beside.display()
+            );
+        }
         Ok(Store {
             conn,
             own,
             parsed: Default::default(),
             readers: std::sync::Arc::new(Readers { path: Some(path.to_path_buf()), idle: Default::default() }),
             review: Default::default(),
+            changed: Default::default(),
         })
     }
 
@@ -856,13 +884,66 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         let own = own_strand(&conn)?;
-        Ok(Store { conn, own, parsed: Default::default(), readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }), review: Default::default() })
+        Ok(Store {
+            conn,
+            own,
+            parsed: Default::default(),
+            readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }),
+            review: Default::default(),
+            changed: Default::default(),
+        })
     }
 
     /// The node this store's own entries are on: its node id, or `local` on
     /// a hub that has none. Every docket this hub writes is on this strand.
     pub fn own(&self) -> &str {
         &self.own
+    }
+
+    /// Notified after each commit of a write, an ordered insert or a
+    /// docket's drop (docs/fleet-v2.md §21.7). A waiter arms itself
+    /// (`notified()`, then `enable()`) before it reads, since a notice sent
+    /// before it armed never reaches it (§21.4).
+    #[allow(dead_code)] // The feed's long poll (M3-D) waits on it.
+    pub fn changed(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.changed.clone()
+    }
+
+    /// `wh store restore` (§21.5): with the hub stopped, copy `backup` into
+    /// place at `db` (a consistent copy, its write-ahead log included), then
+    /// rotate it as the check at open would: a new feed epoch, a new store
+    /// instance in the store and the file beside it, and the authority
+    /// raised. What it did, for the CLI to say.
+    #[allow(dead_code)] // `wh store restore` (M3-F) calls it.
+    pub fn restore_from(backup: &Path, db: &Path) -> Result<Restored> {
+        ensure!(backup.is_file(), "{} isn't a file", backup.display());
+        if let (Ok(a), Ok(b)) = (backup.canonicalize(), db.canonicalize()) {
+            ensure!(a != b, "{} is the store itself", backup.display());
+        }
+        if let Some(dir) = db.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = db.with_extension("restoring");
+        let _ = std::fs::remove_file(&tmp);
+        {
+            let src = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .with_context(|| format!("opening {}", backup.display()))?;
+            src.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).with_context(|| format!("copying {}", backup.display()))?;
+        }
+        for ext in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(db.with_extension(ext));
+        }
+        std::fs::rename(&tmp, db).with_context(|| format!("putting {} in place", db.display()))?;
+        let beside = db.parent().unwrap_or(Path::new(".")).join(crate::control::store::STORE_INSTANCE_FILE);
+        let rotated = {
+            let c = Connection::open(db)?;
+            crate::control::store::rotate_instance(&c, &beside)?
+        };
+        // Migrated as any open migrates; the instance now matches.
+        let store = Store::open(db)?;
+        let crate::control::store::Instance::Rotated { epoch, authority } = rotated else { unreachable!("rotate_instance rotates") };
+        let instance = store.meta_get(crate::control::store::META_STORE_INSTANCE)?.unwrap_or_default();
+        Ok(Restored { epoch, authority, instance })
     }
 
     /// Read-only connections to the same database, to read without the
@@ -904,6 +985,7 @@ impl Store {
         tx.execute("DELETE FROM dockets WHERE id = ?1", params![docket])?;
         tx.commit()?;
         self.forget_parsed();
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -1213,6 +1295,7 @@ impl Store {
         for json in states {
             self.parsed_put(&json);
         }
+        self.changed.notify_waiters();
         Ok(out)
     }
 
@@ -1264,6 +1347,7 @@ impl Store {
         if let Some(json) = wrote {
             self.parsed_put(&json);
         }
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -1302,6 +1386,9 @@ impl Store {
         let node = node.unwrap_or(&self.own).to_string();
         let node = node.as_str();
         let tx = self.conn.transaction()?;
+        // A bulk import: no change row per entry, one per docket at the end
+        // (docs/fleet-v2.md §21.7). The flag never outlives the transaction.
+        tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, '1')", [crate::control::store::META_CHANGES_BULK])?;
         // Each docket's place (the next seq, the chain so far) and state,
         // read once, kept as the batch goes.
         let mut heads: std::collections::HashMap<String, (i64, [u8; 32], Option<String>)> = Default::default();
@@ -1400,10 +1487,20 @@ impl Store {
                 wrote.push(json);
             }
         }
+        tx.execute("DELETE FROM meta WHERE k = ?1", [crate::control::store::META_CHANGES_BULK])?;
+        // One hint per docket the batch took an entry for, at its newest.
+        for (docket, _, _) in &states {
+            tx.execute(
+                "INSERT INTO exec_changes (subject, revision, op, docket, at)
+                 SELECT 'docket:' || docket, COALESCE(journal, seq), 'upsert', docket, at FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1",
+                params![docket, node],
+            )?;
+        }
         tx.commit()?;
         for json in &wrote {
             self.parsed_put(json);
         }
+        self.changed.notify_waiters();
         Ok(Batch { taken, stopped })
     }
 
@@ -1921,6 +2018,54 @@ mod tests {
             table(s, "SELECT docket || '#' || seq || ' ' || id || ' ' || chain || ' ' || kind || ' ' || at || ' ' || keyid || ' ' || envelope FROM entries ORDER BY docket, seq"),
             table(s, "SELECT id || ' ' || n || ' ' || state FROM dockets ORDER BY id"),
         )
+    }
+
+    /// The feed's docket hints (docs/fleet-v2.md §21.7): one change row per
+    /// entry taken one at a time, and one per docket for a batch, at its
+    /// newest entry, with the bulk flag gone once it commits.
+    #[test]
+    fn a_batch_writes_one_docket_hint_per_docket() {
+        let mut rnd = Rnd(7);
+        let recs = records(&mut rnd, 3, 12);
+        let all: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+        let hints = |s: &Store| table(s, "SELECT subject || ' ' || revision || ' ' || docket || ' ' || at FROM exec_changes ORDER BY seq");
+        let (single, n) = one_at_a_time(&all);
+        assert_eq!(n, all.len());
+        assert_eq!(hints(&single).len(), all.len(), "one hint per entry, one at a time");
+        let mut batched = Store::in_memory().unwrap();
+        let b = batched.insert_ordered_batch(None, &all, opened, fold_in).unwrap();
+        assert!(b.stopped.is_none());
+        let newest = table(
+            &batched,
+            "SELECT 'docket:' || docket || ' ' || journal || ' ' || docket || ' ' || at FROM entries e WHERE seq = (SELECT MAX(seq) FROM entries WHERE docket = e.docket) ORDER BY docket",
+        );
+        assert_eq!(hints(&batched), newest, "one hint per docket, at its newest entry");
+        assert_eq!(batched.meta_get(crate::control::store::META_CHANGES_BULK).unwrap(), None, "the flag never outlives the batch");
+        // A later entry, one at a time, is a hint of its own again.
+        let next = records(&mut Rnd(8), 1, 1).remove(0).remove(0).0;
+        let next = Stored { docket: "D-9".into(), ..next };
+        let _ = batched.insert_ordered(&next, "open", "2026-12-09T11:00:00.000Z", "k", |_, was| was);
+        assert_eq!(hints(&batched).len(), recs.len() + 1);
+    }
+
+    /// `Store::changed` is notified after a write commits, so the feed's
+    /// long poll, armed before it reads, wakes (§21.4); nothing notifies
+    /// for a write that rolled back.
+    #[tokio::test]
+    async fn a_commit_notifies_changed() {
+        let mut s = Store::in_memory().unwrap();
+        let changed = s.changed();
+        let armed = changed.notified();
+        tokio::pin!(armed);
+        armed.as_mut().enable();
+        let failed: Result<()> = s.write(|tx| {
+            tx.conn().execute("INSERT INTO meta (k, v) VALUES ('x', '1')", [])?;
+            bail!("rolled back")
+        });
+        assert!(failed.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), armed.as_mut()).await.is_err(), "nothing committed");
+        s.write(|tx| Ok(tx.conn().execute("INSERT INTO meta (k, v) VALUES ('x', '1')", []).map(drop)?)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), armed).await.expect("notified after the commit");
     }
 
     /// The same entries give the same store, through a batch or one at a

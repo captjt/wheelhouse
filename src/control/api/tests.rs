@@ -214,9 +214,15 @@ async fn a_submit_is_accepted_replayed_and_refused_under_another_intent() {
     assert!(h.get("x-wh-replayed").is_none());
     let (docket, created) = (v["run"]["docket"].as_str().unwrap().to_string(), v["run"]["created_at"].as_str().unwrap().to_string());
     let f = fixture("success");
-    let want =
-        f["response"]["body_bytes"].as_str().unwrap().replace("7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", &run).replace("D-57", &docket).replace("2026-12-12T18:04:11.120Z", &created);
-    assert_eq!(b, want, "success.json's 202, byte for byte");
+    let want = f["response"]["body_bytes"]
+        .as_str()
+        .unwrap()
+        .replace("7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", &run)
+        .replace("D-57", &docket)
+        .replace("2026-12-12T18:04:11.120Z", &created)
+        // M3 adds RunState's project and priority (docs/fleet-v2.md §28.2), which success.json predates.
+        .replace(",\"created_at\"", ",\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\"");
+    assert_eq!(b, want, "success.json's 202, byte for byte, with M3's two fields");
 
     let r = fixture("replayed");
     let (st, h, again) = hub.call("POST", "/api/v1/runs", &r["replay_same"]["request"].to_string()).await;
@@ -623,6 +629,9 @@ async fn a_cancel_goes_to_the_dispatcher_once() {
     for k in ["run", "alias", "docket", "created_at", "updated_at", "spec_digest"] {
         want[k] = v["run"][k].clone();
     }
+    // M3 adds RunState's project and priority (§28.2), which canceled.json predates.
+    want["project"] = json!("folder:/Users/you/git/api");
+    want["priority"] = json!("interactive");
     assert_eq!(v["run"], want, "canceled.json's run: canceled, ended, revision 2, permitting nothing");
     assert_eq!(
         *hub.d.cancels.lock().unwrap(),

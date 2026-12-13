@@ -31,7 +31,9 @@ fn a_submission_becomes_a_run_with_success_jsons_answer() {
         .unwrap()
         .replace("7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", &acc.run.hex())
         .replace("D-57", &acc.docket)
-        .replace("2026-12-12T18:04:11.120Z", &run.created_at);
+        .replace("2026-12-12T18:04:11.120Z", &run.created_at)
+        // M3 adds RunState's project and priority (docs/fleet-v2.md §28.2), which success.json predates.
+        .replace(",\"created_at\"", ",\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\"");
     assert_eq!(acc.body, want, "the 202's bytes");
     let kept: String = core.store.conn().query_row("SELECT response FROM exec_requests WHERE request_id = ?1", [REQ], |r| r.get(0)).unwrap();
     assert_eq!(kept, acc.body);

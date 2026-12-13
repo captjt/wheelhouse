@@ -2230,7 +2230,7 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   revision INTEGER NOT NULL,
   activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- N7
   kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed (M1-A r1)
-  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost keeps its slot and workspace lock, until stop or absence proof
+  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost, or superseded from Unknown (M3, r2-call1), keeps its slot and workspace lock, until stop or absence proof
   offer_id TEXT UNIQUE,                    -- dispatched attempts only
   workspace_key TEXT,                      -- dispatched attempts only
   placement TEXT,                          -- PlacementNote, JSON
@@ -2248,7 +2248,7 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
   CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
   CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))            -- V8
+  CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))  -- V8; M3 widened it (r2-call1)
 );
 -- One active attempt per run; with exec_runs_role, one per role instance.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) WHERE phase <> 'ended';
@@ -4327,7 +4327,7 @@ UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS
 CREATE INDEX IF NOT EXISTS exec_allocations_class ON exec_allocations(class, state);
 
 -- r2-call1: V8's CHECK widens, so a supersede of an Unknown attempt is held as mark_lost's is (§18.7):
---   CHECK (held = 0 OR (phase = 'ended' AND outcome IN ('lost', 'superseded')))
+--   CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))   (IS, as M1's: a NULL outcome never passes)
 -- SQLite can't change a CHECK in place: migrate_m3 rebuilds exec_attempts by SQLite's twelve steps
 -- (a new table with the new CHECK, INSERT … SELECT, DROP, RENAME, then §5.2's indexes again) inside
 -- its transaction, with foreign keys off, before §21.7's triggers are made.
