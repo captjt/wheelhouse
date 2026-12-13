@@ -149,6 +149,9 @@ wait "$slow" || true
 host_world mbp 'del(.open_delay)'
 [ "$(cat "$t/slow-code")" = 200 ] || fail "the slow start: $(cat "$t/slow-code") $(cat "$t/slow-body")"
 SB=$(jq -r .block "$t/slow-body")
+# It was a run, through the dispatcher and the embedded worker (M1-F).
+[ "$(sqlite3 "$t/mbp/state/wheelhouse.db" "SELECT r.origin || ' ' || a.kind || ' ' || a.phase FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n WHERE r.docket = '$SX'")" = "start embedded running" ] ||
+  fail "$SX's start wasn't a run that runs: $(sqlite3 "$t/mbp/state/wheelhouse.db" "SELECT origin, status FROM exec_runs WHERE docket = '$SX'")"
 [ "$(writer mbp "$SX")" = "mbp true" ] || fail "$SX's pen moved while its agent started: $(writer mbp "$SX")"
 api "$(base mbp)/api/dockets/$SX" | jq -e '.docket.status == "in_progress" and ([.entries[] | select(.kind == "claim")] | length) == 1' >/dev/null ||
   fail "$SX isn't claimed and in progress: $(api "$(base mbp)/api/dockets/$SX" | jq -c '{s: .docket.status, k: [.entries[].kind]}')"
