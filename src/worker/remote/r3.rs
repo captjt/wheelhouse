@@ -148,6 +148,7 @@ async fn r3_v14h_a_replayed_enrolled_never_takes_a_pin() {
             key: b.w.signer.keyid(),
             label: "mbp".into(),
             capabilities: None,
+            prior: None,
         },
     )
     .unwrap();

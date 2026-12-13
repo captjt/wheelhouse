@@ -82,6 +82,29 @@ pub struct Enroll {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
+    /// (M3) A rotation's proof of continuity (§19.4): the worker and the
+    /// enrollment it replaces, signed by the old key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Prior>,
+}
+
+/// §19.4 step 2: the worker a rotation is for, the enrollment it replaces,
+/// and the old key's signature over [`Prior::lines`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prior {
+    pub worker: WorkerId,
+    pub enrollment: EnrollmentGen,
+    /// Base64 Ed25519 by the OLD key.
+    pub sig: String,
+}
+
+impl Prior {
+    /// `wh-rotate/v1`, the control ID, the worker, the old enrollment, the
+    /// new key and the hex SHA-256 of the code exactly as the `Enroll`
+    /// carries it, one a line.
+    pub fn lines(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, new_key: &str, code: &str) -> String {
+        format!("wh-rotate/v1\n{control}\n{worker}\n{enrollment}\n{new_key}\n{}", crate::record::hex::encode(&sha2::Sha256::digest(code.as_bytes())))
+    }
 }
 
 /// The reply (§10.3 step 3), signed with the control key over
@@ -312,6 +335,10 @@ pub struct InviteRequest {
     pub grant: Option<GrantInput>,
     #[serde(default)]
     pub ttl_s: Option<u64>,
+    /// (M3) A rotation for the live worker `label` names (§19.4): its grant
+    /// is kept unless one is given.
+    #[serde(default)]
+    pub rotate: bool,
 }
 
 fn host() -> EnrollKind {
@@ -422,6 +449,9 @@ pub struct Invited {
     pub code: String,
     pub expires_at: String,
     pub control: Value,
+    /// (M3) The worker a rotation invite is for (§19.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotates: Option<WorkerId>,
 }
 
 async fn invite_route(State(shared): State<Shared>, body: Bytes) -> Response {
@@ -445,6 +475,8 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     if req.kind == EnrollKind::Provider {
         return Err(api_error(ErrorCode::UnsupportedFeature, "Providers enroll after M5: invite a host for now."));
     }
+    // A rotation keeps the worker's grant unless one is given (§19.4).
+    let given = req.grant.is_some();
     let grant = req.grant.unwrap_or_default().grant();
     let ttl = req.ttl_s.unwrap_or(INVITE_TTL_S);
     if !(60..=INVITE_TTL_MAX_S).contains(&ttl) {
@@ -459,27 +491,60 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     let now = time::OffsetDateTime::now_utc();
     let expires_at = crate::time::from_unix_ms((now.unix_timestamp_nanos() / 1_000_000) as i64 + ttl as i64 * 1000).unwrap_or_default();
     let at = crate::time::now_ms();
-    let control = core
+    let (control, rotates) = core
         .store
         .write(|tx| {
             let c = tx.conn();
             let control = cs::control_id(c)?;
+            if given {
+                // §19.4: an invite names pools that exist, and labels and
+                // patterns as a grant command does.
+                check_grant(c, &grant)?;
+            }
+            if req.rotate {
+                let w = rotation_invite(c, &label, &at)?;
+                // A rotation keeps the worker's grant unless one is given: `null` here.
+                let kept = if given { serde_json::to_string(&grant)? } else { "null".into() };
+                c.execute(
+                    "INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, created_at, rotates) VALUES (?1, ?2, 'host', ?3, ?4, ?5, ?6, ?7)",
+                    params![invite.hex(), hash, label, kept, expires_at, at, w.hex()],
+                )?;
+                audit(c, "owner", "invite", &cs::worker_principal(w), Some("rotate"), &at)?;
+                return Ok((control, Some(w)));
+            }
             let taken: Option<String> = c.query_row("SELECT label FROM exec_workers WHERE label = ?1 AND state <> 'revoked'", [&label], |r| r.get(0)).optional()?;
             if taken.is_some() {
                 return Err(refused(ErrorCode::LabelTaken, format!("A worker is enrolled as {label} already: pick another name, or revoke it first (wh workers revoke {label}).")));
             }
-            // §19.4: an invite names pools that exist, and labels and
-            // patterns as a grant command does.
-            check_grant(c, &grant)?;
             c.execute(
                 "INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, created_at) VALUES (?1, ?2, 'host', ?3, ?4, ?5, ?6)",
                 params![invite.hex(), hash, label, serde_json::to_string(&grant)?, expires_at, at],
             )?;
             audit(c, "owner", "invite", &format!("invite:{}", invite.hex()), Some(&label), &at)?;
-            Ok(control)
+            Ok((control, None))
         })
         .map_err(|e| as_api("making an invite", e))?;
-    Ok(Invited { invite, code, expires_at, control: json!({ "id": control, "fingerprint": fp, "endpoint": endpoint }) })
+    Ok(Invited { invite, code, expires_at, control: json!({ "id": control, "fingerprint": fp, "endpoint": endpoint }), rotates })
+}
+
+/// §19.4 step 1: the live worker a rotation invite for `label` is for
+/// (`active`, `draining` or `quarantined`; 404 otherwise). Its rotation
+/// invites that expired unused are marked dead first (M3r1-S11); a second
+/// live one is 409 `label_taken`, naming the first's expiry.
+fn rotation_invite(c: &Connection, label: &str, at: &str) -> Result<WorkerId> {
+    let live: Option<String> = c
+        .query_row("SELECT worker_id FROM exec_workers WHERE label = ?1 AND kind = 'host' AND state IN ('active', 'draining', 'quarantined')", [label], |r| r.get(0))
+        .optional()?;
+    let Some(w) = live else {
+        return Err(refused(ErrorCode::NotFound, format!("There's no live worker {label} to rotate: invite it again instead.")));
+    };
+    c.execute("UPDATE exec_invites SET used_at = expires_at, used_by = 'expired' WHERE rotates = ?1 AND used_at IS NULL AND expires_at <= ?2", params![w, at])?;
+    let open: Option<String> = c.query_row("SELECT expires_at FROM exec_invites WHERE rotates = ?1 AND used_at IS NULL", [&w], |r| r.get(0)).optional()?;
+    if let Some(until) = open {
+        let hhmm = until.get(11..16).unwrap_or(&until);
+        return Err(refused(ErrorCode::LabelTaken, format!("{label} already has a rotation invite, until {hhmm}.")));
+    }
+    WorkerId::parse(&w).map_err(|e| anyhow!("{e}"))
 }
 
 /// One row of `exec_audit`.
@@ -522,13 +587,20 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
     let caps = req.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| NotEnrolled::Bad(unavailable("enrolling", &e.into())))?;
     let res = core.store.write(|tx| {
         let c = tx.conn();
-        type Row = (String, String, String, String, Option<String>);
-        let inv: Option<Row> = c
-            .query_row("SELECT invite_id, label, grant_json, expires_at, used_at FROM exec_invites WHERE code_hash = ?1", [&hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        let inv: Option<Invite> = c
+            .query_row("SELECT invite_id, label, grant_json, expires_at, used_at, used_by, rotates FROM exec_invites WHERE code_hash = ?1", [&hash], |r| {
+                Ok(Invite { id: r.get(0)?, label: r.get(1)?, grant: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by: r.get(5)?, rotates: r.get(6)? })
             })
             .optional()?;
-        let Some((invite, label, grant_json, expires_at, used_at)) = inv else { return Ok(Err(NotEnrolled::Code)) };
+        let Some(inv) = inv else { return Ok(Err(NotEnrolled::Code)) };
+        // §19.4: a rotation invite takes only a rotation, and a rotation only one.
+        if inv.rotates.is_some() {
+            return rotation(c, req, &inv, &at);
+        }
+        if req.prior.is_some() {
+            return Ok(Err(NotEnrolled::Code));
+        }
+        let Invite { id: invite, label, grant: grant_json, expires_at, used_at, .. } = inv;
         if used_at.is_some() || expires_at.as_str() <= at.as_str() {
             return Ok(Err(NotEnrolled::Code));
         }
@@ -563,12 +635,10 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 // (`worker:<id>#<n>`): the new one starts at cmd_seq 1 and
                 // principal seq 1 (V14c). Attempt streams go on.
                 let live = cs::worker_principal(worker);
-                let old = format!("{live}#{n}");
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
-                c.execute("UPDATE exec_outbox SET principal = ?2 WHERE principal = ?1", params![live, old])?;
-                for t in ["exec_events", "exec_cursors"] {
-                    c.execute(&format!("UPDATE {t} SET principal = ?2 WHERE principal = ?1 AND stream IN ('principal', 'principal!conflict')"), params![live, old])?;
-                }
+                archive(c, worker, n as EnrollmentGen)?;
+                // M3r1-B2: its keys by enrollment, the old one retired.
+                worker_keys(c, worker, Some((n as EnrollmentGen, None)), enrollment, &req.key, &at)?;
                 (worker, enrollment)
             }
             None => {
@@ -578,6 +648,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                      VALUES (?1, 'host', ?2, ?3, 1, 'active', ?4, ?5, ?6, ?6)",
                     params![worker.hex(), label, req.key, grant_s, caps, at],
                 )?;
+                worker_keys(c, worker, None, 1, &req.key, &at)?;
                 (worker, 1 as EnrollmentGen)
             }
         };
@@ -595,20 +666,240 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         audit(c, &format!("invite:{invite}"), "enroll", &cs::worker_principal(worker), Some(&format!("{label}, enrollment {enrollment}")), &at)?;
         let control = cs::control_id(c)?;
         let authority = cs::authority(c)?;
-        Ok(Ok((control, authority, worker, enrollment, grant)))
+        Ok(Ok(Done { control, authority, worker, enrollment, grant, rotated: false }))
     });
-    let (control, authority, worker, enrollment, grant) = match res {
+    let done = match res {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(NotEnrolled::Bad(unavailable("enrolling a worker", &e))),
     };
     // The host follower looks again: an enrolled worker's Rex isn't its (§11).
     core.link.foreign_changed.notify_one();
+    let links = core.workers.clone();
+    if done.rotated {
+        core.runs.outbox.notify_waiters();
+        core.runs.wake();
+    }
     drop(core);
+    if done.rotated {
+        // Its session ended with its old key: the new enrollment registers.
+        links.rotated(done.worker);
+        links.poke(&cs::worker_principal(done.worker));
+    }
+    let Done { control, authority, worker, enrollment, grant, rotated } = done;
     let mut e = Enrolled { control, authority, worker, enrollment, grant, control_key: key.keyid(), signature: String::new() };
     e.signature = sign_lines(&key, &e.signed_lines(&req.key, &req.code));
-    say!("workers: {} enrolled (enrollment {enrollment})", worker.short());
+    say!("workers: {} {} (enrollment {enrollment})", worker.short(), if rotated { "rotated its key" } else { "enrolled" });
     Ok(e)
+}
+
+/// An invite as `enroll` reads it.
+struct Invite {
+    id: String,
+    label: String,
+    grant: String,
+    expires_at: String,
+    used_at: Option<String>,
+    used_by: Option<String>,
+    rotates: Option<String>,
+}
+
+/// What an enrollment made, for its signed reply.
+struct Done {
+    control: ControlId,
+    authority: AuthorityGen,
+    worker: WorkerId,
+    enrollment: EnrollmentGen,
+    grant: Grant,
+    /// A rotation committed now (not a replay of one).
+    rotated: bool,
+}
+
+/// §19.4 step 3, in the enrollment's transaction: a rotation invite's
+/// `Enroll`. Its `prior` names the invite's worker at its current
+/// enrollment and verifies under its key; then the invite is used, the key
+/// and enrollment move on (connection 0, no session), the keys are kept
+/// by enrollment, the old enrollment's stream is archived with its live
+/// commands moved (never copied), every attempt not Ended moves with them
+/// (r2-N1), and it's audited `rotate`. A quarantined worker stays
+/// quarantined (M3r1-S10). The same `Enroll` again, once it committed, is
+/// answered the same and changes nothing (M3r1-S10a). Anything else is
+/// 403, with nothing more said.
+fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std::result::Result<Done, NotEnrolled>> {
+    let code = || Ok(Err(NotEnrolled::Code));
+    let (Some(prior), Some(rotates)) = (&req.prior, &inv.rotates) else { return code() };
+    if prior.worker.hex() != *rotates {
+        return code();
+    }
+    let worker = prior.worker;
+    let Some(row) = cs::worker(c, worker)? else { return code() };
+    let control = cs::control_id(c)?;
+    let authority = cs::authority(c)?;
+    let lines = Prior::lines(control, worker, prior.enrollment, &req.key, &req.code);
+    let grant_now = |c: &Connection| -> Result<Grant> {
+        let g: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
+        Ok(serde_json::from_str(&g)?)
+    };
+    if inv.used_at.is_some() {
+        // A replay: used by this worker, with this key, which replaced the
+        // one that signed its prior (M3r1-S10a).
+        let replay = inv.used_by.as_deref() == Some(rotates.as_str())
+            && row.key.as_deref() == Some(req.key.as_str())
+            && row.state != "revoked"
+            && row.enrollment == prior.enrollment + 1
+            && key_of(c, worker, prior.enrollment)?.is_some_and(|k| verify_lines(&k, &lines, &prior.sig));
+        if !replay {
+            return code();
+        }
+        return Ok(Ok(Done { control, authority, worker, enrollment: row.enrollment, grant: grant_now(c)?, rotated: false }));
+    }
+    if inv.expires_at.as_str() <= at || row.kind != "host" || !matches!(row.state.as_str(), "active" | "draining" | "quarantined") || row.enrollment != prior.enrollment {
+        return code();
+    }
+    let Some(old) = row.key.clone() else { return code() };
+    if !verify_lines(&old, &lines, &prior.sig) {
+        return code();
+    }
+    if req.key == old {
+        return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::Malformed, "A rotation's key is a new one: this is the key it has."))));
+    }
+    let holder: Option<String> = c.query_row("SELECT label FROM exec_workers WHERE key = ?1 AND state <> 'revoked'", [&req.key], |r| r.get(0)).optional()?;
+    if let Some(h) = holder {
+        return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::LabelTaken, format!("This key is enrolled already, as {h}.")))));
+    }
+    // The grant: kept, or the invite's in its place at the next revision.
+    let was = grant_now(c)?;
+    let grant = match serde_json::from_str::<Option<Grant>>(&inv.grant)? {
+        Some(g) => Grant { revision: was.revision + 1, ..g },
+        None => was,
+    };
+    let n = row.enrollment;
+    c.execute("UPDATE exec_invites SET used_at = ?2, used_by = ?3 WHERE invite_id = ?1", params![inv.id, at, worker.hex()])?;
+    c.execute(
+        "UPDATE exec_workers SET key = ?2, enrollment = ?3, connection = 0, session_id = NULL, grant_json = ?4, obs_quality = 'unknown', updated_at = ?5 WHERE worker_id = ?1",
+        params![worker.hex(), req.key, i64::from(n + 1), serde_json::to_string(&grant)?, at],
+    )?;
+    worker_keys(c, worker, Some((n, Some(&old))), n + 1, &req.key, at)?;
+    move_enrollment(c, worker, n, n + 1, true, at)?;
+    audit(c, &cs::worker_principal(worker), "rotate", &cs::worker_principal(worker), None, at)?;
+    Ok(Ok(Done { control, authority, worker, enrollment: n + 1, grant, rotated: true }))
+}
+
+/// The key `worker` held at `enrollment` (M3r1-B2), retired or not.
+pub fn key_of(c: &Connection, worker: WorkerId, enrollment: EnrollmentGen) -> Result<Option<String>> {
+    let k: Option<String> =
+        c.query_row("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), i64::from(enrollment)], |r| r.get(0)).optional()?;
+    if k.is_some() {
+        return Ok(k);
+    }
+    // A store whose row predates the table: the worker's own, at its enrollment.
+    Ok(cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key))
+}
+
+/// §18.12's receipt check (M3r1-B2), for `admit`'s `verified_receipt`
+/// (M3-B): the key a receipt naming `enrollment` verifies by, for
+/// `attempt` on `worker`, when `first_enrollment ≤ enrollment ≤
+/// enrollment` of that attempt holds; none otherwise. A rotation moves an
+/// attempt's enrollment forward (§19.4), so an `Ended` the old key signed
+/// before it, sent after it, still verifies, and a retired key can't sign
+/// for an attempt reserved after it was retired.
+pub fn receipt_key(c: &Connection, worker: WorkerId, attempt: AttemptRef, enrollment: EnrollmentGen) -> Result<Option<String>> {
+    let row: Option<(Option<i64>, Option<i64>, Option<String>)> = c
+        .query_row("SELECT first_enrollment, enrollment, worker_id FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![attempt.run.hex(), attempt.n], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((first, now, on)) = row else { return Ok(None) };
+    if on.as_deref() != Some(worker.hex().as_str()) {
+        return Ok(None);
+    }
+    let current = cs::worker(c, worker)?.map_or(1, |w| w.enrollment);
+    let now = now.map_or(current, |n| n as EnrollmentGen);
+    let first = first.map_or(now, |n| n as EnrollmentGen);
+    if !(first..=now).contains(&enrollment) {
+        return Ok(None);
+    }
+    key_of(c, worker, enrollment)
+}
+
+/// `exec_worker_keys` (M3r1-B2): `key` at `enrollment`, and the one before
+/// it (`retired`: its enrollment, and its key as the worker row had it)
+/// marked retired now.
+pub(crate) fn worker_keys(c: &Connection, worker: WorkerId, retired: Option<(EnrollmentGen, Option<&str>)>, enrollment: EnrollmentGen, key: &str, at: &str) -> Result<()> {
+    if let Some((n, old)) = retired {
+        // A row the table missed (made before it): kept now, to be retired.
+        if let Some(old) = old {
+            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3)", params![worker.hex(), i64::from(n), old])?;
+        }
+        c.execute("UPDATE exec_worker_keys SET retired_at = ?3 WHERE worker_id = ?1 AND enrollment = ?2 AND retired_at IS NULL", params![worker.hex(), i64::from(n), at])?;
+    }
+    c.execute(
+        "INSERT INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3) ON CONFLICT (worker_id, enrollment) DO UPDATE SET key = excluded.key, retired_at = NULL",
+        params![worker.hex(), i64::from(enrollment), key],
+    )?;
+    Ok(())
+}
+
+/// V14c: an enrollment's commands and principal stream kept apart under
+/// its own name (`worker:<id>#<n>`), so the next starts at `cmd_seq` 1 and
+/// principal `seq` 1. Attempt streams go on.
+fn archive(c: &Connection, worker: WorkerId, n: EnrollmentGen) -> Result<()> {
+    let live = cs::worker_principal(worker);
+    let old = format!("{live}#{n}");
+    c.execute("UPDATE exec_outbox SET principal = ?2 WHERE principal = ?1", params![live, old])?;
+    for t in ["exec_events", "exec_cursors"] {
+        c.execute(&format!("UPDATE {t} SET principal = ?2 WHERE principal = ?1 AND stream IN ('principal', 'principal!conflict')"), params![live, old])?;
+    }
+    Ok(())
+}
+
+/// A worker's live work moves from enrollment `from` to `to` (§19.4 step
+/// 3, r2-N1): with `archive`, the old enrollment's stream is kept apart
+/// (V14c) and every unacked command whose attempt isn't Ended (or that has
+/// none) is moved back, not copied, in its old order from `cmd_seq` 1, its
+/// `command_id` kept (M3r1-S10b, S10c); one for an Ended attempt is void.
+/// Every attempt on the worker that isn't Ended moves to `to`, whether or
+/// not a command moved with it; with `archive` its observation is
+/// `unknown {unreconciled}` until the new enrollment's Register.
+pub fn move_enrollment(c: &Connection, worker: WorkerId, from: EnrollmentGen, to: EnrollmentGen, archive_old: bool, at: &str) -> Result<usize> {
+    let live = cs::worker_principal(worker);
+    let mut moved = 0;
+    if archive_old {
+        let pending: Vec<(String, Option<String>, Option<u32>)> = {
+            let mut st = c.prepare("SELECT command_id, run_id, n FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
+            st.query_map([&live], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut moving = Vec::new();
+        for (id, run, n) in pending {
+            let ended = match (run, n) {
+                (Some(run), Some(n)) => {
+                    c.query_row("SELECT phase FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![run, n], |r| r.get::<_, String>(0)).optional()?.is_none_or(|p| p == "ended")
+                }
+                _ => false,
+            };
+            if ended {
+                c.execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1", [&id])?;
+            } else {
+                moving.push(id);
+            }
+        }
+        archive(c, worker, from)?;
+        for (i, id) in moving.iter().enumerate() {
+            let seq = i as i64 + 1;
+            c.execute(
+                "UPDATE exec_outbox SET principal = ?2, cmd_seq = ?3, state = 'pending', body = json_set(body, '$.cmd_seq', ?3) WHERE command_id = ?1",
+                params![id, live, seq],
+            )?;
+        }
+        moved = moving.len();
+        c.execute(
+            "UPDATE exec_attempts SET enrollment = ?2, obs_quality = 'unknown', obs_reason = 'unreconciled', obs_at = ?3, updated_at = ?3 WHERE worker_id = ?1 AND phase <> 'ended'",
+            params![worker.hex(), i64::from(to), at],
+        )?;
+    } else {
+        c.execute("UPDATE exec_attempts SET enrollment = ?2, updated_at = ?3 WHERE worker_id = ?1 AND phase <> 'ended'", params![worker.hex(), i64::from(to), at])?;
+    }
+    Ok(moved)
 }
 
 // ---- owner commands: drain, undrain, revoke (§9.2) -------------------------------------

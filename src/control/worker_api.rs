@@ -897,8 +897,13 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
         // Outside the check: its refusals are signed too (V14e).
-        .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
-    Router::new().route("/worker/v1/enroll", post(enroll_route)).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), sign_refusals));
+    // A rotation's Enroll carries its old key's signing headers, so its
+    // refusal is signed and bound to it: what tells the worker it never
+    // committed (§19.4, r2-call5). A first enrollment's carries none, and
+    // nothing changes for it.
+    let enroll = post(enroll_route).route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
+    Router::new().route("/worker/v1/enroll", enroll).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
 }
 
 /// Whether `path` is one of the worker transport's routes, exactly

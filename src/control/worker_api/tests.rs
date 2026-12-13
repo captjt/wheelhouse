@@ -28,7 +28,7 @@ pub(crate) fn hub() -> Shared {
 pub(crate) fn enrolled(shared: &Shared, label: &str, key: &Key) -> (WorkerId, EnrollmentGen, ControlId) {
     let req: InviteRequest = serde_json::from_value(json!({ "label": label, "grant": { "roles": ["agent"], "max_slots": 4 } })).unwrap();
     let code = invite(shared, req).unwrap().code;
-    let e = enroll::enroll(shared, &Enroll { v: 1, code, kind: enroll::EnrollKind::Host, key: key.keyid(), label: label.into(), capabilities: None }).unwrap();
+    let e = enroll::enroll(shared, &Enroll { v: 1, code, kind: enroll::EnrollKind::Host, key: key.keyid(), label: label.into(), capabilities: None, prior: None }).unwrap();
     (e.worker, e.enrollment, e.control)
 }
 

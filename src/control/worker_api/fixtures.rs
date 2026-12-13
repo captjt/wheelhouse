@@ -22,7 +22,7 @@ fn id(s: &str) -> Id128 {
     Id128::parse(s).unwrap()
 }
 
-fn feed(ids: &[&str]) {
+pub(super) fn feed(ids: &[&str]) {
     cs::NEXT_IDS.with(|q| {
         let mut q = q.borrow_mut();
         q.clear();
@@ -34,20 +34,20 @@ fn fed_left() -> usize {
     cs::NEXT_IDS.with(|q| q.borrow().len())
 }
 
-const CONTROL: &str = "c9f0f895fb98ab9159f51fd0297e236d";
-const WORKER: &str = "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3";
-const SESSION: &str = "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4";
+pub(super) const CONTROL: &str = "c9f0f895fb98ab9159f51fd0297e236d";
+pub(super) const WORKER: &str = "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3";
+pub(super) const SESSION: &str = "5e55a1b2c3d4e5f6a7b8c9d0e1f2a3b4";
 const BOOT: &str = "4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b";
 const RUN: &str = "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c";
 
-fn control_key() -> Key {
+pub(super) fn control_key() -> Key {
     Key::from_seed(crate::hub::CONTROL_KEY, &[7u8; 32]).unwrap()
 }
 
 /// The Studio, as the fixtures have it: control ID, its key, S- dockets
 /// numbered from 61, and mbp enrolled (enrollment 1) with the fixture's
 /// grant, in session 5e55… on connection 3 with boot 4a6c….
-fn studio() -> Shared {
+pub(super) fn studio() -> Shared {
     let store = crate::store::Store::in_memory().unwrap();
     let s = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
     let fleet = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
@@ -92,7 +92,7 @@ fn studio() -> Shared {
     shared
 }
 
-fn who() -> Authed {
+pub(super) fn who() -> Authed {
     Authed { worker: WorkerId::parse(WORKER).unwrap(), enrollment: 1, key: laptop_key().keyid(), control: ControlId::parse(CONTROL).unwrap(), authority: 1, label: "mbp".into() }
 }
 
@@ -165,7 +165,7 @@ async fn to_running_as(shared: &Shared, check: bool) -> Vec<(String, String)> {
     out
 }
 
-async fn to_running(shared: &Shared) {
+pub(super) async fn to_running(shared: &Shared) {
     to_running_as(shared, true).await;
 }
 
@@ -207,7 +207,7 @@ async fn write_the_wire_fixtures() {
     write("lost-ack.json", &f);
 }
 
-fn attempt(shared: &Shared) -> cs::AttemptRow {
+pub(super) fn attempt(shared: &Shared) -> cs::AttemptRow {
     cs::attempt(shared.lock().store.conn(), AttemptRef { run: RunId::parse(RUN).unwrap(), n: 1 }).unwrap().unwrap()
 }
 
@@ -269,7 +269,7 @@ fn reconnect(shared: &Shared, f: &Value) -> (Welcome, String) {
 }
 
 /// A worker event as `lost-ack.json` writes it.
-fn event(v: &Value) -> WireEvent {
+pub(super) fn event(v: &Value) -> WireEvent {
     serde_json::from_value(v.clone()).unwrap()
 }
 
@@ -284,7 +284,7 @@ fn cursors(v: &Value) -> Vec<StreamCursor> {
     serde_json::from_value(v.clone()).unwrap()
 }
 
-fn set_committed(shared: &Shared, seq: u64) {
+pub(super) fn set_committed(shared: &Shared, seq: u64) {
     shared
         .lock()
         .store
@@ -293,7 +293,7 @@ fn set_committed(shared: &Shared, seq: u64) {
         .unwrap();
 }
 
-fn count(shared: &Shared, sql: &str) -> i64 {
+pub(super) fn count(shared: &Shared, sql: &str) -> i64 {
     shared.lock().store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 

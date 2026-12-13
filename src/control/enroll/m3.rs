@@ -131,7 +131,7 @@ async fn an_invite_names_pools_and_labels() {
     make_pool(&shared, "mac");
     let before = rows(&shared, "pool:mac");
     let code = invite(&shared, req(json!({ "label": "mbp", "grant": { "pools": ["mac"], "labels": ["gpu", "xcode"], "projects": ["captjt/*"] } }))).unwrap().code;
-    let e = enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: laptop_key().keyid(), label: "mbp".into(), capabilities: None }).unwrap();
+    let e = enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: laptop_key().keyid(), label: "mbp".into(), capabilities: None, prior: None }).unwrap();
     assert_eq!(e.grant.pools, ["mac".to_string()].into());
     assert_eq!(e.grant.labels, ["gpu".to_string(), "xcode".to_string()].into());
     assert_eq!(rows(&shared, "pool:mac"), before + 1);

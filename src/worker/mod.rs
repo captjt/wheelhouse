@@ -31,6 +31,7 @@ pub mod readiness;
 pub mod recover;
 pub mod remote;
 pub mod rex;
+pub mod rotate;
 pub mod signer;
 #[cfg(test)]
 mod tests;

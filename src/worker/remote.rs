@@ -74,7 +74,7 @@ pub struct Pin {
 }
 
 impl Pin {
-    fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
+    pub(super) fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
         let p = format!("{META}{}.", self.control);
         j.forget_meta(&p)?;
         j.set_meta(&format!("{p}key"), &self.key)?;
@@ -267,6 +267,14 @@ impl Worker {
         lock(&self.remote.links).get(&control).cloned().unwrap_or_default()
     }
 
+    /// `control`'s pin changed (a rotation, §19.4): its link starts again
+    /// on the new one.
+    pub(super) fn links_changed(&self, control: ControlId) {
+        lock(&self.remote.known).insert(control, true);
+        lock(&self.remote.links).remove(&control);
+        self.remote.changed.notify_waiters();
+    }
+
     /// Note a stream refused here as too large to send (Proto-S5).
     pub(super) fn refused_stream(&self, control: ControlId, stream: &str) {
         self.link_state(control, |l| {
@@ -363,6 +371,10 @@ pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 impl Refused {
     /// A refusal as its body says, not yet checked.
+    pub(super) fn unsigned(status: u16, body: &[u8]) -> Refused {
+        Refused::of(status, body)
+    }
+
     fn of(status: u16, body: &[u8]) -> Refused {
         let v: Option<Value> = serde_json::from_slice(body).ok();
         let error = v.as_ref().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
@@ -465,7 +477,7 @@ impl Worker {
         }
         let key = self.signer.keyid();
         let label = name.map(str::to_string).unwrap_or_else(default_label);
-        let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()) };
+        let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()), prior: None };
         let res = client()?.post(format!("{endpoint}/worker/v1/enroll")).json(&req).send().await.with_context(|| format!("reaching {endpoint}"))?;
         let status = res.status();
         let body = res.bytes().await?;
@@ -753,10 +765,16 @@ impl ControlLink for RemoteLink {
     }
 }
 
-/// `run` for the worker `wh serve` booted, if it booted one.
-pub async fn run_installed(_shared: crate::hub::Shared) {
+/// `run` for the worker `wh serve` booted, if it booted one. A rotation it
+/// finishes is this hub's own control plane's new key too (r2-N1).
+pub async fn run_installed(shared: crate::hub::Shared) {
     if let Some(w) = super::installed() {
-        run(w).await
+        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker| {
+            if let Err(e) = crate::control::embedded::rekeyed(&shared, w) {
+                say!("worker: this hub's control plane didn't take the new key: {e:#}");
+            }
+        });
+        run_with(w, Some(rekeyed)).await
     }
 }
 
@@ -764,10 +782,21 @@ pub async fn run_installed(_shared: crate::hub::Shared) {
 /// when it's pinned and stopped when it's left. A link whose Register is
 /// refused 401 (revoked, or the worker enrolled again elsewhere) stops.
 pub async fn run(w: Worker) {
+    run_with(w, None).await
+}
+
+/// `run`, and a rotation sent and not answered (at boot, or after a
+/// failure) sent again until it is, by its own task (§19.4, r2-call5).
+pub async fn run_with(w: Worker, rekeyed: Option<super::rotate::Rekeyed>) {
     hint_routing(&w);
     let mut running = Running::default();
+    // Stopped with the links when this is (a task aborted drops it).
+    let mut finisher = Finisher(None);
     let running = &mut running.0;
     loop {
+        if w.rotation_pending().is_some() && finisher.0.as_ref().is_none_or(|h| h.is_finished()) {
+            finisher.0 = Some(tokio::spawn(super::rotate::finish(w.clone(), rekeyed.clone())));
+        }
         let changed = w.remote.changed.notified();
         let pins = match w.pins() {
             Ok(p) => p,
@@ -820,6 +849,17 @@ fn hint_routing(w: &Worker) {
 /// (a task aborted drops this).
 #[derive(Default)]
 struct Running(HashMap<ControlId, (Pin, tokio::task::JoinHandle<()>)>);
+
+/// The task finishing a pending rotation, stopped with `run`.
+struct Finisher(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Finisher {
+    fn drop(&mut self) {
+        if let Some(h) = &self.0 {
+            h.abort();
+        }
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -999,45 +1039,49 @@ impl Worker {
     /// Said even when its reservation went already (an `Ended` before the
     /// cancel came: the cancel's stop still needs its proof, A21).
     pub(super) fn end_remote(&self, l: &Launch, closed: bool) -> Result<()> {
-        let pin = self.pins()?.into_iter().find(|p| p.control == l.control);
-        let Some(pin) = pin else { bail!("{}'s control plane isn't pinned here", l.attempt) };
         let stream = Stream::Attempt { attempt: l.attempt };
         let workspace = WorkspaceDisposition::Kept;
-        let said = self.tx(|t| {
-            let open = match t.reservation_of(l.control, l.attempt)? {
-                Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched) => {
-                    t.set_reservation(r.offer, ReservationState::Released)?;
-                    true
+        // The pin read and the receipt signed under one journal lock: a
+        // rotation (§19.4) swaps the key and raises the pin under it too, so
+        // a receipt never names one enrollment with the other's key.
+        let said = self.journal(|j| {
+            let Some(pin) = Pin::all(j)?.into_iter().find(|p| p.control == l.control) else { bail!("{}'s control plane isn't pinned here", l.attempt) };
+            j.tx(|t| {
+                let open = match t.reservation_of(l.control, l.attempt)? {
+                    Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched) => {
+                        t.set_reservation(r.offer, ReservationState::Released)?;
+                        true
+                    }
+                    _ => false,
+                };
+                let fenced = t.fenced(l.control, l.attempt)?;
+                if fenced {
+                    t.event(l.control, &stream, Lane::Control, &EventBody::Stopped { never_started: false, process_gone: true, workspace })?;
+                    return Ok(true);
                 }
-                _ => false,
-            };
-            let fenced = t.fenced(l.control, l.attempt)?;
-            if fenced {
-                t.event(l.control, &stream, Lane::Control, &EventBody::Stopped { never_started: false, process_gone: true, workspace })?;
-                return Ok(true);
-            }
-            if !open {
-                return Ok(false);
-            }
-            let receipt = Receipt {
-                v: 1,
-                class: ReceiptClass::Worker,
-                control: l.control,
-                worker: pin.worker,
-                enrollment: pin.enrollment,
-                boot: self.boot,
-                attempt: l.attempt,
-                binding: Some((l.binding, l.generation)),
-                outcome: Outcome::Exited,
-                reason: if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited },
-                exit: None,
-                events_through: t.next_seq(l.control, &stream)?,
-                workspace,
-                outputs: vec![],
-                at: crate::time::now_ms(),
-            };
-            t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
-            Ok(true)
+                if !open {
+                    return Ok(false);
+                }
+                let receipt = Receipt {
+                    v: 1,
+                    class: ReceiptClass::Worker,
+                    control: l.control,
+                    worker: pin.worker,
+                    enrollment: pin.enrollment,
+                    boot: self.boot,
+                    attempt: l.attempt,
+                    binding: Some((l.binding, l.generation)),
+                    outcome: Outcome::Exited,
+                    reason: if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited },
+                    exit: None,
+                    events_through: t.next_seq(l.control, &stream)?,
+                    workspace,
+                    outputs: vec![],
+                    at: crate::time::now_ms(),
+                };
+                t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
+                Ok(true)
+            })
         })?;
         // Kept until its end is acknowledged (S9 note): the sweep lets it go.
         if let Some(b) = l.block() {
@@ -1092,7 +1136,41 @@ impl Worker {
 // ---- the owner's routes on this hub (§9.5's `wh worker`) -------------------------------
 
 pub fn routes() -> Router<crate::hub::Shared> {
-    Router::new().route("/api/v1/worker", get(status_route)).route("/api/v1/worker/enroll", post(enroll_route)).route("/api/v1/worker/leave", post(leave_route))
+    Router::new()
+        .route("/api/v1/worker", get(status_route))
+        .route("/api/v1/worker/enroll", post(enroll_route))
+        .route("/api/v1/worker/leave", post(leave_route))
+        .route("/api/v1/worker/rotate", post(rotate_route))
+}
+
+#[derive(Deserialize)]
+struct RotateBody {
+    code: String,
+    #[serde(default)]
+    control: Option<ControlId>,
+}
+
+/// `wh worker rotate` (§19.4): this worker's new key, proven by the old
+/// one. Applied: this hub's own control plane takes the new key too (its
+/// rekey, r2-N1). Sent with no answer yet: 202, and the worker sends it
+/// again until one comes.
+async fn rotate_route(State(shared): State<crate::hub::Shared>, axum::Json(b): axum::Json<RotateBody>) -> Response {
+    let Some(w) = this_worker(&shared) else { return fail(StatusCode::NOT_FOUND, "This hub runs no worker") };
+    match w.rotate(b.control, &b.code).await {
+        Ok(super::rotate::Sent::Rotated(pin)) => {
+            if let Err(e) = crate::control::embedded::rekeyed(&shared, &w) {
+                say!("worker: this hub's control plane didn't take the new key: {e:#}");
+            }
+            axum::Json(json!({ "rotated": true, "pin": pin, "key": w.signer.keyid() })).into_response()
+        }
+        Ok(super::rotate::Sent::Refused(why)) => fail(StatusCode::FORBIDDEN, format!("The control plane refused the rotation ({why}): this worker keeps its key")),
+        Ok(super::rotate::Sent::Later(why)) => {
+            // The run loop's finisher sends it again until it's answered.
+            w.remote.changed.notify_waiters();
+            (StatusCode::ACCEPTED, axum::Json(json!({ "rotated": false, "pending": true, "why": crate::runtime::redact_secrets(&why) }))).into_response()
+        }
+        Err(e) => fail(StatusCode::CONFLICT, format!("{e:#}")),
+    }
 }
 
 fn this_worker(shared: &crate::hub::Shared) -> Option<Worker> {

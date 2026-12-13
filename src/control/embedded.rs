@@ -49,8 +49,16 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
         let key = w.signer.keyid();
         let at = crate::time::now_ms();
         let control = core.store.write(|tx| {
-            let control = cs::control_id(tx.conn())?;
-            cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at)?;
+            let c = tx.conn();
+            let control = cs::control_id(c)?;
+            // A key made while the hub was down is a rekey too (r2-N1):
+            // never a key changed in place under its enrollment.
+            if cs::embedded_worker(c)? == Some(w.worker) {
+                rekey(c, w.worker, &key, &at)?;
+            }
+            cs::enroll_embedded(c, w.worker, &label, &key, &at)?;
+            let n = cs::worker(c, w.worker)?.map_or(1, |r| r.enrollment);
+            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3)", params![w.worker.hex(), i64::from(n), key])?;
             Ok(control)
         })?;
         core.runs.worker = Some(w.clone());
@@ -63,17 +71,44 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
     Ok(())
 }
 
-/// The embedded worker made a new key (`wh worker leave --new-key`): this
-/// control plane checks its receipts by that one from now on (N8).
+/// The embedded worker made a new key (`wh worker leave --new-key`, or a
+/// rotation with a remote control plane): this control plane takes it as
+/// a rotation (§19.4, r2-N1), so its receipts are checked by the key of
+/// their own enrollment from now on.
 pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
     let mut core = shared.lock();
     if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
         return Ok(());
     }
-    let label = core.fleet.node().unwrap_or("this-mac").to_string();
     let key = w.signer.keyid();
     let at = crate::time::now_ms();
-    core.store.write(|tx| cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at))
+    let moved = core.store.write(|tx| rekey(tx.conn(), w.worker, &key, &at))?;
+    if moved {
+        core.runs.wake();
+        say!("runs: this hub's own worker has a new key (enrollment raised)");
+    }
+    Ok(())
+}
+
+/// r2-N1: the embedded worker's new `key` applied as §19.4 step 3 does,
+/// with no invite or `prior` (the process that holds the old key is the one
+/// asking), in the caller's transaction: `enrollment` + 1, the key in
+/// `exec_worker_keys` and the old one retired, every attempt not Ended
+/// moved to the new enrollment, audited `rotate`. Its commands and
+/// principal stream go on as they are: both ends are this process, so
+/// nothing from the old enrollment is sent again. The same key again
+/// changes nothing. True when it moved.
+pub fn rekey(c: &rusqlite::Connection, worker: WorkerId, key: &str, at: &str) -> Result<bool> {
+    let Some(row) = cs::worker(c, worker)? else { return Ok(false) };
+    if row.key.as_deref() == Some(key) {
+        return Ok(false);
+    }
+    let n = row.enrollment;
+    c.execute("UPDATE exec_workers SET key = ?2, enrollment = ?3, updated_at = ?4 WHERE worker_id = ?1", params![worker.hex(), key, i64::from(n + 1), at])?;
+    crate::control::enroll::worker_keys(c, worker, Some((n, row.key.as_deref())), n + 1, key, at)?;
+    crate::control::enroll::move_enrollment(c, worker, n, n + 1, false, at)?;
+    crate::control::enroll::audit(c, "owner", "rotate", &cs::worker_principal(worker), Some("rekey"), at)?;
+    Ok(true)
 }
 
 /// `install` with the worker `wh serve` booted, if it booted one.

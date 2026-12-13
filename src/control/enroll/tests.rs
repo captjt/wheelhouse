@@ -15,7 +15,7 @@ fn invite_req(label: &str) -> InviteRequest {
 }
 
 fn enroll_req(code: &str, key: &Key) -> Enroll {
-    Enroll { v: 1, code: code.into(), kind: EnrollKind::Host, key: key.keyid(), label: "mbp".into(), capabilities: None }
+    Enroll { v: 1, code: code.into(), kind: EnrollKind::Host, key: key.keyid(), label: "mbp".into(), capabilities: None, prior: None }
 }
 
 fn cmd(action: &str, enrollment: EnrollmentGen, reason: Option<&str>) -> WorkerCommand {

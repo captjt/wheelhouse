@@ -674,6 +674,21 @@ impl Tx<'_> {
             .optional()?)
     }
 
+    /// A command journaled under one of `control`'s retired enrollments
+    /// (`<control>#<n>`, V14c), by its ID: its disposition. A rotation
+    /// moves a live command to the new enrollment with its ID kept (§19.4),
+    /// and it's applied at most once.
+    pub fn retired_command(&self, control: ControlId, command: &WireCommand) -> Result<Option<String>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT disposition FROM wj_commands WHERE substr(control, 1, length(?1) + 1) = ?1 || '#' AND command_id = ?2 ORDER BY at DESC LIMIT 1",
+                params![control.hex(), command.command.hex()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Journal a command as applied (accepted, rejected or expired).
     pub fn put_command(&self, control: ControlId, command: &WireCommand, disposition: &str) -> Result<()> {
         let typ = serde_json::to_value(&command.body)?["type"].as_str().unwrap_or_default().to_string();

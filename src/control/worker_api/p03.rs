@@ -94,7 +94,7 @@ async fn pass(n: usize, quiet: usize, slow_inventory: bool, offsets: bool) -> Re
         let key = Key::from_seed("worker", &crate::record::keys::random32()).unwrap();
         let req: InviteRequest = serde_json::from_value(json!({ "label": format!("sim-{i}") })).unwrap();
         let code = invite(&shared, req).unwrap().code;
-        let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: format!("sim-{i}"), capabilities: None }).unwrap();
+        let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: format!("sim-{i}"), capabilities: None, prior: None }).unwrap();
         let offset_ms = if offsets { (i as i64 * 9_973) % 480_001 - 240_000 } else { 0 };
         sims.push(Arc::new(Sim { key, worker: e.worker, enrollment: e.enrollment, control: e.control, offset_ms, base: base.clone(), client: client.clone() }));
     }
@@ -214,7 +214,7 @@ async fn a_worker_six_minutes_off_is_refused_and_told_why() {
     let key = Key::from_seed("worker", &[21u8; 32]).unwrap();
     let req: InviteRequest = serde_json::from_value(json!({ "label": "late" })).unwrap();
     let code = invite(&shared, req).unwrap().code;
-    let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: "late".into(), capabilities: None }).unwrap();
+    let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: "late".into(), capabilities: None, prior: None }).unwrap();
     let s = Sim { key, worker: e.worker, enrollment: e.enrollment, control: e.control, offset_ms: -6 * 60_000, base, client: reqwest::Client::new() };
     let (status, body) = s.register("host-late").await.unwrap_err();
     assert_eq!(status, 401);
