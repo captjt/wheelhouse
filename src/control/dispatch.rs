@@ -621,8 +621,8 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
 /// on a reader, off the hub lock. A run on a held docket isn't in the
 /// demand (M3r1-B3), nor one whose current attempt hasn't ended.
 pub fn snapshot_on(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<(Snapshot, Vec<Demand>)> {
-    let snap = snapshot_of(c, f, s)?;
-    let demand = demand_of(c, f, &snap)?;
+    let mut snap = snapshot_of(c, f, s)?;
+    let demand = demand_of(c, f, &mut snap)?;
     Ok((snap, demand))
 }
 
@@ -746,7 +746,10 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
 }
 
 /// Every queued run the plan may take, oldest place first.
-fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec<Demand>> {
+/// S10 too: each basic run's host's Rex `host_id`, as its accept recorded it
+/// (its policy's `instance`), goes into `snap.hosts`, so a Rex enrolled as a
+/// worker since then waits `identity_conflict` (one driver per Rex).
+fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result<Vec<Demand>> {
     let busy: BTreeSet<String> = c
         .prepare(
             "SELECT r.run_id FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n
@@ -773,6 +776,9 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec
         };
         let project = scheduler::ProjectKey(r.project.clone().unwrap_or_else(|| cs::project_of(&spec)));
         let writer = writer_key(&spec.workspace, r.run_id);
+        if let (Placement::Basic { host }, Some(id)) = (&spec.placement, r.policy().rest.get("instance").and_then(Value::as_str)) {
+            snap.hosts.insert(host.clone(), id.to_string());
+        }
         let since = r.queued_at.clone().unwrap_or_else(|| r.updated_at.clone());
         out.push(Demand {
             run: r.run_id,
@@ -789,7 +795,6 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec
             spec,
         });
     }
-    let _ = snap;
     Ok(out)
 }
 
@@ -1184,6 +1189,12 @@ fn offer_in(
             (Placed::Offered(me), begin.to)
         }
         Destination::Basic { worker } => {
+            // S10, rechecked: a Rex enrolled as a worker meanwhile has one driver already.
+            if let Some(id) = r.policy().rest.get("instance").and_then(Value::as_str)
+                && enrolled_runtime(c, id)?
+            {
+                return Err(skip("its host's Rex is an enrolled worker's"));
+            }
             let begin = tr::begin(AttemptKind::Basic);
             cs::insert_attempt(
                 c,
@@ -1241,6 +1252,18 @@ pub fn lineage_home(c: &rusqlite::Connection, key: &str) -> Result<Option<Worker
         .query_row("SELECT worker_id FROM exec_attempts WHERE workspace_key = ?1 AND worker_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1", [key], |r| r.get(0))
         .optional()?;
     Ok(w.and_then(|w| WorkerId::parse(&w).ok()))
+}
+
+/// Whether a Rex installation (`host_id`) is an enrolled worker's runtime:
+/// a live worker's, or a revoked one's while an attempt it ran hasn't
+/// ended (M2-B r1, S2), as the snapshot's `runtimes` reads it.
+fn enrolled_runtime(c: &rusqlite::Connection, instance: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1
+           AND (w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended')))",
+        [instance],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether an attempt not Ended, or held (V8), holds the key.

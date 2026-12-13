@@ -684,3 +684,51 @@ fn a_live_writer_never_blocks_the_fleet() {
     let q = run_of(&core, b).queue.unwrap();
     assert_eq!((run_of(&core, b).status, q.code, q.text.as_str()), (RunStatus::Queued, ReasonCode::WorkspaceLocked, "Waiting · its workspace is still held by an earlier attempt"));
 }
+
+/// S3 (the reviewer's probe): S10 applies in the pass. A queued basic run
+/// whose host's Rex was enrolled as a worker after the run was accepted
+/// waits `identity_conflict` (one driver per Rex); and one enrolled between
+/// plan and commit is skipped by the recheck. (At `35b5e4a` the pass never
+/// filled `snap.hosts`, so the run was placed on a Rex a worker drives.)
+#[test]
+fn a_basic_run_waits_when_its_rex_was_enrolled_since_accept() {
+    let enroll_mini = |core: &Core| {
+        let at = crate::time::now_ms();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, created_at, updated_at) VALUES ('a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', 'host', 'mini', 1, 'active', '{}', ?1, ?1)",
+                [&at],
+            )
+            .unwrap();
+        core.store.conn().execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mini', 'a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', ?1)", [&at]).unwrap();
+    };
+    let setup = || {
+        let mut core = at::core();
+        // Something queued first, so the basic run isn't placed by the fast path.
+        submit_in(&mut core, &Submitter::Owner, RequestId(cs::new_id()), git("acme/none", auto()), None, Origin::Api, PolicyInput::start(), &BTreeMap::new()).unwrap();
+        let mut spec = at::spec_a();
+        spec.placement = Placement::Basic { host: "rex:mini".into() };
+        let hosts = BTreeMap::from([("rex:mini".to_string(), "host-mini".to_string())]);
+        let basic = submit_in(&mut core, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &hosts).unwrap();
+        assert_eq!(run_of(&core, basic.run).status, RunStatus::Queued);
+        (core, basic.run)
+    };
+    let (core, basic) = setup();
+    enroll_mini(&core);
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let core = shared.lock();
+    let q = run_of(&core, basic).queue.unwrap();
+    assert_eq!((run_of(&core, basic).status, q.code, q.text.as_str()), (RunStatus::Queued, ReasonCode::IdentityConflict, "Waiting · this host's Rex is an enrolled worker's"));
+    assert!(cs::attempts(core.store.conn(), basic).unwrap().is_empty());
+    drop(core);
+    // Enrolled between plan and commit: the recheck skips it.
+    let (mut core, basic) = setup();
+    let (snap, plan, f) = planned(&core, &[basic]);
+    assert!(matches!(plan.offers[..], [ref o] if matches!(o.to, Destination::Basic { .. })));
+    enroll_mini(&core);
+    let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
+    assert_eq!(done.skipped, 1);
+    assert!(cs::attempts(core.store.conn(), basic).unwrap().is_empty());
+}
