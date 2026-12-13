@@ -207,7 +207,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             d["worker"] = Value::String(worker_label.clone());
             put(tx, s, entry("observed", d, Vec::new()), true)?;
         }
-        Edge::A20 => {
+        Edge::A20 | Edge::A20u => {
             let d = json!({ "what": "run", "v": 1, "event": "cancel-requested", "run": run.run_id.hex(), "by": fx.by, "reason": reason(fx.reason.or(Some(ReasonCode::CanceledByOwner))) });
             put(tx, s, RunEntry { n: None, ..entry("observed", d, Vec::new()) }, true)?;
         }

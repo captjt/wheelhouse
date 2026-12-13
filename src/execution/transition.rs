@@ -336,6 +336,8 @@ pub enum Guard {
     Remote,
     TrackerOwned,
     Basic,
+    /// V11: A20 from Unknown, beside A20u.
+    NotBasic,
     SpawnLtMax,
     SpawnEqMax,
     PriorStarting,
@@ -349,12 +351,13 @@ pub enum Guard {
 }
 
 impl Guard {
-    pub const ALL: [Guard; 15] = [
+    pub const ALL: [Guard; 16] = [
         Guard::Always,
         Guard::Dispatched,
         Guard::Remote,
         Guard::TrackerOwned,
         Guard::Basic,
+        Guard::NotBasic,
         Guard::SpawnLtMax,
         Guard::SpawnEqMax,
         Guard::PriorStarting,
@@ -374,6 +377,7 @@ impl Guard {
             Guard::Remote => "remote",
             Guard::TrackerOwned => "tracker_owned",
             Guard::Basic => "basic",
+            Guard::NotBasic => "not_basic",
             Guard::SpawnLtMax => "spawn_lt_max",
             Guard::SpawnEqMax => "spawn_eq_max",
             Guard::PriorStarting => "prior_starting",
@@ -395,6 +399,7 @@ impl Guard {
             Guard::Remote => "The attempt is on a remote worker, whose own events end it (B1).",
             Guard::TrackerOwned => "The attempt is embedded, basic or attached: M0's tracker owns its end (B1).",
             Guard::Basic => "The attempt is basic (A30): the hub drives a legacy Rex host itself.",
+            Guard::NotBasic => "The attempt isn't basic: it's embedded, remote or attached (V11).",
             Guard::SpawnLtMax => "Dispatched, and the `NotCreated` names a spawn from 1 to `MAX_SPAWN - 1` (2 − 1): another spawn follows.",
             Guard::SpawnEqMax => "Dispatched, and the `NotCreated` names spawn `MAX_SPAWN`: none is left.",
             Guard::PriorStarting => "Dispatched, and the attempt left Starting for Unknown (`prior_phase` is `starting`, V3).",
@@ -415,6 +420,7 @@ impl Guard {
             Guard::Remote => a.kind == AttemptKind::Remote,
             Guard::TrackerOwned => a.kind.tracker_owned(),
             Guard::Basic => a.kind == AttemptKind::Basic,
+            Guard::NotBasic => a.kind != AttemptKind::Basic,
             Guard::SpawnLtMax => a.kind.dispatched() && matches!(*e, Event::NotCreated { spawn } if (1..MAX_SPAWN).contains(&spawn)),
             Guard::SpawnEqMax => a.kind.dispatched() && matches!(*e, Event::NotCreated { spawn } if spawn == MAX_SPAWN),
             Guard::PriorStarting => a.kind.dispatched() && a.prior == Some(Starting),
@@ -464,6 +470,8 @@ pub enum Edge {
     A19,
     A19t,
     A20,
+    /// V11: a basic attempt canceled while its create's outcome is unknown.
+    A20u,
     A20a,
     A20b,
     A21,
@@ -490,7 +498,7 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub const ALL: [Edge; 44] = [
+    pub const ALL: [Edge; 45] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -513,6 +521,7 @@ impl Edge {
         Edge::A19,
         Edge::A19t,
         Edge::A20,
+        Edge::A20u,
         Edge::A20a,
         Edge::A20b,
         Edge::A21,
@@ -625,13 +634,10 @@ pub const EDGES: &[Row] = &[
     row(Edge::A18, &[Running, Waiting, Suspended], &[(On::Finishing, Worker)], G::Remote, Phase(Finishing)),
     row(Edge::A19, &[Running, Waiting, Finishing, Unknown], &[(On::Ended, Worker)], G::Remote, Phase(Ended)),
     row(Edge::A19t, &[Running, Waiting, Suspended, Stopping, Unknown], &[(On::Release, Tracker)], G::TrackerOwned, Phase(Ended)),
-    row(
-        Edge::A20,
-        &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing, Unknown],
-        &[(On::Cancel, Owner), (On::Cancel, Controller)],
-        G::Always,
-        Phase(Stopping),
-    ),
+    row(Edge::A20, &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Always, Phase(Stopping)),
+    // V11: from Unknown, a basic attempt keeps its phase (A20u); any other stops.
+    row(Edge::A20, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::NotBasic, Phase(Stopping)),
+    row(Edge::A20u, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Basic, Same),
     row(
         Edge::A20a,
         &[Stopping],
@@ -670,7 +676,7 @@ pub const EDGES: &[Row] = &[
     row(Edge::A31s, &[Stopping], &[(On::BasicCreated, Control)], G::Basic, Same),
     row(Edge::A31ns, &[Stopping], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
     row(Edge::A31us, &[Stopping], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
-    row(Edge::A33, &[Starting, Unknown], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)), // V8
+    row(Edge::A33, &[Starting, Unknown, Stopping], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)), // V8, V11
 ];
 
 /// The edges that create an attempt (§4.2's "none →"). "None" is never an

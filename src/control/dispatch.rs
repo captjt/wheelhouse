@@ -31,7 +31,7 @@ use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, OfferId, RequestId, Revision, RunId, WorkerId};
 use crate::execution::spec::{Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
 use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
-use crate::execution::transition::{self as tr, Actor, AttemptKind, Event};
+use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
 use crate::execution::wire::{self, Command, Lane, Place};
 use crate::execution::worker::{Capacity, WorkerState};
 use crate::hub::{Core, Shared, Unwritable, Who};
@@ -940,7 +940,18 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
         }
         return Ok(());
     };
-    if a.phase == AttemptPhase::Stopping {
+    // V11: a run already canceled is a no-op, in every phase. A basic or
+    // attached attempt in Stopping whose pane is live gets its close again
+    // with `close_pane`: the first one may have failed, or a restart cut it
+    // short (V11b).
+    if r.desired == Desired::Cancel || a.phase == AttemptPhase::Stopping {
+        if req.pane == Pane::Close
+            && a.phase == AttemptPhase::Stopping
+            && !a.kind.dispatched()
+            && let Some(pane) = live_pane(c, a.attempt_ref())?
+        {
+            after.close.push(pane);
+        }
         return Ok(());
     }
     if a.phase == AttemptPhase::Quarantined {
@@ -990,6 +1001,11 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
     })?;
     let mut want = r.clone();
     want.desired = Desired::Cancel;
+    // A20u keeps the attempt's phase (V11a): the run's `desired` is its
+    // change, written here (rev +1).
+    if step.edge == Edge::A20u {
+        want = cs::put_run(c, r, &want, &at)?;
+    }
     let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
     let applied = admit::apply(tx, s, &want, &a, step, Effects { reason: Some(reason_code), by: Some(who), ..Default::default() })?;
     if a.kind.dispatched()
@@ -1117,6 +1133,11 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
         }
     }
     Ok(done)
+}
+
+/// An attempt's pane while its binding is live: (session, block).
+pub fn live_pane(c: &rusqlite::Connection, a: AttemptRef) -> Result<Option<(String, String)>> {
+    Ok(cs::binding_of(c, a)?.filter(|b| b.state == crate::execution::binding::BindingState::Live).and_then(|b| Some((b.session.unwrap_or_default(), b.block?))))
 }
 
 /// The pane a cancel with `keep_pane` would end in its own commit (A19t):

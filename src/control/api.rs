@@ -797,8 +797,8 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
 
 /// A cancel goes to the dispatcher (N3) after this command's checks: the
 /// dispatcher checks them again in its own commit, and keeps the command's
-/// row in it. A second cancel of a run already stopping changes nothing
-/// (A20's note): its row alone is kept.
+/// row in it. A second cancel of a run already canceled changes nothing
+/// there (V11): its row alone is kept.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     let r = {
@@ -818,22 +818,14 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
             e.run = Some(r.run_id);
             return Err(e);
         }
-        return d.cancel(
-            shared,
-            &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
-            &cmd.key(),
-        );
     }
-    let key = cmd.key();
-    shared
-        .lock()
-        .store
-        .write(|tx| match seen(tx.conn(), r.run_id, &key)? {
-            Seen::New => Ok((keep(tx.conn(), r.run_id, &key)?, false)),
-            Seen::Replay(body) => Ok((body, true)),
-            Seen::Conflict(e) => Err(Refused(e).into()),
-        })
-        .map_err(as_api)
+    // A run already canceled goes to the dispatcher too: a no-op there, in
+    // every phase, but for a stuck close it issues again (V11).
+    d.cancel(
+        shared,
+        &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
+        &cmd.key(),
+    )
 }
 
 // ---- GET /api/v1/workers ------------------------------------------------------------------

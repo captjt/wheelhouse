@@ -1798,6 +1798,33 @@ mod tests {
             ended_once(&h, run, &d);
         }
 
+        /// R2-1 (V11a): a basic start's reply is lost (A31u) while its pane
+        /// can't be seen yet; the owner cancels it (A20u: it stays Unknown).
+        /// Its pane then turns up: adopted by its label (A31a), closed as its
+        /// run was canceled, and the tracker ends it `canceled`, once, with
+        /// no pane left on mini.
+        #[tokio::test]
+        async fn r3_v11a_unknown_then_canceled_then_its_pane_turns_up_ends_once() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("v11a").await;
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["open_reply"] = json!("lost");
+                v["hosts"]["mini"]["fail_view"] = json!(true);
+            });
+            let (run, d) = submit(&h, "Reply lost, then canceled");
+            h.until("A31u: its outcome unknown", || attempt(&h, run).phase == AttemptPhase::Unknown).await;
+            let block = h.world.blocks(Some("mini"))[0]["block_id"].as_str().unwrap().to_string();
+            dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None })
+                .unwrap();
+            assert_eq!(attempt(&h, run).phase, AttemptPhase::Unknown, "A20u");
+            h.world.edit(|v| v["hosts"]["mini"]["fail_view"] = json!(false));
+            h.until("its pane, adopted, is closed", || h.world.blocks(Some("mini")).is_empty()).await;
+            crate::agents::gone_for_good(&mut h.shared.lock(), &block);
+            ended_once(&h, run, &d);
+            let asked = crate::control::admit::tests::entries(&h.shared.lock(), &d).into_iter().filter(|e| e.data["event"] == "cancel-requested").count();
+            assert_eq!(asked, 1);
+        }
+
         /// A basic run accepted and placed (A30) on a hub with no loop: its
         /// create is the test's to run.
         fn placed() -> (Shared, crate::control::accept::Accepted) {

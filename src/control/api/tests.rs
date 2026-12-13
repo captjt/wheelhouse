@@ -86,6 +86,10 @@ impl Dispatch for StandIn {
             }
             let r = cs::run(tx.conn(), c.run)?.unwrap();
             anyhow::ensure!(r.revision == c.expected_revision, "stale");
+            // A run already canceled: a no-op (V11), its command kept.
+            if r.desired == Desired::Cancel {
+                return Ok((keep(tx.conn(), c.run, cmd)?, false));
+            }
             let by = s.owner().to_string();
             let current = r.current_n.and_then(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n }).unwrap()).filter(|a| a.phase != AttemptPhase::Ended);
             match current {
@@ -669,7 +673,7 @@ async fn a_cancel_passes_what_it_was_asked_and_a_second_is_a_no_op() {
     let rev = v["run"]["revision"].as_u64().unwrap();
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000002", "action": "cancel", "expected_revision": rev })).await;
     assert_eq!((st, v["run"]["revision"].as_u64()), (StatusCode::OK, Some(rev)), "{v}");
-    assert_eq!(hub.d.cancels.lock().unwrap().len(), 1, "not asked again");
+    assert_eq!(hub.d.cancels.lock().unwrap().len(), 2, "asked again (V11): a no-op there");
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000003", "action": "cancel", "expected_revision": rev, "expected_attempt": 2 })).await;
     assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("stale_revision"), Some(rev)), "{v}");
 }

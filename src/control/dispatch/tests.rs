@@ -1057,3 +1057,19 @@ fn a_share_cancels_the_runs_not_yet_on_a_pane() {
     let e = entries(&core, &d);
     assert!(e.iter().any(|x| x.data["event"] == "cancel-requested" && x.data["run"] == acc.run.hex()), "on {d}'s own record");
 }
+
+/// R2-1, path 2 (V11a): a cancel of a run already at `desired = cancel` is a
+/// no-op 200 in every phase. Here A31us's state (Unknown, from Stopping):
+/// before V11 a second cancel took A20 again, a second `cancel-requested`,
+/// back to Stopping.
+#[test]
+fn r3_v11a_a_second_cancel_of_a_canceled_run_writes_nothing() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdce", "rex:mini");
+    let first = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let n = entries(&core, &acc.docket).len();
+    let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(again.revision, first.revision, "nothing written");
+    assert_eq!(entries(&core, &acc.docket).len(), n, "one cancel-requested");
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
+}

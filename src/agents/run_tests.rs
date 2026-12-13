@@ -1016,3 +1016,23 @@ fn before_release_writes_the_panes_pending_turn_first() {
     before_release(&mut core, "block:br").unwrap();
     assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n + 1, "once");
 }
+
+// ==== Review m1-d1 r2: V11 ====
+
+/// R2-1 (V11a, A20u; the reviewer's probe): a basic run whose create's
+/// outcome was unknown (A31u) is canceled. It keeps its phase, Unknown with
+/// `desired = cancel`, and when its pane turns up, A31a adopts it on its own
+/// docket (the control plane then closes it, V10). Before V11 the cancel
+/// took it to Stopping, its pane got M0's plain claim, and nothing ended it.
+#[test]
+fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "A20u keeps it Unknown");
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().desired, crate::execution::state::Desired::Cancel);
+    on_host(&mut core, "mini", "block:bu1", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a adopted its pane");
+    assert_eq!(core.agents.by_block.get("block:bu1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "on its own docket");
+}
