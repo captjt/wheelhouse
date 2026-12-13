@@ -327,3 +327,19 @@ async fn the_two_followers_give_one_mirror_on_a_scratch_rex() {
     cli.abort();
     api.abort();
 }
+
+/// N1 (review r1): while events were missed, no pane on that server reads
+/// gone for want of a read: one created in the window and absent from the
+/// mirror is unknown until the full re-read lands.
+#[test]
+fn missed_events_never_show_an_unread_pane_gone() {
+    let mut core = crate::hub::test_core();
+    core.mirror.set_link(Kind::Rex, true, None, true);
+    let session =
+        crate::mirror::Session { runtime: Kind::Rex, session_id: "session:wh".into(), label: "wheelhouse".into(), windows: vec![], host: None, coverage: Coverage::Complete };
+    let _ = core.mirror.apply_session(crate::mirror::SessionSnapshot { session, blocks: vec![("block:a".into(), "a".into(), TERMINAL.into(), None)] });
+    core.mirror.apply_pane_status("session:wh", "block:a", vec![], None, None);
+    assert_eq!(core.mirror.seen("block:new"), crate::mirror::Seen::Gone, "read in full: a pane it doesn't have is gone");
+    missed_events(&mut core, None);
+    assert_eq!(core.mirror.seen("block:new"), crate::mirror::Seen::Unknown, "events were missed: unknown until read again");
+}

@@ -731,7 +731,8 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
     loop {
-        let switches = adapter.map(|a| *a.switches().borrow());
+        // Counted before the backend is read: a switch in between is seen (M3-C r1 N3).
+        let switches = adapter.map(|a| a.switch_count());
         let api = match adapter {
             Some(a) => a.api_client().await,
             None => Ok(None),
@@ -741,9 +742,9 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
             Ok(Some(client)) => {
                 said_missing = false;
                 let follow = follow_api_once(&shared, client);
-                match adapter {
-                    Some(a) => a.until_switched(follow).await,
-                    None => follow.await,
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, follow).await,
+                    _ => follow.await,
                 }
                 .err()
                 .map(|e| format!("{e:#}"))
@@ -769,7 +770,7 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
                                 continue;
                             }
                             let _ = a
-                                .until_switched(async {
+                                .until_switched_from(switches.unwrap_or_default(), async {
                                     sleep(Duration::from_secs(60)).await;
                                     Ok(())
                                 })
@@ -780,9 +781,9 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
                     continue;
                 }
                 said_missing = false;
-                match adapter {
-                    Some(a) => a.until_switched(follow_once(&shared, &rex)).await,
-                    None => follow_once(&shared, &rex).await,
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, follow_once(&shared, &rex)).await,
+                    _ => follow_once(&shared, &rex).await,
                 }
                 .err()
                 .map(|e| format!("{e:#}"))
@@ -796,7 +797,7 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
         }
         say!("lost {name}: {}", err.as_deref().unwrap_or("event stream ended"));
         // Switched: followed again at once, on the other backend.
-        if adapter.map(|a| *a.switches().borrow()) != switches {
+        if adapter.map(|a| a.switch_count()) != switches {
             backoff = Duration::from_secs(1);
             continue;
         }
@@ -1025,12 +1026,18 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
 /// Events from a server were missed (rex-rs's `EventsLost`): what the
 /// mirror holds of it is read in part until a full read lands. Every pane
 /// on it is read again, its status included, since a missed event may
-/// have changed it.
+/// have changed it; and every session on it is unread (`Failed`), so a
+/// pane made in the window and missing from the mirror is unknown, never
+/// gone (M3-C r1 N1).
 fn missed_events(core: &mut crate::hub::Core, server: Option<&str>) {
     for p in core.mirror.panes.values_mut().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server) {
         if p.coverage == Coverage::Complete {
             p.coverage = Coverage::Partial;
         }
+    }
+    let sessions: Vec<String> = core.mirror.sessions.values().filter(|s| s.runtime == Kind::Rex && s.host.as_deref() == server).map(|s| s.session_id.clone()).collect();
+    for sid in sessions {
+        core.mirror.unread_session(Kind::Rex, server, &sid);
     }
     let link = match server {
         None => core.mirror.links.get_mut(&Kind::Rex),
