@@ -1073,3 +1073,72 @@ fn r3_v11a_a_second_cancel_of_a_canceled_run_writes_nothing() {
     assert_eq!(entries(&core, &acc.docket).len(), n, "one cancel-requested");
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
 }
+
+// ==== Review m1-d1 r2: V11d, the share ====
+
+/// A local start, accepted and placed through the dispatcher (no route).
+fn start_here(h: &Scratch, prompt: &str) -> (RunId, String) {
+    let b = crate::control::normalize::Legacy { app: "claude".into(), cwd: h.work.to_string_lossy().into(), prompt: Some(prompt.into()), ..Default::default() };
+    let worker = h.shared.lock().runs.embedded();
+    let spec = crate::control::normalize::legacy(&b, &crate::control::normalize::Ctx::here(worker)).unwrap();
+    let acc = submit_spec(&h.shared, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    (acc.run, acc.docket)
+}
+
+fn current(h: &Scratch, run: RunId) -> cs::AttemptRow {
+    let c = h.shared.lock();
+    let r = cs::run(c.store.conn(), run).unwrap().unwrap();
+    cs::attempt(c.store.conn(), AttemptRef { run, n: r.current_n.unwrap() }).unwrap().unwrap()
+}
+
+/// R2-2 (V11d): a share with an embedded run starting on the docket (Rex
+/// slow to open its pane). The share cancels it and waits, without the
+/// lock, for it to end: it ends `canceled`, once, before the alias, and no
+/// pane is left in Rex.
+#[tokio::test]
+async fn r3_v11d_a_share_cancels_a_starting_run_and_waits_for_it_to_end() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("v11dstart", json!({ "open_delay": 2 })).await;
+    let (run, d) = start_here(&h, "Started as it's shared");
+    h.until("it's starting", || current(&h, run).phase == AttemptPhase::Starting).await;
+    clear_for_share(&h.shared, &d, Duration::from_secs(30)).await.unwrap();
+    let a = current(&h, run);
+    assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Canceled)));
+    let ended = entries(&h.shared.lock(), &d).into_iter().filter(|e| e.data["event"] == "ended").count();
+    assert_eq!(ended, 1, "one run ended, on its own record");
+    h.until("no pane left in Rex", || h.world.blocks(None).is_empty()).await;
+}
+
+/// V11d: a run canceled for the share that doesn't end within the wait
+/// refuses the share, naming it and what to do.
+#[tokio::test]
+async fn r3_v11d_a_run_that_wont_end_refuses_the_share() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Scratch::new("v11dslow", json!({ "open_delay": 6 })).await;
+    let (run, d) = start_here(&h, "Slow to stop");
+    h.until("it's starting", || current(&h, run).phase == AttemptPhase::Starting).await;
+    let alias = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().alias();
+    let e = clear_for_share(&h.shared, &d, Duration::from_millis(500)).await.unwrap_err();
+    assert!(e.starts_with(&format!("{d} wasn't shared: ")) && e.contains(&format!("{alias} (stopping)")) && e.contains(&format!("wh run show {alias}")), "{e}");
+    h.until("it ends after all", || current(&h, run).phase == AttemptPhase::Ended).await;
+}
+
+/// R2-1 by the share (V11d): a basic run whose create's outcome is unknown
+/// is canceled (A20u: it stays Unknown); its pane doesn't turn up within
+/// the wait, so it's marked lost (A28), `via: share`, held until absence
+/// proof, and audited `shared`. One `run ended`.
+#[tokio::test]
+async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "abababababababababababababababac", "rex:mini");
+    let shared = Shared::new(core);
+    clear_for_share(&shared, &acc.docket, Duration::from_millis(300)).await.unwrap();
+    let core = shared.lock();
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.held), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Lost), true));
+    let ends: Vec<_> = entries(&core, &acc.docket).into_iter().filter(|e| e.data["event"] == "ended").collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!((ends[0].data["outcome"].as_str(), ends[0].data["via"].as_str()), (Some("lost"), Some("share")));
+    let why: String = core.store.conn().query_row("SELECT reason FROM exec_audit WHERE action = 'mark_lost'", [], |r| r.get(0)).unwrap();
+    assert_eq!(why, "shared");
+}

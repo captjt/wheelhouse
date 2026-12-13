@@ -1061,3 +1061,28 @@ fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
     let q = crate::control::record_outbox::queued(core.store.conn(), &acc.docket).unwrap();
     assert!(q.iter().any(|x| x.kind == "claim"), "its claim waits for the pen: {:?}", q.iter().map(|x| &x.kind).collect::<Vec<_>>());
 }
+
+/// V11d's backstop (review m1-d1 r2 R2-2, reviewer B's probe): a run on a
+/// docket canceled as it's shared, whose worker's `Stopped` comes after the
+/// alias. The admitted transition commits all the same (A21: ended), and
+/// its entries are dropped, said in its `exec_events` row. Before, the
+/// event was refused and the attempt stayed Stopping, holding its slot.
+#[test]
+fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
+    use crate::execution::wire::EventBody;
+    let mut core = at::core();
+    in_workspace(&mut core);
+    let (acc, me, _, _) = at::registered(&mut core, "abababababababababababababababab", "block:sh1");
+    let d = acc.docket.clone();
+    as_share_does(&mut core, &d, "ACME-1");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "canceled before the share");
+    let stopped = EventBody::Stopped { never_started: true, process_gone: false, workspace: crate::execution::wire::WorkspaceDisposition::Released };
+    let stream = format!("attempt:{}.{}", me.run.hex(), me.n);
+    let committed: i64 = core.store.conn().query_row("SELECT COALESCE(MAX(committed), 0) FROM exec_cursors WHERE stream = ?1", [&stream], |r| r.get(0)).unwrap_or(0);
+    crate::control::admit::batch(&mut core, &at::principal(), &[at::event(me, committed as u64 + 1, &stopped)]).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "it ends once the alias is made");
+    let (disposition, entry): (String, Option<String>) =
+        core.store.conn().query_row("SELECT disposition, entry FROM exec_events WHERE stream = ?1 ORDER BY rowid DESC LIMIT 1", [&stream], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(disposition, "admitted");
+    assert!(entry.as_deref().is_some_and(|e| e.starts_with("dropped: ") && e.contains("was shared after it")), "{entry:?}");
+}

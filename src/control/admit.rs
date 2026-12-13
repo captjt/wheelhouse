@@ -62,6 +62,8 @@ pub struct Effects {
     pub by: Option<String>,
     /// A28 on `mark_lost` (V8): the attempt keeps its slot and lock.
     pub hold: bool,
+    /// What ended it, said on its `run ended`: `share` (V11d).
+    pub via: Option<&'static str>,
 }
 
 /// What `apply` committed.
@@ -252,6 +254,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             && matches!(step.edge, Edge::A27 | Edge::A28)
         {
             d["by"] = Value::String(by.clone());
+        }
+        if let Some(via) = fx.via {
+            d["via"] = Value::String(via.into());
         }
         put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         // A docket made for a run that never started goes, the reason
@@ -873,9 +878,17 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
     follow_up(tx, &run, &applied, step, &body)?;
-    let entry = applied.written.iter().find_map(|w| match w {
+    // The entry it produced; or, when its docket was shared after the fact,
+    // that its entries were dropped (V11d's backstop).
+    let stored = applied.written.iter().find_map(|w| match w {
         Written::Stored(st) => Some(st.id.clone()),
-        Written::Queued(_) => None,
+        _ => None,
+    });
+    let entry = stored.or_else(|| {
+        applied.written.iter().find_map(|w| match w {
+            Written::Dropped(why) => Some(format!("dropped: {why}")),
+            _ => None,
+        })
     });
     Ok((Disposition::Admitted, None, entry))
 }

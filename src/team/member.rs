@@ -930,6 +930,10 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         ensure!(!matches!(st.protocol.as_str(), "review" | "build"), "{local} is {}'s; sharing protocol dockets comes later", st.protocol);
         st
     };
+    // V11d: the docket keeps no live run once it's shared (N9). Each one not
+    // on a tracked pane is canceled and waited for, without the lock; one
+    // that won't end refuses the share, and nothing moves.
+    crate::control::dispatch::clear_for_share(shared, local, crate::control::dispatch::SHARE_WAIT).await.map_err(|e| anyhow!(e))?;
     // The local history stays here: it has your approvals and prompts in it,
     // unredacted. The share names it by its head, so you can show it later.
     let id = open_shared(shared, json!({ "local": local, "head": st.head, "entries": st.entries, "title": st.title, "status": st.status, "protocol": st.protocol, "intent": st.intent.as_ref().map(|i| i.body.clone()) }), vec![]).await?;

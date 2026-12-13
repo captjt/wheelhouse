@@ -2654,6 +2654,8 @@ Offers, reservations, preparation progress, allocations, capacity, inventory, ex
 
 Shared (Teams) dockets stay outside the run model in M1 and M2 (N9, extending Q8). A start, a `wh join` or a `wh leave` on a shared docket (`team.shares(docket)`) takes the legacy path: M0's `start::start` and `settle`, and today's join and leave. No run, attempt or binding is made, and the shared record is written exactly as today, through `team::member::append` and the workspace outbox. Those appends can't share a `Core::commit`, and Teams is a non-regression in v1 (T17). `POST /api/v1/runs` refuses a shared docket: 422 `invalid_spec` ("shared dockets aren't in Fleet v2 yet"). Revisit with W16.
 
+**Sharing a docket that has runs (V11d).** A shared docket has no runs (N9), so `team::member::share` leaves none live before the alias. A run on a pane the tracker follows ends on the docket's own record as M1-D2 wrote it (`exited`, `left`, `via: share`). Every other live run is canceled (R2 in the queue; A20, or A20u for a basic one in Unknown), and the share, which is async, then waits without the hub lock, up to 45 s (a basic create's wait and a margin), for each to end. A basic run still Unknown after that is marked lost (A28, `lost`, `via: share`, audited with reason `shared`) and held until absence proof; its pane, if it turns up, takes M0's path onto the shared docket, as M0's unknown start then shared did. Any other run still live refuses the share: nothing moves, and the message names each run and what to do (`wh run show …`, then share again). The backstop: an admitted transition never fails because its docket was shared after the fact (`Unwritable::Shared`). It commits, and its record entries are dropped, with a log line naming the run and the entry and a `dropped: …` note in its `exec_events` row.
+
 ### 6.5 Fixtures and views
 
 - `tests/fixtures/execution/v1/record.json` holds every `observed run` data shape and the enriched `claim` and `release`. A test folds them with `fold::fold` and asserts the state equals the fold of the same entries without the new fields (the fold ignores them).
@@ -2738,6 +2740,7 @@ A grep for `rt.open(`, `panes::open`, `open_in(` and `open_role(` on the M1 head
 | The pen came back and the pane's agent left meanwhile | `agents::settle` (M0 `src/agents.rs:168–184`, called from `fleet/follow.rs:796`) → `release` | `exited`, `pane_closed` or `agent_exited` (note) |
 | A cancel with `keep_pane` | the cancel's own commit → `release_only` | `canceled`, `canceled_by_owner` (N3) |
 | A cancel with `close_pane` of an attached or basic run | the control plane closes the pane after the commit, then `tick` | `canceled`, `canceled_by_owner` (N3) |
+| A cancel of a run already canceled (V11) | nothing: a no-op 200 in every phase; with `close_pane`, a basic or attached attempt in Stopping whose pane is live gets its close again, as each liveness sweep does (§4.6) | (as the first cancel's) |
 | The agent's exec failed (`/exec {ok: false}`) | the `/exec` handler → `release` | `failed`, `exec_failed` (N10) |
 
 A `/clear` on a fresh docket, which today re-claims without a release (`agents::hook`'s `fresh` branch), also ends the attempt with `new_session`. In M2 a remote attempt's `/clear` ends the same way, through the worker's `Ended` (B3 note).

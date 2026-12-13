@@ -630,7 +630,7 @@ fn remember(c: &Connection, r: &RunRow, cmd: &CommandBody, body: &str) -> Result
 }
 
 /// An owner's word on a run, kept with its reason (`exec_audit`).
-fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
+pub(crate) fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
     c.execute(
         "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![crate::time::now_ms(), OWNER, action, format!("run:{}", r.run_id.hex()), reason],
