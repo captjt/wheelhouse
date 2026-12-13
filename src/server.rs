@@ -148,6 +148,7 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::control::enroll::routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::worker::remote::routes())
+        .merge(crate::worker::status::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))

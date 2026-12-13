@@ -1,0 +1,226 @@
+//! `wh worker status` (docs/fleet-v2.md §23.4): this Mac's worker as its own
+//! journal and memory have it, never a control plane's view. Built from
+//! read-only accessors each owner keeps (M3r1-B4): the Rex adapter's backend
+//! and why (M3-C), each pin's link and the rotation (M3-E, `Worker::status`),
+//! the isolated worktrees (M3-I, `workspace::list`), and the journal's
+//! reservations, launches and partition.
+//!
+//! `GET /api/v1/worker/status` serves it on the hub's own listeners. M2's
+//! `controls` (each pin with its link and outbox, as `Worker::status`
+//! gives them) stay beside §23.4's `links`, for older readers.
+
+use anyhow::Result;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::Worker;
+use super::workspace::WorkspaceStatus;
+use crate::execution::ids::{BootId, ControlId, WorkerId};
+use crate::execution::journal::{JournalLaunch, JournalReservation, ReservationState};
+use crate::execution::wire::Coverage;
+
+/// §23.4's `WorkerStatus`, with M2's per-pin view kept beside it.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerStatus {
+    pub worker: WorkerId,
+    /// Its key's ID, as its control planes pinned it.
+    pub key: String,
+    pub boot: BootId,
+    /// `api` or `cli`, and why (§22.3): `cli: execution.rex is cli`.
+    pub backend: String,
+    pub rex: RexStatus,
+    pub coverage: Coverage,
+    pub journal: JournalStatus,
+    /// One per control plane it's pinned to.
+    pub links: Vec<LinkStatus>,
+    /// Held, preparing or launched: what it has taken and not ended.
+    pub reservations: Vec<JournalReservation>,
+    /// Launched and not ended.
+    pub launches: Vec<JournalLaunch>,
+    /// Panes held for remote control planes (B6).
+    pub partition: u32,
+    /// Isolated worktrees under its `ws/` (§18.11): in use, kept, foreign.
+    pub workspaces: Vec<WorkspaceStatus>,
+    /// Its attempts not ended, every control plane's.
+    pub live: u64,
+    /// A rotation under way (`pending`: whose), and why its finisher stopped.
+    pub rotation: Value,
+    /// M2's view of each pin, its link and its outbox (`Worker::status`).
+    pub controls: Vec<Value>,
+}
+
+/// The local Rex: its server's ids (`RuntimeCap`'s instance and boot), the
+/// backend in use and why, and `execution.rex` as set.
+#[derive(Clone, Debug, Serialize)]
+pub struct RexStatus {
+    pub instance: String,
+    pub boot: String,
+    pub backend: String,
+    pub why: String,
+    pub setting: String,
+}
+
+/// The worker's journal (§5.3): where it is, how big, and whether it reads.
+#[derive(Clone, Debug, Serialize)]
+pub struct JournalStatus {
+    pub path: String,
+    /// The database and its write-ahead log.
+    pub bytes: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+}
+
+/// One link to a control plane (§23.4).
+#[derive(Clone, Debug, Serialize)]
+pub struct LinkStatus {
+    pub control: ControlId,
+    pub endpoint: String,
+    pub label: String,
+    pub worker: WorkerId,
+    pub enrollment: u32,
+    /// `registering`, `linked`, `backing_off` or `stopped`.
+    pub state: String,
+    /// Why it's backing off or stopped: revoked, not enrolled, a clone, an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub connection: u64,
+    pub last_exchange_at: Option<String>,
+    /// The link's backoff isn't kept where this reads: 0.
+    pub backoff_ms: u64,
+    pub unacked_events: u32,
+    pub outbox_full: bool,
+    pub draining: bool,
+}
+
+/// The `state` §23.4 names for the link's own word (`Worker::status`):
+/// connecting → registering; waiting, failed → backing off.
+fn link_state(pin_stopped: bool, state: &str) -> &'static str {
+    match (pin_stopped, state) {
+        (true, _) | (_, "stopped") => "stopped",
+        (_, "linked") => "linked",
+        (_, "waiting" | "failed") => "backing_off",
+        _ => "registering",
+    }
+}
+
+/// §23.4's links, from M2's per-pin view: `now_ms` is the wall clock (Unix
+/// ms) the last exchange's age counts back from.
+pub fn links_of(controls: &[Value], now_ms: i64) -> Vec<LinkStatus> {
+    controls
+        .iter()
+        .filter_map(|c| {
+            let l = &c["link"];
+            let stopped = c["stopped"].as_str();
+            let why = stopped.or_else(|| l["error"].as_str()).map(str::to_string);
+            let last = l["last_exchange_ms"].as_u64().and_then(|ms| crate::time::from_unix_ms(now_ms - ms as i64));
+            Some(LinkStatus {
+                control: serde_json::from_value(c["control"].clone()).ok()?,
+                endpoint: c["endpoint"].as_str().unwrap_or_default().to_string(),
+                label: c["label"].as_str().unwrap_or_default().to_string(),
+                worker: serde_json::from_value(c["worker"].clone()).ok()?,
+                enrollment: c["enrollment"].as_u64().unwrap_or(0) as u32,
+                state: link_state(stopped.is_some(), l["state"].as_str().unwrap_or_default()).to_string(),
+                why,
+                connection: l["connection"].as_u64().unwrap_or(0),
+                last_exchange_at: last,
+                backoff_ms: 0,
+                unacked_events: c["outbox"]["unacked"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+                outbox_full: c["outbox"]["full"] == true,
+                draining: l["draining"] == true,
+            })
+        })
+        .collect()
+}
+
+/// The coverage of the worker's Rex as its inventory reports it.
+fn coverage_of(c: crate::mirror::Coverage) -> Coverage {
+    match c {
+        crate::mirror::Coverage::Complete => Coverage::Complete,
+        crate::mirror::Coverage::Partial => Coverage::Partial { missing: vec![] },
+        crate::mirror::Coverage::Failed => Coverage::Failed { why: "Rex isn't read now".into() },
+    }
+}
+
+/// The journal's path and size, and whether a read of it works now.
+fn journal_status(w: &Worker) -> JournalStatus {
+    let path = w.journal(|j| Ok(j.path().to_path_buf())).unwrap_or_default();
+    let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+    let bytes = size(&path) + size(&wal);
+    let fault = w.read(|t| t.reservations().map(|_| ())).err().map(|e| format!("{e:#}"));
+    JournalStatus { path: path.to_string_lossy().into_owned(), bytes, ok: fault.is_none(), fault }
+}
+
+/// §23.4's `worker::status::status()`: read-only, and blocking (it sizes
+/// each worktree), so call it off the async threads.
+pub fn status(w: &Worker) -> Result<WorkerStatus> {
+    let m2 = w.status()?;
+    let controls: Vec<Value> = m2["controls"].as_array().cloned().unwrap_or_default();
+    let now = time::OffsetDateTime::now_utc();
+    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    let in_use = w.rex.in_use();
+    let ids = w.rex.ids();
+    let setting = match w.rex.setting() {
+        super::rex::RexSetting::Auto => "auto",
+        super::rex::RexSetting::Api => "api",
+        super::rex::RexSetting::Cli => "cli",
+    };
+    let (reservations, launches) = w.read(|t| {
+        let r: Vec<JournalReservation> = t
+            .reservations()?
+            .into_iter()
+            .filter(|r| matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched))
+            .map(|r| r.view())
+            .collect();
+        let l: Vec<JournalLaunch> = super::open_launches(t)?.iter().map(|l| l.view()).collect();
+        Ok((r, l))
+    })?;
+    let workspaces = super::workspace::list(w)?;
+    Ok(WorkerStatus {
+        worker: w.worker,
+        key: w.signer.keyid(),
+        boot: w.boot,
+        backend: in_use.why.clone(),
+        rex: RexStatus { instance: ids.instance, boot: ids.boot, backend: in_use.backend.to_string(), why: in_use.why, setting: setting.to_string() },
+        coverage: coverage_of(w.observe.coverage()),
+        journal: journal_status(w),
+        links: links_of(&controls, now_ms),
+        live: launches.len() as u64,
+        reservations,
+        launches,
+        partition: w.partition.remotes().len().min(u32::MAX as usize) as u32,
+        workspaces,
+        rotation: m2.get("rotation").cloned().unwrap_or(json!({ "pending": null, "stopped": null })),
+        controls,
+    })
+}
+
+/// `GET /api/v1/worker/status`: this hub's worker's status (§23.4).
+pub fn routes() -> Router<crate::hub::Shared> {
+    Router::new().route("/api/v1/worker/status", get(status_route))
+}
+
+async fn status_route(State(shared): State<crate::hub::Shared>) -> Response {
+    use crate::execution::codes::ErrorCode;
+    let fail = |code: ErrorCode, msg: String| {
+        let e = crate::control::accept::api_error(code, msg);
+        (StatusCode::from_u16(code.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), axum::Json(json!({ "error": e }))).into_response()
+    };
+    let Some(w) = shared.lock().runs.worker.clone().or_else(super::installed) else {
+        return fail(ErrorCode::NotFound, "This hub runs no worker.".into());
+    };
+    match tokio::task::spawn_blocking(move || status(&w)).await {
+        Ok(Ok(s)) => axum::Json(s).into_response(),
+        Ok(Err(e)) => fail(ErrorCode::Unavailable, format!("The worker's status didn't read: {e:#}.")),
+        Err(e) => fail(ErrorCode::Unavailable, format!("The worker's status didn't read: {e}.")),
+    }
+}
+
+#[cfg(test)]
+mod tests;
