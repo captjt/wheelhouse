@@ -26,6 +26,7 @@
 //!   run command that's the Studio's, sent there (§11, S9).
 //! - `views`: what the owner API and the change feed serve for a run, a
 //!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
+//! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
 
 pub mod accept;
 pub mod admit;
@@ -38,6 +39,7 @@ pub mod enroll;
 pub mod forward;
 pub mod liveness;
 pub mod normalize;
+pub mod pools;
 pub mod record_outbox;
 pub mod store;
 pub mod views;
