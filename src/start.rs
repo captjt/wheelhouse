@@ -2643,6 +2643,61 @@ mod tests {
             assert_eq!(core.agents.by_block.get(&block).map(|t| t.docket.clone()), Some(d1.clone()), "still followed on {d1}");
         }
 
+        /// R5-3 (review m1-f r2): V13a's sweep read what to close again under
+        /// the hub lock, then closed each pane after, without it. A pane
+        /// whose binding moved meanwhile was closed all the same: here, two
+        /// canceled join runs whose closes Rex refused; while the sweep
+        /// closes the first (Rex slow), the second's pane joins another
+        /// docket, which ends its run (B3) and binds it to the new one. The
+        /// sweep then closed the new run's pane. Each close is checked again
+        /// under the lock now, just before it's made.
+        #[tokio::test]
+        async fn r5_3_the_sweep_closes_no_pane_whose_binding_moved_since_it_read() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5s3").await;
+            let at = crate::time::now();
+            let pane = |b: &str| json!({ "block_id": b, "label": b.trim_start_matches("block:"), "cwd": "/srv", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": at }] });
+            h.world.edit(|v| {
+                v["sessions"] = json!([{ "session_id": "session:here-s3", "label": "wheelhouse", "windows": [{ "window_id": "window:s3", "label": "s3", "blocks": [pane("block:s3-a"), pane("block:s3-b")] }] }]);
+            });
+            h.until("the tracker follows both", || ["block:s3-a", "block:s3-b"].iter().all(|b| h.shared.lock().agents.by_block.contains_key(*b))).await;
+            // Rex refuses the cancels' closes: both runs stay Stopping, on their panes.
+            h.world.edit(|v| v["fail_close"] = json!(2));
+            let mut runs = Vec::new();
+            for b in ["block:s3-a", "block:s3-b"] {
+                let d = h.shared.lock().open(&crate::hub::Who::Owner, b, json!({ "protocol": "none" })).unwrap();
+                crate::agents::join(&mut h.shared.lock(), b, &d, None).unwrap();
+                let run = cs::runs_on(h.shared.lock().store.conn(), &d).unwrap()[0].run_id;
+                cancel(&h, run);
+                runs.push((run, b));
+            }
+            h.until("both closes were refused", || h.world.read()["fail_close"] == json!(0)).await;
+            for (run, _) in &runs {
+                assert_eq!(attempt(&h, *run).phase, AttemptPhase::Stopping);
+            }
+            // The sweep closes them again in its order (by run): the first slowly.
+            runs.sort_by_key(|(r, _)| r.hex());
+            let (first, second) = (runs[0].1, runs[1].1);
+            h.world.edit(|v| v["close_delay"] = json!(1));
+            let shared = h.shared.clone();
+            let sweep = tokio::spawn(async move {
+                let now = std::time::Instant::now();
+                let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
+                crate::control::liveness::sweep(&shared, &mut st, now).await
+            });
+            h.until("the sweep's first close is under way", || h.world.read()["closing"].as_u64().unwrap_or(0) >= 1).await;
+            // Meanwhile the second pane joins another docket: its run ends (B3).
+            let d3 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined meanwhile", json!({ "protocol": "none" })).unwrap();
+            crate::agents::join(&mut h.shared.lock(), second, &d3, None).unwrap();
+            let run3 = cs::runs_on(h.shared.lock().store.conn(), &d3).unwrap()[0].run_id;
+            assert_eq!(attempt(&h, run3).phase, AttemptPhase::Running);
+            sweep.await.unwrap();
+            let here = |b: &str| h.world.blocks(None).iter().any(|x| x["block_id"] == b);
+            assert!(!here(first), "the first canceled pane closed again");
+            assert!(here(second), "the sweep closed {second}, which {d3}'s run holds now");
+            assert_eq!(attempt(&h, run3).phase, AttemptPhase::Running, "{d3}'s run runs on");
+        }
+
         /// A canceled basic run whose create's reply is held, then lost
         /// (A31us), marked lost by its owner (A28: held, a binding with a
         /// name and no pane). The pane is out of mini's list until the test

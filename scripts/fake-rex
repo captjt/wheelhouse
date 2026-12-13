@@ -25,7 +25,9 @@
 # first (counting each wait in "opening"); and "fail_rename": N names a new
 # session's first pane after its program, as Rex does, and fails the next N
 # `block rename` calls.
-# "fail_hosts": N fails the next N `rex hosts` listings.
+# "fail_hosts": N fails the next N `rex hosts` listings. "close_delay": N
+# waits N seconds before each `block close` (counting each wait in
+# "closing"), so a test can change things while a close is under way.
 # Reads that fail alone, the rest answering: "fail_view" (a session's
 # session.view), "fail_status" (a pane's program_status) and "fail_process"
 # (a pane's process), each true for every one or a list of the session or
@@ -521,6 +523,11 @@ case "${1:-}" in
         # with it; a program it really runs is ended, as Rex hangs it up.
         # The next "fail_close" closes fail, the pane staying. Two closes at
         # once may both fail on its last one; it never goes below zero.
+        delay=$(q '$w.close_delay // 0')
+        if [ "$delay" != 0 ]; then
+          edit '.closing = ((.closing // 0) + 1)'
+          sleep "$delay"
+        fi
         if [ "$(q '($w.fail_close // 0) > 0')" = true ]; then
           edit '.fail_close |= (if (. // 0) > 0 then . - 1 else 0 end)'
           echo "Error: block close: the pane didn't close" >&2
