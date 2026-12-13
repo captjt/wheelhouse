@@ -42,6 +42,30 @@ fn in_flight() -> DeliveryDisposition {
     DeliveryDisposition::Uncertain { why: "it was being typed".into() }
 }
 
+/// What a second tap on a prompt whose first answer may not have gone in is told.
+pub const ANSWERED_UNSURE: &str = "That prompt was answered from Wheelhouse already, and the key may not have gone in. Answer it in Rex.";
+
+/// Whether an answer reached the worker past its ttl, by this clock.
+fn late(a: &Answer) -> bool {
+    (crate::fleet::link::now_ms().max(0) as u64).saturating_sub(a.issued_at_ms) > u64::from(a.ttl_ms)
+}
+
+/// §8.6 step 4 at boot: a delivery or answer journaled with no disposition
+/// (the worker stopped while typing it or pressing its key) is uncertain
+/// now, and said so as `Delivered`, so its control plane's row settles
+/// (M2-D r1). On its attempt's stream when the binding is that control
+/// plane's launch here, else on the principal stream, as [`Worker::tell`].
+pub fn settle_at_boot(t: &super::journal::Tx<'_>) -> anyhow::Result<()> {
+    for (control, delivery, binding, disposition) in t.settle_deliveries()? {
+        let stream = match t.latest_launch(binding)?.filter(|l| l.control == control) {
+            Some(l) => Stream::Attempt { attempt: l.attempt },
+            None => Stream::Principal,
+        };
+        t.event(control, &stream, Lane::Input, &EventBody::Delivered { delivery, disposition })?;
+    }
+    Ok(())
+}
+
 /// The journal's row for "this prompt was answered": one per binding and
 /// prompt digest, so a second nonce for the same prompt presses nothing.
 pub fn answered_id(binding: BindingId, prompt: &crate::execution::ids::Digest) -> DeliveryId {
@@ -102,9 +126,9 @@ impl Worker {
     fn settle_once(&self, control: ControlId, id: DeliveryId, binding: BindingId, generation: BindingGen, disp: DeliveryDisposition) -> DeliveryDisposition {
         let r = self.tx(|t| {
             if !t.put_delivery(control, id, binding, generation)? {
-                return Ok(Err(t.delivery(id)?.flatten()));
+                return Ok(Err(t.delivery(control, id)?.flatten()));
             }
-            t.set_delivery(id, &disp)?;
+            t.set_delivery(control, id, &disp)?;
             Ok(Ok(()))
         });
         match r {
@@ -114,9 +138,10 @@ impl Worker {
         }
     }
 
-    /// A seen ID's first disposition, as a duplicate.
-    fn seen(&self, id: DeliveryId) -> Option<DeliveryDisposition> {
-        match self.read(|t| t.delivery(id)) {
+    /// An ID `control` used before: its first disposition, as a duplicate.
+    /// Another control plane's IDs are its own (M2-D r1).
+    fn seen(&self, control: ControlId, id: DeliveryId) -> Option<DeliveryDisposition> {
+        match self.read(|t| t.delivery(control, id)) {
             Ok(Some(first)) => Some(DeliveryDisposition::Duplicate { first: Box::new(first.unwrap_or_else(in_flight)) }),
             Ok(None) => None,
             Err(e) => Some(DeliveryDisposition::Uncertain { why: format!("{e:#}") }),
@@ -125,7 +150,7 @@ impl Worker {
 
     async fn deliver_inner(&self, control: ControlId, d: &Delivery) -> DeliveryDisposition {
         // Rule 4: one delivery ID, delivered at most once; a repeat gets its first disposition.
-        if let Some(dup) = self.seen(d.delivery) {
+        if let Some(dup) = self.seen(control, d.delivery) {
             return dup;
         }
         let settle = |disp| self.settle_once(control, d.delivery, d.binding, d.generation, disp);
@@ -151,7 +176,7 @@ impl Worker {
         // Rule 3: the intent before typing; a failure after the text may
         // have reached the pane is uncertain, and never retyped.
         if !matches!(self.tx(|t| t.put_delivery(control, d.delivery, d.binding, d.generation)), Ok(true)) {
-            return self.seen(d.delivery).unwrap_or_else(|| DeliveryDisposition::Duplicate { first: Box::new(in_flight()) });
+            return self.seen(control, d.delivery).unwrap_or_else(|| DeliveryDisposition::Duplicate { first: Box::new(in_flight()) });
         }
         let disp = match self.rex.type_text(&session, &block, &d.text).await {
             super::rex::Typed::Sent => {
@@ -161,7 +186,7 @@ impl Worker {
             super::rex::Typed::Maybe(why) => DeliveryDisposition::Uncertain { why },
             super::rex::Typed::NotSent(why) => DeliveryDisposition::Refused { readiness: InputReadiness::Unknown, screen: vec![why] },
         };
-        let _ = self.tx(|t| t.set_delivery(d.delivery, &disp));
+        let _ = self.tx(|t| t.set_delivery(control, d.delivery, &disp));
         disp
     }
 
@@ -174,14 +199,13 @@ impl Worker {
     }
 
     async fn answer_inner(&self, control: ControlId, a: &Answer) -> DeliveryDisposition {
-        if let Some(dup) = self.seen(a.nonce) {
+        if let Some(dup) = self.seen(control, a.nonce) {
             return dup;
         }
         let settle = |disp| self.settle_once(control, a.nonce, a.binding, a.generation, disp);
         // Late: the person was told by now that it may not have gone in. An
         // answer never waits somewhere to be pressed later.
-        let age = (crate::fleet::link::now_ms() as u64).saturating_sub(a.issued_at_ms);
-        if age > u64::from(a.ttl_ms) {
+        if late(a) {
             return settle(DeliveryDisposition::Stale);
         }
         let Some((_, session, block)) = self.live_at(control, a.binding, a.generation) else { return settle(DeliveryDisposition::Stale) };
@@ -198,7 +222,7 @@ impl Worker {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         // Taken while the lock was waited for: its disposition stands.
-        if let Some(dup) = self.seen(a.nonce) {
+        if let Some(dup) = self.seen(control, a.nonce) {
             return dup;
         }
         // The guard: the prompt read from Rex now, never from a mirror.
@@ -221,7 +245,12 @@ impl Worker {
             return settle(refused("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in Rex."));
         }
         // Only an agent whose prompt keys Wheelhouse knows: never a guess.
-        let Some(app) = self.app_named(&block) else { return settle(refused("Wheelhouse can't tell which agent runs in that pane. Answer it in Rex.")) };
+        // The prompt's own agent, as its record says; the pane's when it
+        // says none (M2-D r1).
+        let named = now.effective_app.clone().or(now.app.clone()).map(|a| crate::mirror::canonical_app(&a).to_string());
+        let Some(app) = named.or_else(|| self.app_named(&block)) else {
+            return settle(refused("Wheelhouse can't tell which agent runs in that pane. Answer it in Rex."));
+        };
         if !crate::approve::answers(&app) {
             return settle(refused(format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&app))));
         }
@@ -241,21 +270,34 @@ impl Worker {
         let keys = if a.choice == AnswerChoice::Approve { yes } else { no };
         // Once per nonce and once per prompt, journaled before the key: a
         // second tap with another nonce finds the prompt answered.
+        // The ttl again, right before the key: the wait for the pane and the
+        // reads took time (M2-D r1).
+        if late(a) {
+            return settle(DeliveryDisposition::Stale);
+        }
         let once = answered_id(a.binding, &a.prompt);
         let first = self.tx(|t| {
             if !t.put_delivery(control, a.nonce, a.binding, a.generation)? {
                 return Ok(Some(None));
             }
             if !t.put_delivery(control, once, a.binding, a.generation)? {
-                t.set_delivery(a.nonce, &DeliveryDisposition::Stale)?;
-                return Ok(Some(Some(DeliveryDisposition::Stale)));
+                // Answered from Wheelhouse before. Confirmed: this one is
+                // stale. Otherwise its key may not have gone in, and only
+                // the pane can say: never a second key, and never a word
+                // that it's answered (M2-D r1).
+                let d = match t.delivery(control, once)?.flatten() {
+                    Some(DeliveryDisposition::Delivered { .. }) => DeliveryDisposition::Stale,
+                    _ => refused(ANSWERED_UNSURE),
+                };
+                t.set_delivery(control, a.nonce, &d)?;
+                return Ok(Some(Some(d)));
             }
             Ok(None)
         });
         match first {
             Ok(None) => {}
             Ok(Some(Some(d))) => return d,
-            Ok(Some(None)) => return self.seen(a.nonce).unwrap_or_else(in_flight),
+            Ok(Some(None)) => return self.seen(control, a.nonce).unwrap_or_else(in_flight),
             Err(e) => return DeliveryDisposition::Uncertain { why: format!("{e:#}") },
         }
         // From here a key may have gone in, whatever fails.
@@ -264,8 +306,8 @@ impl Worker {
             Err(e) => DeliveryDisposition::Uncertain { why: format!("{e:#}. The key may have gone in: look at the pane before answering again.") },
         };
         let _ = self.tx(|t| {
-            t.set_delivery(a.nonce, &disp)?;
-            t.set_delivery(once, &disp)
+            t.set_delivery(control, a.nonce, &disp)?;
+            t.set_delivery(control, once, &disp)
         });
         disp
     }
@@ -315,5 +357,45 @@ impl Worker {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ids::Id128;
+    use crate::worker::journal::{Journal, temp_dir};
+
+    /// Nit 5 (M2-D r1): a journal from before deliveries were keyed by
+    /// their control plane keeps its rows, now keyed by both; and one ID
+    /// from two control planes is two deliveries.
+    #[test]
+    fn deliveries_are_keyed_by_their_control_plane_and_an_old_journal_moves() {
+        let dir = temp_dir("deliveries-key");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (a, b) = (ControlId(Id128::from_bytes([1; 16])), ControlId(Id128::from_bytes([2; 16])));
+        let (id, binding) = (DeliveryId(Id128::from_bytes([3; 16])), BindingId(Id128::from_bytes([4; 16])));
+        {
+            let c = rusqlite::Connection::open(dir.0.join("journal.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE wj_deliveries (control TEXT NOT NULL, delivery_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, generation INTEGER NOT NULL, intent_at TEXT NOT NULL, disposition TEXT);",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO wj_deliveries VALUES (?1, ?2, ?3, 1, 'then', ?4)",
+                rusqlite::params![a.hex(), id.hex(), binding.hex(), serde_json::to_string(&DeliveryDisposition::Stale).unwrap()],
+            )
+            .unwrap();
+        }
+        let (mut j, _) = Journal::open(&dir.0).unwrap();
+        let kept = j.read(|t| t.delivery(a, id)).unwrap();
+        assert!(matches!(kept, Some(Some(DeliveryDisposition::Stale))), "the old row is kept: {kept:?}");
+        assert_eq!(j.read(|t| t.delivery(b, id)).unwrap().map(|_| ()), None, "another control plane never saw it");
+        assert!(j.tx(|t| t.put_delivery(b, id, binding, 1)).unwrap(), "the same ID from another control plane is its own");
+        assert!(!j.tx(|t| t.put_delivery(a, id, binding, 1)).unwrap(), "its own control plane's ID is seen");
+        drop(j);
+        // Opened again: nothing to move.
+        let (mut j, _) = Journal::open(&dir.0).unwrap();
+        assert!(matches!(j.read(|t| t.delivery(b, id)).unwrap(), Some(None)));
     }
 }

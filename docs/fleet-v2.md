@@ -2469,11 +2469,12 @@ CREATE TABLE IF NOT EXISTS wj_activations (
 );
 CREATE TABLE IF NOT EXISTS wj_deliveries (
   control TEXT NOT NULL,                   -- S9 note
-  delivery_id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL,               -- a delivery's, or an answer's nonce (M2-D)
   binding_id TEXT NOT NULL,
   generation INTEGER NOT NULL,
   intent_at TEXT NOT NULL,                 -- committed before typing
-  disposition TEXT                         -- JSON; NULL after a crash mid-type means uncertain
+  disposition TEXT,                        -- JSON; NULL after a crash mid-type means uncertain
+  PRIMARY KEY (control, delivery_id)       -- another control plane's IDs are its own (M2-D r1)
 );
 CREATE TABLE IF NOT EXISTS wj_events (     -- the durable outbox
   control TEXT NOT NULL,

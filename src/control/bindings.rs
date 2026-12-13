@@ -862,6 +862,8 @@ async fn answer_post(State(shared): State<Shared>, Path(binding): Path<String>, 
 }
 
 #[cfg(test)]
+mod r2;
+#[cfg(test)]
 mod t11;
 #[cfg(test)]
 pub(crate) mod tests;

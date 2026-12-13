@@ -249,7 +249,7 @@ impl Worker {
                     partition.insert(b);
                 }
             }
-            t.settle_deliveries()?;
+            deliver::settle_at_boot(t)?;
             Ok(())
         })?;
         Ok(Worker(Arc::new(Inner {

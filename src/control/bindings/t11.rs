@@ -16,7 +16,7 @@ use crate::worker::observe::Seen as Observed;
 use crate::worker::remote::tests::{Mac, Plane, pair, until_phase};
 
 /// A prompt record: blocked on a permission, from Claude Code.
-fn blocked(id: &str, at: &str, msg: &str, app: &str) -> Value {
+pub(super) fn blocked(id: &str, at: &str, msg: &str, app: &str) -> Value {
     json!([{ "id": id, "state": "blocked", "kind": "permission", "app": app, "msg": msg, "updated_at": at }])
 }
 
@@ -24,7 +24,7 @@ fn blocked(id: &str, at: &str, msg: &str, app: &str) -> Value {
 const READY: &str = "● ready\n────────────────\n❯\n────────────────\n  ⏵⏵ auto mode on";
 
 /// Set the pane's records (and screen), and wait until mbp's mirror shows them.
-async fn pane(b: &Mac, block: &str, records: Value, screen: Option<&str>) {
+pub(super) async fn pane(b: &Mac, block: &str, records: Value, screen: Option<&str>) {
     let want = records.clone();
     b.world.edit(|w| {
         for s in w["sessions"].as_array_mut().unwrap() {
@@ -49,16 +49,16 @@ async fn pane(b: &Mac, block: &str, records: Value, screen: Option<&str>) {
 }
 
 /// The keys pressed in `block` so far.
-fn keys(b: &Mac, block: &str) -> Vec<Value> {
+pub(super) fn keys(b: &Mac, block: &str) -> Vec<Value> {
     b.world.read()["keys"].as_array().cloned().unwrap_or_default().into_iter().filter(|k| k["block"] == block).collect()
 }
 
-fn pasted(b: &Mac, block: &str) -> Vec<String> {
+pub(super) fn pasted(b: &Mac, block: &str) -> Vec<String> {
     b.world.read()["pasted"].as_array().cloned().unwrap_or_default().into_iter().filter(|k| k["block"] == block).filter_map(|k| k["text"].as_str().map(str::to_string)).collect()
 }
 
 /// A run pinned to mbp, Running: its docket, binding and pane.
-async fn live(a: &Plane, b: &Mac, worker: WorkerId) -> (String, BindingRow, String) {
+pub(super) async fn live(a: &Plane, b: &Mac, worker: WorkerId) -> (String, BindingRow, String) {
     let run = a.submit(worker, &b.work, "Fix the flaky retry test");
     until_phase(b, a, run, 1, AttemptPhase::Running).await;
     let bound = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
@@ -66,11 +66,11 @@ async fn live(a: &Plane, b: &Mac, worker: WorkerId) -> (String, BindingRow, Stri
     (a.run(run).docket, bound, block)
 }
 
-fn ask(nonce: DeliveryId, generation: u32, prompt: &Digest, choice: &str) -> Value {
+pub(super) fn ask(nonce: DeliveryId, generation: u32, prompt: &Digest, choice: &str) -> Value {
     json!({ "nonce": nonce, "generation": generation, "prompt": prompt, "choice": choice })
 }
 
-fn digest(id: &str, at: &str, msg: &str) -> Digest {
+pub(super) fn digest(id: &str, at: &str, msg: &str) -> Digest {
     crate::approve::prompt_digest(id, at, Some(crate::approve::prompt_sha256(msg).as_str()))
 }
 
@@ -130,8 +130,9 @@ async fn t11_answers_by_binding_through_the_worker() {
     let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(n6, 1, &d6, "approve"))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "the same tap: its first word");
     pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
-    let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d6, "approve"))).await;
-    assert_eq!(s, StatusCode::CONFLICT, "another tap on that prompt: answered already");
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d6, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "another tap on that prompt: {v}");
+    assert!(v["why"].as_str().unwrap().contains("may not have gone in"), "{v}");
     assert_eq!(keys(&b, &block).len(), 2, "never pressed again");
     // A push for generation 2: refused at the control plane. With the
     // control plane moved on alone, the worker refuses it: its launch is at 1.
