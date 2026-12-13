@@ -64,6 +64,9 @@ pub fn install_booted(shared: &Shared) {
     if let Err(e) = install(shared, &w) {
         say!("runs: the embedded worker isn't enrolled, so starts take the legacy path: {e:#}");
     }
+    // V11c's boot step, here before anything is served: a run submitted in
+    // the boot window is never taken for one the last boot left.
+    crate::control::dispatch::settle_left(shared);
 }
 
 /// The worker's link to this control plane, pumped until the hub stops: a
@@ -97,10 +100,11 @@ impl Admit for HubAdmit {
     /// after its commit under the same lock.
     fn started(&self, s: &ExecStart) -> Admission {
         let mut core = self.0.lock();
-        if let Err(e) = fill_pane(&mut core, s) {
-            say!("runs: {}'s pane couldn't be filled in: {e:#}", s.attempt);
-        }
-        let r = admit::started_embedded(&mut core, admit::Exec { binding: s.binding, activation: s.activation, generation: s.generation });
+        let fill = fill_of(&core, s).unwrap_or_else(|e| {
+            say!("runs: {}'s pane couldn't be read to fill in: {e:#}", s.attempt);
+            None
+        });
+        let r = admit::started_embedded_with(&mut core, admit::Exec { binding: s.binding, activation: s.activation, generation: s.generation }, fill);
         core.runs.changed(s.attempt.run);
         core.runs.wake();
         match r {
@@ -136,33 +140,25 @@ impl Admit for HubAdmit {
     }
 }
 
-/// A binding written at its wrapper's `Registered` (A7) has no session
-/// until a `Bound` says it, and the worker says none when its wrapper
-/// registered after the hub's mirror showed the pane (M1-C's C7). The exec
-/// knows it: its launch's session, else the mirror's; with the pane's
-/// window, and its name when Rex shows the one the worker gave it
-/// (`D-12`, `D-12-2`). Only a binding with no session is touched.
-fn fill_pane(core: &mut crate::hub::Core, s: &ExecStart) -> anyhow::Result<()> {
-    let Some(b) = cs::binding(core.store.conn(), s.binding)? else { return Ok(()) };
+/// Finding 2's case, a wrapper that registered with no `Bound` after it:
+/// its binding has the block from the registration but no session. The
+/// pane as the mirror shows it (the exec's session, else the mirror's), for
+/// admission to fill in once the `/exec` is admitted (R2-8).
+fn fill_of(core: &crate::hub::Core, s: &ExecStart) -> anyhow::Result<Option<admit::Fill>> {
+    let Some(b) = cs::binding(core.store.conn(), s.binding)? else { return Ok(None) };
     if b.session.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let pane = core.mirror.panes.get(&s.block).cloned();
     let session = match (s.session.as_str(), &pane) {
         ("", Some(p)) => p.session_id.clone(),
-        ("", None) => return Ok(()),
+        ("", None) => return Ok(None),
         (x, _) => x.to_string(),
     };
     let window = pane.as_ref().and_then(|p| p.window_id.clone());
     let named = |l: &str| l == b.label || l.strip_prefix(&format!("{}-", b.label)).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
     let label = pane.as_ref().map(|p| p.label.clone()).filter(|l| named(l)).unwrap_or_else(|| b.label.clone());
-    core.store.write(|tx| {
-        tx.conn().execute(
-            "UPDATE exec_bindings SET session = ?2, window = COALESCE(window, ?3), label = ?4, updated_at = ?5 WHERE binding_id = ?1 AND session IS NULL",
-            rusqlite::params![s.binding.hex(), session, window, label, crate::time::now_ms()],
-        )?;
-        Ok(())
-    })
+    Ok(Some(admit::Fill { session, window, label }))
 }
 
 // ---- the link (§10.4, §10.5) ---------------------------------------------------------

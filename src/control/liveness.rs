@@ -120,6 +120,8 @@ pub struct Swept {
     pub moved: Vec<(AttemptRef, Edge)>,
     /// Attempts A33 quarantined.
     pub quarantined: Vec<AttemptRef>,
+    /// Basic or attached attempts in Stopping whose close went again (V11b).
+    pub closed: Vec<AttemptRef>,
 }
 
 impl Sweep {
@@ -143,8 +145,9 @@ impl Sweep {
             if s.phase != a.phase || s.revision != a.revision {
                 *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
             }
+            // V11b: Stopping is bounded as Starting is.
             let stall = match a.phase {
-                AttemptPhase::Starting => self.settings.starting_stall,
+                AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
                 _ => self.settings.unknown_stall,
             };
             if now.saturating_duration_since(s.since) < stall {
@@ -167,12 +170,13 @@ impl Sweep {
     }
 }
 
-/// The current attempts in Starting or Unknown, with their runs.
+/// The current attempts in Starting, Unknown or Stopping (V11b), with
+/// their runs.
 fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     let c = core.store.conn();
     let mut st = c.prepare(
         "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
-         WHERE a.phase IN ('starting', 'unknown') ORDER BY a.run_id, a.n",
+         WHERE a.phase IN ('starting', 'unknown', 'stopping') ORDER BY a.run_id, a.n",
     )?;
     let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
@@ -189,6 +193,30 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
 /// still where they were.
 pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     let mut out = Swept::default();
+    // V13a: a cancel is a standing order. A basic or attached attempt of a
+    // canceled run, in any live phase, whose binding has a block gets its
+    // close again, on every sweep (the first at boot), until the tracker
+    // ends it: a close that failed, or a restart between the cancel's (or
+    // A31s's, A31a's) commit and its close, never leaves its agent running.
+    // An embedded one is the worker's to close again (its recovery).
+    let closes = stuck_closes(&shared.lock()).unwrap_or_else(|e| {
+        say!("runs: the stopping attempts couldn't be read: {e:#}");
+        Vec::new()
+    });
+    for (a, session, block) in closes {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {a}'s pane {block} didn't close again: {e:#}");
+        }
+        out.closed.push(a);
+    }
+    // And the pane of a canceled run marked lost (A28) before it was seen,
+    // turning up by its own name: closed again each pass until it's gone.
+    let lost = crate::agents::lost_canceled_panes(&shared.lock());
+    for (session, block) in lost {
+        if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+            say!("runs: {block}, the pane of a run canceled and then marked lost, didn't close again: {e:#}");
+        }
+    }
     let (due, control) = {
         let core = shared.lock();
         let due = st.due(&core, now).unwrap_or_else(|e| {
@@ -211,6 +239,9 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
                 Some(c) => (st.pass)(c, d.attempt).await,
                 None => Ran::No,
             },
+            // A basic or attached attempt in Stopping: its pass is the close
+            // this sweep issued again (V11b).
+            AttemptKind::Basic | AttemptKind::Attached if d.phase == AttemptPhase::Stopping => Ran::Found(None),
             // A basic attempt has no journal: its way back is its pane found
             // by its label (A31a, V1), which the pass looks for once more.
             AttemptKind::Basic => {
@@ -238,6 +269,27 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
     }
     out
+}
+
+/// V13a (replacing V11b's Stopping only): the basic and attached attempts,
+/// in any live phase, of a run whose `desired` is `cancel`, whose binding has
+/// a block: (attempt, session, block), to close again. Running included
+/// (A31a after the cancel). An Ended one isn't: the tracker ended it.
+fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
+    let c = core.store.conn();
+    let mut st = c.prepare(
+        "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
+         WHERE r.desired = 'cancel' AND a.phase <> 'ended' AND a.kind IN ('basic', 'attached') ORDER BY a.run_id, a.n",
+    )?;
+    let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (run, n) in keys {
+        let a = AttemptRef { run: crate::execution::ids::RunId(crate::execution::ids::Id128::parse(&run).map_err(|e| anyhow::anyhow!("{run:?}: {e}"))?), n };
+        if let Some((session, block)) = super::dispatch::pane_of(c, a)? {
+            out.push((a, session, block));
+        }
+    }
+    Ok(out)
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as

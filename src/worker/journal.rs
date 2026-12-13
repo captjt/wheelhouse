@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS wj_fences (
   run_id TEXT NOT NULL,
   n INTEGER NOT NULL,
   at TEXT NOT NULL,
+  close_pane INTEGER NOT NULL DEFAULT 0,   -- its cancel asked to close the pane: re-driven until it's gone (V13a)
   PRIMARY KEY (control, run_id, n)
 );
 CREATE TABLE IF NOT EXISTS wj_reservations (
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS wj_launches (
   void INTEGER NOT NULL DEFAULT 0,
   void_reason TEXT,
   voided_at TEXT,
+  label TEXT,                              -- the pane's name in its session (session_label/label), for the sweep to find it by (review m1-d1 r2, R2-4)
   PRIMARY KEY (binding_id, spawn)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS wj_launches_pane ON wj_launches(block) WHERE block IS NOT NULL AND void = 0;
@@ -229,6 +231,10 @@ pub struct Launch {
     pub activation: Option<Activation>,
     /// A Cancel fenced its attempt (`wj_fences`, S4).
     pub fenced: bool,
+    /// Its pane's name in its session, `session_label/label` (R2-4).
+    pub label: Option<String>,
+    /// Its fence's cancel asked to close the pane (V13a).
+    pub close_fenced: bool,
 }
 
 impl Launch {
@@ -323,6 +329,16 @@ impl Journal {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch(DDL).context("making the worker journal's tables")?;
+        // A journal from before the launch's label (review m1-d1 r2): add it.
+        let labeled: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('wj_launches') WHERE name = 'label')", [], |r| r.get(0))?;
+        if !labeled {
+            conn.execute_batch("ALTER TABLE wj_launches ADD COLUMN label TEXT").context("adding the launch's label")?;
+        }
+        // A journal from before a fence kept its close (V13a): add it.
+        let closes: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('wj_fences') WHERE name = 'close_pane')", [], |r| r.get(0))?;
+        if !closes {
+            conn.execute_batch("ALTER TABLE wj_fences ADD COLUMN close_pane INTEGER NOT NULL DEFAULT 0").context("adding the fence's close")?;
+        }
         for f in ["journal.db", "journal.db-wal", "journal.db-shm"] {
             set_mode(&dir.join(f), 0o600);
         }
@@ -471,7 +487,7 @@ pub struct Tx<'a> {
 const LAUNCH_COLS: &str = "l.control, l.binding_id, l.spawn, l.run_id, l.n, l.generation, l.correlation, l.idempotency_key, l.intent_at, l.create_state, l.session, \
     l.window, l.block, l.why, l.registered_block, l.registered_pid, l.registered_at, l.void, l.void_reason, l.voided_at, \
     a.control, a.activation_id, a.boot_id, a.deadline_mono_ms, a.received_at, a.consumed_at, a.exec, a.exec_why, a.activate, \
-    f.run_id IS NOT NULL";
+    f.run_id IS NOT NULL, l.label, COALESCE(f.close_pane, 0)";
 
 fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
     let s = |i: usize| r.get::<_, Option<String>>(i);
@@ -483,6 +499,8 @@ fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
     let (a_control, a_id, a_boot, a_deadline, a_received, a_consumed, a_exec, a_why, a_activate) =
         (s(20)?, s(21)?, s(22)?, r.get::<_, Option<i64>>(23)?, s(24)?, s(25)?, s(26)?, s(27)?, s(28)?);
     let fenced = r.get::<_, bool>(29)?;
+    let label = s(30)?;
+    let close_fenced = r.get::<_, bool>(31)?;
     Ok((|| {
         let create = match create_state.as_str() {
             "pending" => CreateOutcome::Pending,
@@ -528,6 +546,8 @@ fn launch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Launch>> {
             void,
             activation,
             fenced,
+            label,
+            close_fenced,
         })
     })())
 }
@@ -612,9 +632,16 @@ impl Tx<'_> {
     /// A Cancel's fence: an unconsumed activation of this attempt, or a
     /// later Offer for it, is refused from now on.
     pub fn fence(&self, control: ControlId, attempt: AttemptRef) -> Result<()> {
+        self.fence_with(control, attempt, false)
+    }
+
+    /// `fence`, keeping whether its cancel asked to close the pane: once
+    /// any one did, it's closed (V13a).
+    pub fn fence_with(&self, control: ControlId, attempt: AttemptRef, close_pane: bool) -> Result<()> {
         self.tx.execute(
-            "INSERT OR IGNORE INTO wj_fences (control, run_id, n, at) VALUES (?1, ?2, ?3, ?4)",
-            params![control.hex(), attempt.run.hex(), attempt.n, crate::time::now_ms()],
+            "INSERT INTO wj_fences (control, run_id, n, at, close_pane) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (control, run_id, n) DO UPDATE SET close_pane = MAX(close_pane, excluded.close_pane)",
+            params![control.hex(), attempt.run.hex(), attempt.n, crate::time::now_ms(), close_pane as i64],
         )?;
         Ok(())
     }
@@ -709,6 +736,13 @@ impl Tx<'_> {
     }
 
     /// What the create call came to (M0's three outcomes).
+    /// The pane's name in its session, `session_label/label`, as the Bind
+    /// named it: what the sweep finds it by when nothing else says (R2-4).
+    pub fn set_launch_label(&self, binding: BindingId, spawn: u32, label: &str) -> Result<()> {
+        self.tx.execute("UPDATE wj_launches SET label = ?3 WHERE binding_id = ?1 AND spawn = ?2", params![binding.hex(), spawn, label])?;
+        Ok(())
+    }
+
     pub fn set_create(&self, binding: BindingId, spawn: u32, outcome: &CreateOutcome) -> Result<()> {
         let (state, session, window, block, why) = match outcome {
             CreateOutcome::Pending => ("pending", None, None, None, None),

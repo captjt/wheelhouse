@@ -297,16 +297,22 @@ struct RunView {
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
     let res = read(&shared, |c| {
         let id = find_run(c, &run)?;
-        let r = cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        let attempts = cs::attempts(c, id)?;
-        let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
-        let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-        Ok(RunView { run: r.state(states), permitted })
+        cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
+        view(c, id)
     });
     match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(as_api(e)),
     }
+}
+
+/// A run with its attempts and what's allowed now.
+fn view(c: &Connection, id: RunId) -> Result<RunView> {
+    let r = cs::run(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))?;
+    let attempts = cs::attempts(c, id)?;
+    let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
+    let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
+    Ok(RunView { run: r.state(states), permitted })
 }
 
 /// What a command may do to a run now (§9.2's `permitted`), in its order.
@@ -546,6 +552,14 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         remember(tx.conn(), &r, cmd, &body)?;
         Ok((body, false, wake))
     });
+    // A canceled run marked lost: its pane, if the mirror shows it already,
+    // closes (the cancel stands, V13a).
+    if cmd.action == Action::MarkLost
+        && matches!(&res, Ok(((_, false, _), _)))
+        && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
+    {
+        crate::agents::take_unknown_on(&mut core, &r.docket);
+    }
     drop(core);
     match res {
         Ok(((body, again, wake), _)) => {
@@ -615,9 +629,10 @@ fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
 }
 
 /// The 200's body: the run as it is now, with its attempts.
+/// With its `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client
+/// needn't read the run again (review m1-d1 r3a).
 fn answer(c: &Connection, run: RunId) -> Result<String> {
-    let st = cs::run_state(c, run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
-    Ok(serde_json::to_string(&json!({ "run": st }))?)
+    Ok(serde_json::to_string(&json!({ "run": view(c, run)? }))?)
 }
 
 /// Keep a command's answer by its ID (`exec_owner_commands`).
@@ -630,7 +645,7 @@ fn remember(c: &Connection, r: &RunRow, cmd: &CommandBody, body: &str) -> Result
 }
 
 /// An owner's word on a run, kept with its reason (`exec_audit`).
-fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
+pub(crate) fn audit(c: &Connection, action: &str, r: &RunRow, reason: Option<&str>) -> Result<()> {
     c.execute(
         "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![crate::time::now_ms(), OWNER, action, format!("run:{}", r.run_id.hex()), reason],
@@ -797,8 +812,8 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
 
 /// A cancel goes to the dispatcher (N3) after this command's checks: the
 /// dispatcher checks them again in its own commit, and keeps the command's
-/// row in it. A second cancel of a run already stopping changes nothing
-/// (A20's note): its row alone is kept.
+/// row in it. A second cancel of a run already canceled changes nothing
+/// there (V11): its row alone is kept.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     let r = {
@@ -818,22 +833,14 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
             e.run = Some(r.run_id);
             return Err(e);
         }
-        return d.cancel(
-            shared,
-            &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
-            &cmd.key(),
-        );
     }
-    let key = cmd.key();
-    shared
-        .lock()
-        .store
-        .write(|tx| match seen(tx.conn(), r.run_id, &key)? {
-            Seen::New => Ok((keep(tx.conn(), r.run_id, &key)?, false)),
-            Seen::Replay(body) => Ok((body, true)),
-            Seen::Conflict(e) => Err(Refused(e).into()),
-        })
-        .map_err(as_api)
+    // A run already canceled goes to the dispatcher too: a no-op there, in
+    // every phase, but for a stuck close it issues again (V11).
+    d.cancel(
+        shared,
+        &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
+        &cmd.key(),
+    )
 }
 
 // ---- GET /api/v1/workers ------------------------------------------------------------------
