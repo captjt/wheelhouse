@@ -1164,6 +1164,35 @@ fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> 
     Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false, labelled: None, ambiguous: false }
 }
 
+/// M1-F's F4 (T05's `launch.created`): the create's reply never
+/// journaled (the hub died first), and the wrapper registered before the
+/// mirror showed its pane, so the launch knows its block and no session,
+/// and no `Bound` was said. Where recovery finds it live (registered,
+/// activated, or running), the pane the mirror shows identifies it
+/// (`Created`, which says `Bound` with the session), on every pass. One
+/// whose create's reply came is kept, as before.
+#[test]
+fn recovery_identifies_a_registered_launch_with_no_session() {
+    let wrapper = pane("wh", 48_213, true);
+    let agent = pane("claude", 48_213, false);
+    let unknown = CreateOutcome::Unknown { why: "the reply was lost".into() };
+    for (what, l, p) in [
+        ("registered", launch(CreateOutcome::Pending, Some(48_213), None), &wrapper),
+        ("its create unknown", launch(unknown, Some(48_213), None), &wrapper),
+        ("activated", launch(CreateOutcome::Pending, Some(48_213), Some((false, None, 60_000))), &wrapper),
+        ("running", launch(CreateOutcome::Pending, Some(48_213), Some((true, Some(ExecReport::Started), 60_000))), &agent),
+    ] {
+        let boot = l.activation.as_ref().map_or(BootId(random_id()), |a| a.boot);
+        let f = facts(Seen::Here(p.clone()), Some(p.clone()), true, boot);
+        for pass in [Pass::Boot, Pass::Tick, Pass::One] {
+            assert_eq!(judge(&l, &f, pass), Step::Created(p.clone()), "{what}, {pass:?}");
+        }
+    }
+    let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Started), 60_000)));
+    let boot = l.activation.as_ref().unwrap().boot;
+    assert_eq!(judge(&l, &facts(Seen::Here(agent.clone()), None, true, boot), Pass::Boot), Step::Keep(Some(Evidence::Live)));
+}
+
 /// §8.6's table, each row at boot (a full pass), with this boot's activations.
 #[test]
 fn recovery_judges_every_row_of_section_8_6() {
