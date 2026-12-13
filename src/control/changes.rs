@@ -159,13 +159,15 @@ pub struct Bounds {
     pub newest: u64,
 }
 
-/// Read in the page's own transaction.
+/// Read in the page's own transaction. `newest` is never below the floor
+/// (M3-D r1): a feed compacted down to nothing hands out its floor as a
+/// snapshot's cursor, never one below it.
 pub fn bounds(c: &Connection) -> Result<Bounds> {
     let meta = |k: &str| -> Result<Option<String>> { Ok(c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0)).optional()?) };
     let epoch = meta(cs::META_CHANGES_EPOCH)?.ok_or_else(|| anyhow!("the store has no change feed epoch ({})", cs::META_CHANGES_EPOCH))?;
     let floor = meta(META_CHANGES_FLOOR)?.and_then(|v| v.parse().ok()).unwrap_or(0);
     let newest: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0))?;
-    Ok(Bounds { epoch, floor, newest: newest.max(0) as u64 })
+    Ok(Bounds { epoch, floor, newest: (newest.max(0) as u64).max(floor) })
 }
 
 impl Bounds {
@@ -259,20 +261,44 @@ impl Token {
 /// gone (a revoked worker, a deleted pool) or its row says so, with the
 /// row's revision. `row` is the change row's op and revision; none for a
 /// snapshot item. None for a subject this build doesn't serve (a
-/// provider until M5, a later milestone's kinds), and for a snapshot item
-/// that's gone.
+/// provider, or a provider's pool, until M5; a later milestone's kinds),
+/// and for a snapshot item that's gone.
+///
+/// A subject whose object can't be built from what the store holds (a
+/// grant that isn't JSON, a value this build can't read) never fails the
+/// page (M3-D r1): it's logged with a correlation and served as a
+/// removal, or left out of a snapshot. Only the database's own failure
+/// (busy, full, broken) fails the page, to be asked again.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
     let Some(subject) = Subject::from_key(key) else { return Ok(None) };
-    if matches!(subject, Subject::Provider { .. } | Subject::Other) {
+    if matches!(&subject, Subject::Provider { .. } | Subject::Other) || matches!(&subject, Subject::Pool { pool } if pool.contains(':')) {
         return Ok(None);
     }
     // A removal needs no object.
     if let Some((ChangeOp::Remove, revision)) = row {
         return Ok(Some(Change { seq, subject, op: ChangeOp::Remove, revision, object: None }));
     }
+    let current = match object(c, &subject, key, links, now) {
+        Ok(current) => current,
+        Err(e) if the_databases(&e) => return Err(e),
+        Err(e) => {
+            unreadable(key, row.is_some(), &e);
+            return Ok(row.map(|(_, revision)| Change { seq, subject, op: ChangeOp::Remove, revision, object: None }));
+        }
+    };
+    Ok(match (current, row) {
+        (Some((object, revision, false)), _) => Some(Change { seq, subject, op: ChangeOp::Upsert, revision, object: Some(object) }),
+        // Gone since its row was written: a removal, at the object's last revision.
+        (current, Some((_, revision))) => Some(Change { seq, subject, op: ChangeOp::Remove, revision: current.map_or(revision, |c| c.1), object: None }),
+        (_, None) => None,
+    })
+}
+
+/// A subject's object from its builder: (object, its revision, whether
+/// it's gone); none for one there isn't.
+fn object(c: &Connection, subject: &Subject, key: &str, links: &dyn LinkSource, now: &str) -> Result<Option<(Value, u64, bool)>> {
     let value = |v: Result<Value, serde_json::Error>| v.map_err(|e| anyhow!("{key}'s object: {e}"));
-    // (object, its revision, whether it's gone)
-    let current: Option<(Value, u64, bool)> = match &subject {
+    Ok(match subject {
         Subject::Run { run } => match views::run_object(c, *run)? {
             Some(o) => Some((value(serde_json::to_value(&o))?, o.run.revision, false)),
             None => None,
@@ -289,14 +315,41 @@ fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, lin
             let head = h["head"].as_u64().unwrap_or(0);
             (h, head, false)
         }),
-        Subject::Provider { .. } | Subject::Other => return Ok(None),
-    };
-    Ok(match (current, row) {
-        (Some((object, revision, false)), _) => Some(Change { seq, subject, op: ChangeOp::Upsert, revision, object: Some(object) }),
-        // Gone since its row was written: a removal, at the object's last revision.
-        (current, Some((_, revision))) => Some(Change { seq, subject, op: ChangeOp::Remove, revision: current.map_or(revision, |c| c.1), object: None }),
-        (_, None) => None,
+        Subject::Provider { .. } | Subject::Other => None,
     })
+}
+
+/// Whether an error is the database's own (busy, locked, full, broken):
+/// the page fails and is asked again. Anything else (a value that doesn't
+/// parse, a row that's missing) is one subject's.
+fn the_databases(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(..))))
+}
+
+/// The last lines `unreadable` logged, at most this many.
+const UNREADABLE_KEPT: usize = 16;
+
+static UNREADABLE: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// A subject that can't be read: logged with a correlation, and kept
+/// among the last few for `wh doctor` (M3-F) to show.
+fn unreadable(key: &str, served: bool, e: &anyhow::Error) {
+    let correlation = &cs::new_id().hex()[..8];
+    let what = if served { "sent as a removal" } else { "left out of a snapshot" };
+    let line = format!("{key} can't be read, {what} ({correlation}): {e:#}");
+    say!("changes: {line}");
+    let mut kept = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() == UNREADABLE_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(line);
+}
+
+/// The subjects the feed couldn't read lately, oldest first: for `wh
+/// doctor`'s fleet checks (M3-F).
+#[allow(dead_code)] // `wh doctor` (M3-F) shows them.
+pub fn unreadable_lately() -> Vec<String> {
+    UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
 }
 
 // ---- GET /api/v1/snapshot ---------------------------------------------------------------
@@ -370,12 +423,9 @@ fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, no
         // Workers and pools have no docket: `docket=` leaves them out, as
         // their change rows are.
         ("worker", None) => rows("SELECT worker_id FROM exec_workers WHERE state <> 'revoked' AND worker_id > ?1 ORDER BY worker_id LIMIT ?2", params![after, n]),
-        ("pool", None) => {
-            let mut names: Vec<String> = views::pools(c)?.into_iter().map(|p| p.name).filter(|name| name.as_str() > after).collect();
-            names.sort();
-            names.truncate(n.max(0) as usize);
-            Ok(names)
-        }
+        // Host pools only: a provider's pool waits for M5, which serves its
+        // change rows (M3-D r1).
+        ("pool", None) => rows("SELECT name FROM exec_pools WHERE name > ?1 ORDER BY name LIMIT ?2", params![after, n]),
         ("docket", Some(d)) => rows("SELECT id FROM dockets WHERE id = ?1 AND id > ?2", params![d, after]),
         ("docket", None) => rows(
             "SELECT id FROM dockets WHERE CASE WHEN json_valid(state) THEN COALESCE(json_extract(state, '$.status'), '') ELSE '' END NOT IN ('done', 'dropped')

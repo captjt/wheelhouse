@@ -4672,13 +4672,14 @@ pub struct ChangesPage {
 2. **Later pages** carry `(cursor, kind, last id)` in their token, and read objects after it. They read current state, not state as of the cursor.
 3. **No hole.** Anything that changed after the cursor was read has a change row after it, so the first `changes` call from `cursor` delivers it, even if a page already showed it. Clients keep the object from the higher `seq` (§21.8), so seeing a newer object twice is harmless. This is the "no hole between last page and first delta" WH-FLEET §4 asks for, without holding a read transaction across requests.
 4. A page token from another epoch, or whose cursor fell below the floor or above `MAX(seq)` (§21.5), is 410 `cursor_expired`.
+5. **(M3-D r1)** A subject whose object can't be built from what the store holds (a grant that isn't JSON) is left out of the page and logged with a correlation; the page is served. A provider's pool is left out until M5 serves its change rows (§17.2).
 
 ### 21.4 `GET /api/v1/changes`
 
 `?cursor=<c>&limit=500&wait_ms=25000&kinds=…&docket=…`.
 
 1. Parse the cursor: another epoch, `seq < floor`, or **`seq > MAX(seq)`** (a store restored by copying keeps its sequence below a client's cursor, M3r1-S14) is **410** `cursor_expired` ("Take a fresh snapshot"). A malformed one is 400.
-2. Read rows with `seq > cursor's seq`, in order, up to `limit` rows **scanned**, keeping those that match `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction.
+2. Read rows with `seq > cursor's seq`, in order, up to `limit` rows **scanned**, keeping those that match `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction. **(M3-D r1)** A subject whose object can't be built is sent as a `remove` and logged with a correlation; only the database's own failure (busy, full, broken) fails a page, as 503.
 3. `next` is the cursor of **the highest seq scanned**, matched or not (M3r1-S14), so a filtered poll never rescans the tail; `more` says whether a row past it exists.
 4. **Long poll.** With no matching row after the cursor: **arm** the wait on `Store::changed` first (`Notify::notified()` created and enabled before reading, since `notify_waiters` doesn't reach a waiter that arms later), **then** read once more, release the reader, and wait up to `wait_ms` (≤ 25,000) (M3r1-S14). Answer an empty page at the deadline. A new request from the same client replaces nothing: they're independent reads.
 5. Every page rechecks the caller (WH-FLEET §4: "recheck grants on every page"). In M3 the only principal with access is the owner; a run token gets 403 (§9.6 has no route here).

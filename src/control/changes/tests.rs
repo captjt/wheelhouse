@@ -716,6 +716,106 @@ async fn t16_a_client_follows_every_change_and_recovers_from_a_gap() {
     assert_eq!(client.held[&format!("worker:{}", at::WORKER)].1.as_ref().unwrap()["label"], "three");
 }
 
+// ---- review r1 ----------------------------------------------------------------------------
+
+/// S1 (review r1): a subject whose object can't be built (a grant that
+/// isn't JSON, which §21.7's triggers allow for) never fails a page. A
+/// change sends it as a removal, a snapshot leaves it out, the rest of the
+/// page is served, and the log names it with a correlation.
+#[tokio::test]
+async fn an_unreadable_subject_never_fails_a_page() {
+    let (core, _dir) = on_disk("unreadable");
+    let shared = Shared::new(core);
+    let app = app(&shared, hub_links());
+    let (_, snap) = get(&app, "/api/v1/snapshot").await;
+    let cursor = snap["cursor"].as_str().unwrap().to_string();
+    let good = host(&shared, 0xa1, "good", &[]);
+    let bad = WorkerId(Id128::from_bytes([0xa2; 16]));
+    commit(
+        &shared,
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'bad', ?2, 1, 'active', 'not json', ?3, ?3)",
+        params![bad.hex(), format!("ed25519:{}", bad.hex().repeat(2)), crate::time::now_ms()],
+    );
+    let later = host(&shared, 0xa3, "later", &[]);
+    let workers = |v: &Value, key: &str| -> Vec<(String, String, bool)> {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["subject"]["kind"] == "worker")
+            .map(|c| (c["subject"]["worker"].as_str().unwrap().to_string(), c["op"].as_str().unwrap().to_string(), c.get("object").is_some()))
+            .collect()
+    };
+    for path in [format!("/api/v1/changes?cursor={cursor}"), format!("/api/v1/changes?cursor={cursor}&kinds=worker")] {
+        let (s, v) = get(&app, &path).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        let got = workers(&v, "changes");
+        assert_eq!(got, [(good.hex(), "upsert".into(), true), (bad.hex(), "remove".into(), false), (later.hex(), "upsert".into(), true)], "{path}");
+    }
+    let (s, v) = get(&app, "/api/v1/snapshot?kinds=worker").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let got: Vec<String> = workers(&v, "items").into_iter().map(|w| w.0).collect();
+    assert!(got.contains(&good.hex()) && got.contains(&later.hex()) && !got.contains(&bad.hex()), "{got:?}");
+    let said = unreadable_lately();
+    let named = |what: &str| said.iter().any(|l| l.starts_with(&format!("worker:{} can't be read, {what} (", bad.hex())));
+    assert!(named("sent as a removal") && named("left out of a snapshot"), "{said:?}");
+}
+
+/// S1: only the database's own failure fails a page (to be asked again);
+/// a value that doesn't read is its subject's.
+#[test]
+fn only_the_databases_failure_fails_a_page() {
+    let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None);
+    assert!(the_databases(&anyhow::Error::from(busy).context("reading a worker")));
+    assert!(!the_databases(&serde_json::from_str::<Value>("not json").map_err(anyhow::Error::from).unwrap_err()));
+    let conversion = rusqlite::Error::InvalidColumnType(0, "revision".into(), rusqlite::types::Type::Text);
+    assert!(!the_databases(&anyhow::Error::from(conversion)));
+}
+
+/// N1 (review r1): a feed whose rows are all gone hands out its floor as
+/// a snapshot's cursor, never one below it, and goes on from there.
+#[tokio::test]
+async fn a_feed_never_hands_out_a_cursor_below_its_floor() {
+    let shared = Shared::new(at::core());
+    for (n, label) in [(0xb1u8, "a"), (0xb2, "b")] {
+        host(&shared, n, label, &[]);
+    }
+    let app = app(&shared, hub_links());
+    let had = newest(&shared);
+    commit(&shared, "DELETE FROM exec_changes", []);
+    commit(&shared, "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_CHANGES_FLOOR, had.to_string()]);
+    let (_, snap) = get(&app, "/api/v1/snapshot").await;
+    let cursor = Cursor(snap["cursor"].as_str().unwrap().to_string());
+    assert_eq!(cursor.parts().unwrap().1, had, "the floor, not 0");
+    let (s, v) = get(&app, &format!("/api/v1/changes?cursor={}", cursor.0)).await;
+    assert_eq!((s, &v["changes"]), (StatusCode::OK, &json!([])), "{v}");
+    let w = host(&shared, 0xb3, "c", &[]);
+    let (_, v) = get(&app, &format!("/api/v1/changes?cursor={}", cursor.0)).await;
+    assert_eq!(v["changes"][0]["subject"]["worker"], w.hex());
+}
+
+/// N2 (review r1): a provider's pool stays out of a snapshot until M5
+/// serves its change rows; a host pool is in it.
+#[tokio::test]
+async fn a_providers_pool_waits_for_m5() {
+    let shared = Shared::new(at::core());
+    let caps = fixture()["snapshot"][0]["response"]["body"]["items"][2]["object"]["capabilities"].clone();
+    let offer = json!([{ "pool": "yard:rex-claude", "template": "rex-claude", "capabilities": caps, "affinity": "docket", "max": 8 }]);
+    let at = crate::time::now_ms();
+    commit(&shared, "INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [&at]);
+    commit(
+        &shared,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, pools, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard', 'ed25519:00', 1, 'active', ?2, ?3, ?4, ?4)",
+        params!["9a".repeat(16), r#"{"revision":1,"roles":["reviewer"],"pools":["yard:rex-claude"],"max_slots":0,"trust":"sandbox"}"#, offer.to_string(), at],
+    );
+    assert_eq!(views::pools(shared.lock().store.conn()).unwrap().len(), 2, "the provider's pool is there to leave out");
+    let app = app(&shared, hub_links());
+    let (_, v) = get(&app, "/api/v1/snapshot?kinds=pool").await;
+    let pools: Vec<String> = v["items"].as_array().unwrap().iter().map(|c| key_of(&c["subject"])).collect();
+    assert_eq!(pools, ["pool:mac"]);
+}
+
 // ---- the hint -------------------------------------------------------------------------------
 
 /// §21.4: a hint after a commit that wrote a change row, naming the
