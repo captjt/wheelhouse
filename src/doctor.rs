@@ -76,6 +76,8 @@ pub fn run() -> Result<()> {
     store_files(&mut r);
     waiting_entries(&mut r);
 
+    fleet(&mut r);
+
     println!("\nAgents");
     // Every runtime that's on this Mac should be followed; the one new
     // agents open in must be.
@@ -205,6 +207,57 @@ pub fn run() -> Result<()> {
         r.note("attention", &format!("{attention} docket{} need{} a look", if attention == 1 { "" } else { "s" }, if attention == 1 { "s" } else { "" }), "wh attention");
     }
     finish(r)
+}
+
+/// Fleet v2's checks (docs/fleet-v2.md §23.3), as the hub reads them
+/// (`GET /api/v1/doctor`, no hub lock): each line `ok`, `note`, `warn` or
+/// `bad`, with its fix. A hub older than M3 has none to give.
+fn fleet(r: &mut Report) {
+    println!("\nFleet");
+    let Some(v) = get("/api/v1/doctor").filter(|v| v["checks"].is_array()) else {
+        r.note("fleet", "the hub didn't say how its fleet is: it may be older than this wh", "wh up, to run this build's hub");
+        return;
+    };
+    for (mark, what, text, fix) in fleet_lines(&v) {
+        match (mark, fix) {
+            ("ok", _) | (_, None) => r.ok(&what, &text),
+            ("note", Some(f)) => r.note(&what, &text, &f),
+            ("warn", Some(f)) => r.warn(&what, &text, &f),
+            (_, Some(f)) => r.bad(&what, &text, &f),
+        }
+    }
+}
+
+/// Each check as a doctor line: (level, the name it's shown by, its text,
+/// its fix).
+fn fleet_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)> {
+    v["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let level = match c["level"].as_str() {
+                Some("note") => "note",
+                Some("warn") => "warn",
+                Some("bad") => "bad",
+                _ => "ok",
+            };
+            let what = match c["check"].as_str().unwrap_or("fleet") {
+                "control_plane" => "control",
+                "workers_reporting" | "quarantined_worker" | "disk" | "command_backlog" => "workers",
+                "duplicate_rex" | "rex_backend" => "rex",
+                "rotation" => "key",
+                "clock_skew" => "clocks",
+                "stalled_attempts" | "queued_nowhere" => "runs",
+                "accounts" => "accounts",
+                "stopped_streams" | "event_store" | "below_floor" => "events",
+                "change_feed" | "unreadable_subjects" => "feed",
+                "invites" => "invites",
+                _ => "fleet",
+            };
+            (level, what.to_string(), c["text"].as_str().unwrap_or_default().to_string(), c["fix"].as_str().map(str::to_string))
+        })
+        .collect()
 }
 
 /// Whether Tab completes `wh` in the shell this runs in (its hook exports
@@ -386,6 +439,32 @@ mod tests {
         assert_eq!(lines[0].1, f["never_returns"]["doctor"].as_str().unwrap(), "pen-away.json's line");
         assert_eq!(lines[0].2, "2h old: they go on the record when D-62's pen is back here (wh pen ask D-62); never dropped");
         assert_eq!((lines[1].1.as_str(), lines[1].2.starts_with("3 days old")), ("D-9: 1 run entry waits for its pen, queued 2026-12-09T23:40:05.010Z", true));
+    }
+
+    /// §23.3: each fleet check is a doctor line, its level and fix kept,
+    /// shown under a short name.
+    #[test]
+    fn fleet_checks_are_doctor_lines() {
+        let v = serde_json::json!({ "checks": [
+            { "check": "control_plane", "level": "ok", "text": "control plane c9f0f895, its own worker linked" },
+            { "check": "workers_reporting", "level": "warn", "text": "mbp hasn't reported for 12 min", "fix": "wake it, or wh workers drain mbp" },
+            { "check": "duplicate_rex", "level": "bad", "text": "mbp and mini report the same Rex", "fix": "wh workers revoke mini" },
+            { "check": "invites", "level": "note", "text": "1 invite expired unused (mini)", "fix": "none: they're dead" },
+            { "check": "something_newer", "level": "weird", "text": "a check this wh doesn't know" },
+        ] });
+        let lines = fleet_lines(&v);
+        let got: Vec<(&str, &str, &str)> = lines.iter().map(|(l, w, t, _)| (*l, w.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("ok", "control", "control plane c9f0f895, its own worker linked"),
+                ("warn", "workers", "mbp hasn't reported for 12 min"),
+                ("bad", "rex", "mbp and mini report the same Rex"),
+                ("note", "invites", "1 invite expired unused (mini)"),
+                ("ok", "fleet", "a check this wh doesn't know"),
+            ]
+        );
+        assert_eq!(lines[1].3.as_deref(), Some("wake it, or wh workers drain mbp"));
     }
 
     /// The list reads the store as M1-B's queue keeps it.

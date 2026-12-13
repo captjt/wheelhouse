@@ -32,6 +32,8 @@
 //!   stream floors (§21.5, §21.6, M3).
 //! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
 //! - `admission`: run admission limits, the 429 and its wait (§20, M3).
+//! - `health`: `wh doctor`'s fleet checks and the fleet's attention items
+//!   (§23.3, M3).
 
 pub mod accept;
 pub mod admission;
@@ -45,6 +47,7 @@ pub mod dispatch;
 pub mod embedded;
 pub mod enroll;
 pub mod forward;
+pub mod health;
 pub mod liveness;
 pub mod normalize;
 pub mod pools;

@@ -109,3 +109,21 @@ async fn the_route_answers_the_hubs_worker() {
     assert_eq!(v["worker"], json!(w.worker));
     assert_eq!(v["rex"]["backend"], "cli");
 }
+
+/// A rotation stuck (M3-E r1 N1's note): `wh doctor` says it, and it's an
+/// attention item, read from the worker's memory under the hub lock.
+#[test]
+fn a_stuck_rotation_is_an_attention_item() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-status-{}", crate::control::store::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let w = worker_in(&dir.0);
+    let mut core = crate::hub::test_core();
+    core.runs.worker = Some(w.clone());
+    assert!(crate::control::health::attention(&core).iter().all(|i| i["check"] != "rotation"));
+    *w.remote.rotation_note.lock().unwrap() = Some("refused 10 times in a row: wh worker rotate again with a new code".into());
+    assert_eq!(rotation_stopped(&w).as_deref(), Some("refused 10 times in a row: wh worker rotate again with a new code"));
+    let items = crate::control::health::attention(&core);
+    let item = items.iter().find(|i| i["check"] == "rotation").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!((item["kind"].as_str(), item["title"].as_str()), (Some("fleet"), Some("fleet")));
+    assert_eq!(item["text"], "this worker's new key is stuck: refused 10 times in a row: wh worker rotate again with a new code");
+}

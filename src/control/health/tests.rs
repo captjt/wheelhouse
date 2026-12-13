@@ -1,0 +1,287 @@
+//! `wh doctor`'s fleet checks (§23.3), each in a scratch world: what makes
+//! it `ok`, `note`, `warn` or `bad`, and the fix it prints; the route; the
+//! attention items.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::*;
+use crate::control::admit::tests::{core, running, spec_a, submission, worker};
+use crate::control::worker_api::tests::Caller;
+use crate::hub::Core;
+
+const NOW: &str = "2026-12-13T12:00:00.000Z";
+
+/// Facts with nothing in memory: no worker of this hub's, no refusals.
+fn facts(core: &Core) -> Facts {
+    Facts {
+        now: NOW.into(),
+        links: core.workers.clone(),
+        worker: None,
+        linked: false,
+        settings: crate::settings::registry::execution_settings_from(&Value::Null),
+        unknown_stall: Duration::from_secs(1800),
+        wh_rex: true,
+        skew: BTreeMap::new(),
+        unreadable: Vec::new(),
+        below_floor: 0,
+    }
+}
+
+fn run(core: &Core, f: &Facts) -> Vec<Check> {
+    checks(core.store.conn(), f).unwrap()
+}
+
+fn of<'a>(cs: &'a [Check], check: &str) -> Vec<&'a Check> {
+    cs.iter().filter(|c| c.check == check).collect()
+}
+
+fn sql(core: &Core, q: &str, p: impl rusqlite::Params) {
+    core.store.conn().execute(q, p).unwrap();
+}
+
+/// A host worker enrolled here, as `label`.
+fn host(shared: &Shared, label: &str, seed: u8) -> WorkerId {
+    Caller::new(shared, label, crate::record::keys::Key::from_seed("worker", &[seed; 32]).unwrap()).worker
+}
+
+/// Control plane: bad without its ID, or without its own worker enrolled
+/// and linked; ok with both.
+#[test]
+fn the_control_plane_needs_its_id_and_its_linked_worker() {
+    let c = core();
+    let f = facts(&c);
+    let found = run(&c, &f);
+    let cp = of(&found, "control_plane");
+    assert_eq!((cp[0].level, cp[0].text.as_str()), (Level::Bad, "this hub has no control plane ID yet"));
+    assert!(cp[0].fix.as_deref().unwrap().starts_with("restart the hub"));
+    sql(&c, "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 'c9f0f895fb98ab9159f51fd0297e236d')", [cs::META_CONTROL]);
+    let found = run(&c, &f);
+    assert_eq!(of(&found, "control_plane")[0].text, "this hub's own worker isn't enrolled, so runs take the old path");
+}
+
+/// Workers reporting: quiet 10 min is warn, 24 h bad, each with its fix;
+/// all reporting is one ok line.
+#[test]
+fn a_quiet_worker_is_warned_then_bad() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 9);
+    let mini = host(&shared, "mini", 10);
+    let core = shared.lock();
+    sql(&core, "UPDATE exec_workers SET last_seen_at = '2026-12-13T11:59:00.000Z'", []);
+    let found = run(&core, &facts(&core));
+    assert_eq!(of(&found, "workers_reporting").iter().map(|c| (c.level, c.text.as_str())).collect::<Vec<_>>(), [(Level::Ok, "2 workers reporting")]);
+    sql(&core, "UPDATE exec_workers SET last_seen_at = '2026-12-13T11:48:00.000Z' WHERE worker_id = ?1", [mbp.hex()]);
+    sql(&core, "UPDATE exec_workers SET last_seen_at = '2026-12-12T11:00:00.000Z' WHERE worker_id = ?1", [mini.hex()]);
+    let found = run(&core, &facts(&core));
+    let r: Vec<(Level, &str, &str)> = of(&found, "workers_reporting").iter().map(|c| (c.level, c.text.as_str(), c.fix.as_deref().unwrap())).collect();
+    assert_eq!(
+        r,
+        [(Level::Warn, "mbp hasn't reported for 12 min", "wake it, or wh workers drain mbp"), (Level::Bad, "mini hasn't reported for 25 h", "wake it, or wh workers drain mini")]
+    );
+    // A drained one is still watched; a revoked one isn't.
+    sql(&core, "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [mini.hex()]);
+    assert_eq!(of(&run(&core, &facts(&core)), "workers_reporting").len(), 1);
+}
+
+/// Quarantined workers: bad, with why, and the clone's remedy.
+#[test]
+fn a_quarantined_worker_is_bad_with_why() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 9);
+    let core = shared.lock();
+    sql(&core, "UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [mbp.hex()]);
+    sql(&core, "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, 'hub', 'quarantine', ?2, 'cloned key')", [NOW.to_string(), cs::worker_principal(mbp)]);
+    let found = run(&core, &facts(&core));
+    let q = of(&found, "quarantined_worker");
+    assert_eq!((q[0].level, q[0].text.as_str()), (Level::Bad, "mbp is quarantined: cloned key"));
+    assert!(q[0].fix.as_deref().unwrap().contains("wh worker leave --new-key"));
+    assert_eq!(q[0].subject.as_deref(), Some(format!("worker:{}", mbp.hex()).as_str()));
+}
+
+/// Duplicate Rex: one runtime instance two workers report is bad.
+#[test]
+fn two_workers_on_one_rex_is_bad() {
+    let shared = crate::control::worker_api::tests::hub();
+    let (a, b) = (host(&shared, "mbp", 9), host(&shared, "mini", 10));
+    let core = shared.lock();
+    let caps = json!({ "runtimes": [{ "kind": "rex", "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21" }] }).to_string();
+    for w in [a, b] {
+        sql(&core, "UPDATE exec_workers SET capabilities = ?2 WHERE worker_id = ?1", [w.hex(), caps.clone()]);
+    }
+    let found = run(&core, &facts(&core));
+    let d = of(&found, "duplicate_rex");
+    assert_eq!((d[0].level, d[0].text.as_str()), (Level::Bad, "mbp and mini report the same Rex (host 3f1c2b7a-5d4): one driver per Rex"));
+    // The attention list carries it, under the hub lock.
+    let items = attention(&core);
+    assert!(items.iter().any(|i| i["kind"] == "fleet" && i["check"] == "duplicate_rex"), "{items:?}");
+}
+
+/// Rex backend (M3-C): the backend in use and why, ok; `cli` under `auto`
+/// with no `WH_REX` a note.
+#[test]
+fn the_rex_backend_says_what_it_uses_and_why() {
+    let c = core();
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-health-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let open = |setting| {
+        crate::worker::Worker::open(
+            &dir.0.join(format!("w-{setting:?}")),
+            crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock")),
+            std::sync::Arc::new(crate::worker::observe::Later::default()),
+            crate::worker::rex::RexAdapter::open(setting),
+        )
+        .unwrap()
+    };
+    let mut f = facts(&c);
+    f.worker = Some(open(crate::worker::rex::RexSetting::Cli));
+    let found = run(&c, &f);
+    let r = of(&found, "rex_backend");
+    assert_eq!(r[0].level, Level::Ok);
+    assert!(r[0].text.starts_with("Rex: cli"), "{}", r[0].text);
+    f.worker = Some(open(crate::worker::rex::RexSetting::Auto));
+    f.wh_rex = false;
+    let found = run(&c, &f);
+    let r = of(&found, "rex_backend");
+    assert_eq!(r[0].level, Level::Note, "{}", r[0].text);
+    assert!(r[0].text.ends_with("(execution.rex is auto)"), "{}", r[0].text);
+}
+
+/// Clock skew: a worker refused for its clock in the last hour is warn.
+#[test]
+fn a_skewed_clock_is_warned() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 9);
+    skew_refused(mbp, 400_000);
+    let core = shared.lock();
+    let mut f = facts(&core);
+    f.skew = skew_lately();
+    let found = run(&core, &f);
+    let s = of(&found, "clock_skew");
+    let mine = s.iter().find(|c| c.subject.as_deref() == Some(format!("worker:{}", mbp.hex()).as_str())).expect("mbp's refusal");
+    assert_eq!(mine.level, Level::Warn);
+    assert!(mine.text.starts_with("mbp's clock is ") && mine.text.contains("ahead"), "{}", mine.text);
+    assert!(mine.fix.as_deref().unwrap().starts_with("fix its clock"));
+}
+
+/// Stalled attempts: a quarantined one is warn; an uncertain one only past
+/// `unknown_stall`.
+#[test]
+fn stalled_attempts_are_warned() {
+    let mut c = core();
+    let (acc, _) = crate::control::api::tests::quarantined(&mut c, "d799ea38df6c4621924c0e6580551bf0", "block:9");
+    let (other, me, _) = running(&mut c, "a7000000000000000000000000000001", "block:10");
+    sql(&c, "UPDATE exec_attempts SET phase = 'unknown', prior_phase = 'running', updated_at = '2026-12-13T11:50:00.000Z' WHERE run_id = ?1", [me.run.hex()]);
+    let found = run(&c, &facts(&c));
+    let s: Vec<(Level, &str)> = of(&found, "stalled_attempts").iter().map(|c| (c.level, c.text.as_str())).collect();
+    assert_eq!(s, [(Level::Warn, format!("{}.1 is quarantined", acc.alias).as_str())]);
+    sql(&c, "UPDATE exec_attempts SET updated_at = '2026-12-13T11:00:00.000Z' WHERE run_id = ?1", [me.run.hex()]);
+    let found = run(&c, &facts(&c));
+    assert!(of(&found, "stalled_attempts").iter().any(|c| c.text == format!("{}.1 has been uncertain for 60 min", other.alias)));
+}
+
+/// Queued with no eligible worker: over 10 min at stage eligibility is
+/// warn, with `wh run why`. Accounts at their limit, 30 min: a note.
+#[test]
+fn a_run_waiting_for_any_worker_or_an_account_is_said() {
+    let mut c = core();
+    let acc = crate::control::accept::submit_in(&mut c, &submission(spec_a(), "d799ea38df6c4621924c0e6580551bf0")).unwrap();
+    sql(&c, "UPDATE exec_runs SET queue_stage = 'eligibility', queued_at = '2026-12-13T11:45:00.000Z' WHERE run_id = ?1", [acc.run.hex()]);
+    let found = run(&c, &facts(&c));
+    let q = of(&found, "queued_nowhere");
+    assert_eq!((q[0].level, q[0].text.as_str()), (Level::Warn, format!("{} has waited 15 min with no worker it can go to", acc.alias).as_str()));
+    assert_eq!(q[0].fix.as_deref(), Some(format!("wh run why {}", acc.alias).as_str()));
+
+    sql(&c, "UPDATE exec_runs SET queue_stage = 'permits', queued_at = '2026-12-13T11:20:00.000Z' WHERE run_id = ?1", [acc.run.hex()]);
+    let (_, me, _) = running(&mut c, "a7000000000000000000000000000001", "block:10");
+    cs::allocate(c.store.conn(), me, &cs::permit_class("claude"), 1, "claimed", NOW).unwrap();
+    let mut f = facts(&c);
+    f.settings =
+        crate::settings::registry::execution_settings_from(&json!({ "execution": { "accounts": [{ "name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 1 }] } }));
+    let found = run(&c, &f);
+    let a = of(&found, "accounts");
+    assert_eq!((a[0].level, a[0].text.as_str()), (Level::Note, "the claude account is at its limit (1 of 1), and runs have waited on it 40 min"));
+    assert!(of(&found, "queued_nowhere").is_empty());
+}
+
+/// Command backlog: over 1,000 commands pending is warn. Stopped streams:
+/// a conflict's marker is bad. Disk under `min_disk` is warn. Expired
+/// unused invites are a note.
+#[test]
+fn backlog_stopped_streams_disk_and_invites() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 9);
+    let core = shared.lock();
+    let p = cs::worker_principal(mbp);
+    {
+        let c = core.store.conn();
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 0..1001 {
+            tx.execute(
+                "INSERT INTO exec_outbox (principal, cmd_seq, command_id, lane, body, state, created_at) VALUES (?1, ?2, ?3, 'run', '{}', 'pending', ?4)",
+                rusqlite::params![p, 1000 + i, cs::new_id().hex(), NOW],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    sql(
+        &core,
+        "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, 0, ?3, 'sha256:0', '', 'conflict', 'stream_conflict', ?4)",
+        [p.clone(), format!("attempt:{}.1!conflict", "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b"), cs::new_id().hex(), NOW.to_string()],
+    );
+    sql(&core, "UPDATE exec_workers SET capabilities = ?2 WHERE worker_id = ?1", [mbp.hex(), json!({ "limits": { "disk_free_mb": 1024 } }).to_string()]);
+    sql(
+        &core,
+        "INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, created_at) VALUES (?1, ?2, 'host', 'mini', '{}', '2026-12-13T11:00:00.000Z', ?3)",
+        [cs::new_id().hex(), cs::new_id().hex(), NOW.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let b = of(&found, "command_backlog");
+    assert_eq!((b[0].level, b[0].text.as_str()), (Level::Warn, "mbp has 1001 commands waiting to be taken: it's unreachable or stuck"));
+    let s = of(&found, "stopped_streams");
+    assert_eq!(s[0].level, Level::Bad);
+    assert!(s[0].text.starts_with("mbp's events for attempt:8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b.1 stopped at a conflict"), "{}", s[0].text);
+    let d = of(&found, "disk");
+    assert_eq!((d[0].level, d[0].text.as_str()), (Level::Warn, "mbp has 1024 MB free, under execution.min_disk (2048 MB)"));
+    let i = of(&found, "invites");
+    assert_eq!((i[0].level, i[0].text.as_str()), (Level::Note, "1 invite expired unused (mini)"));
+}
+
+/// Change feed (M3-D): its line always; subjects it couldn't read lately a
+/// warning; resends below a floor a note. The event store over 1 GB warns
+/// (not built here: SQLite's blobs stop at 1 GB).
+#[test]
+fn the_feed_says_its_epoch_and_what_it_couldnt_read() {
+    let c = core();
+    let mut f = facts(&c);
+    let found = run(&c, &f);
+    let feed = of(&found, "change_feed");
+    assert_eq!(feed[0].level, Level::Ok);
+    assert!(feed[0].text.starts_with("change feed: epoch "), "{}", feed[0].text);
+    assert!(of(&found, "unreadable_subjects").is_empty() && of(&found, "below_floor").is_empty() && of(&found, "event_store").is_empty());
+    f.unreadable = vec!["worker:mbp can't be read, sent as a removal (5b1e09c2): a grant that isn't JSON".into()];
+    f.below_floor = 3;
+    let found = run(&c, &f);
+    assert_eq!(of(&found, "unreadable_subjects")[0].level, Level::Warn);
+    assert!(of(&found, "unreadable_subjects")[0].text.ends_with("the last: worker:mbp can't be read, sent as a removal (5b1e09c2): a grant that isn't JSON"));
+    let b = of(&found, "below_floor");
+    assert_eq!((b[0].level, b[0].text.as_str()), (Level::Note, "3 events resent at or below a compacted floor since the hub started: acknowledged, nothing admitted"));
+}
+
+/// `GET /api/v1/doctor` answers every check, and `wh doctor` reads them.
+#[tokio::test]
+async fn the_route_answers_the_checks() {
+    use tower::ServiceExt;
+    let shared = Shared::new(core());
+    let req = axum::http::Request::builder().uri("/api/v1/doctor").header("host", "127.0.0.1:7500").body(axum::body::Body::empty()).unwrap();
+    let res = crate::server::router(shared).oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let names: Vec<&str> = v["checks"].as_array().unwrap().iter().map(|c| c["check"].as_str().unwrap()).collect();
+    assert!(names.contains(&"control_plane") && names.contains(&"change_feed"), "{names:?}");
+    assert_eq!(v["checks"][0]["level"], "bad", "no control plane ID in this store");
+    let _ = worker();
+}

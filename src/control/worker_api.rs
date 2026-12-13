@@ -212,6 +212,8 @@ fn headers<'a>(h: &'a HeaderMap, now: i64) -> std::result::Result<Headers<'a>, D
     let t: i64 = time.parse().map_err(|_| Deny::from(unauthenticated("x-wh-time isn't a number.")))?;
     let off = t.checked_sub(now).ok_or_else(|| Deny::from(unauthenticated("x-wh-time isn't a time.")))?;
     if off.unsigned_abs() > WINDOW_MS as u64 {
+        // For `wh doctor`'s clock check (§23.3, M3-F's line).
+        crate::control::health::skew_refused(worker, off);
         let mut e = unauthenticated(Refusal::Skew(off).to_string());
         e.message = format!("This worker's clock is {} the control plane's: more than 5 minutes. Set its clock, then it connects again.", skew_words(off));
         // Not a revocation: the worker waits, then tries again.

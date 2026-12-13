@@ -201,6 +201,13 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
     })
 }
 
+/// Why this worker's rotation finisher stopped, if it did (M3-E r1 N1):
+/// from its memory alone, no journal read, so the attention list can ask
+/// under the hub lock.
+pub fn rotation_stopped(w: &Worker) -> Option<String> {
+    w.remote.rotation_note.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// `GET /api/v1/worker/status`: this hub's worker's status (§23.4).
 pub fn routes() -> Router<crate::hub::Shared> {
     Router::new().route("/api/v1/worker/status", get(status_route))
