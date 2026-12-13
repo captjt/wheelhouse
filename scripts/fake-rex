@@ -48,7 +48,8 @@
 # program's), so nothing ever signals it. "drop_create_reply": true makes the pane (and runs
 # its argv) and then loses the reply, as a connection that drops after
 # the request went in. server.status says the server's "instance_id"
-# (a new one is a Rex restart). Each of "hosts" is another Rex server, reached with -S:
+# (a new one is a Rex restart). "creates" counts the panes made (new and
+# run), for a test that a pane was made once. Each of "hosts" is another Rex server, reached with -S:
 # what's read and written then is that host's part, and its "endpoints" are
 # where it's reached; "listeners" are where this server is. A pane's list_dir lists
 # real folders: "~" is its server's "home", a folder on this Mac.
@@ -398,7 +399,7 @@ case "${1:-}" in
     else
       pane=$(pane_json "$bid" "$first" "$cwd" "$@")
     fi
-    edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}]' \
+    edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
@@ -429,11 +430,11 @@ case "${1:-}" in
     if [ -n "$anchor" ]; then
       # Beside the anchor, in its window.
       wid=$(q '[$w.sessions[] | select(.session_id == $s) | .windows[] | select(any(.blocks[]; .block_id == $a)) | .window_id][0]' --arg s "$sid" --arg a "$anchor" | jq -r .)
-      edit '(.sessions[] | select(.session_id == $s) | .windows[] | select(.window_id == $wi) | .blocks) += [$p]' \
+      edit '(.sessions[] | select(.session_id == $s) | .windows[] | select(.window_id == $wi) | .blocks) += [$p] | .creates = ((.creates // 0) + 1)' \
         --arg s "$sid" --arg wi "$wid" --argjson p "$pane"
     else
       wid="window:$label-$n"
-      edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}]' \
+      edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}] | .creates = ((.creates // 0) + 1)' \
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
     [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"

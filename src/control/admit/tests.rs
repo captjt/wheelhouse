@@ -620,3 +620,25 @@ fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
     assert_eq!((row.state, row.session.as_deref(), row.window.as_deref()), (BindingState::Live, Some("session:wh-1"), Some("window:7")));
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
 }
+
+/// M1-F finding (T05's `reserve.journal` and `admit.commit`): the embedded
+/// worker's new boot declines the reservation its last boot made (A3,
+/// `new_boot`), and R4 places the run again. §6.2 gives A3 no entry
+/// (offers and reservations stay off the record, §6.3), yet admission
+/// writes `run ended: not started (new boot)` for a run that goes on, and
+/// the timeline says the run ended.
+#[test]
+#[ignore = "M1-F finding: a declined offer that's placed again writes `run ended` on the record (§6.2 lists no A3)"]
+fn a_declined_offer_placed_again_writes_no_run_ended() {
+    let mut core = core();
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let me = a.attempt_ref();
+    let offer_id = a.offer_id.unwrap();
+    send(&mut core, me, &[EventBody::Reserved { offer: offer_id, workspace: None }]);
+    send(&mut core, me, &[EventBody::Declined { offer: offer_id, reason: ReasonCode::NewBoot, permanent: false }]);
+    let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Queued, "R4 placed it again");
+    let ended: Vec<_> = entries(&core, &acc.docket).into_iter().filter(|e| e.kind == "observed" && e.data["event"] == "ended").map(|e| e.data).collect();
+    assert!(ended.is_empty(), "the run goes on, yet the record says it ended: {ended:?}");
+}

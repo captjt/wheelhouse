@@ -466,6 +466,44 @@ async fn a_wrapper_killed_after_registering_is_gone() {
     assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("activation_refused"));
 }
 
+/// M1-F finding (T05's `launch.intent`): the folder an attempt's Prepare
+/// checked is kept in memory only. After a restart, the next spawn's Bind
+/// (A8a, once §8.6 row 2 found the first not created) is refused "this
+/// worker has no prepared folder", so the run ends `not_started` where
+/// T05 wants a new spawn that runs. The folder is still in the launched
+/// reservation's workspace key.
+#[tokio::test]
+#[ignore = "M1-F finding: after a restart, a prepared attempt's next spawn has no folder and is never created"]
+async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("spawn2", json!({}), |_| {}).await;
+    let s = h.start("D-31").await;
+    // The worker restarts on the same journal, then gets spawn 2's Bind.
+    let dir = h.w.journal(|j| Ok(j.path().parent().unwrap().to_path_buf())).unwrap();
+    let w2 = Worker::open(&dir, h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+    let bind = Bind {
+        attempt: s.a,
+        binding: BindingId(random_id()),
+        generation: 1,
+        spawn: 2,
+        correlation: CorrelationId(random_id()),
+        session_label: "wheelhouse".into(),
+        label: "D-31".into(),
+        place: Place::Tab,
+    };
+    w2.apply(h.control, &h.cmd(Command::Bind(bind))).await.unwrap();
+    w2.until_created().await;
+    let said: Vec<Value> = w2
+        .journal(|j| j.unacked(h.control))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.stream == crate::execution::wire::Stream::Attempt { attempt: s.a })
+        .filter_map(|e| serde_json::from_str(&e.bytes).ok())
+        .collect();
+    let last = said.last().unwrap();
+    assert_ne!(last["type"], "not_created", "spawn 2 wasn't created: {last}");
+}
+
 /// fake-rex keeps following a pane's program when the program ends between
 /// its two looks at it (`kill -0`, then `ps`). There `ps` fails, and under
 /// `set -e` that ended fake-rex's monitor: the pane never showed the shell
