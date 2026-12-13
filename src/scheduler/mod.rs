@@ -9,9 +9,6 @@
 //! demand and `Fair` give the same plan. It imports `crate::execution` and
 //! `sha2` only (§18.2); a test holds it to that.
 
-// The dispatcher moves onto this plan in the next commit.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
@@ -25,10 +22,8 @@ use crate::execution::transition::AttemptKind;
 use crate::execution::wire::PoolOffer;
 use crate::execution::worker::{Capabilities, Grant, RuntimeKind, TrustClass, WorkerKind, WorkerState};
 
-pub mod m1;
-
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +59,7 @@ pub struct FlowKey {
 pub struct Demand {
     pub run: RunId,
     pub revision: Revision,
+    #[allow(dead_code)] // §18.2's field: the explanation's, and M4's
     pub docket: String,
     pub spec: RunSpec,       // `exec_runs.spec`, normalized
     pub project: ProjectKey, // `exec_runs.project`
@@ -86,6 +82,7 @@ pub struct Demand {
 #[derive(Clone, Debug)]
 pub struct Declined {
     pub worker: WorkerId,
+    #[allow(dead_code)] // §18.2's field: what a person reads in the explanation
     pub reason: ReasonCode,
     pub permanent: bool, // the Declined or PrepareFailed said so
     pub ago_ms: u64,     // since its `ended_at`, on Facts' clock
@@ -99,6 +96,7 @@ pub struct Candidate {
     pub label: String,
     pub kind: WorkerKind,
     pub state: WorkerState,
+    #[allow(dead_code)] // §18.2's field: M4's commands name it
     pub enrollment: EnrollmentGen,
     pub revision: u64, // `exec_workers.revision`, for the recheck (M3r1-S2a)
     /// `LinkFacts.since_last_exchange_ms < stale_after_ms`; the embedded worker:
@@ -120,7 +118,9 @@ pub struct Candidate {
 }
 
 /// A provider's pool: elastic capacity (§3.6 `Capacity::Elastic`, §10.9).
+/// M3 has its type and `eligible_pool`'s unit tests; M5 places on it (M3r1-S19).
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct PoolCandidate {
     pub provider: ProviderId,
     pub label: String,      // the provider's: `yard`
@@ -136,6 +136,7 @@ pub struct PoolCandidate {
 /// A host pool an owner defined (§19.1).
 #[derive(Clone, Debug)]
 pub struct HostPool {
+    #[allow(dead_code)] // §18.2's field: the map's key too
     pub name: String,
     pub generation: u64, // `exec_pools.generation` (M3r1 notes): a re-created pool is a new one
     pub revision: u64,   // `exec_pools.revision`, for the recheck (M3r1-S2a)
@@ -226,19 +227,30 @@ pub struct Planned {
     pub revision: Revision,
     pub to: Destination,
     pub slots: u32,
+    #[allow(dead_code)] // commit charges the accounts as they're set then (M3r1-S2c)
     pub permits: Vec<String>, // accounts charged, one permit each
     pub flow: FlowKey,
     pub effective: Priority, // after aging: the recheck applies row 14 with it
-    pub rank: Rank,          // of the chosen candidate
+    #[allow(dead_code)] // §18.2's field: the explanation shows it
+    pub rank: Rank, // of the chosen candidate
     pub note: PlacementNote, // §3.4, as `exec_attempts.placement`
 }
 
 /// Named so it isn't `spec::Target` or §24.1's `PlacementTarget` (M3r1-S16).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
-    Worker { worker: WorkerId, kind: AttemptKind }, // A1 to a fixed worker
-    Pool { provider: ProviderId, pool: String },    // A1 with ReserveCapacity (§10.9)
-    Basic { worker: WorkerId },                     // A30, as in M1
+    Worker {
+        worker: WorkerId,
+        kind: AttemptKind,
+    }, // A1 to a fixed worker
+    #[allow(dead_code)] // M5 (M3r1-S19)
+    Pool {
+        provider: ProviderId,
+        pool: String,
+    }, // A1 with ReserveCapacity (§10.9)
+    Basic {
+        worker: WorkerId,
+    }, // A30, as in M1
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,11 +468,15 @@ fn grant_and_caps(
         out.push((6, ReasonCode::MissingFeature));
     }
     let requires = requires_of(spec);
+    // A worker whose capabilities aren't known (it never registered with
+    // them) is judged as M1 and M2 judged it: rows 7 to 10 pass, and a
+    // folder needs only its grant's owner trust (row 5). A Git workspace
+    // needs its modes and clones known.
     let caps = c.caps.as_ref();
     // 7: platform.
     let platform_ok = requires.iter().all(|r| match (r.strip_prefix("os:"), r.strip_prefix("arch:")) {
-        (Some(os), _) => caps.is_some_and(|k| k.os.eq_ignore_ascii_case(os)),
-        (_, Some(arch)) => caps.is_some_and(|k| k.arch.eq_ignore_ascii_case(arch)),
+        (Some(os), _) => caps.is_none_or(|k| k.os.eq_ignore_ascii_case(os)),
+        (_, Some(arch)) => caps.is_none_or(|k| k.arch.eq_ignore_ascii_case(arch)),
         _ => true,
     });
     if !platform_ok {
@@ -469,18 +485,18 @@ fn grant_and_caps(
     // 8: tools and labels.
     let tools_ok = requires.iter().filter(|r| !r.starts_with("os:") && !r.starts_with("arch:")).all(|r| match r.strip_prefix("label:") {
         Some(l) => c.grant.labels.contains(l),
-        None => caps.is_some_and(|k| k.tools.contains(r)),
+        None => caps.is_none_or(|k| k.tools.contains(r)),
     });
     if !tools_ok {
         out.push((8, ReasonCode::MissingTool));
     }
     // 9: agent.
-    let agent_ok = caps.is_some_and(|k| k.agents.iter().any(|a| a.app == spec.agent.app && spec.agent.model.as_ref().is_none_or(|m| a.models.is_empty() || a.models.contains(m))));
+    let agent_ok = caps.is_none_or(|k| k.agents.iter().any(|a| a.app == spec.agent.app && spec.agent.model.as_ref().is_none_or(|m| a.models.is_empty() || a.models.contains(m))));
     if !agent_ok {
         out.push((9, ReasonCode::MissingAgent));
     }
     // 10: runtime.
-    if !caps.is_some_and(|k| k.runtimes.iter().any(|r| r.kind == RuntimeKind::Rex && r.coverage)) {
+    if !caps.is_none_or(|k| k.runtimes.iter().any(|r| r.kind == RuntimeKind::Rex && r.coverage)) {
         out.push((10, ReasonCode::RuntimeUnavailable));
     }
     // 11: workspace. A locked writer key fails it for every candidate.
@@ -496,7 +512,7 @@ fn grant_and_caps(
                 Placement::Auto { .. } => embedded == Some(c.worker),
                 _ => false,
             };
-            if !(caps.is_some_and(|k| k.workspace.folder) && here) {
+            if !(caps.is_none_or(|k| k.workspace.folder) && here) {
                 out.push((11, ReasonCode::UnsupportedMode));
             }
         }
@@ -632,8 +648,9 @@ fn dynamic_rows(snap: &Snapshot, d: &Demand, i: usize, eff: Priority, load: &Loa
     out
 }
 
-/// §18.4's rank of worker `i` for a run, given this pass's placements.
-fn rank_at(snap: &Snapshot, d: &Demand, i: usize, load: &Load) -> Rank {
+/// §18.4's rank of worker `i` for a run, given this pass's placements;
+/// `tie` is its hash (computed once per run and worker).
+fn rank_at(snap: &Snapshot, d: &Demand, i: usize, load: &Load, tie: &str) -> Rank {
     let c = &snap.workers[i];
     let affinity = if d.lineage_home == Some(c.worker) {
         2
@@ -644,17 +661,19 @@ fn rank_at(snap: &Snapshot, d: &Demand, i: usize, load: &Load) -> Rank {
     };
     let origin = matches!(d.spec.placement, Placement::Auto { .. }) && d.origin == Some(c.worker);
     let free_permille = if unlimited(c.slots) { 1000 } else { (u64::from(load.free_after(snap, i, d.spec.resources.slots)) * 1000 / u64::from(c.slots)).min(1000) as u16 };
-    Rank { affinity, origin, free_permille, tie: tie(d.run, c.worker.0) }
+    Rank { affinity, origin, free_permille, tie: tie.to_string() }
 }
 
 /// §18.4's rank, against the snapshot as it is.
+#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
 pub fn rank(d: &Demand, c: &Candidate) -> Rank {
     let snap = Snapshot { workers: vec![c.clone()], ..Default::default() };
-    rank_at(&snap, d, 0, &Load::of(&snap))
+    rank_at(&snap, d, 0, &Load::of(&snap), &tie(d.run, c.worker.0))
 }
 
 /// §18.3: whether a candidate can take the run now, against the snapshot
 /// as it is; every failing row's code, in order, when it can't.
+#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
 pub fn eligible(snap: &Snapshot, d: &Demand, c: &Candidate) -> Result<(), Vec<ReasonCode>> {
     let mut s = snap.clone();
     let i = match s.workers.iter().position(|x| x.worker == c.worker) {
@@ -677,6 +696,7 @@ pub fn eligible(snap: &Snapshot, d: &Demand, c: &Candidate) -> Result<(), Vec<Re
 /// grant, 6 to 11 against the offer's capabilities (bundles only), 13
 /// against `max`, and 15 and 16 as for a worker. M3 has its unit tests only;
 /// the provider path is M5's (M3r1-S19).
+#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
 pub fn eligible_pool(snap: &Snapshot, d: &Demand, p: &PoolCandidate) -> Result<(), Vec<ReasonCode>> {
     let mut out = Vec::new();
     match p.state {
@@ -798,7 +818,8 @@ struct Planner<'a> {
     demand: &'a [Demand],
     fair: Fair,
     load: Load,
-    statics: Vec<Vec<(usize, Vec<Fail>)>>,
+    /// Per run: each candidate the placement allows, its static rows (0 to 12), and its tie.
+    statics: Vec<Vec<(usize, Vec<Fail>, String)>>,
     effective: Vec<Priority>,
     at_start: Vec<bool>,
     reached: Vec<bool>,
@@ -813,7 +834,7 @@ struct Planner<'a> {
 impl<'a> Planner<'a> {
     fn new(snap: &'a Snapshot, demand: &'a [Demand], fair: &Fair, trace: bool) -> Self {
         let load = Load::of(snap);
-        let statics: Vec<_> = demand.iter().map(|d| static_rows(snap, d)).collect();
+        let statics: Vec<_> = demand.iter().map(|d| static_rows(snap, d).into_iter().map(|(i, f)| (i, f, tie(d.run, snap.workers[i].worker.0))).collect()).collect();
         let effective: Vec<_> = demand.iter().map(|d| effective(d.spec.priority, d.waited_ms, &snap.tuning)).collect();
         let mut p = Planner {
             snap,
@@ -847,10 +868,10 @@ impl<'a> Planner<'a> {
         let d = &self.demand[k];
         self.statics[k]
             .iter()
-            .map(|(i, f)| {
+            .map(|(i, f, t)| {
                 let mut fails = f.clone();
                 fails.extend(dynamic_rows(self.snap, d, *i, self.effective[k], &self.load));
-                Seen { i: *i, fails, rank: rank_at(self.snap, d, *i, &self.load) }
+                Seen { i: *i, fails, rank: rank_at(self.snap, d, *i, &self.load, t) }
             })
             .collect()
     }
@@ -1142,6 +1163,7 @@ pub(crate) fn plan_traced(snap: &Snapshot, demand: &[Demand], fair: &Fair) -> (P
 
 /// The snapshot after a plan's offers are charged: what a preview reads
 /// once the pass has placed them.
+#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
 pub fn after(snap: &Snapshot, plan: &Plan) -> Snapshot {
     let mut s = snap.clone();
     for o in &plan.offers {

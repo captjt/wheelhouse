@@ -26,16 +26,18 @@ use super::api::{self, OwnerCommand};
 use super::normalize::{self, Ctx};
 use super::record_outbox::{self, RunEntry};
 use super::store::{self as cs, Queue, RunRow};
+use crate::clock::Clock;
 use crate::execution::binding::Binding;
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, OfferId, RequestId, Revision, RunId, WorkerId};
-use crate::execution::spec::{Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
+use crate::execution::spec::{IsolationMode, Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
 use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
+use crate::execution::wire::CapacityNow;
 use crate::execution::wire::{self, Command, Lane, Place};
-use crate::execution::worker::{Capacity, WorkerState};
+use crate::execution::worker::WorkerState;
 use crate::hub::{Core, Shared, Unwritable, Who};
-use crate::scheduler::m1::{self as scheduler, Candidate, Choice, Snapshot};
+use crate::scheduler::{self, Candidate, Demand, Destination, Plan, Snapshot};
 use crate::store::Tx;
 
 /// Who submits a run (not the wire `Principal`, which is a worker or
@@ -160,8 +162,19 @@ pub struct Runs {
     basic: Vec<AttemptRef>,
     /// Why a basic create made nothing, for its caller's answer.
     why: HashMap<RunId, String>,
-    /// Dockets with a run held for its pen (S8): a change on one wakes the loop.
-    held: BTreeSet<String>,
+    /// Dockets a run is held for (pen away, or otherwise unwritable), with
+    /// the hold's code and when it was added (`Clock::mono_ms`): it lasts
+    /// across passes until a `docket` event for it or 60 s, and the plan
+    /// leaves their runs out (M3r1-B3, §18.1). A change on one wakes the loop.
+    held: BTreeMap<String, (ReasonCode, u64)>,
+    /// What fairness remembers between passes (§18.6): memory only.
+    pub fair: scheduler::Fair,
+    /// Passes run this boot.
+    pub pass: u64,
+    /// For a test: how long since each worker's last exchange, in place of
+    /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
+    #[cfg(test)]
+    pub(crate) since: BTreeMap<WorkerId, u64>,
     /// The embedded worker's link registered on this boot: until it has,
     /// starts take the legacy path (D1-3).
     linked: bool,
@@ -221,6 +234,16 @@ impl Runs {
     /// Wake the loop: something may be placed, or driven.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// The dockets a run is held for now, with each hold's code.
+    pub fn held(&self) -> BTreeMap<String, ReasonCode> {
+        self.held.iter().map(|(d, (c, _))| (d.clone(), *c)).collect()
+    }
+
+    /// A `docket` event for a held docket: its runs are planned again.
+    pub fn unhold(&mut self, docket: &str) -> bool {
+        self.held.remove(docket).is_some()
     }
 
     /// Why the basic create of `run` made nothing, said once.
@@ -315,8 +338,13 @@ pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, 
         let names: Vec<&str> = req.requires.iter().map(String::as_str).collect();
         return Err(api_error(ErrorCode::UnsupportedFeature, format!("This hub doesn't know {}: it has no feature beyond v1.", names.join(", "))));
     }
-    let worker = shared.lock().runs.embedded();
-    let spec = normalize::spec(req.spec, &Ctx::here(worker))?;
+    // A replay of a request accepted before M3 digests under the rules it
+    // was accepted with (§18.5).
+    let (worker, rules) = {
+        let core = shared.lock();
+        (core.runs.embedded(), normalize::rules_for(core.store.conn(), &by.principal(), req.request_id))
+    };
+    let spec = normalize::spec_under(req.spec, &Ctx::here(worker), rules)?;
     submit_spec(shared, by, req.request_id, spec, req.supersede, origin, policy, &BTreeMap::new())
 }
 
@@ -334,6 +362,7 @@ pub fn submit_spec(
     policy: PolicyInput,
     hosts: &BTreeMap<String, String>,
 ) -> Result<Accepted, ApiError> {
+    normalize::refresh_checkouts();
     submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
 }
 
@@ -381,17 +410,47 @@ pub fn submit_in(
         Err(scheduler::Refusal::RuntimeEnrolled(m)) => return Err(api_error(ErrorCode::RuntimeEnrolled, m)),
     }
     let effective = effective(&spec, &policy, hosts)?;
+    // R1's M3 columns: the project key (§18.2) and the submitting endpoint's
+    // worker, `Ctx::here`'s (§18.4).
+    let here = core.runs.embedded().or_else(|| cs::embedded_worker(core.store.conn()).ok().flatten());
+    let placing = accept::Placing { project: Some(normalize::project(&spec, &normalize::checkouts())), origin_worker: here };
     let sub = Submission { principal: by.principal(), request_id: request, spec, supersede, origin: origin.word().into(), policy: effective };
-    let acc = accept::submit_in(core, &sub)?;
-    core.runs.changed(acc.run);
-    if !acc.replayed
-        && let Err(e) = place(core, acc.run)
-    {
-        // The run is durable: the loop places it again.
-        say!("runs: placing {} failed, and it's tried again: {e:#}", acc.alias);
+    let acc = accept::submit_with(core, &sub, &placing)?;
+    if acc.replayed {
+        core.runs.changed(acc.run);
+        core.runs.wake();
+    } else {
+        requeued(core, acc.run);
+    }
+    Ok(acc)
+}
+
+/// A run was queued (R1, R5): placed now, in its own commit, when no other
+/// run waits (§18.1's fast path, X2); otherwise the next pass places it in
+/// its turn, and no start skips the queue.
+pub fn requeued(core: &mut Core, run: RunId) {
+    core.runs.changed(run);
+    // Before the embedded link registers, the first pass places it (§18.7).
+    let ready = core.runs.worker.is_none() || core.runs.linked;
+    match alone(core, run).map(|a| a && ready) {
+        Ok(true) => {
+            if let Err(e) = place(core, run) {
+                // The run is durable: the loop places it again.
+                say!("runs: placing {} failed, and it's tried again: {e:#}", run.short());
+            }
+        }
+        Ok(false) => {}
+        Err(e) => say!("runs: reading the queue: {e:#}"),
     }
     core.runs.wake();
-    Ok(acc)
+}
+
+/// Whether `run` is the only queued run with `desired = run`, leaving out
+/// the runs on held dockets (they aren't planned).
+fn alone(core: &Core, run: RunId) -> Result<bool> {
+    let mut st = core.store.conn().prepare("SELECT docket FROM exec_runs WHERE status = 'queued' AND desired = 'run' AND run_id <> ?1")?;
+    let others = st.query_map([run.hex()], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(others.iter().all(|d| core.runs.held.contains_key(d)))
 }
 
 /// The effective policy `exec_runs.policy` keeps (§7.1): the caller's
@@ -436,32 +495,211 @@ fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) 
     Ok(cs::Policy { session_label: p.session_label.clone(), label: p.label.clone(), shown: Some(shown), launch, rest })
 }
 
-/// What the scheduler reads (§7.5): the live workers, with what they're
-/// charged now, and the Rex installations enrolled workers drive.
+// ---- the pass's facts (§18.1) ------------------------------------------------------------
+
+/// What step 1 copies under the hub lock, so nothing in steps 2 to 4 reads
+/// memory under it again (§18.1).
+#[derive(Clone)]
+pub struct Facts {
+    pub clock: Arc<dyn Clock>, // §18.14 (M3r1-S17)
+    pub now_mono_ms: u64,      // clock.mono_ms() at the copy
+    pub now: String,           // clock.wall() at the copy, RFC 3339 ms
+    pub embedded_linked: bool, // Runs::linked
+    /// Per remote worker, from M2-A's `worker_api::Links`.
+    pub links: BTreeMap<WorkerId, LinkFacts>,
+    /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held` (M3r1-B3).
+    pub held: BTreeMap<String, ReasonCode>,
+    pub fair: scheduler::Fair, // Runs::fair
+    pub pass: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LinkFacts {
+    /// From the last exchange, or from this control plane's boot if none since (M3r1-S9).
+    pub since_last_exchange_ms: u64,
+    pub minor: u16,
+    pub features: BTreeSet<String>,
+    /// Its last report; none before its first exchange after a restart (M3r1-S6).
+    pub capacity: Option<CapacityNow>,
+}
+
+/// How long a hold on a docket lasts with no `docket` event for it (§18.1).
+pub const HELD_FOR_MS: u64 = 60_000;
+
+/// Step 1's copy: the clock, the embedded link, every remote worker's
+/// link, the held dockets and `Fair`.
+pub fn facts(core: &Core) -> Facts {
+    let clock = core.clock.clone();
+    let hosts = remote_workers(core.store.conn()).unwrap_or_else(|e| {
+        say!("runs: reading the workers: {e:#}");
+        Vec::new()
+    });
+    let links = hosts.into_iter().map(|w| (w, link_facts(core, w))).collect();
+    Facts {
+        now_mono_ms: clock.mono_ms(),
+        now: clock.wall(),
+        clock,
+        embedded_linked: core.runs.linked,
+        links,
+        held: core.runs.held(),
+        fair: core.runs.fair.clone(),
+        pass: core.runs.pass,
+    }
+}
+
+/// The workers that aren't this control plane's own and aren't revoked.
+fn remote_workers(c: &rusqlite::Connection) -> Result<Vec<WorkerId>> {
+    let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE kind <> 'embedded' AND state <> 'revoked'")?;
+    let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids.iter().filter_map(|w| WorkerId::parse(w).ok()).collect())
+}
+
+/// One remote worker's link as `Links` knows it now.
+fn link_facts(core: &Core, w: WorkerId) -> LinkFacts {
+    #[cfg(test)]
+    if let Some(ms) = core.runs.since.get(&w) {
+        return LinkFacts { since_last_exchange_ms: *ms, ..Default::default() };
+    }
+    let since = u64::try_from(core.workers.since(w).as_millis()).unwrap_or(u64::MAX);
+    LinkFacts { since_last_exchange_ms: since, minor: 0, features: BTreeSet::new(), capacity: core.workers.fresh_inventory(w).map(|i| i.capacity) }
+}
+
+/// What `snapshot_on` reads beside the store: §18.13's settings, and how
+/// long a worker may go without an exchange.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub exec: crate::settings::registry::ExecutionSettings,
+    pub stale_after_ms: u64,
+}
+
+impl Settings {
+    /// Settings as they're set now (read once per pass).
+    pub fn now() -> Self {
+        #[cfg(test)]
+        if let Some(exec) = tests::m3::SETTINGS.with(|s| s.borrow().clone()) {
+            return Settings { exec, stale_after_ms: u64::from(wire::Tuning::default().stale_after_ms) };
+        }
+        Settings { exec: crate::settings::registry::execution_settings(), stale_after_ms: u64::from(wire::Tuning::default().stale_after_ms) }
+    }
+}
+
+/// Milliseconds from `from` to `to`, both RFC 3339; 0 when either doesn't
+/// read, or `to` is earlier.
+fn ms_between(from: &str, to: &str) -> u64 {
+    match (crate::time::parse(from), crate::time::parse(to)) {
+        (Some(a), Some(b)) => u64::try_from((b - a).whole_milliseconds()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// M1's `snapshot`, kept for its callers: the workers and Rex installations
+/// as the scheduler sees them, with no link facts (every remote worker
+/// unreachable) and the settings as they're set.
 pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
+    let f = Facts {
+        clock: Arc::new(crate::clock::SystemClock),
+        now_mono_ms: 0,
+        now: crate::time::now_ms(),
+        embedded_linked: true,
+        links: BTreeMap::new(),
+        held: BTreeMap::new(),
+        fair: Default::default(),
+        pass: 0,
+    };
+    snapshot_of(c, &f, &Settings::now())
+}
+
+/// Step 2 (§18.1): the snapshot and the demand from one read transaction,
+/// on a reader, off the hub lock. A run on a held docket isn't in the
+/// demand (M3r1-B3), nor one whose current attempt hasn't ended.
+pub fn snapshot_on(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<(Snapshot, Vec<Demand>)> {
+    let snap = snapshot_of(c, f, s)?;
+    let demand = demand_of(c, f, &snap)?;
+    Ok((snap, demand))
+}
+
+fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snapshot> {
+    use crate::execution::worker::{Capabilities, Grant, TrustClass};
     let embedded = cs::embedded_worker(c)?;
-    let mut st = c.prepare("SELECT worker_id, kind, label, state, grant_json FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id")?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let charges = cs::charges(c)?;
+    let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
+    let preparing: BTreeMap<String, u32> = c
+        .prepare("SELECT worker_id, COUNT(*) FROM exec_attempts WHERE phase IN ('offered', 'reserved', 'preparing') AND worker_id IS NOT NULL GROUP BY worker_id")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut st = c.prepare(
+        "SELECT worker_id, kind, label, state, enrollment, revision, grant_json, capabilities, minor FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id",
+    )?;
+    type Row = (String, String, String, String, u32, i64, String, Option<String>, i64);
+    let rows: Vec<Row> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut workers = Vec::new();
-    for (id, kind, label, state, grant) in rows {
+    for (id, kind, label, state, enrollment, revision, grant, caps, minor) in rows {
         let worker = WorkerId::parse(&id).map_err(|e| anyhow!("{id}: {e}"))?;
-        let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
-        let roles = grant["roles"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
-        let slots = grant["max_slots"].as_u64().map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX));
-        let charged: i64 = c.query_row("SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state <> 'released'", [cs::slot_class(worker)], |r| r.get(0))?;
+        let kind: crate::execution::worker::WorkerKind = cs::parse(&kind)?;
+        // A grant that doesn't read allows nothing (it's the owner's to fix).
+        let grant: Grant = serde_json::from_str(&grant).unwrap_or(Grant {
+            revision: 0,
+            projects: Default::default(),
+            roles: Default::default(),
+            pools: Default::default(),
+            max_slots: 1,
+            trust: TrustClass::Sandbox,
+            labels: Default::default(),
+        });
+        let caps: Option<Capabilities> = caps.as_deref().and_then(|c| serde_json::from_str(c).ok());
+        let link = f.links.get(&worker);
+        let reachable = match kind {
+            crate::execution::worker::WorkerKind::Embedded => f.embedded_linked,
+            _ => link.is_some_and(|l| l.since_last_exchange_ms < s.stale_after_ms),
+        };
+        let capacity = link.and_then(|l| l.capacity.as_ref());
+        let features = match link.filter(|l| !l.features.is_empty()) {
+            Some(l) => l.features.clone(),
+            None => caps.as_ref().map(|k| k.features.iter().filter(|x| super::worker_api::FEATURES.contains(&x.as_str())).cloned().collect()).unwrap_or_default(),
+        };
         workers.push(Candidate {
             worker,
             label,
-            kind: cs::parse(&kind)?,
+            kind,
             state: cs::parse(&state).unwrap_or(WorkerState::Quarantined),
-            capacity: Capacity::Fixed { slots },
-            charged: u32::try_from(charged).unwrap_or(u32::MAX),
-            roles,
-            folders: grant["trust"] == "owner",
+            enrollment,
+            revision: u64::try_from(revision).unwrap_or(0),
+            reachable,
+            slots: scheduler::effective_slots(grant.max_slots, caps.as_ref().map(|k| k.limits.slots)),
+            charged: charge(&cs::slot_class(worker)),
+            unmanaged: capacity.map_or(0, |c| c.unmanaged_agents),
+            preparing: preparing.get(&id).copied().unwrap_or(0),
+            disk_free_mb: capacity.map(|c| c.disk_free_mb).filter(|n| *n > 0).or_else(|| caps.as_ref().map(|k| k.limits.disk_free_mb).filter(|n| *n > 0)),
+            repos: caps.as_ref().map(|k| k.workspace.repos.clone()).unwrap_or_default(),
+            minor: u16::try_from(minor).unwrap_or(0).max(link.map_or(0, |l| l.minor)),
+            features,
+            grant,
+            caps,
         });
     }
+    let mut st = c.prepare("SELECT name, generation, revision, projects, roles FROM exec_pools ORDER BY name")?;
+    let host_pools = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(name, generation, revision, projects, roles)| {
+            let pool = scheduler::HostPool {
+                name: name.clone(),
+                generation: u64::try_from(generation).unwrap_or(0),
+                revision: u64::try_from(revision).unwrap_or(0),
+                projects: serde_json::from_str(&projects).unwrap_or_default(),
+                roles: serde_json::from_str(&roles).unwrap_or_default(),
+            };
+            (name, pool)
+        })
+        .collect();
+    let accounts = s
+        .exec
+        .accounts
+        .iter()
+        .map(|a| scheduler::Account { name: a.name.clone(), apps: a.apps.clone(), workers: a.workers.clone(), max: a.max, charged: charge(&cs::permit_class(&a.name)) })
+        .collect();
     // A revoked worker's Rex stays its while an attempt it ran hasn't ended (M2-B r1, S2).
     let mut st = c.prepare(
         "SELECT r.instance, r.worker_id FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id
@@ -473,12 +711,206 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
         .into_iter()
         .filter_map(|(i, w)| WorkerId::parse(&w).ok().map(|w| (i, w)))
         .collect();
-    Ok(Snapshot { embedded, workers, runtimes, hosts: BTreeMap::new() })
+    // Live attempts per project, and the workspace keys they hold (held ones too, V8).
+    let active = c
+        .prepare(
+            "SELECT r.project, COUNT(*) FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+             WHERE (a.phase <> 'ended' OR a.held = 1) AND r.project IS NOT NULL GROUP BY r.project",
+        )?
+        .query_map([], |r| Ok((scheduler::ProjectKey(r.get(0)?), r.get::<_, u32>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let locked = c
+        .prepare("SELECT DISTINCT workspace_key FROM exec_attempts WHERE (phase <> 'ended' OR held = 1) AND workspace_key IS NOT NULL AND workspace_key NOT LIKE 'folder:%'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let e = &s.exec;
+    let tuning = scheduler::Tuning {
+        interactive_reserve: e.interactive_reserve,
+        max_offers_per_pass: e.max_offers_per_pass,
+        max_preparing: e.max_preparing,
+        normal_ages_ms: e.normal_ages_ms,
+        background_ages_ms: e.background_ages_ms,
+        project_max_active: e.project_max_active,
+        min_disk_mb: e.min_disk_mb,
+        declined_for_ms: e.declined_for_ms,
+    };
+    Ok(Snapshot { embedded, workers, pools: Vec::new(), host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, tuning })
 }
 
-// ---- placing (§5.4 #2) ------------------------------------------------------------
+/// Every queued run the plan may take, oldest place first.
+fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &Snapshot) -> Result<Vec<Demand>> {
+    let busy: BTreeSet<String> = c
+        .prepare(
+            "SELECT r.run_id FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n
+             WHERE r.status = 'queued' AND r.desired = 'run' AND a.phase <> 'ended'",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let ids: Vec<String> = c
+        .prepare("SELECT run_id FROM exec_runs WHERE status = 'queued' AND desired = 'run' ORDER BY queue_seq, created_at, run_id")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for id in ids.iter().filter(|i| !busy.contains(*i)) {
+        let Some(r) = cs::run(c, RunId::parse(id).map_err(|e| anyhow!("{e}"))?)? else { continue };
+        if f.held.contains_key(&r.docket) {
+            continue;
+        }
+        let spec = match r.spec() {
+            Ok(s) => s,
+            Err(e) => {
+                say!("runs: {} isn't planned: {e:#}", r.alias());
+                continue;
+            }
+        };
+        let project = scheduler::ProjectKey(r.project.clone().unwrap_or_else(|| cs::project_of(&spec)));
+        let since = r.queued_at.clone().unwrap_or_else(|| r.updated_at.clone());
+        out.push(Demand {
+            run: r.run_id,
+            revision: r.revision,
+            declined: declined(c, &r, &f.now)?,
+            project,
+            queue_seq: r.queue_seq.unwrap_or(u64::MAX),
+            waited_ms: ms_between(&since, &f.now),
+            origin: r.origin_worker,
+            lineage_home: None,
+            needs: BTreeSet::new(),
+            writer_key: None,
+            docket: r.docket.clone(),
+            spec,
+        });
+    }
+    let _ = snap;
+    Ok(out)
+}
 
-/// What `place` did.
+/// Row 0's facts (M3r1-S3): the run's attempts a worker declined, or
+/// couldn't prepare, with whether it said so for good, from the event it
+/// sent (`exec_events`, by its worker and stream).
+pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Result<Vec<scheduler::Declined>> {
+    let mut st =
+        c.prepare("SELECT n, worker_id, end_reason, ended_at FROM exec_attempts WHERE run_id = ?1 AND phase = 'ended' AND outcome = 'not_started' AND worker_id IS NOT NULL")?;
+    let rows = st
+        .query_map([r.run_id.hex()], |x| Ok((x.get::<_, u32>(0)?, x.get::<_, String>(1)?, x.get::<_, Option<String>>(2)?, x.get::<_, Option<String>>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (n, worker, reason, ended) in rows {
+        let Ok(w) = WorkerId::parse(&worker) else { continue };
+        let stream = admit::stream_key(&wire::Stream::Attempt { attempt: AttemptRef { run: r.run_id, n } });
+        let bytes: Option<String> = c
+            .query_row(
+                "SELECT bytes FROM exec_events WHERE principal = ?1 AND stream = ?2 AND disposition = 'admitted'
+                   AND (bytes LIKE '%\"type\":\"declined\"%' OR bytes LIKE '%\"type\":\"prepare_failed\"%') ORDER BY seq DESC LIMIT 1",
+                params![cs::worker_principal(w), stream],
+                |x| x.get(0),
+            )
+            .optional()?;
+        let permanent = match bytes.as_deref().map(serde_json::from_str::<wire::EventBody>) {
+            Some(Ok(wire::EventBody::Declined { permanent, .. } | wire::EventBody::PrepareFailed { permanent, .. })) => permanent,
+            Some(_) => false,
+            None => continue,
+        };
+        out.push(scheduler::Declined {
+            worker: w,
+            reason: reason.as_deref().and_then(|x| cs::parse(x).ok()).unwrap_or(ReasonCode::Declined),
+            permanent,
+            ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)),
+        });
+    }
+    Ok(out)
+}
+
+// ---- A3w: withdrawing what an unreachable worker holds (§18.8) -------------------------------
+
+/// Step 1 (§18.8, M3r1-S9): at the start of each pass, under its lock, an
+/// attempt with no Bind ever issued, on a worker that hasn't exchanged for
+/// `stale_after + withdraw_after` (or that's draining, quarantined or
+/// revoked), is withdrawn (A3w): its allocations released, its pending
+/// Offer and Prepare voided, a `ReleaseOffer` queued for when its worker's
+/// back, and its run requeued uncounted, keeping its place (or, from
+/// Stopping, ended canceled). A pin keeps its offer. The runs it moved.
+pub fn withdraw(core: &mut Core, clock: &dyn Clock) -> Result<Vec<RunId>> {
+    let settings = Settings::now();
+    let limit = settings.stale_after_ms.saturating_add(settings.exec.withdraw_after_ms);
+    let rows: Vec<(String, u32, String, String, String, String)> = core
+        .store
+        .conn()
+        .prepare(
+            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
+             WHERE a.phase IN ('offered', 'reserved', 'preparing', 'stopping') AND a.kind IN ('remote', 'embedded')
+               AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n)",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut due = Vec::new();
+    for (run, n, worker, kind, state, label) in rows {
+        let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
+        let gone = matches!(state.as_str(), "draining" | "quarantined" | "revoked");
+        let quiet = kind != "embedded" && link_facts(core, w).since_last_exchange_ms >= limit;
+        if gone || quiet {
+            let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
+            due.push((AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n }, w, label, why));
+        }
+    }
+    if due.is_empty() {
+        return Ok(Vec::new());
+    }
+    let at = clock.wall();
+    let (moved, _) = core.commit(&[Who::Hub], |tx, s| {
+        let mut moved = Vec::new();
+        for (me, w, label, why) in &due {
+            if withdraw_one(tx, s, *me, *w, label, why, &at)? {
+                moved.push(me.run);
+            }
+        }
+        Ok(moved)
+    })?;
+    for run in &moved {
+        core.runs.changed(*run);
+    }
+    if !moved.is_empty() {
+        core.runs.outbox.notify_waiters();
+    }
+    Ok(moved)
+}
+
+/// A3w for one attempt, its guards checked again in the transaction.
+#[allow(clippy::too_many_arguments)]
+fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, at: &str) -> Result<bool> {
+    let c = tx.conn();
+    let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
+    if a.worker_id != Some(w) || cs::binding_of(c, me)?.is_some() || !cs::binds_of(c, me)?.is_empty() {
+        return Ok(false);
+    }
+    let stopping = a.phase == AttemptPhase::Stopping;
+    // A pin waits for its worker; a canceled run doesn't.
+    if !stopping && matches!(r.spec()?.placement, Placement::Pin { worker, .. } if worker == w) {
+        return Ok(false);
+    }
+    let Ok(step) = tr::step(&a.attempt(), &Event::Withdraw, Actor::Scheduler) else { return Ok(false) };
+    c.execute(
+        "UPDATE exec_outbox SET state = 'void' WHERE run_id = ?1 AND n = ?2 AND state = 'pending'
+           AND (body LIKE '%\"type\":\"offer\"%' OR body LIKE '%\"type\":\"prepare\"%')",
+        params![me.run.hex(), me.n],
+    )?;
+    if let Some(offer) = a.offer_id {
+        cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me }), at)?;
+    }
+    let fx = if stopping {
+        let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
+        Effects { end: Some(admit::End::new(Outcome::Canceled, why)), ..Default::default() }
+    } else {
+        let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
+        Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), ..Default::default() }
+    };
+    admit::apply(tx, s, &r, &a, step, fx)?;
+    say!("runs: {}.{} was taken back from {label}, {why}{}", r.alias(), a.n, if stopping { ", and ended canceled" } else { "" });
+    Ok(true)
+}
+
+// ---- reserving: the plan committed (§18.1 step 4) ---------------------------------------------
+
+/// What `place` and `commit_plan` did for one run.
 #[derive(Debug, PartialEq)]
 pub enum Placed {
     /// Not queued (any more), or it has an attempt already.
@@ -487,108 +919,204 @@ pub enum Placed {
     Offered(AttemptRef),
     /// A30: a basic attempt, whose create runs after the commit.
     Basic(AttemptRef),
-    /// It waits: its pen is away (S8), or no worker can take it now.
+    /// It waits: its pen is away (S8), or its docket otherwise can't be written.
     Held { docket: String, pen: bool },
 }
 
-/// §5.4 #2 under the hub lock: the run's next attempt, in one commit. A
-/// run whose docket's pen left is held `pen_away` instead (A1's recheck,
-/// S8); one no worker can take now waits with its reason (§7.5).
-pub fn place(core: &mut Core, run: RunId) -> Result<()> {
-    let snap = snapshot(core.store.conn())?;
-    let (placed, _) = core.commit(&[Who::Hub], |tx, s| place_in(tx, s, run, &snap))?;
-    after_place(core, run, placed);
-    Ok(())
+/// What a commit of the plan did.
+#[derive(Debug, Default)]
+pub struct Committed {
+    pub placed: Vec<(RunId, Placed)>,
+    /// Waits written (a new code), and the runs held.
+    pub waited: Vec<RunId>,
+    /// Offers whose recheck failed: nothing written; planned again next pass.
+    pub skipped: usize,
+    /// Each committed placement's flow and its fairness clock.
+    served: Vec<(scheduler::FlowKey, u64)>,
 }
 
-/// `place` inside the caller's transaction (a retry's, A28 then A1): call
-/// `after_place` once it commits.
-pub fn place_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId) -> Result<Placed> {
-    let snap = snapshot(tx.conn())?;
-    place_in(tx, s, run, &snap)
+/// Why a planned offer isn't committed.
+#[derive(Debug)]
+enum Recheck {
+    /// Its docket can't be written: the pen hold, written as a wait in its own savepoint (r2-N8).
+    Hold { docket: String, code: ReasonCode, text: String },
+    /// Anything else: nothing is written (M3r1-S2f).
+    Skip(&'static str),
 }
 
-/// After a placement commits: its worker's offer goes out, its basic
-/// create runs, or a pen that holds it is watched.
-pub fn after_place(core: &mut Core, run: RunId, placed: Placed) {
-    match placed {
-        Placed::Nothing => {}
-        Placed::Offered(_) => core.runs.outbox.notify_waiters(),
-        Placed::Basic(a) => core.runs.push_basic(a),
-        Placed::Held { docket, pen } => {
-            if pen {
-                core.runs.held.insert(docket);
-            }
+impl std::fmt::Display for Recheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Recheck::Hold { text, .. } => f.write_str(text),
+            Recheck::Skip(why) => f.write_str(why),
         }
     }
-    core.runs.changed(run);
 }
 
-fn place_in(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId, snap: &Snapshot) -> Result<Placed> {
+impl std::error::Error for Recheck {}
+
+fn skip(why: &'static str) -> anyhow::Error {
+    Recheck::Skip(why).into()
+}
+
+/// Step 4 (§18.1): every planned offer rechecked and committed (A1, or A30
+/// for a basic host), each in its own savepoint, and each wait's reason
+/// written when its code changed, in one `Core::commit`. A failed recheck
+/// writes nothing (the pen hold excepted, as a wait); a database error
+/// stops the commit.
+pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts) -> Result<Committed> {
+    // Accounts from the settings as they are now, not the plan's (M3r1-S2c).
+    let accounts = Settings::now().exec.accounts;
+    let at = facts.now.clone();
+    // Each offer's fairness clock, as the plan counted it from `Fair`'s.
+    let base = facts.fair.clock;
+    debug_assert_eq!(base + plan.offers.len() as u64, plan.fair.clock, "one tick per offer");
+    let (done, _) = core.commit(&[Who::Hub], |tx, s| {
+        let mut out = Committed::default();
+        for (j, o) in plan.offers.iter().enumerate() {
+            match tx.savepoint(|tx| offer_in(tx, s, o, snap, facts, &accounts, &at)) {
+                Ok(p) => {
+                    if !matches!(p, Placed::Nothing) {
+                        out.served.push((o.flow.clone(), base + j as u64 + 1));
+                    }
+                    out.placed.push((o.run, p));
+                }
+                Err(e) => match e.downcast::<Recheck>() {
+                    Ok(Recheck::Hold { docket, code, text }) => {
+                        if tx.savepoint(|tx| wait_in(tx, o.run, o.revision, code, &text, &at))? {
+                            out.waited.push(o.run);
+                        }
+                        out.placed.push((o.run, Placed::Held { docket, pen: code == ReasonCode::PenAway }));
+                    }
+                    Ok(Recheck::Skip(why)) => {
+                        say!("runs: {}'s offer wasn't committed ({why}): it's planned again", o.run.short());
+                        out.skipped += 1;
+                    }
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        for w in &plan.waits {
+            if tx.savepoint(|tx| wait_in(tx, w.run, w.revision, w.code, &w.text, &at))? {
+                out.waited.push(w.run);
+            }
+        }
+        Ok(out)
+    })?;
+    Ok(done)
+}
+
+/// A wait's reason, written in its own savepoint only when its code
+/// changed and the run is still at the plan's revision (M3r1-S2d). Whether
+/// it was written.
+fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &str, at: &str) -> Result<bool> {
     let c = tx.conn();
-    let Some(r) = cs::run(c, run)? else { return Ok(Placed::Nothing) };
-    if r.status != RunStatus::Queued || r.desired != Desired::Run {
-        return Ok(Placed::Nothing);
+    let Some(r) = cs::run(c, run)? else { return Ok(false) };
+    if r.revision != revision || r.status != RunStatus::Queued || r.desired != Desired::Run || r.queue.as_ref().is_some_and(|q| q.code == code) {
+        return Ok(false);
+    }
+    let mut next = r.clone();
+    next.queue = Some(Queue { code, text: text.to_string(), since: at.to_string(), stage: Some(scheduler::stage_of(code)) });
+    cs::put_run(c, &r, &next, at)?;
+    Ok(true)
+}
+
+/// One planned offer, rechecked (§18.1's six checks), then committed.
+fn offer_in(
+    tx: &mut Tx<'_>,
+    s: &mut crate::hub::Signer<'_>,
+    o: &scheduler::Planned,
+    snap: &Snapshot,
+    facts: &Facts,
+    accounts: &[crate::settings::registry::AccountSetting],
+    at: &str,
+) -> Result<Placed> {
+    let c = tx.conn();
+    // 1. The run: queued, wanted, at the plan's revision, with no live attempt.
+    let Some(r) = cs::run(c, o.run)? else { return Err(skip("the run is gone")) };
+    if r.status != RunStatus::Queued || r.desired != Desired::Run || r.revision != o.revision {
+        return Err(skip("the run moved"));
     }
     if let Some(n) = r.current_n
-        && cs::attempt(c, AttemptRef { run, n })?.is_some_and(|a| a.phase != AttemptPhase::Ended)
+        && cs::attempt(c, AttemptRef { run: o.run, n })?.is_some_and(|a| a.phase != AttemptPhase::Ended)
     {
-        return Ok(Placed::Nothing);
+        return Err(skip("the run has a live attempt"));
     }
-    let at = crate::time::now_ms();
-    // A1's recheck (S8): a docket whose pen left holds the run.
+    // 2. A1's recheck (S8): a docket whose pen left holds the run.
     match s.writable(tx, &r.docket) {
         Ok(()) => {}
         Err(Unwritable::PenAway { holder, .. }) => {
-            hold(c, &r, ReasonCode::PenAway, format!("Waiting · {}'s pen is on {holder}: it starts when the pen comes back", r.docket), &at)?;
-            return Ok(Placed::Held { docket: r.docket.clone(), pen: true });
+            let text = format!("Waiting · {}'s pen is on {holder}: it starts when the pen comes back", r.docket);
+            return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::PenAway, text }.into());
         }
-        Err(e) => {
-            hold(c, &r, ReasonCode::DocketNotWritable, format!("Waiting · {e}"), &at)?;
-            return Ok(Placed::Held { docket: r.docket.clone(), pen: false });
-        }
+        Err(e) => return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::DocketNotWritable, text: format!("Waiting · {e}") }.into()),
     }
+    let c = tx.conn();
     let spec = r.spec()?;
-    let mut snap = snap.clone();
-    if let (Placement::Basic { host }, Some(id)) = (&spec.placement, r.policy().rest.get("instance").and_then(Value::as_str)) {
-        snap.hosts.insert(host.clone(), id.to_string());
-    }
-    let choice = match scheduler::choose(&snap, &spec) {
-        Ok(c) => c,
-        Err(reasons) => {
-            let code = reasons.first().copied().unwrap_or(ReasonCode::NoEligibleWorker);
-            hold(c, &r, code, scheduler::waiting(&reasons, &spec, &snap), &at)?;
-            return Ok(Placed::Held { docket: r.docket.clone(), pen: false });
-        }
-    };
     // R3 (with A1): the run is still wanted.
     tr::run_step(&tr::Run { status: r.status, desired: r.desired, outcome: r.outcome }, &tr::RunEvent::Dispatch, Actor::Scheduler).map_err(|e| anyhow!("{}: {e:?}", r.alias()))?;
-    let n: u32 = c.query_row("SELECT COALESCE(MAX(n), 0) + 1 FROM exec_attempts WHERE run_id = ?1", [run.hex()], |x| x.get(0))?;
-    let me = AttemptRef { run, n };
-    let (placed, kind) = match choice {
-        Choice::Worker { worker, kind, note } => {
+    let n: u32 = c.query_row("SELECT COALESCE(MAX(n), 0) + 1 FROM exec_attempts WHERE run_id = ?1", [o.run.hex()], |x| x.get(0))?;
+    let me = AttemptRef { run: o.run, n };
+    let placement = serde_json::to_string(&o.note)?;
+    let (placed, phase) = match &o.to {
+        Destination::Worker { worker, kind } => {
+            let Some(cand) = snap.workers.iter().find(|x| x.worker == *worker) else { return Err(skip("the worker isn't in the snapshot")) };
+            // 3. The worker, and a named host pool, as the snapshot read them (M3r1-S2a).
+            let rev: Option<i64> = c.query_row("SELECT revision FROM exec_workers WHERE worker_id = ?1 AND state <> 'revoked'", [worker.hex()], |x| x.get(0)).optional()?;
+            if rev != i64::try_from(cand.revision).ok() {
+                return Err(skip("the worker changed"));
+            }
+            if let Placement::Pool { pool, .. } = &spec.placement
+                && let Some(hp) = snap.host_pools.get(pool)
+            {
+                let now: Option<(i64, i64)> = c.query_row("SELECT revision, generation FROM exec_pools WHERE name = ?1", [pool], |x| Ok((x.get(0)?, x.get(1)?))).optional()?;
+                if now != Some((hp.revision as i64, hp.generation as i64)) {
+                    return Err(skip("the pool changed"));
+                }
+            }
+            // 4. Its slots now, with the same unmanaged agents the plan used (M3r1-S2b).
+            if !scheduler::unlimited(cand.slots) {
+                let charged = u32::try_from(cs::charged(c, &cs::slot_class(*worker))?).unwrap_or(u32::MAX);
+                let unmanaged = facts.links.get(worker).and_then(|l| l.capacity.as_ref()).map_or(0, |x| x.unmanaged_agents);
+                let free = cand.slots.saturating_sub(charged.saturating_add(unmanaged));
+                if free < o.slots {
+                    return Err(skip("its slots filled"));
+                }
+                let reserve = snap.tuning.interactive_reserve;
+                if o.effective != crate::execution::spec::Priority::Interactive && cand.slots > reserve && free - o.slots < reserve {
+                    return Err(skip("its last slot is kept for interactive work"));
+                }
+            }
+            // 5. Its permits, from the accounts as they're set now (M3r1-S2c).
+            let applying: Vec<&crate::settings::registry::AccountSetting> =
+                accounts.iter().filter(|a| a.apps.contains(&spec.agent.app) && (a.workers.contains("*") || a.workers.contains(&cand.label))).collect();
+            for a in &applying {
+                if cs::charged(c, &cs::permit_class(&a.name))? >= u64::from(a.max) {
+                    return Err(skip("an account is at its limit"));
+                }
+            }
+            // A1: the attempt, its allocations (slot and permits, provisional), its Offer.
             let offer = OfferId(cs::new_id());
-            let key = match &spec.workspace {
-                WorkspaceSpec::Folder { path } => format!("folder:{worker}:{path}"),
-                WorkspaceSpec::Git { repo, lineage, .. } => format!("git:{repo}:{}", lineage.clone().unwrap_or_else(|| run.hex())),
-            };
-            let begin = tr::begin(kind);
-            let placement = serde_json::to_string(&note)?;
+            let key = workspace_key(&spec.workspace, *worker, me);
+            let begin = tr::begin(*kind);
             cs::insert_attempt(
                 c,
                 &cs::NewAttempt {
-                    run_id: run,
+                    run_id: o.run,
                     n,
-                    worker_id: worker,
-                    kind,
+                    worker_id: *worker,
+                    kind: *kind,
                     phase: begin.to,
                     offer_id: Some(offer),
                     workspace_key: Some(&key),
                     placement: Some(&placement),
-                    at: &at,
+                    at,
                 },
             )?;
-            cs::allocate(c, me, &cs::slot_class(worker), spec.resources.slots, "provisional", &at)?;
+            cs::allocate(c, me, &cs::slot_class(*worker), spec.resources.slots, "provisional", at)?;
+            for a in &applying {
+                cs::allocate(c, me, &cs::permit_class(&a.name), 1, "provisional", at)?;
+            }
             let body = Command::Offer(wire::Offer {
                 offer,
                 attempt: me,
@@ -601,47 +1129,98 @@ fn place_in(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId, snap: &
                 resources: spec.resources.clone(),
                 ttl_ms: wire::Tuning::default().offer_ttl_ms,
             });
-            cs::outbox_push(c, &cs::worker_principal(worker), Lane::Run, Some(me), Some(1), body, &at)?;
+            cs::outbox_push(c, &cs::worker_principal(*worker), Lane::Run, Some(me), Some(1), body, at)?;
             (Placed::Offered(me), begin.to)
         }
-        Choice::Basic { worker, note, .. } => {
+        Destination::Basic { worker } => {
             let begin = tr::begin(AttemptKind::Basic);
-            let placement = serde_json::to_string(&note)?;
             cs::insert_attempt(
                 c,
                 &cs::NewAttempt {
-                    run_id: run,
+                    run_id: o.run,
                     n,
-                    worker_id: worker,
+                    worker_id: *worker,
                     kind: AttemptKind::Basic,
                     phase: begin.to,
                     offer_id: None,
                     workspace_key: None,
                     placement: Some(&placement),
-                    at: &at,
+                    at,
                 },
             )?;
             (Placed::Basic(me), begin.to)
         }
+        // A provider's pool is placed from M5 (M3r1-S19).
+        Destination::Pool { .. } => return Err(skip("provider pools come with M5")),
     };
     let mut next = r.clone();
-    next.status = tr::status_of(kind).unwrap_or(RunStatus::Placing);
+    next.status = tr::status_of(phase).unwrap_or(RunStatus::Placing);
     next.current_n = Some(n);
     next.queue = None;
     next.outcome = None;
-    cs::put_run_moved(c, &r, &next, &at, true)?;
+    cs::put_run_moved(c, &r, &next, at, true)?;
     Ok(placed)
 }
 
-/// A queued run waits, saying why: its queue reason, a revision on only
-/// when the reason changed.
-fn hold(c: &rusqlite::Connection, r: &RunRow, code: ReasonCode, text: String, at: &str) -> Result<()> {
-    if r.queue.as_ref().is_some_and(|q| q.code == code) {
+/// §3.8's workspace key: `folder:<worker>:<path>`, `git:<repo>:isolated:<run>.<n>`,
+/// `git:<repo>:blind:<run>.<n>`, `git:<repo>:writable:<lineage>`.
+pub fn workspace_key(w: &WorkspaceSpec, worker: WorkerId, me: AttemptRef) -> String {
+    match w {
+        WorkspaceSpec::Folder { path } => format!("folder:{worker}:{path}"),
+        WorkspaceSpec::Git { repo, mode: IsolationMode::Isolated, .. } => format!("git:{repo}:isolated:{}.{}", me.run.hex(), me.n),
+        WorkspaceSpec::Git { repo, mode: IsolationMode::Blind, .. } => format!("git:{repo}:blind:{}.{}", me.run.hex(), me.n),
+        WorkspaceSpec::Git { repo, mode: IsolationMode::Writable, lineage, .. } => format!("git:{repo}:writable:{}", lineage.clone().unwrap_or_else(|| me.run.hex())),
+    }
+}
+
+/// After a commit of the plan, under the same lock: offers go out, basic
+/// creates queue, holds are kept, fairness keeps what committed, and the
+/// loop is woken once more if a recheck failed (M3r1-S2e).
+fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
+    let now = facts.clock.mono_ms();
+    let mut offered = false;
+    for (run, placed) in done.placed {
+        match placed {
+            Placed::Nothing => {}
+            Placed::Offered(_) => offered = true,
+            Placed::Basic(a) => core.runs.push_basic(a),
+            Placed::Held { docket, pen } => {
+                let code = if pen { ReasonCode::PenAway } else { ReasonCode::DocketNotWritable };
+                core.runs.held.insert(docket, (code, now));
+            }
+        }
+        core.runs.changed(run);
+    }
+    for run in done.waited {
+        core.runs.changed(run);
+    }
+    // Fairness keeps only what committed (§18.6): a skipped recheck leaves
+    // its flow's previous value, and the clock moves by what was placed.
+    for (flow, at) in done.served {
+        core.runs.fair.clock = core.runs.fair.clock.max(at);
+        core.runs.fair.served.insert(flow, at);
+    }
+    if offered {
+        core.runs.outbox.notify_waiters();
+    }
+    if done.skipped > 0 {
+        core.runs.wake();
+    }
+}
+
+/// §5.4 #2 for one run, now, under the hub lock: the same snapshot, plan
+/// and recheck as a pass, with only this run in the demand (the fast path
+/// at submit, §18.1). A run on a held docket waits for a pass.
+pub fn place(core: &mut Core, run: RunId) -> Result<()> {
+    let f = facts(core);
+    let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::now())?;
+    let demand: Vec<Demand> = demand.into_iter().filter(|d| d.run == run).collect();
+    if demand.is_empty() {
         return Ok(());
     }
-    let mut next = r.clone();
-    next.queue = Some(Queue { code, text, since: at.to_string(), stage: None });
-    cs::put_run(c, r, &next, at)?;
+    let plan = scheduler::plan(&snap, &demand, &f.fair);
+    let done = commit_plan(core, &plan, &snap, &f)?;
+    after_commit(core, done, &f);
     Ok(())
 }
 
@@ -664,6 +1243,7 @@ pub fn drive(core: &mut Core) -> Result<bool> {
 /// R2-7: a registered wrapper whose Activate A10 withheld, its docket held
 /// or closed then, gets it once that lifts: on the next pass after it.
 fn activate_withheld(core: &mut Core) -> Result<bool> {
+    let at = core.clock.wall();
     let (any, _) = core.commit(&[Who::Hub], |tx, s| {
         let c = tx.conn();
         let mut st = c.prepare(
@@ -675,7 +1255,6 @@ fn activate_withheld(core: &mut Core) -> Result<bool> {
         )?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(st);
-        let at = crate::time::now_ms();
         let mut any = false;
         for (run, n, binding) in rows {
             let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
@@ -695,26 +1274,31 @@ fn activate_withheld(core: &mut Core) -> Result<bool> {
     Ok(any)
 }
 
-/// A reserved offer is prepared: Prepare, once.
+/// A reserved offer is prepared: Prepare, once. A Git workspace on a worker
+/// with the repo's clone is prepared from it (`LocalClone`, §18.11).
 fn prepare(core: &mut Core) -> Result<bool> {
+    let at = core.clock.wall();
     core.store.write(|tx| {
         let c = tx.conn();
         let mut st = c.prepare(
-            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision, r.spec FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
              WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
         )?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(st);
-        let at = crate::time::now_ms();
-        for (run, n, offer, worker, rev) in &rows {
+        for (run, n, offer, worker, rev, spec) in &rows {
             let me = AttemptRef { run: RunId::parse(run).map_err(|e| anyhow!("{e}"))?, n: *n };
+            let source = match serde_json::from_str::<RunSpec>(spec).map(|s| s.workspace) {
+                Ok(WorkspaceSpec::Git { repo, .. }) => Some(crate::execution::workspace::CodeSource::LocalClone { repo }),
+                _ => None,
+            };
             let body = Command::Prepare(wire::Prepare {
                 offer: OfferId::parse(offer).map_err(|e| anyhow!("{e}"))?,
                 attempt: me,
-                source: None,
+                source,
                 inputs: Vec::new(),
                 lease_ms: wire::Tuning::default().prepare_lease_ms,
             });
@@ -725,36 +1309,64 @@ fn prepare(core: &mut Core) -> Result<bool> {
     })
 }
 
-/// One pass of the loop: place every run that waits, drive what's placed.
-/// Returns the basic creates to run, and the dockets whose pen holds a run.
-fn pass(core: &mut Core) -> (Vec<AttemptRef>, BTreeSet<String>) {
-    let queued: Vec<RunId> = (|| -> Result<Vec<RunId>> {
-        let c = core.store.conn();
-        let mut st = c.prepare("SELECT run_id FROM exec_runs WHERE status = 'queued' AND desired = 'run' ORDER BY created_at, run_id")?;
-        let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids.iter().filter_map(|i| RunId::parse(i).ok()).collect())
-    })()
-    .unwrap_or_else(|e| {
-        say!("runs: reading the queued runs: {e:#}");
-        Vec::new()
-    });
-    core.runs.held.clear();
-    for run in queued {
-        if let Err(e) = place(core, run) {
-            say!("runs: placing {run}: {e:#}");
+/// One pass of the loop (§18.1): withdraw and copy the facts under the
+/// lock; read the snapshot and plan off it; commit the plan and drive what's
+/// placed under it again. Returns the basic creates to run, and the dockets
+/// a run is held for.
+fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
+    // 1. Withdraw what's stuck, then copy the facts. Nothing is planned
+    // until the embedded worker's link has registered on this boot (§18.7:
+    // no queue opens on a half-read budget); what's placed is still driven.
+    let (f, readers, ready) = {
+        let mut core = shared.lock();
+        let ready = core.runs.worker.is_none() || core.runs.linked;
+        core.runs.pass += 1;
+        let now = core.clock.mono_ms();
+        core.runs.held.retain(|_, (_, at)| now.saturating_sub(*at) < HELD_FOR_MS);
+        let clock = core.clock.clone();
+        if let Err(e) = withdraw(&mut core, clock.as_ref()) {
+            say!("runs: withdrawing offers: {e:#}");
         }
+        (facts(&core), core.store.readers(), ready)
+    };
+    // 2. The snapshot and the demand, on a reader (under the lock for a store in memory).
+    let planned = ready.then(|| {
+        let settings = Settings::now();
+        normalize::refresh_checkouts();
+        let read = match readers.read(|c| snapshot_on(c, &f, &settings)) {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => snapshot_on(shared.lock().store.conn(), &f, &settings),
+            Err(e) => Err(e),
+        };
+        // 3. The plan, pure.
+        read.map(|(snap, demand)| {
+            let plan = scheduler::plan(&snap, &demand, &f.fair);
+            (snap, plan)
+        })
+    });
+    // 4 and 5. Commit it; drive what's placed.
+    let mut core = shared.lock();
+    match planned {
+        Some(Ok((snap, plan))) => match commit_plan(&mut core, &plan, &snap, &f) {
+            Ok(done) => after_commit(&mut core, done, &f),
+            Err(e) => say!("runs: committing the plan: {e:#}"),
+        },
+        Some(Err(e)) => say!("runs: reading the queue: {e:#}"),
+        None => {}
     }
-    if let Err(e) = drive(core) {
+    if let Err(e) = drive(&mut core) {
         say!("runs: driving placed runs: {e:#}");
     }
-    let Core { runs, store, .. } = core;
+    let Core { runs, store, .. } = &mut *core;
     runs.prune(store.conn());
-    (std::mem::take(&mut core.runs.basic), core.runs.held.clone())
+    let held = core.runs.held.keys().cloned().collect();
+    (std::mem::take(&mut core.runs.basic), held)
 }
 
 /// The dispatcher's loop, supervised in `serve`: a pass, then wait for a
-/// wake (a submit, an admitted edge, a requeue), a change on a docket whose
-/// pen holds a run (its return, S8 note), or five seconds.
+/// wake (a submit, an admitted edge, a requeue), a change on a docket a
+/// run is held for (its pen's return, S8 note: the hold lifts), or five
+/// seconds.
 pub async fn run(shared: Shared) {
     settle_left(&shared);
     let (wake, mut events) = {
@@ -762,7 +1374,7 @@ pub async fn run(shared: Shared) {
         (core.runs.wake.clone(), core.events.subscribe())
     };
     loop {
-        let (basic, held) = pass(&mut shared.lock());
+        let (basic, held) = pass(&shared);
         for a in basic {
             tokio::spawn(crate::start::basic(shared.clone(), a));
         }
@@ -773,7 +1385,12 @@ pub async fn run(shared: Shared) {
                 _ = wake.notified() => break,
                 _ = &mut tick => break,
                 ev = events.recv() => match ev {
-                    Ok(v) if v["type"] == "docket" && v["docket"].as_str().is_some_and(|d| held.contains(d)) => break,
+                    Ok(v) if v["type"] == "docket" && v["docket"].as_str().is_some_and(|d| held.contains(d)) => {
+                        if let Some(d) = v["docket"].as_str() {
+                            shared.lock().runs.unhold(d);
+                        }
+                        break;
+                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -1498,13 +2115,7 @@ impl api::Dispatch for Dispatcher {
         cancel_command(shared, &Submitter::Owner, c.run, req)
     }
 
-    fn place(&self, tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, run: RunId) -> Result<Placed> {
-        place_tx(tx, s, run)
-    }
-
-    fn wake(&self, shared: &Shared, run: RunId, placed: Placed) {
-        let mut core = shared.lock();
-        after_place(&mut core, run, placed);
-        core.runs.wake();
+    fn wake(&self, shared: &Shared, run: RunId) {
+        requeued(&mut shared.lock(), run);
     }
 }

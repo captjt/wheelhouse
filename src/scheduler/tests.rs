@@ -343,8 +343,9 @@ fn each_row_fails_with_its_code() {
         "unmanaged agents take slots"
     );
     assert_eq!(with(&|c| c.preparing = 4), [ReasonCode::PreparingFull]);
-    // Never registered: what its capabilities would say fails.
-    assert_eq!(with(&|c| c.caps = None), [ReasonCode::MissingAgent, ReasonCode::RuntimeUnavailable, ReasonCode::UnsupportedMode]);
+    // Never registered with capabilities: judged by its grant (as M1 and
+    // M2), but a Git workspace needs its modes and clones known.
+    assert_eq!(with(&|c| c.caps = None), [ReasonCode::UnsupportedMode]);
     // Several at once, in order.
     assert_eq!(
         with(&|c| {
@@ -900,4 +901,30 @@ fn waits_say_why_in_section_18_10s_words() {
     ps.host_pools.insert("gpu".into(), HostPool { name: "gpu".into(), generation: 1, revision: 1, projects: BTreeSet::new(), roles: BTreeSet::new() });
     pool.spec.placement = Placement::Pool { pool: "gpu".into(), requires: BTreeSet::new() };
     assert_eq!(one(&ps, &pool), Some((ReasonCode::NotInPool, "Waiting · no worker in pool gpu can take it".into())));
+}
+
+/// P02's shape (simulated, §29.3): 50 workers of 4 slots, 100 queued runs
+/// across 10 projects and two roles. One plan places 64 (the budget), each
+/// worker's slots respected, well inside a pass; its time is printed.
+#[test]
+fn a_plan_at_p02s_size_is_quick() {
+    let mut s = snap_of((1..=50u8).map(|n| worker(n, 4)).collect());
+    for c in &mut s.workers {
+        c.repos = (0..10).map(|p| format!("acme/p{p}")).collect();
+    }
+    let demand: Vec<Demand> = (1..=100u32)
+        .map(|k| {
+            let mut d = demand(k, &format!("acme/p{}", k % 10), Priority::Normal);
+            d.spec.role.kind = if k % 2 == 0 { RoleKind::Reviewer } else { RoleKind::Agent };
+            d
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let p = plan(&s, &demand, &Fair::default());
+    let took = t.elapsed();
+    eprintln!("P02 (simulated): plan of 100 runs on 50 workers: {} offers in {took:?}", p.offers.len());
+    assert_eq!(p.offers.len(), 64, "the budget");
+    let a = after(&s, &p);
+    assert!(a.workers.iter().all(|c| c.charged <= 3), "the interactive reserve kept on every worker");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
 }

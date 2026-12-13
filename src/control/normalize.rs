@@ -104,10 +104,43 @@ fn invalid(message: impl Into<String>) -> ApiError {
     api_error(ErrorCode::InvalidSpec, message)
 }
 
-/// §3.2's rules, in its order. Every refusal is `invalid_spec`, but a
-/// version this build doesn't know (`unsupported_version`).
+/// Which rules a spec is normalized under: M3's, or, for a replay of a
+/// request accepted before the upgrade, M1's, which it was accepted under
+/// (§18.5's replays: a folder with `auto` stays `auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rules {
+    M1,
+    M3,
+}
+
+/// The rules a request is normalized under: M1's when this principal's
+/// request was accepted before meta `exec.m3_at` (set by `migrate_m3`), so
+/// its replay digests as it did then; M3's otherwise. Stored digests and
+/// bytes are never recomputed.
+pub fn rules_for(c: &rusqlite::Connection, principal: &str, request: crate::execution::ids::RequestId) -> Rules {
+    use rusqlite::OptionalExtension;
+    let then: Option<String> = c
+        .query_row("SELECT created_at FROM exec_requests WHERE principal = ?1 AND request_id = ?2", rusqlite::params![principal, request.hex()], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let m3: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [super::store::META_M3_AT], |r| r.get(0)).optional().ok().flatten();
+    match (then, m3) {
+        (Some(then), Some(m3)) if then < m3 => Rules::M1,
+        _ => Rules::M3,
+    }
+}
+
+/// §3.2's rules, in its order, as M3 has them. Every refusal is
+/// `invalid_spec`, but a version this build doesn't know (`unsupported_version`).
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5).
 pub fn spec(raw: RawRunSpec, ctx: &Ctx) -> Result<RunSpec, ApiError> {
+    spec_under(raw, ctx, Rules::M3)
+}
+
+/// `spec`, under the rules given.
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+pub fn spec_under(raw: RawRunSpec, ctx: &Ctx, rules: Rules) -> Result<RunSpec, ApiError> {
     if raw.v != SPEC_VERSION {
         return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub knows run spec version {SPEC_VERSION}, not {}.", raw.v)));
     }
@@ -125,6 +158,10 @@ pub fn spec(raw: RawRunSpec, ctx: &Ctx) -> Result<RunSpec, ApiError> {
         return Err(invalid("A title is for a new docket only: the docket you named has its own."));
     }
     let placement = placement(raw.placement, ctx)?;
+    let placement = match rules {
+        Rules::M3 => one_mac(&raw.workspace, placement, ctx)?,
+        Rules::M1 => placement,
+    };
     let workspace = workspace(raw.workspace, &placement, ctx)?;
     let resources = match raw.resources {
         None => Resources { slots: 1 },
@@ -192,6 +229,71 @@ fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> 
             Err(e) => return Err(invalid(format!("{e:#}."))),
         },
     })
+}
+
+/// A folder is on one Mac (§18.5, M3): with `auto` it's pinned to the
+/// submitting endpoint's worker (a phone's or the web's submit reaches the
+/// hub with `Ctx::here`, so its folder runs pin to the hub's Mac); with a
+/// pool it's refused.
+#[allow(clippy::result_large_err)]
+fn one_mac(w: &WorkspaceSpec, p: Placement, ctx: &Ctx) -> Result<Placement, ApiError> {
+    match (w, p) {
+        (WorkspaceSpec::Folder { .. }, Placement::Auto { requires }) => match ctx.worker {
+            Some(worker) => Ok(Placement::Pin { worker, requires }),
+            None => Err(invalid("A folder is on one Mac: pin the run to it.")),
+        },
+        (WorkspaceSpec::Folder { .. }, Placement::Pool { .. }) => Err(invalid("A folder is on one Mac: pin the run to it.")),
+        (_, p) => Ok(p),
+    }
+}
+
+/// §18.2's `ProjectKey`, decided at accept: `repo:<owner/name>` for a Git
+/// workspace, or for a folder inside a checkout Build or Review configures
+/// (`checks::target`'s rule); `folder:<path>` for any other folder.
+pub fn project(spec: &RunSpec, checkouts: &[(String, std::path::PathBuf)]) -> String {
+    match &spec.workspace {
+        WorkspaceSpec::Git { repo, .. } => format!("repo:{repo}"),
+        WorkspaceSpec::Folder { path } => {
+            let p = std::path::Path::new(path);
+            match checkouts.iter().filter(|(_, c)| p.starts_with(c)).max_by_key(|(_, c)| c.as_os_str().len()) {
+                Some((repo, _)) => format!("repo:{repo}"),
+                None => format!("folder:{path}"),
+            }
+        }
+    }
+}
+
+/// Build's and Review's configured checkouts, (repo, folder), as
+/// `refresh_checkouts` read them last: read under the hub lock, never
+/// loading a config there (loading one runs Lua).
+pub fn checkouts() -> Vec<(String, std::path::PathBuf)> {
+    CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()).unwrap_or_default()
+}
+
+/// What `refresh_checkouts` read last, and when.
+type Checkouts = Vec<(String, std::path::PathBuf)>;
+static CHECKOUTS: std::sync::Mutex<Option<(std::time::Instant, Checkouts)>> = std::sync::Mutex::new(None);
+
+/// Load Build's and Review's checkouts again, unless they were in the last
+/// minute: off the hub lock (the dispatcher's pass, a submit).
+pub fn refresh_checkouts() {
+    let fresh = CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60));
+    if fresh {
+        return;
+    }
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if let Ok(c) = crate::build::config::load() {
+        out.extend(c.repos.into_iter().map(|(slug, r)| (slug, r.checkout)));
+    }
+    if let Ok(c) = crate::review::config::load() {
+        for (slug, r) in c.repos {
+            if !out.iter().any(|(s, _)| *s == slug) {
+                out.push((slug, r.checkout));
+            }
+        }
+    }
+    let out = out.into_iter().map(|(slug, c)| (slug, std::fs::canonicalize(&c).unwrap_or(c))).collect();
+    *CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), out));
 }
 
 /// A folder on this endpoint's worker: `~` expanded with `Ctx.home`, then
@@ -283,6 +385,68 @@ mod tests {
         }
     }
 
+    /// §18.5 (M3): a folder is on one Mac. With `auto` it's pinned to the
+    /// submitting endpoint's worker (a phone's submit reaches the hub with
+    /// `Ctx::here`, the hub's own); with a pool it's refused; with no worker
+    /// to pin to, refused. A replay of a request accepted before M3 is
+    /// normalized as it was then: `auto` stays `auto`, and digests as before.
+    #[test]
+    fn a_folder_is_on_one_mac() {
+        let w = WorkerId::parse("5f0c2a9be1d84f7aa0c3e6d1b2f49a77").unwrap();
+        let ctx = Ctx { home: "/Users/you".into(), worker: Some(w) };
+        let raw = |placement: serde_json::Value| -> RawRunSpec {
+            serde_json::from_value(serde_json::json!({
+                "v": 1, "target": {"kind": "new_docket"}, "role": {"kind": "agent"}, "agent": {"app": "claude"},
+                "workspace": {"kind": "folder", "path": "/abs/api"}, "placement": placement
+            }))
+            .unwrap()
+        };
+        let s = spec(raw(serde_json::json!({"mode": "auto", "requires": ["git"]})), &ctx).unwrap();
+        assert_eq!(s.placement, Placement::Pin { worker: w, requires: ["git".to_string()].into() });
+        let mut none = raw(serde_json::json!({"mode": "auto"}));
+        none.placement = None;
+        assert_eq!(spec(none, &ctx).unwrap().placement, Placement::Pin { worker: w, requires: BTreeSet::new() });
+        let e = spec(raw(serde_json::json!({"mode": "pool", "pool": "mac"})), &ctx).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::InvalidSpec, "A folder is on one Mac: pin the run to it."));
+        assert_eq!(spec(raw(serde_json::json!({"mode": "auto"})), &Ctx { home: "/Users/you".into(), worker: None }).unwrap_err().code, ErrorCode::InvalidSpec);
+        // Before M3: `auto` stays `auto`, and its digest is the one stored then.
+        let old = spec_under(raw(serde_json::json!({"mode": "auto"})), &ctx, Rules::M1).unwrap();
+        assert_eq!(old.placement, Placement::Auto { requires: BTreeSet::new() });
+        assert_ne!(spec_digest(&old), spec_digest(&spec(raw(serde_json::json!({"mode": "auto"})), &ctx).unwrap()));
+        // A Git workspace is unchanged.
+        let mut git = raw(serde_json::json!({"mode": "auto"}));
+        git.workspace = WorkspaceSpec::Git {
+            repo: "acme/api".into(),
+            base: None,
+            head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+            mode: crate::execution::spec::IsolationMode::Isolated,
+            lineage: None,
+        };
+        assert_eq!(spec(git, &ctx).unwrap().placement, Placement::Auto { requires: BTreeSet::new() });
+    }
+
+    /// §18.2's project key: a repo's, a folder inside a configured checkout's
+    /// repo (the deepest), or the folder's own.
+    #[test]
+    fn a_project_is_its_repo_or_its_folder() {
+        let mut s =
+            legacy(&Legacy { app: "claude".into(), cwd: "/abs/git/api/src".into(), host: Some("rex:mini".into()), ..Default::default() }, &Ctx { home: "/h".into(), worker: None })
+                .unwrap();
+        let checkouts = vec![("acme/api".to_string(), std::path::PathBuf::from("/abs/git/api")), ("acme/mono".to_string(), std::path::PathBuf::from("/abs/git"))];
+        assert_eq!(project(&s, &checkouts), "repo:acme/api");
+        assert_eq!(project(&s, &[]), "folder:/abs/git/api/src");
+        s.workspace = WorkspaceSpec::Folder { path: "/abs/gitx".into() };
+        assert_eq!(project(&s, &checkouts), "folder:/abs/gitx", "a sibling isn't inside");
+        s.workspace = WorkspaceSpec::Git {
+            repo: "acme/web".into(),
+            base: None,
+            head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+            mode: crate::execution::spec::IsolationMode::Isolated,
+            lineage: None,
+        };
+        assert_eq!(project(&s, &checkouts), "repo:acme/web");
+    }
+
     /// The rules beyond the vectors, one by one.
     #[test]
     fn each_rule_of_section_3_2() {
@@ -348,7 +512,8 @@ mod tests {
         // An owner's spec: requires sets trimmed and lower-cased, priority by role.
         let raw: RawRunSpec = serde_json::from_value(serde_json::json!({
             "v": 1, "target": {"kind": "new_docket"}, "role": {"kind": "helper", "instance": "x"}, "agent": {"app": "pi"},
-            "workspace": {"kind": "folder", "path": "/abs"}, "placement": {"mode": "pool", "pool": " yard ", "requires": ["A", " a", ""]}
+            "workspace": {"kind": "git", "repo": "acme/api", "head": "2222222222222222222222222222222222222222", "mode": "isolated"},
+            "placement": {"mode": "pool", "pool": " yard ", "requires": ["A", " a", ""]}
         }))
         .unwrap();
         let s = spec(raw, &ctx).unwrap();

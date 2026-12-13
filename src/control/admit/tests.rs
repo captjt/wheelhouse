@@ -20,16 +20,55 @@ pub(crate) fn worker() -> WorkerId {
     WorkerId::parse(WORKER).unwrap()
 }
 
-/// The control plane enrolls its embedded worker, as M1-C's boot does.
+/// The control plane enrolls its embedded worker, as M1-C's boot does,
+/// and its link registers (M3: the scheduler places only on a worker it
+/// can reach, §18.3 row 2).
 pub(crate) fn enroll(core: &mut Core) {
     cs::enroll_embedded(core.store.conn(), worker(), "mbp", &worker_key().keyid(), &crate::time::now_ms()).unwrap();
+    link(core);
 }
 
-/// A test hub with its embedded worker.
+/// A test hub with its embedded worker, its link registered.
 pub(crate) fn core() -> Core {
     let mut c = crate::hub::test_core();
     enroll(&mut c);
     c
+}
+
+/// What the embedded worker's register leaves (M3): its capabilities on its
+/// row, as `control::embedded` writes them, and its link registered, so the
+/// scheduler finds it reachable and able (§18.3 rows 2 and 7 to 11).
+pub(crate) fn link(core: &mut Core) {
+    let caps = embedded_caps();
+    core.store.conn().execute("UPDATE exec_workers SET capabilities = ?2 WHERE worker_id = ?1", params![worker().hex(), serde_json::to_string(&caps).unwrap()]).unwrap();
+    core.runs.set_linked();
+}
+
+/// The embedded worker's capabilities as `worker::link` reports them: its
+/// Rex, registered folders, every agent, unlimited slots.
+pub(crate) fn embedded_caps() -> crate::execution::worker::Capabilities {
+    use crate::execution::worker::{AgentCap, Capabilities, CreateIdempotency, InputCaps, Limits, ProtocolRange, RuntimeCap, RuntimeKind, WorkspaceCaps};
+    let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
+    Capabilities {
+        protocol: ProtocolRange { major: 1, minor_min: 0, minor_max: 0 },
+        features: ["activation.exec_gate".to_string()].into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        runtimes: vec![RuntimeCap {
+            kind: RuntimeKind::Rex,
+            version: String::new(),
+            instance: "host-studio".into(),
+            boot: "boot-studio".into(),
+            create_idempotency: CreateIdempotency::None,
+            coverage: true,
+            input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode] },
+        }],
+        agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
+        tools: Default::default(),
+        workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false, repos: Default::default() },
+        limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+        ephemeral: false,
+    }
 }
 
 /// Vector A (§3.2): `wh start "Fix the flaky retry test"` in ~/git/api.
@@ -713,4 +752,159 @@ fn r5_v13b_a_create_refused_after_the_cancel_ends_it_canceled() {
         assert_ne!(b.taken[0].disposition, Disposition::Admitted, "a duplicate");
         assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.data["event"] == "ended").count(), 1);
     }
+}
+
+// ==== M3-B: receipts by enrollment, counted requeues, suspended slots
+
+/// A host worker at `enrollment`, with `keys` its keys by enrollment
+/// (`exec_worker_keys`, retired ones included), and an attempt of a run on
+/// it reserved at `first` and moved to `now` by a rotation.
+fn rotated(core: &mut Core, keys: &[(u32, &Key)], first: u32, now: u32) -> (WorkerId, AttemptRef) {
+    let w = WorkerId::parse("a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3").unwrap();
+    let at = crate::time::now_ms();
+    let c = core.store.conn();
+    let current = keys.iter().find(|(e, _)| *e == now).map(|(_, k)| k.keyid()).unwrap();
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'laptop', ?2, ?3, 'active', '{\"revision\":1,\"roles\":[\"agent\"],\"max_slots\":4,\"trust\":\"owner\"}', ?4, ?4)",
+        params![w.hex(), current, now, at],
+    )
+    .unwrap();
+    for (e, k) in keys {
+        c.execute(
+            "INSERT OR REPLACE INTO exec_worker_keys (worker_id, enrollment, key, retired_at) VALUES (?1, ?2, ?3, ?4)",
+            params![w.hex(), e, k.keyid(), (*e != now).then(|| at.clone())],
+        )
+        .unwrap();
+    }
+    let acc = accept::submit_in(core, &submission(spec_a(), "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b")).unwrap();
+    let me = AttemptRef { run: acc.run, n: 1 };
+    let c = core.store.conn();
+    let key = format!("folder:{w}:/Users/you/git/api");
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: acc.run,
+            n: 1,
+            worker_id: w,
+            kind: AttemptKind::Remote,
+            phase: AttemptPhase::Running,
+            offer_id: Some(OfferId(cs::new_id())),
+            workspace_key: Some(&key),
+            placement: None,
+            at: &at,
+        },
+    )
+    .unwrap();
+    c.execute("UPDATE exec_attempts SET first_enrollment = ?2, enrollment = ?3 WHERE run_id = ?1", params![acc.run.hex(), first, now]).unwrap();
+    c.execute("UPDATE exec_runs SET current_n = 1, status = 'running' WHERE run_id = ?1", [acc.run.hex()]).unwrap();
+    (w, me)
+}
+
+fn signed_receipt(core: &Core, w: WorkerId, me: AttemptRef, enrollment: u32, key: &Key) -> String {
+    let r = Receipt {
+        v: 1,
+        class: crate::execution::receipt::ReceiptClass::Worker,
+        control: cs::control_id(core.store.conn()).unwrap(),
+        worker: w,
+        enrollment,
+        boot: crate::execution::ids::BootId(cs::new_id()),
+        attempt: me,
+        binding: None,
+        outcome: Outcome::Exited,
+        reason: ReasonCode::AgentExited,
+        exit: Some(0),
+        events_through: 0,
+        workspace: wire::WorkspaceDisposition::Released,
+        outputs: Vec::new(),
+        at: crate::time::now_ms(),
+    };
+    Envelope::sign_as(RECEIPT_PAYLOAD_TYPE, &serde_json::to_vec(&r).unwrap(), key).to_string_compact()
+}
+
+/// M3r1-B2: a receipt verifies against the key of its own enrollment,
+/// retired or not, with `first_enrollment ≤ enrollment ≤ the attempt's`:
+/// an `Ended` signed by the old key and resent after a rotation is
+/// admitted; a retired key can't sign for an attempt reserved after it
+/// was retired; and a key can't speak for another enrollment.
+#[test]
+fn an_old_key_receipt_after_a_rotation_is_admitted() {
+    let (old, new) = (Key::from_seed("worker", &(32u8..64).collect::<Vec<_>>()).unwrap(), Key::from_seed("worker", &(96u8..128).collect::<Vec<_>>()).unwrap());
+    let mut core = core();
+    let (w, me) = rotated(&mut core, &[(1, &old), (2, &new)], 1, 2);
+    let c = core.store.conn();
+    assert!(verified_receipt(c, w, me, &signed_receipt(&core, w, me, 1, &old)).unwrap().is_some(), "the old key, its own enrollment");
+    assert!(verified_receipt(c, w, me, &signed_receipt(&core, w, me, 2, &new)).unwrap().is_some(), "the new key");
+    assert!(verified_receipt(c, w, me, &signed_receipt(&core, w, me, 2, &old)).unwrap().is_none(), "the old key for the new enrollment");
+    assert!(verified_receipt(c, w, me, &signed_receipt(&core, w, me, 3, &new)).unwrap().is_none(), "an enrollment past the attempt's");
+    // Admitted through A19 as the worker sends it.
+    let receipt = signed_receipt(&core, w, me, 1, &old);
+    let b = batch(&mut core, &Principal::Worker { worker: w, enrollment: 2 }, &[event(me, 1, &EventBody::Ended { receipt })]).unwrap();
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted, "{:?}", b.taken[0]);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().outcome, Some(Outcome::Exited));
+    // An attempt reserved after the old key was retired: it can't sign for it.
+    let mut core = self::core();
+    let (w, me) = rotated(&mut core, &[(1, &old), (2, &new)], 2, 2);
+    assert!(verified_receipt(core.store.conn(), w, me, &signed_receipt(&core, w, me, 1, &old)).unwrap().is_none());
+    // An enrollment with no row: its key now, for its enrollment now only.
+    let mut core = self::core();
+    let (w, me) = rotated(&mut core, &[(2, &new)], 2, 2);
+    core.store.conn().execute("DELETE FROM exec_worker_keys", []).unwrap();
+    assert!(verified_receipt(core.store.conn(), w, me, &signed_receipt(&core, w, me, 2, &new)).unwrap().is_some());
+}
+
+/// §27.2 (M3r1-S3, S12): a decline's or a failed preparation's requeue. A
+/// grant's reason: never permanent, never counted. A decline from a worker
+/// that's draining now: uncounted. A temporary one: counted. A per-worker
+/// permanent failure: uncounted while another candidate exists; a pinned
+/// run, or one with no other, ends (R6).
+#[test]
+fn declines_requeue_counted_or_not() {
+    let mut core = core();
+    let laptop = Key::from_seed("worker", &[9u8; 32]).unwrap();
+    let (w, me) = rotated(&mut core, &[(1, &laptop)], 1, 1);
+    let r = cs::run(core.store.conn(), me.run).unwrap().unwrap();
+    let c = core.store.conn();
+    assert_eq!(declined_fate(c, &r, w, ReasonCode::GrantProject, true).unwrap(), (true, false));
+    assert_eq!(declined_fate(c, &r, w, ReasonCode::Contended, false).unwrap(), (true, false));
+    assert_eq!(declined_fate(c, &r, w, ReasonCode::DiskLow, false).unwrap(), (true, true));
+    c.execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w.hex()]).unwrap();
+    assert_eq!(declined_fate(c, &r, w, ReasonCode::DiskLow, false).unwrap(), (true, false), "a draining worker's");
+    c.execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [w.hex()]).unwrap();
+    // spec_a is pinned to the embedded worker: a permanent failure there ends it.
+    assert_eq!(declined_fate(c, &r, worker(), ReasonCode::NoSource, true).unwrap(), (false, true));
+    // A folder run placed `auto` before M3, which the embedded worker can take: requeued, uncounted.
+    let mut auto = r.clone();
+    let mut spec = spec_a();
+    spec.placement = Placement::Auto { requires: Default::default() };
+    auto.spec = crate::execution::digest::canonical(&spec);
+    assert_eq!(declined_fate(c, &auto, w, ReasonCode::UnsupportedMode, true).unwrap(), (true, false), "the embedded worker could take it");
+    assert_eq!(declined_fate(c, &auto, worker(), ReasonCode::UnsupportedMode, true).unwrap(), (false, true), "no other: it ends");
+    // Through R4: an uncounted requeue passes at `MAX_REQUEUES` and keeps the count.
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")).unwrap();
+    let r0 = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    let mut full = r0.clone();
+    full.requeues = crate::execution::transition::MAX_REQUEUES;
+    cs::put_run(core.store.conn(), &r0, &full, "x").unwrap();
+    let a = offer(&mut core, acc.run);
+    let b = send(&mut core, a.attempt_ref(), &[EventBody::Declined { offer: a.offer_id.unwrap(), reason: ReasonCode::GrantRole, permanent: true }]);
+    assert_eq!(b.taken[0].disposition, Disposition::Admitted);
+    let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!((r.status, r.requeues, r.queue_seq), (RunStatus::Queued, crate::execution::transition::MAX_REQUEUES, r0.queue_seq), "uncounted, its place kept");
+}
+
+/// §18.7, §18.9: A16 releases a suspended attempt's slot and keeps its
+/// permits; waking it (A17) charges the slot again.
+#[test]
+fn suspended_releases_its_slot_and_keeps_its_permits() {
+    let mut core = core();
+    let (_, me, _) = running(&mut core, "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d", "block:s1");
+    cs::allocate(core.store.conn(), me, "permit:claude", 1, "claimed", "x").unwrap();
+    let state = |core: &Core| -> Vec<(String, String)> { cs::allocations_of(core.store.conn(), me.run).unwrap().into_iter().map(|a| (a.class, a.state)).collect() };
+    let slot = cs::slot_class(worker());
+    send(&mut core, me, &[EventBody::Suspended { wake: crate::execution::state::WakePolicy::OnDemand }]);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Suspended);
+    assert_eq!(state(&core), [("permit:claude".to_string(), "claimed".to_string()), (slot.clone(), "released".into())]);
+    send(&mut core, me, &[EventBody::Woken]);
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Running);
+    assert_eq!(state(&core), [("permit:claude".to_string(), "claimed".to_string()), (slot, "claimed".into())]);
 }

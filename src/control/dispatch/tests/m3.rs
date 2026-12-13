@@ -1,0 +1,557 @@
+//! M3-B's dispatcher tests (docs/fleet-v2.md §18.1, §18.8, §29.2): the
+//! pass off the lock, `commit_plan`'s rechecks, the fast path, the held
+//! dockets, A3w (`m3/withdraw.json`), T06's races, and a Git run prepared
+//! from a local clone.
+
+use super::*;
+use crate::control::admit::tests as at;
+use crate::execution::ids::GitOid;
+use crate::execution::wire::{EventBody, Principal};
+use crate::settings::registry::{AccountSetting, ExecutionSettings, execution_settings_from};
+
+thread_local! {
+    /// A test's scheduler settings, in place of the settings file every test shares.
+    pub(crate) static SETTINGS: std::cell::RefCell<Option<ExecutionSettings>> = const { std::cell::RefCell::new(None) };
+}
+
+/// §18.13's settings, as `f` changes them, for this test's thread.
+fn settings(f: impl FnOnce(&mut ExecutionSettings)) {
+    let mut s = execution_settings_from(&json!({}));
+    f(&mut s);
+    SETTINGS.with(|x| *x.borrow_mut() = Some(s));
+}
+
+fn claude(max: u32) -> AccountSetting {
+    AccountSetting { name: "claude".into(), apps: [crate::execution::spec::AgentApp::ClaudeCode].into(), workers: ["*".to_string()].into(), max }
+}
+
+/// An enrolled host, its link fresh (exchanged a second ago), with the
+/// clones of `repos`, isolated Git workspaces, and `slots` by its grant.
+fn host(core: &mut Core, n: u8, label: &str, slots: u32, repos: &[&str]) -> WorkerId {
+    let w = WorkerId::parse(&format!("{n:02x}").repeat(16)).unwrap();
+    let mut caps = at::embedded_caps();
+    caps.workspace.modes = [IsolationMode::Isolated].into();
+    caps.workspace.local_clone = true;
+    caps.workspace.repos = repos.iter().map(|r| r.to_string()).collect();
+    caps.runtimes[0].instance = format!("host-{label}");
+    let grant =
+        json!({ "revision": 1, "projects": ["acme/*"], "roles": ["agent", "reviewer", "checker", "builder", "helper"], "pools": ["mac"], "max_slots": slots, "trust": "owner" });
+    let key = crate::record::Key::from_seed("worker", &[n | 1; 32]).unwrap().keyid();
+    let at = crate::time::now_ms();
+    // The test hub's embedded worker is labeled `mbp`; it's the Studio here.
+    core.store.conn().execute("UPDATE exec_workers SET label = 'studio' WHERE kind = 'embedded' AND label = ?1", [label]).unwrap();
+    core.store
+        .conn()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, created_at, updated_at) VALUES (?1, 'host', ?2, ?3, 1, 'active', ?4, ?5, ?6, ?6)",
+            params![w.hex(), label, key, grant.to_string(), serde_json::to_string(&caps).unwrap(), at],
+        )
+        .unwrap();
+    core.runs.since.insert(w, 1_000);
+    w
+}
+
+fn git(repo: &str, placement: Placement) -> RunSpec {
+    let mut s = at::spec_a();
+    s.workspace = WorkspaceSpec::Git { repo: repo.into(), base: None, head: GitOid::parse(&"3".repeat(40)).unwrap(), mode: IsolationMode::Isolated, lineage: None };
+    s.placement = placement;
+    s
+}
+
+fn auto() -> Placement {
+    Placement::Auto { requires: Default::default() }
+}
+
+/// A run accepted (R1) and not placed.
+fn queued(core: &mut Core, spec: RunSpec, request: &str) -> RunId {
+    accept::submit_in(core, &at::submission(spec, request)).unwrap().run
+}
+
+/// Step 1 to 3 for `runs` only, as a pass would: facts, snapshot, plan.
+fn planned(core: &Core, runs: &[RunId]) -> (Snapshot, Plan, Facts) {
+    let f = facts(core);
+    let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+    let demand: Vec<Demand> = demand.into_iter().filter(|d| runs.contains(&d.run)).collect();
+    let plan = scheduler::plan(&snap, &demand, &f.fair);
+    (snap, plan, f)
+}
+
+fn run_of(core: &Core, run: RunId) -> RunRow {
+    cs::run(core.store.conn(), run).unwrap().unwrap()
+}
+
+fn count(core: &Core, sql: &str) -> i64 {
+    core.store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// What a failed recheck must leave as it was: attempts, allocations, the outbox.
+fn written(core: &Core) -> (i64, i64, i64) {
+    (count(core, "SELECT COUNT(*) FROM exec_attempts"), count(core, "SELECT COUNT(*) FROM exec_allocations"), count(core, "SELECT COUNT(*) FROM exec_outbox"))
+}
+
+fn to_worker(plan: &Plan) -> Vec<WorkerId> {
+    plan.offers
+        .iter()
+        .map(|o| match o.to {
+            Destination::Worker { worker, .. } => worker,
+            ref d => panic!("{d:?}"),
+        })
+        .collect()
+}
+
+/// Whether the dispatcher was woken (one extra pass, M3r1-S2e).
+async fn woken(core: &Core) -> bool {
+    tokio::time::timeout(Duration::from_millis(20), core.runs.wake.notified()).await.is_ok()
+}
+
+/// T06: two runs planned from one snapshot race the last slot, and then the
+/// last permit. One offer commits; the other's recheck writes nothing, the
+/// dispatcher is woken once more, and the next plan has it wait with the
+/// right code. A restart charges what was charged (allocations are rows),
+/// and an offer that expired at the worker frees its slot, its late
+/// `Reserved` never activating anything.
+#[tokio::test]
+async fn t06_two_offers_race_the_last_slot_and_the_last_permit() {
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 1, &["acme/api"]);
+    let a = queued(&mut core, git("acme/api", auto()), "a0000000000000000000000000000001");
+    let b = queued(&mut core, git("acme/api", auto()), "a0000000000000000000000000000002");
+    let (sa, pa, fa) = planned(&core, &[a]);
+    let (sb, pb, fb) = planned(&core, &[b]);
+    assert_eq!((to_worker(&pa), to_worker(&pb)), (vec![mbp], vec![mbp]), "both plans want mbp's last slot");
+    let done = commit_plan(&mut core, &pa, &sa, &fa).unwrap();
+    assert!(matches!(&done.placed[..], [(r, Placed::Offered(_))] if *r == a));
+    after_commit(&mut core, done, &fa);
+    let (before, rev) = (written(&core), run_of(&core, b).revision);
+    let done = commit_plan(&mut core, &pb, &sb, &fb).unwrap();
+    assert_eq!((done.skipped, done.placed.len()), (1, 0));
+    after_commit(&mut core, done, &fb);
+    assert!(woken(&core).await, "woken once more");
+    assert_eq!((written(&core), run_of(&core, b).revision, run_of(&core, b).queue), (before, rev, None), "nothing written for the loser");
+    // Planned again from a fresh snapshot: it waits for the slot.
+    place(&mut core, b).unwrap();
+    let q = run_of(&core, b).queue.unwrap();
+    assert_eq!((q.code, q.text.as_str(), q.stage), (ReasonCode::NoCapacity, "Waiting · no free slot: mbp 1 of 1", Some(crate::execution::placement::Stage::Capacity)));
+    // A restart: the dispatcher's memory is new, its allocations aren't.
+    core.runs = Runs::default();
+    at::link(&mut core);
+    core.runs.since.insert(mbp, 1_000);
+    place(&mut core, b).unwrap();
+    assert!(cs::attempts(core.store.conn(), b).unwrap().is_empty(), "still one winner after a restart");
+    // A's offer expires at mbp (A3, requeued): the slot is free, and the older run takes it again.
+    let a1 = cs::attempt(core.store.conn(), AttemptRef { run: a, n: 1 }).unwrap().unwrap();
+    let mbp_as = Principal::Worker { worker: mbp, enrollment: 1 };
+    let expired = EventBody::Declined { offer: a1.offer_id.unwrap(), reason: ReasonCode::OfferExpired, permanent: false };
+    admit::batch(&mut core, &mbp_as, &[at::event(a1.attempt_ref(), 1, &expired)]).unwrap();
+    assert_eq!((run_of(&core, a).status, run_of(&core, a).requeues), (RunStatus::Queued, 1), "counted");
+    let (s, p, f) = planned(&core, &[a, b]);
+    assert_eq!(p.offers.iter().map(|o| o.run).collect::<Vec<_>>(), [a], "the older run first, one slot");
+    let done = commit_plan(&mut core, &p, &s, &f).unwrap();
+    after_commit(&mut core, done, &f);
+    // The stale offer's `Reserved` arrives late: stored, and nothing moves.
+    let late = admit::batch(&mut core, &mbp_as, &[at::event(a1.attempt_ref(), 2, &EventBody::Reserved { offer: a1.offer_id.unwrap(), workspace: None })]).unwrap();
+    assert_eq!(late.taken[0].disposition, admit::Disposition::Late);
+    assert_eq!(cs::attempt(core.store.conn(), a1.attempt_ref()).unwrap().unwrap().phase, AttemptPhase::Ended);
+    assert_eq!(cs::outbox_of(core.store.conn(), a1.attempt_ref()).unwrap().iter().filter(|c| !matches!(c.body, Command::Offer(_))).count(), 0, "nothing more for the stale offer");
+
+    // The last permit: two runs, room on mbp, one claude permit.
+    settings(|s| s.accounts = vec![claude(1)]);
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let a = queued(&mut core, git("acme/api", auto()), "a0000000000000000000000000000003");
+    let b = queued(&mut core, git("acme/api", auto()), "a0000000000000000000000000000004");
+    let (sa, pa, fa) = planned(&core, &[a]);
+    let (sb, pb, fb) = planned(&core, &[b]);
+    assert_eq!((to_worker(&pa), to_worker(&pb)), (vec![mbp], vec![mbp]));
+    let done = commit_plan(&mut core, &pa, &sa, &fa).unwrap();
+    after_commit(&mut core, done, &fa);
+    assert_eq!(cs::charged(core.store.conn(), "permit:claude").unwrap(), 1, "A1 charges the permit, provisional");
+    let before = written(&core);
+    let done = commit_plan(&mut core, &pb, &sb, &fb).unwrap();
+    assert_eq!(done.skipped, 1);
+    assert_eq!(written(&core), before);
+    place(&mut core, b).unwrap();
+    let q = run_of(&core, b).queue.unwrap();
+    assert_eq!((q.code, q.text.as_str()), (ReasonCode::PermitExhausted, "Waiting · the claude account is at its limit (1 of 1)"));
+}
+
+/// §18.1's recheck (M3r1-S2): a placement whose run, worker or pool
+/// revision changed between plan and commit, or whose account's `max` was
+/// lowered meanwhile, writes nothing, wakes the dispatcher once more, and
+/// is planned again.
+#[tokio::test]
+async fn a_failed_recheck_writes_nothing_and_the_run_is_planned_again() {
+    for case in ["run", "worker", "pool", "accounts"] {
+        settings(|s| s.accounts = vec![claude(2)]);
+        let mut core = at::core();
+        let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+        let at_ = crate::time::now_ms();
+        core.store.conn().execute("INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [&at_]).unwrap();
+        let placement = if case == "pool" { Placement::Pool { pool: "mac".into(), requires: Default::default() } } else { auto() };
+        let run = queued(&mut core, git("acme/api", placement), "b0000000000000000000000000000001");
+        let (snap, plan, f) = planned(&core, &[run]);
+        assert_eq!(to_worker(&plan), [mbp], "{case}");
+        let c = core.store.conn();
+        match case {
+            "run" => {
+                let r = run_of(&core, run);
+                let mut q = r.clone();
+                q.queue = Some(Queue { code: ReasonCode::Other, text: "Waiting · moved".into(), since: at_.clone(), stage: None });
+                cs::put_run(c, &r, &q, &at_).unwrap();
+            }
+            "worker" => {
+                let was: i64 = c.query_row("SELECT revision FROM exec_workers WHERE worker_id = ?1", [mbp.hex()], |r| r.get(0)).unwrap();
+                c.execute("UPDATE exec_workers SET grant_json = json_set(grant_json, '$.max_slots', 3) WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+                let now: i64 = c.query_row("SELECT revision FROM exec_workers WHERE worker_id = ?1", [mbp.hex()], |r| r.get(0)).unwrap();
+                assert!(now > was, "a narrowed grant raises the worker's revision");
+            }
+            "pool" => {
+                c.execute("UPDATE exec_pools SET roles = '[\"reviewer\"]' WHERE name = 'mac'", []).unwrap();
+            }
+            _ => settings(|s| s.accounts = vec![claude(0)]),
+        }
+        let (before, rev) = (written(&core), run_of(&core, run).revision);
+        let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
+        assert_eq!((done.skipped, done.placed.len()), (1, 0), "{case}");
+        after_commit(&mut core, done, &f);
+        assert!(woken(&core).await, "{case}: woken once more");
+        assert_eq!((written(&core), run_of(&core, run).revision), (before, rev), "{case}: nothing written");
+        assert_eq!(core.runs.fair, f.fair, "{case}: fairness keeps only what committed");
+        // Planned again, from what's true now.
+        place(&mut core, run).unwrap();
+        let r = run_of(&core, run);
+        match case {
+            "pool" => assert_eq!(r.queue.map(|q| q.code), Some(ReasonCode::GrantRole), "{case}"),
+            "accounts" => assert_eq!(r.queue.map(|q| q.code), Some(ReasonCode::PermitExhausted), "{case}"),
+            _ => assert_eq!(r.status, RunStatus::Placing, "{case}"),
+        }
+    }
+}
+
+/// A wait is written only when its code changed, and only if the run is
+/// still at the plan's revision (M3r1-S2d): one whose run moved is skipped.
+#[test]
+fn a_wait_whose_run_moved_is_skipped() {
+    let mut core = at::core();
+    let run =
+        queued(&mut core, git("acme/api", Placement::Pin { worker: WorkerId::parse(&"9".repeat(32)).unwrap(), requires: Default::default() }), "c0000000000000000000000000000001");
+    let (snap, plan, f) = planned(&core, &[run]);
+    assert_eq!(plan.waits[0].code, ReasonCode::PinnedWorkerOffline);
+    let r = run_of(&core, run);
+    let mut moved = r.clone();
+    moved.queue = Some(Queue { code: ReasonCode::Other, text: "Waiting · its own".into(), since: r.created_at.clone(), stage: None });
+    cs::put_run(core.store.conn(), &r, &moved, &r.created_at).unwrap();
+    let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
+    assert!(done.waited.is_empty());
+    assert_eq!(run_of(&core, run).queue.unwrap().code, ReasonCode::Other, "the newer reason stays");
+    // At the plan's revision, the plan's code is written once, and not again.
+    let (snap, plan, f) = planned(&core, &[run]);
+    let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
+    assert_eq!(done.waited, [run]);
+    let rev = run_of(&core, run).revision;
+    let (snap, plan, f) = planned(&core, &[run]);
+    commit_plan(&mut core, &plan, &snap, &f).unwrap();
+    assert_eq!(run_of(&core, run).revision, rev, "the same code: no new revision");
+}
+
+/// r2-N8 and M3r1-B3: the pen hold is the one failed recheck that writes,
+/// as a wait in its own savepoint, and its docket is held: its runs leave
+/// the demand until a `docket` event for it, or 60 s. Another offer whose
+/// recheck fails in the same commit writes nothing.
+#[test]
+fn the_pen_hold_is_written_as_a_wait_and_holds_its_docket() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m3b-pen-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let clock = Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
+    core.clock = clock.clone();
+    let mbp = host(&mut core, 0xa3, "mini", 4, &["acme/api"]);
+    let d = core.open(&Who::Owner, "Moving", json!({ "protocol": "agent" })).unwrap();
+    let mut on_d = at::spec_a();
+    on_d.target = Target::Docket { docket: d.clone() };
+    let held_run = queued(&mut core, on_d, "d0000000000000000000000000000001");
+    let other = queued(&mut core, git("acme/api", auto()), "d0000000000000000000000000000002");
+    let (snap, plan, f) = planned(&core, &[held_run, other]);
+    assert_eq!(plan.offers.len(), 2);
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
+    core.store.conn().execute("UPDATE exec_workers SET label = 'mini2' WHERE worker_id = ?1", [mbp.hex()]).unwrap();
+    let before = written(&core);
+    let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
+    assert_eq!((done.skipped, done.waited.clone()), (1, vec![held_run]));
+    after_commit(&mut core, done, &f);
+    assert_eq!(written(&core), before, "no attempt, allocation or command for either");
+    let q = run_of(&core, held_run).queue.unwrap();
+    assert_eq!((q.code, q.stage), (ReasonCode::PenAway, Some(crate::execution::placement::Stage::Held)));
+    assert!(q.text.contains("pen is on studio"), "{}", q.text);
+    assert_eq!(run_of(&core, other).queue, None, "the other failed recheck wrote nothing");
+    // Held: its runs aren't in the demand, and its explanation is the stored reason.
+    let f = facts(&core);
+    assert_eq!(f.held.get(&d), Some(&ReasonCode::PenAway));
+    let (_, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+    assert!(demand.iter().all(|x| x.run != held_run) && demand.iter().any(|x| x.run == other));
+    let x = crate::control::placement::explain_on(core.store.conn(), &f, &Settings::now(), &held_run.hex()).unwrap();
+    assert_eq!((x.stage, x.code, x.text.as_str()), (crate::execution::placement::Stage::Held, Some(ReasonCode::PenAway), q.text.as_str()));
+    // A `docket` event lifts it; so does 60 s with none.
+    assert!(core.runs.unhold(&d));
+    assert!(!core.runs.unhold(&d));
+    core.runs.held.insert(d.clone(), (ReasonCode::PenAway, clock.mono_ms()));
+    clock.advance(HELD_FOR_MS);
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    assert!(!shared.lock().runs.held().contains_key(&d) || shared.lock().runs.held()[&d] == ReasonCode::PenAway, "expired, then held again by this pass's own recheck");
+}
+
+/// §18.1's fast path (X2): a lone submit is placed in the submit's own
+/// call; with another run queued it isn't, and the next pass places it in
+/// its turn. No start skips the queue.
+#[test]
+fn a_lone_submit_is_placed_at_once_and_one_behind_others_waits_its_turn() {
+    let mut core = at::core();
+    let acc = submit_in(&mut core, &Submitter::Owner, rid("e0000000000000000000000000000001"), at::spec_a(), None, Origin::Api, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    let r = run_of(&core, acc.run);
+    assert_eq!((r.status, r.current_n), (RunStatus::Placing, Some(1)), "placed in the submit's call");
+    assert_eq!((r.project.as_deref(), r.origin_worker), (Some("folder:/Users/you/git/api"), Some(at::worker())), "R1's M3 columns");
+    // A run that waits (pinned to a worker this hub doesn't know) is queued ahead.
+    let mut pinned = at::spec_a();
+    pinned.placement = Placement::Pin { worker: WorkerId::parse(&"9".repeat(32)).unwrap(), requires: Default::default() };
+    let waits = submit_in(&mut core, &Submitter::Owner, rid("e0000000000000000000000000000002"), pinned, None, Origin::Api, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    assert_eq!(run_of(&core, waits.run).queue.unwrap().code, ReasonCode::PinnedWorkerOffline);
+    let next = submit_in(&mut core, &Submitter::Owner, rid("e0000000000000000000000000000003"), at::spec_a(), None, Origin::Api, PolicyInput::start(), &BTreeMap::new()).unwrap();
+    assert_eq!((run_of(&core, next.run).status, run_of(&core, next.run).current_n), (RunStatus::Queued, None), "another run waits: the pass places it");
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    assert_eq!(run_of(&shared.lock(), next.run).status, RunStatus::Placing);
+    assert_eq!(run_of(&shared.lock(), waits.run).status, RunStatus::Queued, "a pin to a worker that isn't there never blocks its flow");
+}
+
+/// §18.11 on the control plane: a Git run on a worker with its clone is
+/// prepared from it (`LocalClone`), and its workspace key is §3.8's
+/// `git:<repo>:isolated:<run>.<n>`.
+#[test]
+fn a_git_run_is_prepared_from_a_local_clone() {
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let run = queued(&mut core, git("acme/api", auto()), "f0000000000000000000000000000001");
+    place(&mut core, run).unwrap();
+    let a = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+    assert_eq!((a.worker_id, a.kind), (Some(mbp), AttemptKind::Remote));
+    assert_eq!(a.workspace_key.as_deref(), Some(format!("git:acme/api:isolated:{}.1", run.hex()).as_str()));
+    let note: String = core.store.conn().query_row("SELECT placement FROM exec_attempts WHERE run_id = ?1", [run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&note).unwrap()["text"], "mbp · the only worker · checkout here");
+    let mbp_as = Principal::Worker { worker: mbp, enrollment: 1 };
+    admit::batch(&mut core, &mbp_as, &[at::event(a.attempt_ref(), 1, &EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None })]).unwrap();
+    assert!(drive(&mut core).unwrap());
+    let prepare = cs::outbox_of(core.store.conn(), a.attempt_ref()).unwrap().into_iter().find_map(|c| if let Command::Prepare(p) = c.body { Some(p) } else { None }).unwrap();
+    assert!(matches!(prepare.source, Some(crate::execution::workspace::CodeSource::LocalClone { ref repo }) if repo == "acme/api"), "{prepare:?}");
+    // A folder's Prepare names no source.
+    let folder = queued(&mut core, at::spec_a(), "f0000000000000000000000000000002");
+    place(&mut core, folder).unwrap();
+    let a = cs::attempt(core.store.conn(), AttemptRef { run: folder, n: 1 }).unwrap().unwrap();
+    assert_eq!(a.workspace_key.as_deref(), Some(format!("folder:{}:/Users/you/git/api", at::worker()).as_str()));
+}
+
+/// `m3/withdraw.json` (§18.8, §27.1): an `auto` run offered to a laptop
+/// that goes quiet is withdrawn at the start of the first pass 150 s after
+/// its last exchange, its pending Offer voided and a `ReleaseOffer` queued,
+/// its requeue uncounted with its place kept and nothing on the record; the
+/// same pass places it on the Studio. Its late `Reserved` is stored late.
+/// A run pinned to the laptop keeps its offer, and says so; a canceled run
+/// in Stopping with no Bind is withdrawn `canceled`.
+/// The world of `m3/withdraw.json`: the Studio (draining at first, so it's
+/// full) takes isolated Git runs of acme/web; mbp, the fixture's laptop,
+/// with `acked` commands acknowledged before; the claude account.
+fn withdraw_world(x: &Value, acked: u64) -> (Core, WorkerId, WorkerId) {
+    let g = &x["given"];
+    settings(|s| s.accounts = vec![claude(6)]);
+    let mut core = at::core();
+    let studio = at::worker();
+    let mut caps = at::embedded_caps();
+    caps.workspace.modes = [IsolationMode::Isolated].into();
+    caps.workspace.repos = ["acme/web".to_string()].into();
+    let c = core.store.conn();
+    c.execute(
+        "UPDATE exec_workers SET capabilities = ?2, state = 'draining', grant_json = json_set(grant_json, '$.projects', json('[\"acme/*\"]')) WHERE worker_id = ?1",
+        params![studio.hex(), serde_json::to_string(&caps).unwrap()],
+    )
+    .unwrap();
+    let tmp = host(&mut core, 0x10, "mbp", 4, &["acme/web"]);
+    // The fixture's laptop: its ID.
+    let mbp = WorkerId::parse(g["workers"][1]["worker"].as_str().unwrap()).unwrap();
+    core.store.conn().execute("UPDATE exec_workers SET worker_id = ?2 WHERE worker_id = ?1", params![tmp.hex(), mbp.hex()]).unwrap();
+    core.runs.since.remove(&tmp);
+    core.runs.since.insert(mbp, 0);
+    for n in 1..=acked {
+        let cmd = wire::WireCommand {
+            cmd_seq: n,
+            command: crate::execution::ids::CommandId(crate::execution::ids::Id128::from_bytes([n as u8; 16])),
+            lane: Lane::Control,
+            attempt: None,
+            expected_revision: None,
+            body: Command::Undrain,
+        };
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_outbox (principal, cmd_seq, command_id, lane, body, state, created_at) VALUES (?1, ?2, ?3, 'control', ?4, 'acked', ?5)",
+                params![cs::worker_principal(mbp), n as i64, cmd.command.hex(), serde_json::to_string(&cmd).unwrap(), crate::time::now_ms()],
+            )
+            .unwrap();
+    }
+    (core, studio, mbp)
+}
+
+/// At 155 s: 150 s since mbp's last exchange, and the Studio has a slot again.
+fn at_155_s(mut core: Core, studio: WorkerId, mbp: WorkerId) -> Shared {
+    core.runs.since.insert(mbp, 150_000);
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [studio.hex()]).unwrap();
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    shared
+}
+
+/// `m3/withdraw.json` (§18.8, §27.1): an `auto` run offered to a laptop
+/// that goes quiet is withdrawn at the start of the first pass 150 s after
+/// its last exchange, its pending Offer voided and a `ReleaseOffer` queued,
+/// its requeue uncounted with its place kept and nothing on the record; the
+/// same pass places it on the Studio. Its late `Reserved` is stored late.
+#[test]
+fn withdraw_json_replays_a3w() {
+    let x = crate::scheduler::fixtures::load("withdraw.json");
+    let g = &x["given"];
+    let (mut core, studio, mbp) = withdraw_world(&x, 16);
+    let mut spec: RunSpec = serde_json::from_value(g["run"]["spec"].clone()).unwrap();
+    spec.target = Target::NewDocket;
+    let run = queued(&mut core, spec, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+    // Its place and requeues as the fixture's.
+    core.store.conn().execute("UPDATE exec_runs SET requeues = 3, queue_seq = 812, queued_at = '2026-12-13T09:55:00.000Z' WHERE run_id = ?1", [run.hex()]).unwrap();
+    // 0 s: offered to mbp (the Studio was full then).
+    let step0 = &x["steps"][0];
+    cs::NEXT_IDS.with(|q| q.borrow_mut().extend([crate::execution::ids::Id128::parse(step0["attempt"]["offer_id"].as_str().unwrap()).unwrap()]));
+    place(&mut core, run).unwrap();
+    let a1 = cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+    assert_eq!((a1.worker_id, a1.phase, a1.offer_id.map(|o| o.hex())), (Some(mbp), AttemptPhase::Offered, step0["attempt"]["offer_id"].as_str().map(str::to_string)));
+    let offer = cs::outbox_of(core.store.conn(), a1.attempt_ref()).unwrap().remove(0);
+    assert_eq!(offer.cmd_seq, step0["outbox"][0]["cmd_seq"].as_u64().unwrap());
+    let mut want = step0["outbox"][0]["body"].clone();
+    want["body"]["attempt"]["run"] = json!(run.hex());
+    want["body"]["workspace_key"] = json!(format!("git:acme/web:isolated:{}.1", run.hex()));
+    let mut got = serde_json::to_value(&offer.body).unwrap();
+    got["body"]["spec_digest"] = want["body"]["spec_digest"].clone();
+    got["body"]["docket"] = want["body"]["docket"].clone();
+    assert_eq!(got, want, "the Offer, as the fixture's");
+    let allocs: Vec<(String, u32, String)> = cs::allocations_of(core.store.conn(), run).unwrap().into_iter().map(|a| (a.class, a.amount, a.state)).collect();
+    assert_eq!(allocs, [("permit:claude".to_string(), 1, "provisional".into()), (format!("slot:{mbp}"), 1, "provisional".into())]);
+    let docket = run_of(&core, run).docket;
+    let entries_before = at::entries(&core, &docket).len();
+
+    let shared = at_155_s(core, studio, mbp);
+    let core = shared.lock();
+    let w = &x["steps"][3];
+    let a = cs::attempt(core.store.conn(), a1.attempt_ref()).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)), "A3w");
+    let allocs: Vec<(String, String)> = cs::allocations_of(core.store.conn(), run).unwrap().into_iter().filter(|x| x.attempt.n == 1).map(|a| (a.class, a.state)).collect();
+    assert_eq!(allocs, [("permit:claude".to_string(), "released".to_string()), (format!("slot:{mbp}"), "released".into())]);
+    let rows: Vec<(i64, String, String)> = core
+        .store
+        .conn()
+        .prepare("SELECT cmd_seq, state, body FROM exec_outbox WHERE principal = ?1 AND run_id = ?2 AND n = 1 ORDER BY cmd_seq")
+        .unwrap()
+        .query_map(params![cs::worker_principal(mbp), run.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!((rows[0].0, rows[0].1.as_str()), (17, "void"), "the pending Offer, voided");
+    let release: wire::WireCommand = serde_json::from_str(&rows[1].2).unwrap();
+    assert_eq!((rows[1].0, rows[1].1.as_str(), release.lane), (18, "pending", Lane::Run));
+    let mut want = w["outbox"][1]["body"].clone();
+    want["body"]["attempt"]["run"] = json!(run.hex());
+    assert_eq!(serde_json::to_value(&release.body).unwrap(), want, "ReleaseOffer for when it's back");
+    // Requeued uncounted, its place kept, nothing on the record; then the same pass placed it on the Studio.
+    let r = run_of(&core, run);
+    assert_eq!((r.requeues, r.queue_seq, r.queued_at.as_deref()), (3, Some(812), Some("2026-12-13T09:55:00.000Z")));
+    assert_eq!((r.status, r.current_n, r.queue.as_ref().map(|q| q.code)), (RunStatus::Placing, Some(2), None));
+    let a2 = cs::attempt(core.store.conn(), AttemptRef { run, n: 2 }).unwrap().unwrap();
+    assert_eq!((a2.worker_id, a2.kind, a2.phase), (Some(studio), AttemptKind::Embedded, AttemptPhase::Offered));
+    let ended: Vec<_> = at::entries(&core, &docket).into_iter().skip(entries_before).filter(|e| e.data["event"] == "ended").collect();
+    assert!(ended.is_empty(), "A3w of an offer that never started puts nothing on the record: {ended:?}");
+    drop(core);
+    // mbp's unacked `Reserved` arrives: its attempt isn't the run's current one, so it's late.
+    let mbp_as = Principal::Worker { worker: mbp, enrollment: 1 };
+    let bytes = x["steps"][6]["event"]["bytes"].as_str().unwrap().replace("942234f00aa9918b2a35da71fa2c382b", &run.hex());
+    let body: EventBody = serde_json::from_str(&bytes).unwrap();
+    let b = admit::batch(&mut shared.lock(), &mbp_as, &[at::event(a1.attempt_ref(), 1, &body)]).unwrap();
+    assert_eq!(b.taken[0].disposition, admit::Disposition::Late);
+}
+
+/// `m3/withdraw.json`'s other two: a run pinned to the quiet laptop keeps
+/// its offer, and says it starts when mbp is back; a run canceled while its
+/// offer was pending, Stopping with no Bind, is withdrawn `canceled`, its
+/// run ended and its permit free, with `run ended` on the record.
+#[test]
+fn withdraw_json_keeps_a_pin_and_ends_a_stopping_run_canceled() {
+    let x = crate::scheduler::fixtures::load("withdraw.json");
+    let (mut core, studio, mbp) = withdraw_world(&x, 0);
+    let pinned = queued(&mut core, git("acme/web", Placement::Pin { worker: mbp, requires: Default::default() }), "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a2");
+    let stopping = queued(&mut core, git("acme/web", auto()), "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a3");
+    place(&mut core, pinned).unwrap();
+    place(&mut core, stopping).unwrap();
+    cancel_locked(&mut core, &Submitter::Owner, stopping, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run: stopping, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Stopping);
+    let shared = at_155_s(core, studio, mbp);
+    let core = shared.lock();
+    let p = cs::attempt(core.store.conn(), AttemptRef { run: pinned, n: 1 }).unwrap().unwrap();
+    assert_eq!(p.phase, AttemptPhase::Offered);
+    let f = facts(&core);
+    let ex = crate::control::placement::explain_on(core.store.conn(), &f, &Settings::now(), &pinned.hex()).unwrap();
+    assert_eq!((ex.stage, ex.text.as_str()), (crate::execution::placement::Stage::Preparation, x["pinned"]["explanation"]["text"].as_str().unwrap()));
+    let s = cs::attempt(core.store.conn(), AttemptRef { run: stopping, n: 1 }).unwrap().unwrap();
+    assert_eq!((s.phase, s.outcome, s.end_reason), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
+    assert_eq!((run_of(&core, stopping).status, run_of(&core, stopping).outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
+    let sd = run_of(&core, stopping).docket;
+    assert!(at::entries(&core, &sd).iter().any(|e| e.data["event"] == "ended" && e.data["outcome"] == "canceled" && e.data["attempt"] == 1));
+    assert_eq!(cs::charged(core.store.conn(), "permit:claude").unwrap(), 1, "the pinned one's only");
+}
+
+/// §18.7 (r2-call1): `retry --supersede` of an Unknown attempt holds it as
+/// `mark_lost` does: `held`, its slot still charged, until stop proof
+/// releases it. On a revoked worker, whose runtime is fenced, it releases
+/// at once (M3r1-S7).
+#[tokio::test]
+async fn a_supersede_of_an_unknown_attempt_is_held_until_stop_proof() {
+    use tower::ServiceExt;
+    for revoked in [false, true] {
+        let mut core = at::core();
+        let (acc, me, _) = at::running(&mut core, if revoked { "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9b" } else { "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a" }, "block:u1");
+        crate::control::api::tests::to_phase(&mut core, me, Event::Reconcile(crate::execution::transition::Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
+        assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
+        if revoked {
+            core.store.conn().execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [at::worker().hex()]).unwrap();
+        }
+        let rev = run_of(&core, acc.run).revision;
+        let shared = Shared::new(core);
+        let body = json!({ "command_id": cs::new_id(), "action": "retry", "expected_revision": rev, "supersede": true }).to_string();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/runs/{}/commands", acc.run.hex()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let res = crate::control::api::routes().with_state(shared.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK, "revoked {revoked}");
+        let core = shared.lock();
+        let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+        assert_eq!((a.phase, a.outcome, a.held), (AttemptPhase::Ended, Some(Outcome::Superseded), !revoked), "revoked {revoked}");
+        let slot = cs::allocations_of(core.store.conn(), acc.run).unwrap().into_iter().find(|x| x.attempt == me).unwrap();
+        assert_eq!(slot.state, if revoked { "released" } else { "claimed" }, "Unknown is never a free slot");
+        drop(core);
+        if !revoked {
+            // Stop proof from its worker: the slot and the lock go.
+            let mut core = shared.lock();
+            at::send(&mut core, me, &[EventBody::Stopped { never_started: false, process_gone: true, workspace: wire::WorkspaceDisposition::Released }]);
+            let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+            let slot = cs::allocations_of(core.store.conn(), acc.run).unwrap().into_iter().find(|x| x.attempt == me).unwrap();
+            assert_eq!((a.held, slot.state.as_str()), (false, "released"));
+        }
+    }
+}

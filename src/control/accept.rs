@@ -35,6 +35,15 @@ pub struct Submission {
     pub policy: Policy,
 }
 
+/// What a run's place in the queue starts from (R1's M3 columns, §18.12):
+/// its project, as normalization decided it, and the submitting endpoint's
+/// worker. None: the project by its workspace alone, and no worker.
+#[derive(Clone, Debug, Default)]
+pub struct Placing {
+    pub project: Option<String>,
+    pub origin_worker: Option<crate::execution::ids::WorkerId>,
+}
+
 /// The run a submission made, or made before (a replay).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Accepted {
@@ -82,6 +91,12 @@ pub fn submit(shared: &Shared, sub: &Submission) -> std::result::Result<Accepted
 /// store error is `unavailable`, and nothing is kept.
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
 pub fn submit_in(core: &mut Core, sub: &Submission) -> std::result::Result<Accepted, ApiError> {
+    submit_with(core, sub, &Placing::default())
+}
+
+/// `submit_in`, with the run's project and submitting worker (M3).
+#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+pub fn submit_with(core: &mut Core, sub: &Submission, placing: &Placing) -> std::result::Result<Accepted, ApiError> {
     let spec_bytes = digest::canonical(&sub.spec);
     let spec_digest = digest::spec_digest(&sub.spec);
     let policy = serde_json::to_string(&sub.policy).map_err(|e| api_error(ErrorCode::InvalidSpec, format!("its policy: {e}")))?;
@@ -92,7 +107,7 @@ pub fn submit_in(core: &mut Core, sub: &Submission) -> std::result::Result<Accep
     {
         say!("runs: the control key isn't ready: {e:#}");
     }
-    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, &spec_bytes, &spec_digest, &policy));
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, placing, &spec_bytes, &spec_digest, &policy));
     match res {
         Ok((a, _)) => Ok(a),
         Err(e) => match e.downcast::<Refused>() {
@@ -117,7 +132,15 @@ fn refuse_on(code: ErrorCode, message: impl Into<String>, docket: &str) -> anyho
     Refused(api).into()
 }
 
-fn accept(tx: &mut Tx<'_>, s: &mut Signer<'_>, sub: &Submission, spec_bytes: &str, spec_digest: &crate::execution::ids::Digest, policy: &str) -> Result<Accepted> {
+fn accept(
+    tx: &mut Tx<'_>,
+    s: &mut Signer<'_>,
+    sub: &Submission,
+    placing: &Placing,
+    spec_bytes: &str,
+    spec_digest: &crate::execution::ids::Digest,
+    policy: &str,
+) -> Result<Accepted> {
     let c = tx.conn();
     // 1. The request ID: a replay, or a conflict.
     let had: Option<(String, String, String)> = c
@@ -190,9 +213,9 @@ fn accept(tx: &mut Tx<'_>, s: &mut Signer<'_>, sub: &Submission, spec_bytes: &st
             made_docket: made,
             parent_run: sub.supersede,
             at: &at,
-            // Normalization's project key and the submitting worker: M3-B (§18.2, §18.4).
-            project: None,
-            origin_worker: None,
+            // Normalization's project key and the submitting worker (§18.2, §18.4).
+            project: placing.project.as_deref(),
+            origin_worker: placing.origin_worker,
         },
     )?;
     let row = cs::run(c, run_id)?.ok_or_else(|| anyhow!("run {run_id} wasn't kept"))?;
