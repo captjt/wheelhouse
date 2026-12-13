@@ -72,9 +72,12 @@ run_is() { # dir status [phase]
 # What the table's right-hand column says of every row once the agent runs
 # again: one run, running, on one pane fake-rex made once, with one claim and
 # one activation, nothing ended, its stand-in agent running in its pane; and
-# its request ID replays to the same run, making nothing.
-recovered_running() { # dir request-id cwd
-  local d=$1 run docket
+# its request ID replays to the same run, making nothing. `attempts` is 2
+# for M1's reading of the `reserve.journal` and `admit.commit` rows (M1-F,
+# lead): the new boot declines the reservation (A3 `new_boot`), and the run
+# is placed again on attempt 2, with nothing on the record.
+recovered_running() { # dir request-id cwd [attempts]
+  local d=$1 attempts=${4:-1} run docket
   check "the run is running again after the restart: $(runs "$d")" until_s "running" 90 run_is "$d" running running || return 1
   run=$(runs "$d" | jq -r '.[0].run')
   docket=$(runs "$d" | jq -r '.[0].docket')
@@ -83,57 +86,25 @@ recovered_running() { # dir request-id cwd
   check "no release on $docket" eq "$(count_kind "$d" "$docket" release)" 0 || return 1
   check "one run requested on $docket" eq "$(count_run "$d" "$docket" requested)" 1 || return 1
   check "no run ended on $docket" eq "$(count_run "$d" "$docket" ended)" 0 || return 1
-  check "one attempt" eq "$(db "$d" "SELECT count(*) FROM exec_attempts WHERE run_id = '$run'")" 1 || return 1
+  if [ "$attempts" = 2 ]; then
+    check "attempt 1 ended not_started (new_boot); attempt 2 runs" eq "$(db "$d" "SELECT group_concat(n || ':' || phase || ':' || COALESCE(outcome, '') || ':' || COALESCE(end_reason, ''), ' ') FROM (SELECT * FROM exec_attempts ORDER BY n)")" "1:ended:not_started:new_boot 2:running::" || return 1
+  else
+    check "one attempt" eq "$(db "$d" "SELECT count(*) FROM exec_attempts WHERE run_id = '$run'")" 1 || return 1
+  fi
   check "one activation issued" eq "$(db "$d" "SELECT count(*) FROM exec_activations WHERE run_id = '$run'")" 1 || return 1
   check "one activation consumed in the worker's journal" eq "$(jdb "$d" "SELECT count(*) FROM wj_activations WHERE consumed_at IS NOT NULL")" 1 || return 1
   check "the stand-in agent runs in its pane: $(panes "$d")" until_s "claude" 30 sh -c "jq -e '[.sessions[].windows[].blocks[] | select(.process == \"claude\")] | length == 1' '$d/rex.json'" || return 1
   local replay
   replay=$(start_req "$d" "$2" "$3" "T05")
-  if [ "$(cat "$d/status")" = 502 ] && [ "$(db "$d" "SELECT count(*) FROM exec_bindings WHERE run_id = '$run' AND session IS NULL")" = 1 ]; then
-    # F4: its wrapper registered before the pane was read, and its exec came
-    # before the restarted hub's mirror showed the pane: the attempt runs
-    # with no session on its binding, so the route never answers 200.
-    echo "  FINDING F4: the agent runs, but its binding has no session (its exec came before the restarted hub read the pane), so the replay answered 502 after 44 s"
-  else
-    check "the request replays to the same run ($(cat "$d/status") $replay)" eq "$(cat "$d/status") $(jq -r .run <<<"$replay")" "200 $run" || return 1
-  fi
+  check "the request replays to the same run ($(cat "$d/status") $replay)" eq "$(cat "$d/status") $(jq -r .run <<<"$replay")" "200 $run" || return 1
+  check "the binding has its pane" eq "$(db "$d" "SELECT count(*) FROM exec_bindings WHERE run_id = '$run' AND state = 'live' AND session IS NOT NULL AND block IS NOT NULL")" 1 || return 1
   check "the replay made nothing" eq "$(creates "$d")" 1 || return 1
-  echo "  recovered: $(runs "$d" | jq -c '.[0] | {alias, status, phase: .attempts[-1].phase}'), 1 pane, 1 claim, 1 activation; the replay names $run"
+  echo "  recovered: $(runs "$d" | jq -c '.[0] | {alias, status, attempt: .current, phase: .attempts[-1].phase}'), 1 pane, 1 claim, 1 activation, no run ended; the replay names $run"
 }
 
-# Rows where the table doesn't hold yet: each is a finding in M1-F's
-# report, with an ignored unit test. The row checks what M1 does now
-# (`finding_*`), so a change, a fix or another failure, fails it and the
-# row is put back to the table's column.
-# - F1: the restarted worker's new boot declines the reservation its last
-#   boot made (A3, new_boot), so a second attempt runs, and the first
-#   one's end goes on the record as "run ended" (§6.2 gives A3 no entry).
-# - F2: the folder an attempt's Prepare checked is in memory only: after
-#   the restart the next spawn isn't created, and the run ends not_started.
-# - F4 (when the mirror is slow, so any row may show it): a running
-#   attempt's binding with no session; see recovered_running.
-finding_of() { case $1 in reserve.journal | admit.commit) echo F1 ;; launch.intent) echo F2 ;; esac; }
-
-finding_new_boot() { # dir
-  local d=$1 docket
-  check "attempt 2 runs: $(runs "$d")" until_s "running" 90 run_is "$d" running running || return 1
-  docket=$(runs "$d" | jq -r '.[0].docket')
-  check "attempt 1 ended not_started, new_boot; attempt 2 runs" eq "$(db "$d" "SELECT group_concat(n || ':' || phase || ':' || COALESCE(outcome, '') || ':' || COALESCE(end_reason, ''), ' ') FROM (SELECT * FROM exec_attempts ORDER BY n)")" "1:ended:not_started:new_boot 2:running::" || return 1
-  check "one pane made" eq "$(creates "$d")" 1 || return 1
-  check "one claim on $docket" eq "$(count_kind "$d" "$docket" claim)" 1 || return 1
-  check "no release on $docket" eq "$(count_kind "$d" "$docket" release)" 0 || return 1
-  check "the first attempt's end on the record as \"run ended\"" eq "$(entries "$d" "$docket" | jq -c '[.[] | select(.kind == "observed" and .data.event == "ended") | [.data.attempt, .data.reason]]')" '[[1,"new_boot"]]' || return 1
-  echo "  FINDING F1: the run runs on attempt 2 with one pane, but a new boot declined attempt 1 (no Reserved resent, a second reservation), and the record says \"run ended: not started (new boot)\" for a run that goes on"
-}
-
-finding_no_folder() { # dir
-  local d=$1
-  check "the run ended: $(runs "$d")" until_s "ended" 120 run_is "$d" ended ended || return 1
-  check "not_started, not_created" eq "$(db "$d" "SELECT outcome || ':' || end_reason FROM exec_attempts")" "not_started:not_created" || return 1
-  check "no pane made" eq "$(creates "$d")" 0 || return 1
-  check "spawn 1 not created (§8.6 row 2), then spawn 2 refused for want of its folder" eq "$(db "$d" "SELECT count(*) FROM exec_events WHERE disposition = 'admitted' AND bytes LIKE '%\"type\":\"not_created\"%' AND (bytes LIKE '%under complete coverage%' OR bytes LIKE '%no prepared folder%')")" 2 || return 1
-  echo "  FINDING F2: §8.6 row 2 found spawn 1 not created and A8a bound spawn 2, but the restarted worker had lost the folder Prepare checked: spawn 2 wasn't created, and the run ended not_started with no pane"
-}
+# M1's reading (one process, M1-F, lead) of the rows whose reservation the
+# new boot declines.
+attempts_of() { case ${1%@*} in reserve.journal | admit.commit) [ "$1" = admit.commit@3 ] && echo 1 || echo 2 ;; *) echo 1 ;; esac; }
 
 # Kill the hub at `point` during a start, then start it again.
 row() { # point index
@@ -235,14 +206,14 @@ row() { # point index
       echo "  recovered: ended exited once: 1 release, 1 run ended, 1 claim, its Settle acked"
       ;;
     *)
-      case $(finding_of "$1") in
-        F1) finding_new_boot "$d" || return 1 ;;
-        F2) finding_no_folder "$d" || return 1 ;;
-        *) recovered_running "$d" "$rid" "$cwd" || return 1 ;;
-      esac
+      recovered_running "$d" "$rid" "$cwd" "$(attempts_of "$1")" || return 1
       ;;
   esac
   case $p in
+    launch.intent)
+      # §8.6 row 2: spawn 1 never made, then a new spawn, made once.
+      check "spawn 1 not created, spawn 2 created" eq "$(jdb "$d" "SELECT group_concat(spawn || ':' || create_state, ' ') FROM (SELECT * FROM wj_launches ORDER BY spawn)")" "1:not_created 2:created" || return 1
+      ;;
     launch.created) check "one launch, found by its wrapper" eq "$(jdb "$d" "SELECT count(*) FROM wj_launches")" 1 || return 1 ;;
   esac
 }
@@ -264,7 +235,7 @@ failed=0
 for k in "${!pids[@]}"; do
   if wait "${pids[$k]}"; then
     printf '  ok   %s\n' "${names[$k]}"
-    sed 's/^/       /' "$t/${names[$k]}.log" | grep -E "at the kill|recovered|FINDING" || true
+    sed 's/^/       /' "$t/${names[$k]}.log" | grep -E "at the kill|recovered" || true
   else
     failed=$((failed + 1))
     printf '  FAIL %s\n' "${names[$k]}"
@@ -277,5 +248,4 @@ if [ "$failed" -gt 0 ]; then
   echo "t05: $failed of ${#points[@]} kill point(s) failed" >&2
   exit 1
 fi
-found=$(cat "$t"/*.log 2>/dev/null | grep -c "FINDING" || true)
-echo "t05: all ${#points[@]} kill points passed; $found show a finding (F1, F2, F4 in M1-F's report)"
+echo "t05: all ${#points[@]} kill points passed"
