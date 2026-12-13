@@ -1,5 +1,5 @@
 {
-  "about": "M4: the effect ledger (§25), round 2. (1) T15: a Build's push confirms; the publisher crashes after GitHub made the PR and before it wrote that down; at boot the PR effect is Unknown, a lookup at least 2 min after the send finds the PR by its head, and no second PR is made; its reviewers go as their own effect after it. (2) T14: a review posts but its answer is lost; the publisher's lookup finds it by its marker (with v=1). (3) A lookup that fails stays Unknown; two absent reads 60 s apart prove a reply absent, and it's sent once more. (4) T20's provider half: a store restored from before the push; at boot the Authorized rows are Unknown, a Proposed review stays Proposed, and the lookups find what GitHub has. (5) A crash between E6 and its hook: the hook runs at boot. fake-gh's writes.jsonl shows one push, one PR, one reviewers request, one review, two replies.",
+  "about": "M4: the effect ledger (§25), round 2. (1) T15: a Build's push confirms; the publisher crashes after GitHub made the PR and before it wrote that down; at boot the PR effect is Unknown, a lookup at least 2 min after the send finds the PR by its head, and no second PR is made; its reviewers go as their own effect after it. (2) T14: a review posts but its answer is lost; the publisher's lookup finds it by its marker (with v=1). (3) A lookup that fails stays Unknown; two absent reads 60 s apart prove a reply absent, and it's sent once more. (4) T20's provider half: a store restored from before the push; at boot the Authorized rows are Unknown, a Proposed review stays Proposed, and the lookups find what GitHub has. (5) A crash between E6 and its hook: the hook runs at boot. (6) A reply Unknown at MAX_SENDS with a recorded absence: the owner's retry takes E14 and proposes v2 (r2-N2). The PR's reviewers name their PR as {from_parent: pr_number}, resolved at send (r2-N2b). fake-gh's writes.jsonl shows one push, one PR, one reviewers request, one review, two replies.",
   "markers": [
     {
       "op_key": "review:acme/api#61:r2:reply:9001:v1",
@@ -24,8 +24,8 @@
     },
     {
       "effect": "eb549cfb302325c3cfd10c4724b51da0",
-      "bytes": "{\"kind\":\"reviewers_request\",\"repo\":\"acme/api\",\"pr\":88,\"reviewers\":[\"dana\"]}",
-      "digest": "sha256:b79c048fc6f3ab84b8b57a041e5702ce1e8056f803b6e0c123836d7676c5041d"
+      "bytes": "{\"kind\":\"reviewers_request\",\"repo\":\"acme/api\",\"pr\":{\"from_parent\":\"pr_number\"},\"reviewers\":[\"dana\"]}",
+      "digest": "sha256:ba59659a5c3a2cd12623892968dbbaefa96f15c7fb8904fb2fe8dfdf5491ada9"
     },
     {
       "effect": "196459b0f53b8ad2739bd3221600550f",
@@ -83,7 +83,7 @@
           "kind": "reviewers_request",
           "docket": "D-40",
           "repo": "acme/api",
-          "payload": "sha256:b79c048fc6f3ab84b8b57a041e5702ce1e8056f803b6e0c123836d7676c5041d",
+          "payload": "sha256:ba59659a5c3a2cd12623892968dbbaefa96f15c7fb8904fb2fe8dfdf5491ada9",
           "state": "proposed",
           "parent": "5f2af97c7f55e80de20289756831369b",
           "revision": 1
@@ -177,7 +177,10 @@
     },
     {
       "step": "E5, E6",
-      "what": "the reviewers request, its parent now Confirmed",
+      "what": "the reviewers request, its parent now Confirmed: the publisher resolves pr from the parent's receipt (r2-N2b) and sends POST repos/acme/api/pulls/88/requested_reviewers. The payload digest, approved at the gate, is over the reference, not 88.",
+      "resolved": {
+        "pr": 88
+      },
       "effect": "eb549cfb302325c3cfd10c4724b51da0",
       "state": "confirmed",
       "receipt": {
@@ -387,6 +390,35 @@
         "pr": 1
       },
       "note": "The #62 review waits for your approval again: nothing sends what nobody approved in this ledger."
+    }
+  ],
+  "retry_at_cap": [
+    {
+      "step": "before",
+      "what": "a reply Unknown after its third send; two absent reads 60 s apart are recorded",
+      "row": {
+        "effect": "837c47bd6253613287f2887b83c31896",
+        "op_key": "review:acme/api#61:r2:reply:9001:v1",
+        "state": "unknown",
+        "sends": 3,
+        "absent_at": "12:31:00",
+        "reason": "lookup_needed"
+      }
+    },
+    {
+      "step": "E14",
+      "what": "the owner's retry (r2-N2): the old row is Failed (retried), and the controller proposes v2 in the same transaction",
+      "row": {
+        "effect": "837c47bd6253613287f2887b83c31896",
+        "state": "failed",
+        "reason": "retried"
+      },
+      "proposed": {
+        "op_key": "review:acme/api#61:r2:reply:9001:v2",
+        "marker": "<!-- wh-effect 0cea115ed59e637e -->",
+        "state": "proposed"
+      },
+      "note": "The v+1 rule allows it at once: the older version is Failed, no longer Unknown, so no 409."
     }
   ],
   "hook_after_crash": [

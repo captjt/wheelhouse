@@ -40,8 +40,8 @@
     "stream": {
       "kind": "principal"
     },
-    "bytes": "{\"type\":\"checks_reported\",\"lineage\":\"build:D-40\",\"generation\":1,\"head\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"dirty\":false,\"reports\":[{\"name\":\"test\",\"digest\":\"sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02\",\"exit\":0,\"ok\":true,\"ms\":61200,\"output\":\"sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403\"},{\"name\":\"fmt\",\"digest\":\"sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19\",\"exit\":0,\"ok\":true,\"ms\":900,\"output\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}]}",
-    "digest": "sha256:d7c6298d35e0bb2b0c34c3b7f6e298cbf8455e5fde5c64f1c29d6de499295384"
+    "bytes": "{\"type\":\"checks_reported\",\"lineage\":\"build:D-40\",\"generation\":1,\"head\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"dirty\":false,\"reports\":[{\"name\":\"test\",\"digest\":\"sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02\",\"exit\":0,\"ok\":true,\"ms\":61200,\"output\":\"sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403\",\"patch\":null},{\"name\":\"fmt\",\"digest\":\"sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19\",\"exit\":0,\"ok\":true,\"ms\":900,\"output\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"patch\":null}]}",
+    "digest": "sha256:da8e10784d76a09d34a8d2aaebde7e7bbda7b799aa7eafdc0078e68fd8bf2dda"
   },
   "reported_entries": [
     {
@@ -56,6 +56,7 @@
         "ok": true,
         "ms": 61200,
         "output": "sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403",
+        "patch": null,
         "digest": "sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02",
         "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
         "dirty": false,
@@ -77,6 +78,7 @@
         "ok": true,
         "ms": 900,
         "output": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "patch": null,
         "digest": "sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19",
         "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
         "dirty": false,

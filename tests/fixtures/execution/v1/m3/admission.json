@@ -78,16 +78,12 @@
           "retry-after": "6"
         },
         "body": {
-          "error": {
-            "code": "admission_pressure",
-            "message": "acme/api has 200 runs waiting: try again in a few seconds.",
-            "retry": "later",
-            "correlation": "b70c11e4",
-            "retry_after_ms": 5088
-          },
-          "code": "admission_pressure"
+          "error": "acme/api has 200 runs waiting: try again in a few seconds",
+          "code": "admission_pressure",
+          "retry_after_ms": 5088
         }
-      }
+      },
+      "note": "The legacy route's own shape (start.rs's Answer::coded): error is the message string, not an ApiError object (§20.3, r2-N7)."
     },
     {
       "name": "register",

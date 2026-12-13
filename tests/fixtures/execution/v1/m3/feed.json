@@ -93,7 +93,71 @@
                 },
                 "charged": 1,
                 "slots": 4,
-                "capabilities": null,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                      "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                      "create_idempotency": "none",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api",
+                      "acme/web"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 4,
+                    "disk_free_mb": 182000,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
                 "grant": {
                   "revision": 1,
                   "projects": [
@@ -151,7 +215,7 @@
                     "held": false
                   }
                 ],
-                "quarantine": null,
+                "quarantine_reason": null,
                 "last_seen_at": "2026-12-13T10:00:01.000Z"
               }
             }
@@ -354,7 +418,71 @@
                 },
                 "charged": 1,
                 "slots": 4,
-                "capabilities": null,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                      "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                      "create_idempotency": "none",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api",
+                      "acme/web"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 4,
+                    "disk_free_mb": 182000,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
                 "grant": {
                   "revision": 1,
                   "projects": [
@@ -412,7 +540,7 @@
                     "held": false
                   }
                 ],
-                "quarantine": null,
+                "quarantine_reason": null,
                 "last_seen_at": "2026-12-13T10:00:01.000Z"
               }
             },

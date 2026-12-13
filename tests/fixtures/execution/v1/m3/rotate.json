@@ -1,5 +1,5 @@
 {
-  "about": "M3: rotating the laptop's key by invite (§19.4), round 2. The invite names the live worker mbp; wh worker rotate writes worker.seed.next, then proves continuity with the old key; the control plane swaps the key, raises the enrollment, records both keys in exec_worker_keys, moves the old enrollment's pending Activate to the new one, and keeps the attempt's phase. An Ended signed by the old key and resent afterwards is admitted (its receipt names enrollment 1). A replay of the same Enroll gets the same Enrolled.",
+  "about": "M3: rotating the laptop's key by invite (§19.4), round 3. The invite names the live worker mbp; wh worker rotate writes worker.seed.next and worker.enroll.next, then proves continuity with the old key; the control plane swaps the key, raises the enrollment, records both keys in exec_worker_keys, moves the old enrollment's pending Activate to the new one, and moves every live attempt to the new enrollment, the one with nothing unacked included (r2-N1). An Ended signed by the old key before the rotation and resent afterwards is admitted (its receipt names enrollment 1); the other attempt ends later, signed by the new key at enrollment 2, and is admitted too. A replay of the same Enroll gets the same Enrolled. The embedded worker's rekey raises its enrollment the same way.",
   "keys": {
     "old": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
     "new": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
@@ -58,9 +58,10 @@
   "worker_before_sending": {
     "files": [
       "worker.seed (the old key)",
-      "worker.seed.next (the new key, 0600)"
+      "worker.seed.next (the new key, 0600)",
+      "worker.enroll.next (the Enroll below, code included, 0600)"
     ],
-    "note": "M3r1-S10a: written before the Enroll leaves."
+    "note": "M3r1-S10a, r2-call5: both written before the Enroll leaves."
   },
   "enroll": {
     "prior_signed_lines": "wh-rotate/v1\nc9f0f895fb98ab9159f51fd0297e236d\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n1\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829",
@@ -169,7 +170,22 @@
       "observation_after": {
         "quality": "unknown",
         "reason": "unreconciled"
-      }
+      },
+      "why": "it had a pending Activate, which moved"
+    },
+    {
+      "run_id": "41462886099060618ca8023ffe9e24ee",
+      "n": 1,
+      "phase_before": "running",
+      "phase_after": "running",
+      "enrollment_before": 1,
+      "enrollment_after": 2,
+      "first_enrollment": 1,
+      "observation_after": {
+        "quality": "unknown",
+        "reason": "unreconciled"
+      },
+      "why": "nothing unacked: it moves anyway, as every live attempt does (r2-N1)"
     }
   ],
   "exec_audit": [
@@ -190,15 +206,15 @@
     "about": "mbp journaled Ended (seq 10) with this receipt before the rotation, and resends it on the new enrollment's session.",
     "envelope": {
       "payloadType": "application/vnd.wheelhouse.receipt+json",
-      "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0ODA3NDkwMDMyNjM0YWE4YmQxOWE4YjA2YzJhMmMyYSIsIm4iOjF9LCJvdXRjb21lIjoiZXhpdGVkIiwicmVhc29uIjoiYWdlbnRfZXhpdGVkIiwiZXZlbnRzX3Rocm91Z2giOjksIndvcmtzcGFjZSI6ImtlcHQiLCJhdCI6IjIwMjYtMTItMTNUMTA6MDQ6MDAuMDAwWiJ9",
+      "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0ODA3NDkwMDMyNjM0YWE4YmQxOWE4YjA2YzJhMmMyYSIsIm4iOjF9LCJiaW5kaW5nIjpbImQ1YmZjZjM4ZmVjMmE1MGJlZjY5YWU3YThkNDU3OTM5IiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjo5LCJ3b3Jrc3BhY2UiOiJyZWxlYXNlZCIsImF0IjoiMjAyNi0xMi0xM1QxMDowMjo0MC4wMDBaIn0=",
       "signatures": [
         {
           "keyid": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
-          "sig": "dF4CAr2qO/1Swe7QxUvhrNAx3pQGGzkO+hdkROq6VDl2g3t89gqwuJCcrNhX/1rMR2RAFBNJ2wfgsWFHpuK7Bg=="
+          "sig": "HbOOBJLwAygPSdUfJ3ubS69irTT9EqPB0Zfr2Q/xeAgcKPOwiQ6vemI3swFh7nGtr6AXu8XvohiRuHm0akHZCQ=="
         }
       ]
     },
-    "payload": "{\"v\":1,\"class\":\"worker\",\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1,\"boot\":\"7d88fa2ca9793b59b220813fe4c27475\",\"attempt\":{\"run\":\"4807490032634aa8bd19a8b06c2a2c2a\",\"n\":1},\"outcome\":\"exited\",\"reason\":\"agent_exited\",\"events_through\":9,\"workspace\":\"kept\",\"at\":\"2026-12-13T10:04:00.000Z\"}",
+    "payload": "{\"v\":1,\"class\":\"worker\",\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1,\"boot\":\"7d88fa2ca9793b59b220813fe4c27475\",\"attempt\":{\"run\":\"4807490032634aa8bd19a8b06c2a2c2a\",\"n\":1},\"binding\":[\"d5bfcf38fec2a50bef69ae7a8d457939\",1],\"outcome\":\"exited\",\"reason\":\"agent_exited\",\"exit\":0,\"events_through\":9,\"workspace\":\"released\",\"at\":\"2026-12-13T10:02:40.000Z\"}",
     "check": {
       "key_of_enrollment": 1,
       "first_enrollment": 1,
@@ -210,6 +226,32 @@
       "outcome": "exited",
       "reason": "agent_exited"
     }
+  },
+  "new_key_receipt": {
+    "about": "S-62/r1 had nothing unacked at the rotation and ends after it; its receipt is signed by the new key and names enrollment 2 (r2-N1).",
+    "envelope": {
+      "payloadType": "application/vnd.wheelhouse.receipt+json",
+      "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MiwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0MTQ2Mjg4NjA5OTA2MDYxOGNhODAyM2ZmZTllMjRlZSIsIm4iOjF9LCJiaW5kaW5nIjpbImUxMWFmZDhjYWU4NDlhYzY2MWM0NzBlYWZlM2VjMjc4IiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjozMSwid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTNUMTA6MjA6MDAuMDAwWiJ9",
+      "signatures": [
+        {
+          "keyid": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+          "sig": "s91zO7kPTWA2roHgj1kLO3pK4+BvnggeRDjV3DlH6HBiUYzxv7KyDTNqFXx5yXWHWaKR8/vCouT/JeNotF3DCg=="
+        }
+      ]
+    },
+    "payload": "{\"v\":1,\"class\":\"worker\",\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":2,\"boot\":\"7d88fa2ca9793b59b220813fe4c27475\",\"attempt\":{\"run\":\"41462886099060618ca8023ffe9e24ee\",\"n\":1},\"binding\":[\"e11afd8cae849ac661c470eafe3ec278\",1],\"outcome\":\"exited\",\"reason\":\"agent_exited\",\"exit\":0,\"events_through\":31,\"workspace\":\"released\",\"at\":\"2026-12-13T10:20:00.000Z\"}",
+    "check": {
+      "key_of_enrollment": 2,
+      "first_enrollment": 1,
+      "enrollment": 2,
+      "rule": "first_enrollment ≤ receipt.enrollment ≤ enrollment"
+    },
+    "result": {
+      "edge": "A19",
+      "outcome": "exited",
+      "reason": "agent_exited"
+    },
+    "without_r2_N1": "exec_attempts.enrollment would still be 1, and a receipt naming 2 would be refused as above the attempt's enrollment"
   },
   "replay": {
     "about": "The Enrolled was lost; mbp sends the same Enroll again (same code, same new key).",
@@ -239,7 +281,64 @@
     "note": "Same enrollment (2), same signature: nothing changes (M3r1-S10a)."
   },
   "boot_with_next": {
-    "about": "If mbp crashed before renaming worker.seed.next, at boot it registers signed by the next key at enrollment 2: a signed Welcome means the rotation committed, so it renames the file; a signed not_enrolled means it didn't, so it deletes it."
+    "about": "If mbp crashed before renaming worker.seed.next, at boot it sends worker.enroll.next again: the same Enroll (r2-call5). It never registers with the next key first.",
+    "answers": [
+      {
+        "answer": "the same Enrolled (the replay above)",
+        "then": "verify it, rename worker.seed.next over worker.seed, delete worker.enroll.next"
+      },
+      {
+        "answer": "the signed 403 (the code is used by another key, or expired unused)",
+        "then": "delete both files; keep the old key"
+      },
+      {
+        "answer": "a signed not_enrolled after the request authenticated",
+        "then": "delete both files; keep the old key"
+      },
+      {
+        "answer": "a transport failure, a 5xx or a 429",
+        "then": "back off and send the same Enroll again"
+      }
+    ]
+  },
+  "embedded_rekey": {
+    "about": "wh worker leave --new-key on the Studio: embedded::rekeyed applies it like a rotation, with no invite (r2-N1).",
+    "exec_workers": {
+      "before": {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "key": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+        "enrollment": 1
+      },
+      "after": {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "key": "ed25519:4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+        "enrollment": 2
+      }
+    },
+    "exec_worker_keys": [
+      {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "enrollment": 1,
+        "key": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+        "retired_at": "2026-12-13T11:00:00.000Z"
+      },
+      {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "enrollment": 2,
+        "key": "ed25519:4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+        "retired_at": null
+      }
+    ],
+    "exec_attempts": "every embedded attempt not Ended: enrollment 1 → 2",
+    "exec_audit": [
+      {
+        "principal": "owner",
+        "action": "rotate",
+        "subject": "worker:5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "reason": "rekey"
+      }
+    ],
+    "keys": "the embedded worker's old key: bytes 64..95; new: bytes 160..191. Test only."
   },
   "refused": [
     {

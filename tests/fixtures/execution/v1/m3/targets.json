@@ -61,10 +61,9 @@
         }
       ],
       "default": {
-        "kind": "worker",
-        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+        "kind": "auto"
       }
     }
   },
-  "note": "default: D-62's last run went to mbp."
+  "note": "default: D-62's last run asked for auto (its spec's placement), so the picker starts there; that the pass sent it to mbp is the run's explanation, not its placement (§24.1, r2-N7)."
 }

@@ -62,33 +62,80 @@
             "trust": "owner"
           },
           "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
             "os": "macos",
             "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "b9a53d91-c24a-4628-aff7-a2797ecafe4a",
+                "boot": "9631d0e7-6e99-475d-a93f-69ca7a66fe93",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              },
+              {
+                "app": "codex",
+                "hooks": true
+              }
+            ],
             "tools": [
               "git",
               "rust"
             ],
-            "agents": [
-              "claude-code",
-              "codex"
-            ],
-            "modes": [
-              "isolated"
-            ],
-            "folder": true,
-            "local_clone": true,
-            "bundles": false,
-            "repos": [
-              "acme/api",
-              "acme/web"
-            ]
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/api",
+                "acme/web"
+              ]
+            },
+            "limits": {
+              "slots": 8,
+              "disk_free_mb": 40000,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
           },
           "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
           "slots": 8,
           "charged": 6,
           "unmanaged": 1,
           "preparing": 0,
-          "disk_free_mb": 40000
+          "disk_free_mb": 40000,
+          "repos": [
+            "acme/api",
+            "acme/web"
+          ]
         },
         {
           "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
@@ -116,31 +163,74 @@
             "trust": "owner"
           },
           "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
             "os": "macos",
             "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "e2f38849-940d-4365-ae02-27834a297093",
+                "boot": "c6023c19-beb3-4bca-a2b5-d3729f31dee2",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              }
+            ],
             "tools": [
               "git",
               "node"
             ],
-            "agents": [
-              "claude-code"
-            ],
-            "modes": [
-              "isolated"
-            ],
-            "folder": true,
-            "local_clone": true,
-            "bundles": false,
-            "repos": [
-              "acme/web"
-            ]
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/web"
+              ]
+            },
+            "limits": {
+              "slots": 4,
+              "disk_free_mb": 0,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
           },
           "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
           "slots": 4,
           "charged": 1,
           "unmanaged": 0,
           "preparing": 0,
-          "disk_free_mb": null
+          "disk_free_mb": null,
+          "repos": [
+            "acme/web"
+          ]
         },
         {
           "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
@@ -169,37 +259,84 @@
             "trust": "owner"
           },
           "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
             "os": "macos",
             "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "12d11d44-9e32-43c1-a2eb-bf9268d4c9d8",
+                "boot": "d456c950-9a11-4fb7-ad86-7dfd752483d0",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              },
+              {
+                "app": "codex",
+                "hooks": true
+              }
+            ],
             "tools": [
               "git",
               "rust"
             ],
-            "agents": [
-              "claude-code",
-              "codex"
-            ],
-            "modes": [
-              "isolated"
-            ],
-            "folder": true,
-            "local_clone": true,
-            "bundles": false,
-            "repos": [
-              "acme/api"
-            ]
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/api"
+              ]
+            },
+            "limits": {
+              "slots": 4,
+              "disk_free_mb": 40000,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
           },
           "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
           "slots": 4,
           "charged": 0,
           "unmanaged": 0,
           "preparing": 0,
-          "disk_free_mb": 40000
+          "disk_free_mb": 40000,
+          "repos": [
+            "acme/api"
+          ]
         }
       ],
       "pools": [],
       "host_pools": {
         "mac": {
+          "name": "mac",
           "generation": 1,
           "revision": 1,
           "projects": [],
@@ -230,6 +367,12 @@
           "charged": 2
         }
       ],
+      "runtimes": {},
+      "hosts": {},
+      "active": {
+        "repo:acme/api": 4,
+        "repo:acme/web": 3
+      },
       "locked": [],
       "tuning": {
         "interactive_reserve": 1,
@@ -245,7 +388,6 @@
     "demand": [
       {
         "run": "4051d2823e1702dd9c7ca6d0e8d1b08d",
-        "alias": "D-61/r1",
         "revision": 1,
         "docket": "D-61",
         "spec": {
@@ -289,7 +431,6 @@
       },
       {
         "run": "211cc1930af50940dc7bd7456d92704e",
-        "alias": "D-62/r1",
         "revision": 1,
         "docket": "D-62",
         "spec": {
@@ -329,7 +470,6 @@
       },
       {
         "run": "583b14548cf85792e77bdfc0a7a4bfeb",
-        "alias": "D-63/r1",
         "revision": 1,
         "docket": "D-63",
         "spec": {
@@ -369,7 +509,6 @@
       },
       {
         "run": "b4b6242683dbc3cac34ce2d11db17ee5",
-        "alias": "D-60/r2",
         "revision": 1,
         "docket": "D-60",
         "spec": {
@@ -410,7 +549,6 @@
       },
       {
         "run": "30f4930ea804aa3b71a7dfcb0d259cd2",
-        "alias": "D-66/r1",
         "revision": 2,
         "docket": "D-66",
         "spec": {
@@ -456,6 +594,14 @@
         "writer_key": null
       }
     ],
+    "aliases": {
+      "4051d2823e1702dd9c7ca6d0e8d1b08d": "D-61/r1",
+      "211cc1930af50940dc7bd7456d92704e": "D-62/r1",
+      "583b14548cf85792e77bdfc0a7a4bfeb": "D-63/r1",
+      "b4b6242683dbc3cac34ce2d11db17ee5": "D-60/r2",
+      "30f4930ea804aa3b71a7dfcb0d259cd2": "D-66/r1",
+      "becc245e4dba19d9a31f55d81932b7eb": "D-65/r1"
+    },
     "held": [
       "becc245e4dba19d9a31f55d81932b7eb"
     ],
