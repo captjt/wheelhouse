@@ -779,3 +779,38 @@ async fn the_repos_are_watched_for_a_change() {
     changed.checked -= RepoWatch::EVERY;
     assert!(changed.changed(&h.w).await);
 }
+
+/// The agent runs in the attempt's own worktree (§18.11): an Activate
+/// whose Launch names no folder (the control plane doesn't know the path)
+/// gets it, and one naming another path, a path from another machine, is
+/// refused.
+#[tokio::test]
+async fn an_activate_runs_its_agent_in_the_attempts_own_worktree() {
+    use crate::execution::ids::{ActivationId, BindingId, CorrelationId};
+    use crate::execution::wire::{Activate, Launch};
+    let h = H::new("activate", |_, _| {});
+    let launch = |cwd: &str| Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: cwd.into(), then_deliver: None, token: false };
+    let activate = |a: AttemptRef, binding, cwd: &str| {
+        Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch: launch(cwd) })
+    };
+    for asked in ["", "own"] {
+        let (a, _) = prepared(&h).await;
+        let binding = BindingId(random_id());
+        h.w.tx(|t| t.put_launch(h.control, a, binding, 1, 1, CorrelationId(random_id()), None)).unwrap();
+        let own = h.w.ws_path(a).to_string_lossy().into_owned();
+        h.apply(activate(a, binding, if asked == "own" { &own } else { asked })).await;
+        let act = h.w.read(|t| t.latest_launch(binding)).unwrap().unwrap().activation.and_then(|x| x.activate).expect("journaled");
+        assert_eq!(act.launch.cwd, own, "asked {asked:?}");
+    }
+    let (b, _) = prepared(&h).await;
+    let binding = BindingId(random_id());
+    h.w.tx(|t| t.put_launch(h.control, b, binding, 1, 1, CorrelationId(random_id()), None)).unwrap();
+    h.apply(activate(b, binding, "/Users/someone-else/git/acme/api")).await;
+    assert_eq!(h.last(b)["type"], "activation_refused");
+    assert!(h.w.read(|t| t.latest_launch(binding)).unwrap().unwrap().activation.is_none());
+    // A folder's Launch keeps its own folder.
+    let folder = h.s.root.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (f, _) = h.offer_and_prepare(WorkspaceSpec::Folder { path: folder.to_string_lossy().into_owned() }, None).await;
+    assert_eq!(h.w.launch_cwd(h.control, f, "/somewhere"), Some("/somewhere".to_string()));
+}

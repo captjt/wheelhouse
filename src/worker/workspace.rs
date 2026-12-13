@@ -346,6 +346,19 @@ impl Worker {
         key.is_some_and(|k| k.0.starts_with("git:"))
     }
 
+    /// The folder an Activate's `Launch` runs its agent in. A folder's is
+    /// the Launch's own (its Prepare checked it). An isolated worktree's is
+    /// this worker's own path for it, never one the control plane names
+    /// (WH-FLEET §8): an empty `cwd` (the control plane doesn't know it) or
+    /// that path is it; any other is `None`, refused.
+    pub(super) fn launch_cwd(&self, control: ControlId, a: AttemptRef, asked: &str) -> Option<String> {
+        if !self.isolated_git(control, a) {
+            return Some(asked.to_string());
+        }
+        let own = self.ws_path(a).to_string_lossy().into_owned();
+        (asked.is_empty() || asked == own).then_some(own)
+    }
+
     // ---- Prepare ------------------------------------------------------------------
 
     /// A Git Prepare's work, as a task of its own (a fetch can take

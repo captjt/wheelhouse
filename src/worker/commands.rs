@@ -399,16 +399,29 @@ impl Worker {
 
     /// §8.3 step 4's first half: journal the Activate, then wake the
     /// wrapper's poll, which consumes it. Delayed past its TTL, for an older
-    /// generation, after a Cancel, or for a void launch: refused.
+    /// generation, after a Cancel, or for a void launch: refused. An
+    /// isolated Git attempt's agent runs in this worker's own worktree
+    /// (§18.11): the Launch's `cwd` is set to it, and one naming any other
+    /// path is refused.
     fn activate(&self, control: ControlId, cmd: &WireCommand, a: &Activate) -> Result<()> {
         let stream = Stream::Attempt { attempt: a.attempt };
         let deadline = self.mono_ms() + u64::from(a.ttl_ms);
+        let cwd = self.launch_cwd(control, a.attempt, &a.launch.cwd);
+        let mut a = a.clone();
+        if let Some(cwd) = &cwd {
+            a.launch.cwd.clone_from(cwd);
+        }
+        let a = &a;
         let refused = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             let refuse = |reason| t.event(control, &stream, Lane::Control, &EventBody::ActivationRefused { activation: a.activation, reason }).map(|_| true);
             let launch = t.latest_launch(a.binding)?;
             match launch {
                 _ if t.fenced(control, a.attempt)? => refuse(ReasonCode::CanceledByOwner),
+                _ if cwd.is_none() => {
+                    say!("worker: {}'s Activate names {}, not its own worktree: refused", a.attempt, a.launch.cwd);
+                    refuse(ReasonCode::ActivationRefused)
+                }
                 None => refuse(ReasonCode::ActivationRefused),
                 Some(l) if l.control != control || l.void.is_some() || l.generation != a.generation || l.attempt != a.attempt => refuse(ReasonCode::ActivationRefused),
                 Some(l) if l.activation.is_some() => refuse(ReasonCode::ActivationRefused),
