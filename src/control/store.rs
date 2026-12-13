@@ -400,11 +400,17 @@ UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
          ELSE 'folder:' || json_extract(spec, '$.workspace.path') END
   WHERE project IS NULL AND json_valid(spec);
 UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL AND json_valid(spec);
-UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status = 'queued';
 INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key)
   SELECT worker_id, enrollment, key FROM exec_workers WHERE key IS NOT NULL;
 UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS NULL;
 ";
+
+/// Every run that hasn't ended takes its place in the queue by rowid, at
+/// the upgrade only (review r1, item 3): a run placing then that R4 later
+/// requeues keeps its place before every run made since. Never on a later
+/// open, so a place is never given twice; a run an older build makes after
+/// the upgrade takes the next place when it's queued (`put_run_moved`).
+const M3_QUEUE_BACKFILL: &str = "UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status <> 'ended'";
 
 /// The change feed's triggers (§21.7, M3r1-B1, r2-N3): no writer has to
 /// remember a change row. Run rows come from the run row and every row
@@ -560,6 +566,10 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
         }
         tx.execute_batch(M3_TABLES)?;
         tx.execute_batch(M3_BACKFILL)?;
+        let upgrading: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ?1)", [META_M3_AT], |r| r.get(0))?;
+        if upgrading {
+            tx.execute_batch(M3_QUEUE_BACKFILL)?;
+        }
         // The next run enters the queue after every old one.
         let max: i64 = tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM exec_runs", [], |r| r.get(0))?;
         let had: Option<String> = tx.query_row("SELECT v FROM meta WHERE k = ?1", [META_QUEUE_SEQ], |r| r.get(0)).optional()?;
@@ -1144,6 +1154,12 @@ pub fn put_run_moved(c: &Connection, was: &RunRow, now: &RunRow, at: &str, moved
     let mut next = now.clone();
     next.revision = was.revision + 1;
     next.updated_at = at.to_string();
+    // A run queued with no place (one an older build made after the
+    // upgrade) takes the next one (review r1, item 3).
+    if next.status == RunStatus::Queued && next.queue_seq.is_none() {
+        next.queue_seq = Some(next_queue_seq(c)?);
+        next.queued_at = Some(at.to_string());
+    }
     let (qc, qt, qs, stage) = match &next.queue {
         Some(q) => (Some(word(&q.code)), Some(q.text.clone()), Some(q.since.clone()), q.stage.map(|s| word(&s))),
         None => (None, None, None, None),

@@ -332,13 +332,17 @@ fn migrate_m3_backfills_an_older_store_and_a_second_open_keeps_it() {
         let rowid: i64 = c.query_row("SELECT rowid FROM exec_runs WHERE run_id = ?1", [rid(1).hex()], |r| r.get(0)).unwrap();
         assert_eq!((queued.queue_seq, queued.queued_at.as_deref()), (Some(rowid as u64), Some("2026-12-12T18:00:00.000Z")));
         let placing = run(c, rid(3)).unwrap().unwrap();
-        assert_eq!(placing.queue_seq, None, "only a queued run takes a place");
+        let placing_rowid: i64 = c.query_row("SELECT rowid FROM exec_runs WHERE run_id = ?1", [rid(3).hex()], |r| r.get(0)).unwrap();
+        assert_eq!(placing.queue_seq, Some(placing_rowid as u64), "every run that hasn't ended takes a place (review r1, item 3)");
+        let ended: i64 = c.query_row("SELECT COUNT(*) FROM exec_runs WHERE status = 'ended' AND queue_seq IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(ended, 0, "an ended run takes none");
         let git = run(c, rid(2)).unwrap().unwrap();
         assert_eq!((git.project.as_deref(), git.priority), (Some("repo:acme/api"), Some(crate::execution::spec::Priority::Background)));
         let odd: (Option<String>, Option<String>) =
             c.query_row("SELECT project, priority FROM exec_runs WHERE run_id = ?1", [rid(4).hex()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(odd, (None, None));
-        assert_eq!(meta(c, META_QUEUE_SEQ), Some(rowid.to_string()), "the next run enters after every old one");
+        let max: i64 = c.query_row("SELECT MAX(queue_seq) FROM exec_runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(meta(c, META_QUEUE_SEQ), Some(max.to_string()), "the next run enters after every old one");
         let epoch = meta(c, META_CHANGES_EPOCH).unwrap();
         assert!(epoch.len() == 16 && epoch.bytes().all(|b| b.is_ascii_hexdigit()), "{epoch}");
         (meta(c, META_M3_AT).unwrap(), epoch)
@@ -595,4 +599,55 @@ fn a_store_older_than_m3_copied_over_an_m3_one_is_rotated() {
     let c = Connection::open(fresh.join("wheelhouse.db")).unwrap();
     c.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
     assert_eq!(check_instance(&c, &fresh.join(STORE_INSTANCE_FILE)).unwrap(), Instance::Made);
+}
+
+/// Review r1 item 3: every run that hasn't ended takes its place in the
+/// queue at the upgrade, by rowid, once; runs made later come after it; a
+/// second open changes no place; and R4 gives a place to a run that has
+/// none (one an older build made after the upgrade), never a rowid.
+#[test]
+fn every_live_run_keeps_its_queue_order_across_the_upgrade() {
+    let d = scratch("queue-order");
+    let path = d.join("wheelhouse.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&std::fs::read_to_string(fixtures().join("m1.sql")).unwrap().replace("COMMIT;\n", &format!("{}COMMIT;\n", super::tests::M2_ROWS)))
+        .unwrap();
+    let live_seqs = |c: &Connection| -> Vec<(String, Option<i64>)> {
+        let mut st = c.prepare("SELECT run_id, queue_seq FROM exec_runs WHERE status <> 'ended' ORDER BY rowid").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    let (placing, first, last) = {
+        let s = crate::store::Store::open(&path).unwrap();
+        let c = s.conn();
+        let seqs = live_seqs(c);
+        assert!(seqs.iter().all(|(_, q)| q.is_some()), "every run that hasn't ended has a place: {seqs:?}");
+        let rowid: i64 = c.query_row("SELECT rowid FROM exec_runs WHERE run_id = ?1", [rid(3).hex()], |r| r.get(0)).unwrap();
+        let p = run(c, rid(3)).unwrap().unwrap();
+        assert_eq!((p.status, p.queue_seq), (RunStatus::Placing, Some(rowid as u64)), "a run placing at the upgrade");
+        assert!(p.queued_at.is_some());
+        // 12 runs made since come after every old one.
+        let new: Vec<u64> = (0..12).map(|_| next_queue_seq(c).unwrap()).collect();
+        assert!(new.iter().all(|n| *n > seqs.iter().filter_map(|x| x.1).max().unwrap() as u64), "{new:?}");
+        // R4 keeps its place.
+        let now = RunRow { status: RunStatus::Queued, ..p.clone() };
+        assert_eq!(put_run(c, &p, &now, AT).unwrap().queue_seq, p.queue_seq);
+        // A run an older build makes after the upgrade has none.
+        c.execute("UPDATE exec_runs SET queue_seq = NULL, queued_at = NULL WHERE run_id = ?1", [rid(4).hex()]).unwrap();
+        (p.run_id, seqs, *new.last().unwrap())
+    };
+    let s = crate::store::Store::open(&path).unwrap();
+    let c = s.conn();
+    let again = live_seqs(c);
+    let without = |v: &[(String, Option<i64>)]| v.iter().filter(|(r, _)| *r != rid(4).hex()).cloned().collect::<Vec<_>>();
+    assert_eq!(without(&again), without(&first), "a second open moves no place");
+    assert_eq!(run(c, rid(4)).unwrap().unwrap().queue_seq, None, "the rowid backfill ran once, at the upgrade");
+    let distinct: std::collections::BTreeSet<i64> = again.iter().filter_map(|x| x.1).collect();
+    assert_eq!(distinct.len(), again.iter().filter(|x| x.1.is_some()).count(), "no two runs share a place");
+    assert!(run(c, placing).unwrap().unwrap().queue_seq.is_some());
+    // R4 on the run with none: the next place, now.
+    let r = run(c, rid(4)).unwrap().unwrap();
+    let now = RunRow { status: RunStatus::Queued, ..r.clone() };
+    let next = put_run(c, &r, &now, "2026-12-13T09:00:00.000Z").unwrap();
+    assert_eq!((next.queue_seq, next.queued_at.as_deref()), (Some(last + 1), Some("2026-12-13T09:00:00.000Z")), "after every place issued");
 }

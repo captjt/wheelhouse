@@ -4319,7 +4319,8 @@ UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
          ELSE 'folder:' || json_extract(spec, '$.workspace.path') END
   WHERE project IS NULL;
 UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL;
-UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status = 'queued';
+-- M3-A r1: every run that hasn't ended, once, at the upgrade (meta `exec.m3_at` absent), never on a later open:
+UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status <> 'ended';
 -- then meta `exec.queue_seq` = MAX(queue_seq), so the next run enters after every old one,
 -- and meta `exec.m3_at` = now (§18.5's replays).
 CREATE INDEX IF NOT EXISTS exec_runs_queue ON exec_runs(status, desired, queue_seq);
@@ -5767,7 +5768,7 @@ let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted
 
 An **uncounted** requeue passes whatever the count, and doesn't increment `exec_runs.requeues`. Uncounted are: `contended` (S9 note), `withdrawn` (A3w), a decline or prepare failure for a grant reason (§19.2, M3r1-S12), a decline from a worker that is now `draining`, and a per-worker permanent failure while another candidate exists (§18.3, M3r1-S3). So a flapping laptop can't use up a run's three automatic requeues, and a run with `requeues = 3` isn't ended because a laptop slept. M3-A's generated `run_step` walk covers `counted` both ways.
 
-**An R4 for `not_started` keeps the run's `queue_seq` and `queued_at`** (M3r1-S5): a withdrawn or declined run keeps its place in its flow and its aging. Only R1 (accept) and R5 (an owner's retry) set new ones.
+**An R4 for `not_started` keeps the run's `queue_seq` and `queued_at`** (M3r1-S5): a withdrawn or declined run keeps its place in its flow and its aging. Only R1 (accept) and R5 (an owner's retry) set new ones. A run with none (one an older build made after the upgrade, since §18.12's backfill runs once) takes the next place when it's queued, as R1's does (`put_run_moved`, M3-A r1).
 
 ### 27.3 Outcomes for roles with a required result (M4)
 

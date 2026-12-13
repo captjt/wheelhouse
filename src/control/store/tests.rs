@@ -610,7 +610,7 @@ fn by_hand() -> String {
 /// enrolled host from a used invite, a remote run running on it with its
 /// binding, slot, acked command, cursor and audit. M2 changed no table, so
 /// its rows are M1's statements' rows.
-const M2_ROWS: &str = r#"
+pub(super) const M2_ROWS: &str = r#"
 INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, used_at, used_by, created_at)
   VALUES ('b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1', 'sha256:5e0f', 'host', 'laptop', '{"revision":1,"roles":["agent"],"max_slots":4,"trust":"owner"}',
           '2026-12-13T18:00:00.000Z', '2026-12-12T18:10:00.000Z', 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', '2026-12-12T18:00:00.000Z');
