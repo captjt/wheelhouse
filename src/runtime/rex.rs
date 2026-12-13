@@ -1553,6 +1553,20 @@ pub fn apply_event(m: &mut Mirror, ev: &Value) -> Changes {
             }
         }
         t if t.starts_with("session_") => changes.resync_all = true,
+        // An event too large to send, in place of it: what it would have
+        // changed is read again (the session, its pane's status
+        // included), or everything when it names no session.
+        "event_dropped" => match s(&payload["session_id"]) {
+            Some(sid) => {
+                if let Some(p) = payload["block_id"].as_str().and_then(|b| m.panes.get_mut(b))
+                    && p.coverage == Coverage::Complete
+                {
+                    p.coverage = Coverage::Partial;
+                }
+                changes.resync.insert(sid);
+            }
+            None => changes.resync_all = true,
+        },
         _ => {}
     }
     changes

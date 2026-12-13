@@ -162,6 +162,20 @@ fn missed_events_leave_the_server_read_in_part() {
     assert!(core.mirror.link(Kind::Rex).error.is_some_and(|e| e.contains("fell behind")));
 }
 
+/// An event too large to send comes as `event_dropped`: what it would have
+/// changed is read again, its pane's status included.
+#[test]
+fn a_dropped_event_reads_again_what_it_would_have_changed() {
+    let mut m = Mirror::default();
+    m.apply_pane_status("session:wh", "block:a", vec![], None, None);
+    let c =
+        apply_event(&mut m, &json!({ "type": "event_dropped", "payload": { "event_type": "block_event", "session_id": "session:wh", "block_id": "block:a", "size": 9000000 } }));
+    assert_eq!(c.resync, BTreeSet::from(["session:wh".to_string()]));
+    assert_eq!(m.panes["block:a"].coverage, Coverage::Partial);
+    let c = apply_event(&mut m, &json!({ "type": "event_dropped", "payload": { "event_type": "hosts_changed", "size": 9000000 } }));
+    assert!(c.resync_all);
+}
+
 /// A local agent the record has, as after a hub restart.
 fn restarted_local(block: &str) -> (Shared, String) {
     let mut core = crate::hub::test_core();
