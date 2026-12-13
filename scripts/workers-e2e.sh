@@ -143,6 +143,11 @@ start b
 
 # --- Enrollment ------------------------------------------------------------------
 
+# B's own docket, made before B's worker enrolls: once it has, a new docket
+# made on B is A's (the lead, M2-B r1).
+DB=$(on b "$wh" new "Laptop work" | grep -oE 'D-[0-9]+' | head -1)
+[ -n "$DB" ] || fail "B's own docket"
+
 step "B enrolls its worker with A"
 inv=$(on a "$wh" workers invite mbp --json) || fail "the invite: $inv"
 code=$(jq -r .code <<<"$inv")
@@ -208,32 +213,35 @@ run_is "$RUN" running || fail "after B's restart: $(on a "$wh" run show "$RUN" -
 D=$(on a "$wh" run show "$RUN" --json | jq -r .docket)
 api a "/api/dockets/$D/record" | jq -e '[.entries[] | select(.kind == "release")] | length == 0' >/dev/null || fail "$D was released on A: $(api a "/api/dockets/$D/record" | jq -c '[.entries[] | {kind, data}]')"
 # B6 (M2-B): B's own hub never adopts A's panes, through both restarts.
-api b "/api/state" | jq -e '[.dockets[]?] | length == 0' >/dev/null || fail "B's own hub adopted A's panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
+api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "B's own hub adopted A's panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
 ok "the run kept Running through both restarts, with one pane, one attempt, no release on A, and no docket of B's for it"
 
 # --- The laptop: B's own control plane beside A's (M2-B, §11, S9) ---------------------
 
 step "the laptop: B's starts go where their docket is; B shows and cancels A's runs"
 jq -e --arg u "$a_url" '.execution.control == $u' "$t/b/settings.json" >/dev/null || fail "B's execution.control: $(cat "$t/b/settings.json")"
-DB=$(on b "$wh" new "Laptop work" | grep -oE 'D-[0-9]+' | head -1)
-[ -n "$DB" ] || fail "B's own docket"
 out=$(on b "$wh" start --docket "$DB" -C "$t/work" "On the laptop's own docket") || fail "B's own start: $out"
 grep -q "started in $DB:" <<<"$out" || fail "B's own start said: $out"
 on b "$wh" run ls --json | jq -e --arg d "$DB" '[.runs[] | select(.docket == $d)] | length == 1' >/dev/null || fail "B's run: $(on b "$wh" run ls --json)"
 out=$(on b "$wh" start -C "$t/work" "From the laptop") || fail "B's start for A: $out"
 SD=$(grep -oE 'S-[0-9]+' <<<"$out" | head -1)
-[ -n "$SD" ] && grep -q "(on 127.0.0.1:$port)" <<<"$out" || fail "a new docket started on B isn't A's: $out"
+[ -n "$SD" ] && grep -q "(on studio)" <<<"$out" || fail "a new docket started on B isn't A's: $out"
 SRUN=$(on a "$wh" run show "$SD/r1" --json | jq -r .run)
 run_is "$SRUN" running || fail "A's $SD: $(on a "$wh" run show "$SRUN" --json | jq -c '{status, attempts}')"
 on a "$wh" run show "$SRUN" --json | jq -e '.attempts[-1].worker_label == "mbp"' >/dev/null || fail "not placed on B: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1]')"
 api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "B's dockets: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
+out=$(on b "$wh" new "Release notes") || fail "wh new on B: $out"
+SN=$(grep -oE 'S-[0-9]+' <<<"$out" | head -1)
+[ -n "$SN" ] && grep -q "(on studio)" <<<"$out" || fail "a new docket made on B isn't A's: $out"
+api a "/api/dockets/$SN" >/dev/null || fail "A doesn't have $SN"
+api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "wh new made a docket on B: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
 on b "$wh" run ls | grep -q "Placed on this Mac by another control plane" || fail "B's wh run ls: $(on b "$wh" run ls)"
 on b "$wh" run ls --json | jq -e --arg r "$SRUN" '[.elsewhere[]? | select(.run == $r and .state == "running")] | length == 1' >/dev/null || fail "B's runs placed here: $(on b "$wh" run ls --json)"
 on b "$wh" run show "$SD/r1" --json | jq -e --arg r "$SRUN" '.run == $r and .status == "running"' >/dev/null || fail "B's wh run show of A's run"
 on b "$wh" run cancel "$SD/r1" --json </dev/null >/dev/null || fail "B's wh run cancel of A's run"
 until_ "A's run, canceled from B, ends" 30 run_is "$SRUN" ended
 [ "$(on a "$wh" run show "$SRUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1].end')"
-ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A"
+ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A; wh new on B made A's $SN"
 
 # --- Drain, revoke -----------------------------------------------------------------
 
@@ -261,7 +269,9 @@ ok "uncertain (worker_revoked) on A; B's link stopped; A answers 401"
 step "B revoked: its starts are its own again"
 out=$(on b "$wh" start -C "$t/work" "After the revoke") || fail "B's start after the revoke: $out"
 grep -qE 'started in D-[0-9]+:' <<<"$out" || fail "it isn't B's own: $out"
-ok "a new docket started on B is B's while A has revoked it"
+out=$(on b "$wh" new "After the revoke") || fail "wh new on B after the revoke: $out"
+grep -qE '^D-[0-9]+$' <<<"$out" || fail "wh new after the revoke isn't B's own: $out"
+ok "a new docket started or made on B is B's while A has revoked it"
 
 echo
 echo "workers-e2e: all steps passed"
