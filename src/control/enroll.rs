@@ -100,10 +100,20 @@ pub struct Enrolled {
 }
 
 impl Enrolled {
-    /// `wh-enrolled/v1`, the control ID, authority, worker, enrollment and
-    /// the worker's key, one a line (§10.2).
-    pub fn signed_lines(&self, worker_key: &str) -> String {
-        format!("wh-enrolled/v1\n{}\n{}\n{}\n{}\n{worker_key}", self.control, self.authority, self.worker, self.enrollment)
+    /// `wh-enrolled/v1`, the control ID, authority, worker, enrollment, the
+    /// worker's key, and the hex SHA-256 of the invite code exactly as the
+    /// `Enroll` carried it, one a line (§10.2). The code's hash binds the
+    /// reply to its request: an `Enrolled` from another enrollment, replayed,
+    /// never checks (V14h).
+    pub fn signed_lines(&self, worker_key: &str, code: &str) -> String {
+        format!(
+            "wh-enrolled/v1\n{}\n{}\n{}\n{}\n{worker_key}\n{}",
+            self.control,
+            self.authority,
+            self.worker,
+            self.enrollment,
+            crate::record::hex::encode(&sha2::Sha256::digest(code.as_bytes()))
+        )
     }
 }
 
@@ -525,7 +535,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
     };
     drop(core);
     let mut e = Enrolled { control, authority, worker, enrollment, grant, control_key: key.keyid(), signature: String::new() };
-    e.signature = sign_lines(&key, &e.signed_lines(&req.key));
+    e.signature = sign_lines(&key, &e.signed_lines(&req.key, &req.code));
     say!("workers: {} enrolled (enrollment {enrollment})", worker.short());
     Ok(e)
 }
@@ -758,7 +768,7 @@ pub fn runtimes_of(c: &Connection, w: WorkerId) -> Result<BTreeSet<String>> {
 pub fn check_code(code: &str) -> Result<(String, String)> {
     match parse_code(code) {
         Some((s, f)) => Ok((s.to_string(), f.to_string())),
-        None => bail!("that isn't an invite code: it looks like {INVITE_PREFIX}<43 characters>.<16 hex digits>"),
+        None => bail!("that isn't an invite code: it looks like {INVITE_PREFIX}<43 characters>.<32 hex digits>"),
     }
 }
 

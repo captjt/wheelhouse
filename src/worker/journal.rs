@@ -343,6 +343,18 @@ impl Journal {
         &self.path
     }
 
+    /// A new key for the worker, in place of `worker.seed` (written beside
+    /// it, then renamed over it, 0600): `wh worker leave --new-key` (N8).
+    pub fn new_key(&mut self) -> Result<Key> {
+        let dir = self.path.parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
+        let (path, tmp) = (dir.join("worker.seed"), dir.join("worker.seed.new"));
+        let seed = crate::record::keys::random32();
+        std::fs::write(&tmp, format!("{}\n", crate::record::hex::encode(&seed))).with_context(|| format!("writing {}", tmp.display()))?;
+        set_mode(&tmp, 0o600);
+        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        Key::from_seed("worker", &seed)
+    }
+
     pub fn meta(&self, k: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT v FROM wj_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
     }

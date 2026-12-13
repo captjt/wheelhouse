@@ -564,19 +564,23 @@ async fn t08_a_slow_client_is_disconnected() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let a = Plane::start(&dir.0).await;
     let code = a.invite("slow");
-    let key = Key::from_seed("worker", &[8u8; 32]).unwrap().keyid();
+    let k = Key::from_seed("worker", &[8u8; 32]).unwrap();
     let e = crate::control::enroll::enroll(
         &a.shared,
-        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key, label: "slow".into(), capabilities: None },
+        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key: k.keyid(), label: "slow".into(), capabilities: None },
     )
     .unwrap();
     crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port)).await.unwrap();
-    let head = format!(
-        "POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\nx-wh-worker: {}\r\nx-wh-time: {}\r\nx-wh-sig: AAAA\r\ncontent-length: 100000\r\n\r\n{{\"header\":",
-        e.worker,
-        crate::fleet::link::now_ms()
-    );
+    // Signed for its whole body (V14g: checked before the body), then only
+    // the body's first bytes come.
+    let body = vec![b' '; 100_000];
+    let signed = crate::control::worker_api::sign_request(&k, e.control, e.worker, e.enrollment, "POST", "/worker/v1/exchange", &body, crate::fleet::link::now_ms());
+    let mut head = "POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100000\r\n".to_string();
+    for (k, v) in signed {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n{\"header\":");
     s.write_all(head.as_bytes()).await.unwrap();
     let t = Instant::now();
     let mut buf = Vec::new();

@@ -216,8 +216,11 @@ async fn r2_proto_s8_two_boots_taking_turns_are_a_clone() {
     let states = core.store.states().unwrap();
     let items: Vec<serde_json::Value> = crate::evidence::attention(&core, &states).into_iter().filter(|a| a["kind"] == "worker").collect();
     assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["text"], "Worker mbp is quarantined (two machines register as this worker): revoke it, then enroll each machine on its own");
-    assert_eq!(items[0]["actions"], json!(["wh workers revoke mbp --reason TEXT"]));
+    assert_eq!(
+        items[0]["text"],
+        "Worker mbp is quarantined (two machines register as this worker): revoke it, then on each machine run wh worker leave --new-key and enroll it on its own"
+    );
+    assert_eq!(items[0]["actions"], json!(["wh workers revoke mbp --reason TEXT", "wh worker leave --new-key"]));
 }
 
 /// Nit (protocol probe 7): a lane stops at the first command that doesn't

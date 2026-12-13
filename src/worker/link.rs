@@ -237,8 +237,10 @@ impl Worker {
             // A body the control plane takes as too large (413): half as
             // many events next time; one alone is refused here, and its
             // stream reported, never sent again (M2-A r1, Proto-S5).
+            // Only a signed 413 (V14e); one with no events in it backs off
+            // as any failure does, never retried at once (M2-A r2).
             let reply = match reply {
-                Err(e) if link.remote() && e.downcast_ref::<super::remote::Refused>().is_some_and(|r| r.status == 413) => {
+                Err(e) if link.remote() && sent > 0 && e.downcast_ref::<super::remote::Refused>().is_some_and(|r| r.too_large()) => {
                     match (sent, first) {
                         (1, Some(stream)) => self.refuse_stream(control, &stream, &mut out),
                         _ => out.limit = Some((sent / 2).max(1)),

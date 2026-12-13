@@ -28,8 +28,9 @@
 
 use anyhow::{Result, anyhow};
 use axum::Router;
+use axum::body::Body;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -73,16 +74,28 @@ pub const FEATURES: [&str; 1] = ["activation.exec_gate"];
 /// ID, the worker, its enrollment, the method, the path and query, the
 /// time (Unix ms) and the hex SHA-256 of the body, one a line.
 pub fn request_lines(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body: &[u8]) -> Vec<u8> {
-    format!("{REQ_DOMAIN}\n{control}\n{worker}\n{enrollment}\n{}\n{path}\n{time_ms}\n{}", method.to_ascii_uppercase(), crate::record::hex::encode(&sha2::Sha256::digest(body)))
-        .into_bytes()
+    request_lines_for(control, worker, enrollment, method, path, time_ms, &body_hash(body))
 }
 
-/// The headers that sign a worker's request.
+/// `request_lines` with the body named by its hex SHA-256, as the request's
+/// `x-wh-content-sha256` says (V14g).
 #[allow(clippy::too_many_arguments)]
-pub fn sign_request(key: &Key, control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, body: &[u8], now_ms: i64) -> [(&'static str, String); 3] {
+pub fn request_lines_for(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body_sha256: &str) -> Vec<u8> {
+    format!("{REQ_DOMAIN}\n{control}\n{worker}\n{enrollment}\n{}\n{path}\n{time_ms}\n{body_sha256}", method.to_ascii_uppercase()).into_bytes()
+}
+
+/// A body's lowercase hex SHA-256.
+pub fn body_hash(body: &[u8]) -> String {
+    crate::record::hex::encode(&sha2::Sha256::digest(body))
+}
+
+/// The headers that sign a worker's request: the worker, the time, the
+/// body's hash (V14g), and the signature.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(key: &Key, control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, body: &[u8], now_ms: i64) -> [(&'static str, String); 4] {
     use base64::Engine;
     let sig = key.sign(&request_lines(control, worker, enrollment, method, path, now_ms, body));
-    [("x-wh-worker", worker.hex()), ("x-wh-time", now_ms.to_string()), ("x-wh-sig", base64::engine::general_purpose::STANDARD.encode(sig))]
+    [("x-wh-worker", worker.hex()), ("x-wh-time", now_ms.to_string()), (wire::CONTENT_SHA256, body_hash(body)), ("x-wh-sig", base64::engine::general_purpose::STANDARD.encode(sig))]
 }
 
 /// A request that checked: whose, at which enrollment, with which key.
@@ -177,15 +190,20 @@ struct Headers<'a> {
     worker: WorkerId,
     time: i64,
     sig: &'a str,
+    /// The body's hex SHA-256, as `x-wh-content-sha256` names it (V14g).
+    body: &'a str,
 }
 
 fn headers<'a>(h: &'a HeaderMap, now: i64) -> std::result::Result<Headers<'a>, Deny> {
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
-    let (Some(worker), Some(time), Some(sig)) = (header("x-wh-worker"), header("x-wh-time"), header("x-wh-sig")) else {
-        return Err(unauthenticated("A worker's request is signed (x-wh-worker, x-wh-time, x-wh-sig).").into());
+    let (Some(worker), Some(time), Some(sig), Some(body)) = (header("x-wh-worker"), header("x-wh-time"), header("x-wh-sig"), header(wire::CONTENT_SHA256)) else {
+        return Err(unauthenticated("A worker's request is signed (x-wh-worker, x-wh-time, x-wh-content-sha256, x-wh-sig).").into());
     };
     if worker.len() > 64 || time.len() > 20 || sig.len() > 128 {
         return Err(unauthenticated("Its signing headers are too long.").into());
+    }
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(unauthenticated("x-wh-content-sha256 isn't a lowercase hex SHA-256.").into());
     }
     let worker = WorkerId::parse(worker).map_err(|_| Deny::from(unauthenticated("x-wh-worker isn't a worker ID.")))?;
     let t: i64 = time.parse().map_err(|_| Deny::from(unauthenticated("x-wh-time isn't a number.")))?;
@@ -197,7 +215,7 @@ fn headers<'a>(h: &'a HeaderMap, now: i64) -> std::result::Result<Headers<'a>, D
         e.retry_after_ms = Some(60_000);
         return Err(e.into());
     }
-    Ok(Headers { worker, time: t, sig })
+    Ok(Headers { worker, time: t, sig, body })
 }
 
 /// The worker a request names, as it is now: known, a host, and taking
@@ -211,14 +229,18 @@ fn known(c: &rusqlite::Connection, worker: WorkerId) -> std::result::Result<Row,
     }
 }
 
-/// §10.2's host row: the key is the worker's enrolled one, at its current
-/// enrollment, its state `active` or `draining` (or `quarantined`, which
-/// still reports); the time within the window; never seen before, in that
-/// worker's own memory of its requests, and within its rate. The signature
-/// is checked off the hub lock, the row again under it.
-pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, body: &[u8]) -> std::result::Result<Authed, Deny> {
+/// §10.2's host row, from the headers alone (V14g): the key is the
+/// worker's enrolled one, at its current enrollment, its state `active` or
+/// `draining` (or `quarantined`, which still reports); the time within the
+/// window; within its rate, and never seen before, in that worker's own
+/// memory and then `fleet_seen` (a 429 writes nothing, N6). The signature
+/// covers the body's hash in `x-wh-content-sha256`, so it's checked before
+/// the body is read; the body is checked against that hash once it is
+/// (`body_ok`). The signature is checked off the hub lock, the row again
+/// under it.
+pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) -> std::result::Result<Authed, Deny> {
     let now = crate::fleet::link::now_ms();
-    let Headers { worker, time: t, sig } = headers(h, now)?;
+    let Headers { worker, time: t, sig, body } = headers(h, now)?;
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()).to_string();
     let (r, control, authority, links) = {
         let core = shared.lock();
@@ -232,7 +254,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, 
         (r, control, authority, core.workers.clone())
     };
     let control = control.and_then(|c| ControlId::parse(&c).ok()).ok_or_else(|| final_401("This control plane enrolls no workers yet.", NOT_ENROLLED))?;
-    let msg = request_lines(control, worker, r.enrollment, method.as_str(), &path, t, body);
+    let msg = request_lines_for(control, worker, r.enrollment, method.as_str(), &path, t, body);
     let raw = {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| Deny::from(unauthenticated("x-wh-sig isn't base64.")))?
@@ -255,6 +277,9 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, 
             Ok(_) => return Err(transient("This worker changed as its request was checked: try again.")),
             Err(d) => return Err(d),
         }
+        // Its rate and its own memory first: a request over its rate costs
+        // no database write (M2-A r2, N6).
+        links.remember(worker, &what, now)?;
         if method != Method::GET && method != Method::HEAD {
             let fresh = crate::fleet::store::seen_put(core.store.conn(), &what, now, 2 * WINDOW_MS).map_err(|e| Deny::from(unavailable("remembering a request", &e)))?;
             if !fresh {
@@ -262,29 +287,34 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap, 
             }
         }
     }
-    links.remember(worker, &what, now)?;
     Ok(Authed { worker, enrollment: r.enrollment, key: r.key, control, authority, label: r.label })
 }
 
-/// What a request's headers say, checked before its body is read (Sec-7):
-/// the worker is known and taking requests, its time is in the window.
-/// A blob upload also takes one of its worker's two upload slots, and one
-/// of the control plane's eight, until it's answered.
-async fn pre_check(State(shared): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let now = crate::fleet::link::now_ms();
-    let worker = match headers(req.headers(), now) {
-        Ok(h) => h.worker,
+/// The body hash a signed request named (`x-wh-content-sha256`), for its
+/// handler to check the body against once it's read (V14g).
+#[derive(Clone, Debug)]
+pub struct BodyHash(pub String);
+
+/// Whether `body` is the one its request's signature named: if not, 400.
+/// The request was already remembered as seen, so it isn't taken again.
+fn body_ok(named: &BodyHash, body: &[u8]) -> std::result::Result<(), Response> {
+    if body_hash(body) == named.0 { Ok(()) } else { Err(error(api_error(ErrorCode::Malformed, "The body isn't the one its x-wh-content-sha256 names."))) }
+}
+
+/// A signed request, checked from its headers before its body is read
+/// (Sec-7, V14g): its signature, its worker's row, its window, its rate
+/// and its replay. Only then does a blob upload take one of its worker's
+/// two upload slots, and one of the control plane's eight, until it's
+/// answered. An unsigned request takes none.
+async fn pre_check(State(shared): State<Shared>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let who = match authenticate(&shared, req.method(), req.uri(), req.headers()) {
+        Ok(w) => w,
         Err(d) => return deny(d),
     };
-    let links = {
-        let core = shared.lock();
-        if let Err(d) = known(core.store.conn(), worker) {
-            return deny(d);
-        }
-        core.workers.clone()
-    };
+    let named = BodyHash(req.headers().get(wire::CONTENT_SHA256).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+    let links = shared.lock().workers.clone();
     let _slots = if req.method() == Method::PUT {
-        match links.upload_slot(worker) {
+        match links.upload_slot(who.worker) {
             Some(s) => Some(s),
             None => {
                 let mut e = api_error(ErrorCode::AdmissionPressure, "Too many uploads at once: try again shortly.");
@@ -295,7 +325,42 @@ async fn pre_check(State(shared): State<Shared>, req: axum::extract::Request, ne
     } else {
         None
     };
+    req.extensions_mut().insert(who);
+    req.extensions_mut().insert(named);
     next.run(req).await
+}
+
+/// V14e: a refusal from `register`, `exchange` or `blobs` is signed by the
+/// control key, bound to the request it answers (`wire::refusal_lines`), so
+/// the worker acts on its final codes, `retry_after_ms` or a 413 only when
+/// it checks against its pin. One whose request named no worker, or
+/// carried no signature, is left unsigned: no worker acts on it.
+async fn sign_refusals(State(shared): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let worker = req.headers().get("x-wh-worker").and_then(|v| v.to_str().ok()).and_then(|w| WorkerId::parse(w).ok());
+    let request_sig = req.headers().get("x-wh-sig").map(|v| v.as_bytes().to_vec());
+    let res = next.run(req).await;
+    let (Some(worker), Some(request_sig)) = (worker, request_sig) else { return res };
+    if res.status().is_success() {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "a refusal too large to sign").into_response();
+    };
+    let sig = {
+        let mut core = shared.lock();
+        let c = core.store.conn();
+        let control: Option<ControlId> = c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |x| x.get::<_, String>(0)).ok().and_then(|v| ControlId::parse(&v).ok());
+        let enrollment = row(c, worker).ok().flatten().map_or(0, |r| r.enrollment);
+        control.and_then(|control| {
+            let key = enroll::control_key(&mut core).ok()?;
+            Some(enroll::sign_lines(&key, &wire::refusal_lines(control, &worker.hex(), enrollment, parts.status.as_u16(), &bytes, &request_sig)))
+        })
+    };
+    if let Some(v) = sig.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        parts.headers.insert("x-wh-control-sig", v);
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
@@ -602,7 +667,9 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/register", post(register_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/exchange", post(exchange_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
-        .route_layer(axum::middleware::from_fn_with_state(shared, pre_check));
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
+        // Outside the check: its refusals are signed too (V14e).
+        .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
     Router::new().route("/worker/v1/enroll", post(enroll_route)).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
 }
 
@@ -684,11 +751,10 @@ fn forbidden() -> Response {
 
 // ---- register (§10.4) -------------------------------------------------------------------
 
-async fn register_route(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
-    let who = match authenticate(&shared, &method, &uri, &h, &body) {
-        Ok(w) => w,
-        Err(e) => return deny(e),
-    };
+async fn register_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
     let links = shared.lock().workers.clone();
     // At most 8 at once, once authenticated; the ninth waits, with jitter (§10.4).
     let Ok(_permit) = links.0.registers.clone().try_acquire_owned() else {
@@ -797,7 +863,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         links.poke(&cs::worker_principal(w));
         return Err(api_error(
             ErrorCode::DuplicateWorker,
-            format!("Two machines register as {}: it's quarantined. Revoke it, then enroll each machine on its own (wh workers revoke {}).", who.label, who.label),
+            format!(
+                "Two machines register as {}: it's quarantined. Revoke it (wh workers revoke {}), then on each machine run wh worker leave --new-key and enroll it on its own.",
+                who.label, who.label
+            ),
         )
         .into());
     }
@@ -1057,11 +1126,10 @@ fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w:
 
 // ---- exchange (§10.5, §10.8) ------------------------------------------------------------
 
-async fn exchange_route(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
-    let who = match authenticate(&shared, &method, &uri, &h, &body) {
-        Ok(w) => w,
-        Err(e) => return deny(e),
-    };
+async fn exchange_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
     let req: ExchangeRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't an exchange: {e}."))),
@@ -1145,9 +1213,19 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             let gone = st.is_none_or(|(s, state)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)
         };
+        // Revoked as it waits: answered 200, signed, with the Revoke that
+        // `enroll::command` queued, as §10.6 says (V14f); what comes after
+        // is the signed final 401 (V14e).
+        if revoked {
+            let revoke: Vec<WireCommand> = commands.into_iter().filter(|c| matches!(c.body, Command::Revoke(_))).collect();
+            if revoke.is_empty() {
+                return Err(final_401("This worker was revoked here.", REVOKED));
+            }
+            break revoke;
+        }
         // Woken for a session that's over: 401, with no command (Proto-S7).
         if gone {
-            return Err(if revoked { final_401("This worker was revoked here.", REVOKED) } else { unauthenticated("This session is over: the worker registers again.").into() });
+            return Err(unauthenticated("This session is over: the worker registers again.").into());
         }
         let superseded = !links.current(&principal, ticket);
         if !commands.is_empty() || had_events || superseded || tokio::time::Instant::now() >= deadline {
@@ -1234,8 +1312,17 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
-    if b.dropped > 0 {
-        say!("workers: {} sent {} event(s) on attempts it doesn't hold: dropped", who.label, b.dropped);
+    if !b.dropped.is_empty() {
+        say!("workers: {} sent {} event(s) on attempts it doesn't hold: dropped", who.label, b.dropped.len());
+    }
+    // A dropped event's place is acknowledged, and nothing else of it is
+    // kept: no row, no cursor. The worker trims it and long-polls again,
+    // never sending it forever (M2-A r2, N1).
+    for (stream, seq) in &b.dropped {
+        match b.acks.iter_mut().find(|a| &a.stream == stream) {
+            Some(a) => a.seq = a.seq.max(*seq),
+            None => b.acks.push(StreamCursor { stream: stream.clone(), seq: *seq }),
+        }
     }
     // What came past a hole waits for it, at most 64 per stream (and the
     // worker's bounds); only its own live attempts' events, or its
@@ -1305,11 +1392,16 @@ fn attempt_of(s: &str) -> Option<AttemptRef> {
 
 /// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>`: the bytes, only for an
 /// input or bundle that attempt's Prepare named, to its own worker.
-async fn blob_get(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path(digest): Path<String>, Query(q): Query<BlobQuery>) -> Response {
-    let who = match authenticate(&shared, &method, &uri, &h, b"") {
-        Ok(w) => w,
-        Err(e) => return deny(e),
-    };
+async fn blob_get(
+    State(shared): State<Shared>,
+    Extension(who): Extension<Authed>,
+    Extension(named): Extension<BodyHash>,
+    Path(digest): Path<String>,
+    Query(q): Query<BlobQuery>,
+) -> Response {
+    if let Err(r) = body_ok(&named, b"") {
+        return r;
+    }
     let not_found = || error(api_error(ErrorCode::NotFound, "There's no such input for this attempt."));
     let (Ok(d), Some(a)) = (Digest::parse(&digest), attempt_of(&q.attempt)) else { return not_found() };
     let core = shared.lock();
@@ -1333,11 +1425,17 @@ async fn blob_get(State(shared): State<Shared>, method: Method, uri: Uri, h: Hea
 
 /// `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>`: 201 once
 /// the bytes hash to the digest, for its own attempt; at most 25 MiB.
-async fn blob_put(State(shared): State<Shared>, method: Method, uri: Uri, h: HeaderMap, Path(digest): Path<String>, Query(q): Query<BlobQuery>, body: Bytes) -> Response {
-    let who = match authenticate(&shared, &method, &uri, &h, &body) {
-        Ok(w) => w,
-        Err(e) => return deny(e),
-    };
+async fn blob_put(
+    State(shared): State<Shared>,
+    Extension(who): Extension<Authed>,
+    Extension(named): Extension<BodyHash>,
+    Path(digest): Path<String>,
+    Query(q): Query<BlobQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
     let Ok(d) = Digest::parse(&digest) else { return error(api_error(ErrorCode::Malformed, "That isn't a digest.")) };
     if Digest::of(&body) != d {
         return error(api_error(ErrorCode::Malformed, "The bytes don't hash to that digest."));
@@ -1421,14 +1519,22 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
 /// for the attempt, kept even when refused; or its fresh, complete
 /// inventory with neither the binding's pane nor the attempt's launch.
 /// Never this Mac's mirror.
+///
+/// The inventory's proof lives in this control plane's memory: it doesn't
+/// survive a restart, so after one only the worker's events (or its next
+/// full inventory) prove it. That's conservative: an absence is never
+/// taken for longer than it was seen (M2-A r2, N9).
 pub fn shown_gone_by_worker(core: &crate::hub::Core, a: &cs::AttemptRow, b: &cs::BindingRow) -> bool {
     let Some(w) = a.worker_id else { return false };
     let c = core.store.conn();
     let me = a.attempt_ref();
+    // Only events it kept, whose bytes are JSON: a conflict's or a
+    // refusal's row keeps none (N9).
     let said: bool = c
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2
-               AND (json_extract(bytes, '$.type') = 'ended' OR (json_extract(bytes, '$.type') = 'stopped' AND json_extract(bytes, '$.process_gone') = 1)))",
+            "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2 AND disposition NOT IN ('conflict', 'refused')
+               AND CASE WHEN json_valid(bytes) THEN json_extract(bytes, '$.type') = 'ended'
+                          OR (json_extract(bytes, '$.type') = 'stopped' AND json_extract(bytes, '$.process_gone') = 1) ELSE 0 END)",
             params![format!("worker:{w}"), admit::stream_key(&Stream::Attempt { attempt: me })],
             |r| r.get(0),
         )
@@ -1436,8 +1542,10 @@ pub fn shown_gone_by_worker(core: &crate::hub::Core, a: &cs::AttemptRow, b: &cs:
     if said {
         return true;
     }
+    // A full inventory only: a delta says what changed, not what's there.
     let Some(inv) = core.workers.fresh_inventory(w) else { return false };
-    complete(&inv)
+    inv.base.is_none()
+        && complete(&inv)
         && !inv.runtimes.iter().flat_map(|rt| rt.panes.iter()).any(|p| p.binding.is_some_and(|(id, _)| id == b.binding_id) || Some(p.block.as_str()) == b.block.as_deref())
         && !inv.launches.iter().any(|l| l.attempt == me)
 }
@@ -1454,5 +1562,7 @@ mod fixtures;
 mod p03;
 #[cfg(test)]
 mod r2;
+#[cfg(test)]
+mod r3;
 #[cfg(test)]
 pub(crate) mod tests;

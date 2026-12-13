@@ -226,6 +226,11 @@ pub enum WorkerCmd {
         /// Which control plane, by its ID (when there's more than one).
         #[arg(long)]
         control: Option<String>,
+        /// Make this worker a new key too, so it enrolls as a machine of its
+        /// own (after a clone). Refused while another control plane is
+        /// still pinned, or this hub's runs are live here.
+        #[arg(long)]
+        new_key: bool,
         #[arg(long)]
         json: bool,
     },
@@ -797,8 +802,8 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
             }
             Ok(())
         }
-        WorkerCmd::Leave { control, json: json_out } => {
-            let body = json!({ "control": control });
+        WorkerCmd::Leave { control, new_key, json: json_out } => {
+            let body = json!({ "control": control, "new_key": new_key });
             let a = ask("POST", "/api/v1/worker/leave", &[], Some(&body), json_out, "wh worker status")?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
@@ -806,7 +811,12 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
             if json_out {
                 println!("{}", a.body);
             } else {
-                println!("Left {}: this worker takes nothing more from it.", a.body["left"]["endpoint"].as_str().unwrap_or("?"));
+                if let Some(e) = a.body["left"]["endpoint"].as_str() {
+                    println!("Left {e}: this worker takes nothing more from it.");
+                }
+                if let Some(k) = a.body["key"].as_str() {
+                    println!("This worker has a new key ({}): enroll it with a new invite, as a machine of its own.", &k[..k.len().min(24)]);
+                }
             }
             Ok(())
         }

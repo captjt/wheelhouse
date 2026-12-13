@@ -462,8 +462,9 @@ pub struct Batch {
     pub acks: Vec<StreamCursor>,
     pub need: Vec<wire::Need>,
     /// Events on attempts the sender doesn't hold (or that don't exist):
-    /// dropped before anything of them is kept (M2-A r1, Sec-1).
-    pub dropped: usize,
+    /// dropped before anything of them is kept (M2-A r1, Sec-1). Each one's
+    /// place, for its ack (M2-A r2, N1).
+    pub dropped: Vec<(Stream, u64)>,
 }
 
 /// The stream's name in `exec_events` and `exec_cursors`.
@@ -505,7 +506,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             if let Stream::Attempt { attempt } = ev.stream
                 && !cs::attempt(tx.conn(), attempt)?.is_some_and(|a| a.worker_id == Some(worker))
             {
-                out.dropped += 1;
+                out.dropped.push((ev.stream.clone(), ev.seq));
                 continue;
             }
             let c = tx.conn();

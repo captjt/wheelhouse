@@ -90,8 +90,9 @@ async fn a_code_enrolls_once_and_anything_else_is_403_with_nothing_more() {
     let e = enroll(&shared, &enroll_req(&i.code, &key)).unwrap();
     let (_, fp) = parse_code(&i.code).unwrap();
     assert_eq!(fingerprint(&e.control_key).unwrap(), fp);
-    assert!(verify_lines(&e.control_key, &e.signed_lines(&key.keyid()), &e.signature));
-    assert!(!verify_lines(&e.control_key, &e.signed_lines(&Key::from_seed("worker", &[1u8; 32]).unwrap().keyid()), &e.signature), "it names the worker's key");
+    assert!(verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &i.code), &e.signature));
+    assert!(!verify_lines(&e.control_key, &e.signed_lines(&Key::from_seed("worker", &[1u8; 32]).unwrap().keyid(), &i.code), &e.signature), "it names the worker's key");
+    assert!(!verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &format!("{}x", i.code)), &e.signature), "it names the code it answers (V14h)");
     assert_eq!((e.enrollment, e.authority), (1, 1));
     // Expired: an invite whose time passed.
     let old = invite(&shared, invite_req("mini")).unwrap();

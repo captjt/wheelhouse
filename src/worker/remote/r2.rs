@@ -268,27 +268,38 @@ async fn r2_nit_a_drained_worker_is_still_drained_after_a_restart() {
 }
 
 /// A gate between the worker and the control plane: it passes each request
-/// on, but answers 413 to an exchange carrying more than one event, and
-/// notes how many events each exchange carried.
-async fn gate(upstream: u16) -> (u16, Arc<Mutex<Vec<(usize, u16)>>>, tokio::task::JoinHandle<()>) {
+/// on, but answers 413 to an exchange carrying more than `most` events,
+/// signed as the control plane does (or not), and notes how many events
+/// each exchange carried.
+async fn gate(a: &Plane, pin: &Pin, most: usize, signed: bool) -> (u16, Arc<Mutex<Vec<(usize, u16)>>>, tokio::task::JoinHandle<()>) {
+    let upstream = a.port;
+    let (sh, pin) = (a.shared.clone(), pin.clone());
     let seen: Arc<Mutex<Vec<(usize, u16)>>> = Arc::default();
     let s = seen.clone();
     let client = reqwest::Client::new();
     let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-        let (s, client) = (s.clone(), client.clone());
+        let (s, client, sh, pin) = (s.clone(), client.clone(), sh.clone(), pin.clone());
         async move {
             let (parts, body) = req.into_parts();
             let bytes = axum::body::to_bytes(body, 4 << 20).await.unwrap();
             if parts.uri.path() == "/worker/v1/exchange" {
                 let n = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["events"].as_array().map(Vec::len)).unwrap_or(0);
-                if n > 1 {
+                if n > most {
                     lock(&s).push((n, 413));
-                    return axum::response::IntoResponse::into_response((axum::http::StatusCode::PAYLOAD_TOO_LARGE, "too large"));
+                    let body = br#"{"error":{"code":"malformed","message":"too large","retry":"never","correlation":"00000000"}}"#.to_vec();
+                    let mut res = axum::response::IntoResponse::into_response((axum::http::StatusCode::PAYLOAD_TOO_LARGE, body.clone()));
+                    if signed {
+                        let key = crate::control::enroll::control_key(&mut sh.lock()).unwrap();
+                        let request_sig = parts.headers.get("x-wh-sig").map(|v| v.as_bytes().to_vec()).unwrap_or_default();
+                        let lines = wire::refusal_lines(pin.control, &pin.worker.hex(), pin.enrollment, 413, &body, &request_sig);
+                        res.headers_mut().insert("x-wh-control-sig", crate::control::enroll::sign_lines(&key, &lines).parse().unwrap());
+                    }
+                    return res;
                 }
                 lock(&s).push((n, 200));
             }
             let mut out = client.request(parts.method.clone(), format!("http://127.0.0.1:{upstream}{}", parts.uri.path_and_query().unwrap()));
-            for h in ["content-type", "x-wh-worker", "x-wh-time", "x-wh-sig"] {
+            for h in ["content-type", "x-wh-worker", "x-wh-time", "x-wh-content-sha256", "x-wh-sig"] {
                 if let Some(v) = parts.headers.get(h) {
                     out = out.header(h, v.as_bytes());
                 }
@@ -321,7 +332,7 @@ async fn r2_proto_s5_a_413_halves_the_batch() {
     let (_d, a, b, pin) = pair("r2-413").await;
     let run = a.submit(pin.worker, &b.work, "many events");
     until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
-    let (port, seen, task) = gate(a.port).await;
+    let (port, seen, task) = gate(&a, &pin, 1, true).await;
     a.proxy.point(port);
     a.proxy.cut();
     let me = AttemptRef { run, n: 1 };

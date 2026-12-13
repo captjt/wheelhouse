@@ -210,8 +210,8 @@ fn quarantined_workers(core: &Core) -> Vec<Value> {
                 let why = why.unwrap_or_else(|| "contradictory evidence".into());
                 json!({
                     "docket": null, "title": label, "kind": "worker", "worker": id, "at": at,
-                    "text": format!("Worker {label} is quarantined ({why}): revoke it, then enroll each machine on its own"),
-                    "actions": [format!("wh workers revoke {label} --reason TEXT")],
+                    "text": format!("Worker {label} is quarantined ({why}): revoke it, then on each machine run wh worker leave --new-key and enroll it on its own"),
+                    "actions": [format!("wh workers revoke {label} --reason TEXT"), "wh worker leave --new-key".to_string()],
                 })
             })
             .collect(),
