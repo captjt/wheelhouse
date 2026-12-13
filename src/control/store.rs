@@ -398,8 +398,8 @@ const M3_BACKFILL: &str = r"
 UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
          WHEN 'git' THEN 'repo:' || json_extract(spec, '$.workspace.repo')
          ELSE 'folder:' || json_extract(spec, '$.workspace.path') END
-  WHERE project IS NULL;
-UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL;
+  WHERE project IS NULL AND json_valid(spec);
+UPDATE exec_runs SET priority = json_extract(spec, '$.priority') WHERE priority IS NULL AND json_valid(spec);
 UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status = 'queued';
 INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key)
   SELECT worker_id, enrollment, key FROM exec_workers WHERE key IS NOT NULL;
@@ -415,7 +415,8 @@ UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS
 /// NEW.x`): a write of the same value, a heartbeat's `last_seen_at` or an
 /// observation's `obs_at`, writes no row. A worker's row that an attempt
 /// or an allocation writes is a removal once the worker is revoked, as the
-/// worker's own is. `exec_results`' trigger is M4's, with its table.
+/// worker's own is. A grant that isn't JSON names no pool: it never stops
+/// a write to its worker. `exec_results`' trigger is M4's, with its table.
 pub const M3_TRIGGERS: &str = r"
 CREATE TRIGGER IF NOT EXISTS exec_changes_run_new AFTER INSERT ON exec_runs BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('run:' || NEW.run_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
@@ -475,7 +476,7 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_worker_new AFTER INSERT ON exec_worker
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('worker:' || NEW.worker_id, NEW.revision, 'upsert', NULL, NEW.updated_at);
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
-  WHERE p.name IN (SELECT value FROM json_each(NEW.grant_json, '$.pools'));
+  WHERE json_valid(NEW.grant_json) AND p.name IN (SELECT value FROM json_each(NEW.grant_json, '$.pools'));
 END;
 CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_json, label, enrollment, key, capabilities, obs_quality, minor ON exec_workers
   WHEN OLD.state IS NOT NEW.state OR OLD.grant_json IS NOT NEW.grant_json OR OLD.label IS NOT NEW.label OR OLD.enrollment IS NOT NEW.enrollment
@@ -485,8 +486,8 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_worker AFTER UPDATE OF state, grant_js
   VALUES ('worker:' || NEW.worker_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'pool:' || p.name, p.revision, 'upsert', NULL, NEW.updated_at FROM exec_pools p
-  WHERE p.name IN (SELECT value FROM json_each(NEW.grant_json, '$.pools')
-                   UNION SELECT value FROM json_each(OLD.grant_json, '$.pools'))
+  WHERE p.name IN (SELECT value FROM json_each(CASE WHEN json_valid(NEW.grant_json) THEN NEW.grant_json ELSE '{}' END, '$.pools')
+                   UNION SELECT value FROM json_each(CASE WHEN json_valid(OLD.grant_json) THEN OLD.grant_json ELSE '{}' END, '$.pools'))
     AND (NEW.state IS NOT OLD.state OR NEW.grant_json IS NOT OLD.grant_json);
 END;
 

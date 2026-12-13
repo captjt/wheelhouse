@@ -212,6 +212,10 @@ fn a_pool_row_per_change_and_per_members_state_or_grant() {
     assert_eq!(moved.remove(0), up(&format!("worker:{w}"), 4, None));
     moved.sort();
     assert_eq!(moved, [up("pool:gpu", 1, None), up("pool:mac", 2, None)]);
+    // A grant that isn't JSON names no pool, and never stops a write to its worker.
+    let other = wid(6);
+    host(c, other, "odd", "not json");
+    assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = '{}'", other.hex()))).len(), 1);
     // A pool removed.
     assert_eq!(
         writes(c, |c| exec(c, "DELETE FROM exec_pools WHERE name = 'mac'")).iter().map(|x| (x.0.as_str(), x.1, x.2.as_str())).collect::<Vec<_>>(),
@@ -306,7 +310,8 @@ fn migrate_m3_backfills_an_older_store_and_a_second_open_keeps_it() {
             "UPDATE exec_runs SET spec = ?2 WHERE run_id = ?1",
             params![rid(2).hex(), r#"{"workspace":{"kind":"git","repo":"acme/api","head":"0000000000000000000000000000000000000000","mode":"isolated"},"priority":"background"}"#],
         )
-        .unwrap();
+        .unwrap(); // A spec that isn't JSON never stops the migration: it's left without a project.
+        c.execute("UPDATE exec_runs SET spec = 'not json' WHERE run_id = ?1", [rid(4).hex()]).unwrap();
     }
     let meta = |c: &Connection, k: &str| -> Option<String> { c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0)).optional().unwrap() };
     let (m3_at, epoch) = {
@@ -330,6 +335,9 @@ fn migrate_m3_backfills_an_older_store_and_a_second_open_keeps_it() {
         assert_eq!(placing.queue_seq, None, "only a queued run takes a place");
         let git = run(c, rid(2)).unwrap().unwrap();
         assert_eq!((git.project.as_deref(), git.priority), (Some("repo:acme/api"), Some(crate::execution::spec::Priority::Background)));
+        let odd: (Option<String>, Option<String>) =
+            c.query_row("SELECT project, priority FROM exec_runs WHERE run_id = ?1", [rid(4).hex()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(odd, (None, None));
         assert_eq!(meta(c, META_QUEUE_SEQ), Some(rowid.to_string()), "the next run enters after every old one");
         let epoch = meta(c, META_CHANGES_EPOCH).unwrap();
         assert!(epoch.len() == 16 && epoch.bytes().all(|b| b.is_ascii_hexdigit()), "{epoch}");

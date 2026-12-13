@@ -248,7 +248,7 @@ pub fn pools(c: &Connection) -> Result<Vec<PoolView>> {
 fn members(c: &Connection, pool: &str) -> Result<Vec<PoolMember>> {
     let mut st = c.prepare(
         "SELECT worker_id, label, state FROM exec_workers
-         WHERE state <> 'revoked' AND EXISTS (SELECT 1 FROM json_each(grant_json, '$.pools') WHERE value = ?1) ORDER BY label",
+         WHERE state <> 'revoked' AND json_valid(grant_json) AND EXISTS (SELECT 1 FROM json_each(grant_json, '$.pools') WHERE value = ?1) ORDER BY label",
     )?;
     let rows = st.query_map([pool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(w, label, state)| Ok(PoolMember { worker: WorkerId::parse(&w).map_err(|e| anyhow!("{w:?}: {e}"))?, label, state: cs::parse(&state)? })).collect()
