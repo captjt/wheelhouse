@@ -986,8 +986,14 @@ impl StartHub {
         let text = r.text().await.unwrap_or_default();
         let took = t.elapsed();
         assert_eq!(status, reqwest::StatusCode::OK, "{}'s start: {text}", self.name);
-        // On a real Rex the panes stay until its scratch server goes.
+        // On a real Rex the panes stay until its scratch server goes. The
+        // next start waits until the hub has read this one's pane (its
+        // process changes twice: the wrapper, then the agent), as the
+        // fake-rex run's wait for the pane to close does; back to back, a
+        // start meets the last one's reads (`WHEELHOUSE_BENCH_PAUSE_MS=0`).
         if self.real {
+            let pause = std::env::var("WHEELHOUSE_BENCH_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            tokio::time::sleep(Duration::from_millis(pause)).await;
             return took;
         }
         let mut pid = None;
