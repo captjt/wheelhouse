@@ -415,6 +415,12 @@ case "${1:-}" in
     done
     [ "${1:-}" = -- ] && shift
     before_open
+    # A session that isn't there (closed since it was read): refused, as
+    # Rex refuses it, before anything is made.
+    if [ "$(q '[($w.sessions // [])[] | select(.session_id == $s)] | length' --arg s "$sid")" = 0 ]; then
+      echo "Error: session target $sid not found" >&2
+      exit 3
+    fi
     n=$RANDOM
     bid="block:$label-$n"
     played=""

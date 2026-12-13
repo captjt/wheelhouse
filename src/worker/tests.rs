@@ -504,6 +504,27 @@ async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
     assert_ne!(last["type"], "not_created", "spawn 2 wasn't created: {last}");
 }
 
+/// P01 (M1-F): the create takes the session the mirror knows, with no
+/// session list first; one closed since it was read is refused by Rex
+/// (a definite no), and the create asks the list and is made once, in the
+/// session that's there.
+#[tokio::test]
+async fn the_create_takes_the_mirrors_session_and_a_closed_one_falls_back_to_the_list() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let world = json!({ "sessions": [{ "session_id": "session:wh-1", "label": "wheelhouse", "windows": [] }] });
+    let h = Harness::new("hint", world, |_| {}).await;
+    let cwd = h.work.to_string_lossy().into_owned();
+    let argv = vec!["/bin/sleep".to_string(), "30".to_string()];
+    let place = Place::Tab;
+    let req = |session, label| super::rex::CreateReq { session_label: "wheelhouse", session, label, cwd: &cwd, argv: &argv, place: &place, anchor: None, idempotency_key: None };
+    assert_eq!(h.w.observe.session_id("wheelhouse").as_deref(), Some("session:wh-1"), "the mirror knows it");
+    let made = h.w.rex.create(&req(Some("session:wh-1"), "D-41")).await;
+    assert!(matches!(&made, CreateOutcome::Created { session, .. } if session == "session:wh-1"), "{made:?}");
+    let made = h.w.rex.create(&req(Some("session:closed"), "D-42")).await;
+    assert!(matches!(&made, CreateOutcome::Created { session, .. } if session == "session:wh-1"), "{made:?}");
+    assert_eq!(h.world.read()["creates"], 2, "each made once");
+}
+
 /// fake-rex keeps following a pane's program when the program ends between
 /// its two looks at it (`kill -0`, then `ps`). There `ps` fails, and under
 /// `set -e` that ended fake-rex's monitor: the pane never showed the shell

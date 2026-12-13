@@ -222,12 +222,21 @@ impl Worker {
         // intent is journaled and the command accepted already, its outcome
         // is journaled and said as events when Rex answers, and the commands
         // after it (another start's Bind) don't wait on this one's Rex.
+        let session = self.observe.session_id(&b.session_label);
         let w = self.clone();
         let b = b.clone();
         self.creating(true);
         tokio::spawn(async move {
-            let req =
-                super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
+            let req = super::rex::CreateReq {
+                session_label: &b.session_label,
+                session: session.as_deref(),
+                label: &label,
+                cwd: &cwd,
+                argv: &argv,
+                place: &b.place,
+                anchor: anchor.as_deref(),
+                idempotency_key: None,
+            };
             let outcome = w.rex.create(&req).await;
             if matches!(outcome, CreateOutcome::Created { .. }) {
                 crate::fault::point("launch.created");
