@@ -2147,3 +2147,37 @@ fn r5_v13c_a_name_two_panes_carry_moves_nothing() {
     let f = Facts { ambiguous: false, labelled: Some(one.clone()), ..facts(Seen::Unknown, None, true, boot) };
     assert_eq!(judge(&l, &f, Pass::Tick), Step::Created(one), "one pane by its name: its own");
 }
+
+/// M3's capabilities (docs/fleet-v2.md §18.11, §18.13, r2 notes): its
+/// slots from `execution.slots` (0 sent as `u32::MAX`, unlimited), the
+/// repos it has clones of with `isolated` and `local_clone`, and the free
+/// disk of the volume holding `WH_STATE`, in its Register and inventory.
+#[tokio::test]
+async fn capabilities_report_slots_repos_and_disk() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    fn two() -> std::collections::BTreeSet<String> {
+        ["acme/api".to_string(), "acme/web".to_string()].into()
+    }
+    let h = Harness::new("caps", json!({}), |s| {
+        s.slots = 6;
+        s.repos = Some(two);
+    })
+    .await;
+    let caps = h.w.capabilities();
+    assert_eq!(caps.limits.slots, 6);
+    assert_eq!(caps.workspace.repos, two());
+    assert!(caps.workspace.local_clone && caps.workspace.modes == [crate::execution::spec::IsolationMode::Isolated].into());
+    assert!(caps.workspace.folder, "registered folders, as M1");
+    assert!(caps.limits.disk_free_mb > 0, "this Mac's disk reads");
+    let inv = h.w.inventory(h.control).unwrap();
+    assert_eq!((inv.capacity.slots_total, inv.capacity.slots_free), (6, 6));
+    assert_eq!(inv.capacity.disk_free_mb, caps.limits.disk_free_mb);
+
+    // The defaults: unlimited, no clones, as M1 and M2 sent.
+    let plain = Harness::new("caps-plain", json!({}), |_| {}).await;
+    let caps = plain.w.capabilities();
+    assert_eq!(caps.limits.slots, u32::MAX);
+    assert!(caps.workspace.repos.is_empty() && !caps.workspace.local_clone && caps.workspace.modes.is_empty());
+    let wire = serde_json::to_value(&caps.workspace).unwrap();
+    assert!(wire.get("repos").is_none(), "an older control plane reads the same bytes");
+}

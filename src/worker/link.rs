@@ -44,6 +44,54 @@ pub trait ControlLink: Send + Sync {
     fn exchange(&self, r: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>>;
 }
 
+/// The repos this Mac can prepare an isolated workspace from (§18.11):
+/// each `owner/name` Build or Review configures (`[repos.<owner/name>]
+/// checkout`), whose checkout is a folder here. Build's config takes in
+/// Review's; without one, Review's alone.
+pub fn configured_repos() -> std::collections::BTreeSet<String> {
+    let repos: Vec<(String, std::path::PathBuf)> = match crate::build::config::load() {
+        Ok(c) => c.repos.into_iter().map(|(slug, r)| (slug, r.checkout)).collect(),
+        Err(_) => crate::review::config::load().map(|c| c.repos.into_iter().map(|(slug, r)| (slug, r.checkout)).collect()).unwrap_or_default(),
+    };
+    repos.into_iter().filter(|(slug, checkout)| slug.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty()) && checkout.is_dir()).map(|(slug, _)| slug).collect()
+}
+
+/// The free space, in MiB, of the volume that holds `dir` (§18.3 row 12,
+/// r2 notes): what `df` says, read at most once a minute. 0 when it can't
+/// be read, which the scheduler takes as unknown.
+pub fn disk_free_mb(dir: &std::path::Path) -> u64 {
+    type Kept = Option<(std::time::Instant, std::path::PathBuf, u64)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
+    if let Some((at, d, mb)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && d == dir
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return *mb;
+    }
+    // The nearest folder that exists: WH_STATE may not be made yet.
+    let mut at = dir;
+    while !at.exists() {
+        match at.parent() {
+            Some(p) => at = p,
+            None => return 0,
+        }
+    }
+    let out = std::process::Command::new("df").arg("-Pk").arg(at).stderr(std::process::Stdio::null()).output();
+    let mb = out.ok().filter(|o| o.status.success()).and_then(|o| df_available_kib(&String::from_utf8_lossy(&o.stdout))).map_or(0, |kib| kib / 1024);
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), dir.to_path_buf(), mb));
+    mb
+}
+
+/// `df -P`'s Available column for the one volume it lists, in KiB: the
+/// number before the capacity's `%`, read from the right so a filesystem
+/// name with spaces doesn't move it.
+fn df_available_kib(out: &str) -> Option<u64> {
+    let line = out.lines().skip(1).find(|l| !l.trim().is_empty())?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let pct = words.iter().rposition(|w| w.ends_with('%') && w[..w.len() - 1].bytes().all(|b| b.is_ascii_digit()))?;
+    words.get(pct.checked_sub(1)?)?.parse().ok()
+}
+
 impl Worker {
     /// A full inventory (§10.4): the local Rex's managed panes and its
     /// coverage, the reservations and launches that haven't ended.
@@ -84,20 +132,39 @@ impl Worker {
             crate::mirror::Coverage::Partial => crate::execution::wire::Coverage::Partial { missing: vec![] },
             crate::mirror::Coverage::Failed => crate::execution::wire::Coverage::Failed { why: "Rex isn't read now".into() },
         };
+        // Its own count: the control plane charges its own (§18.7).
+        let total = self.slots();
+        let held = reservations.iter().map(|r| r.slots).fold(0u32, u32::saturating_add);
+        let free = if total == u32::MAX { u32::MAX } else { total.saturating_sub(held) };
+        let capacity = CapacityNow {
+            slots_free: free,
+            slots_total: total,
+            unmanaged_agents: unmanaged,
+            disk_free_mb: disk_free_mb(&crate::paths::state_dir()),
+            draining: self.draining_for(control),
+        };
         Ok(Inventory {
             revision: 1,
             base: None,
             runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
-            capacity: CapacityNow { slots_free: u32::MAX, slots_total: u32::MAX, unmanaged_agents: unmanaged, disk_free_mb: 0, draining: self.draining_for(control) },
+            capacity,
         })
     }
 
+    /// Its slots as it reports them (`Limits.slots`): `execution.slots`, with
+    /// 0, unlimited, sent as `u32::MAX`, as M1's workers did (§18.7).
+    pub fn slots(&self) -> u32 {
+        if self.settings.slots == 0 { u32::MAX } else { self.settings.slots }
+    }
+
     /// What this worker can do (§3.6): its Rex, the exec-gated activation
-    /// (§8.3), registered folders only (M1), and no slot limit (§8.2).
+    /// (§8.3), registered folders, and (M3, §18.11) isolated Git workspaces
+    /// from the clones Build and Review configure here; its slots and the
+    /// free disk of the volume holding `WH_STATE`.
     pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
-        use crate::execution::spec::AgentApp;
+        use crate::execution::spec::{AgentApp, IsolationMode};
         use crate::execution::worker::{AgentCap, Capabilities, Limits, ProtocolRange, WorkspaceCaps};
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
@@ -108,8 +175,12 @@ impl Worker {
             runtimes: vec![self.rex.capability()],
             agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
             tools: Default::default(),
-            workspace: WorkspaceCaps { folder: true, modes: Default::default(), local_clone: false, bundles: false, repos: Default::default() },
-            limits: Limits { slots: u32::MAX, disk_free_mb: 0, max_bundle_mb: 0 },
+            workspace: {
+                let repos = self.settings.repos.map(|list| list()).unwrap_or_default();
+                let clones = !repos.is_empty();
+                WorkspaceCaps { folder: true, modes: if clones { [IsolationMode::Isolated].into() } else { Default::default() }, local_clone: clones, bundles: false, repos }
+            },
+            limits: Limits { slots: self.slots(), disk_free_mb: disk_free_mb(&crate::paths::state_dir()), max_bundle_mb: 0 },
             ephemeral: false,
         }
     }
@@ -416,5 +487,59 @@ mod tests {
         let (notified, events) = w.unacked_and_listening(control).unwrap();
         assert!(events.is_empty(), "read before the event");
         tokio::time::timeout(std::time::Duration::from_millis(200), notified).await.expect("the event journaled after the read wakes the pump");
+    }
+}
+
+#[cfg(test)]
+mod caps_tests {
+    use super::*;
+
+    #[test]
+    fn df_says_whats_available() {
+        let mac = "Filesystem     1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s5    971350180 612345678 351234567    64%    /System/Volumes/Data\n";
+        assert_eq!(df_available_kib(mac), Some(351_234_567));
+        let linux = "Filesystem     1024-blocks    Used Available Capacity Mounted on\noverlay           61255492 9182736  48931420      16% /\n";
+        assert_eq!(df_available_kib(linux), Some(48_931_420));
+        let spaces = "Filesystem 1024-blocks Used Available Capacity Mounted on\nmy disk name 100 40 60 40% /Volumes/My Disk\n";
+        assert_eq!(df_available_kib(spaces), Some(60));
+        assert_eq!(df_available_kib(""), None);
+        assert_eq!(df_available_kib("Filesystem\nnothing here\n"), None);
+    }
+
+    /// §18.11: the repos Build and Review configure, whose checkout is a
+    /// folder here; a configured clone that isn't there isn't offered.
+    #[tokio::test]
+    async fn configured_repos_are_the_checkouts_that_exist() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-caps-repos-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("api")).unwrap();
+        let review = dir.0.join("review.lua");
+        std::fs::write(
+            &review,
+            format!(
+                "return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }}, [\"acme/gone\"] = {{ checkout = {:?} }} }} }}\n",
+                dir.0.join("api").display().to_string(),
+                dir.0.join("gone").display().to_string()
+            ),
+        )
+        .unwrap();
+        let _env = crate::settings::EnvGuard::set(&[
+            ("WH_CONFIG", Some(&dir.0)),
+            ("WH_SETTINGS", Some(&dir.0.join("settings.json"))),
+            ("WH_REVIEW_CONFIG", Some(&review)),
+            ("WH_BUILD_CONFIG", Some(&dir.0.join("build.lua"))),
+        ]);
+        assert_eq!(configured_repos(), ["acme/api".to_string()].into());
+    }
+
+    #[test]
+    fn disk_free_reads_the_volume_of_the_nearest_folder() {
+        let tmp = std::env::temp_dir();
+        let mb = disk_free_mb(&tmp);
+        assert!(mb > 0, "{}", tmp.display());
+        // A folder not made yet: its volume is its nearest existing parent's.
+        let unmade = tmp.join(format!("wh-unmade-{}", std::process::id())).join("state");
+        assert!(disk_free_mb(&unmade) > 0);
     }
 }

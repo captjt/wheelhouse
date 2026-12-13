@@ -3307,6 +3307,9 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
+    // M3 (§18.13, §18.11): its slots, and the repos Build and Review configure here.
+    settings.slots = execution_settings_from(set).slots;
+    settings.repos = Some(crate::worker::link::configured_repos);
     (settings, rex)
 }
 

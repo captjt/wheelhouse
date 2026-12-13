@@ -76,6 +76,11 @@ pub struct Settings {
     /// How often Rex's `instance_id` is read again while it's followed,
     /// besides each time the follower reconnects (C13).
     pub rex_check: Duration,
+    /// M3: this worker's slots (`execution.slots`, §18.13): 0 is unlimited.
+    pub slots: u32,
+    /// M3: what lists the repos it can prepare from a clone of its own
+    /// (§18.11), read at each Register; none lists nothing (tests).
+    pub repos: Option<fn() -> std::collections::BTreeSet<String>>,
 }
 
 impl Settings {
@@ -90,6 +95,8 @@ impl Settings {
             tick: Duration::from_secs(1),
             boot_wait: recover::BOOT_WAIT,
             rex_check: Duration::from_secs(30),
+            slots: 0,
+            repos: None,
         }
     }
 
