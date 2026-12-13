@@ -1,0 +1,625 @@
+//! The change feed's tests (docs/fleet-v2.md §29.2's M3-D row): `m3/feed.json`
+//! replayed through the routes; no hole between a snapshot and its first
+//! changes; an observation flip reaching a client with no run revision;
+//! the long poll arming before it reads; 410 on the floor, past the newest
+//! change and by epoch; a filtered poll's `next`; and the hint.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::body::Body;
+use axum::http::Request;
+use tower::ServiceExt;
+
+use super::*;
+use crate::clock::FakeClock;
+use crate::control::admit::tests as at;
+use crate::execution::ids::{AttemptRef, Id128, OfferId, RunId, WorkerId};
+use crate::execution::spec::RunSpec;
+use crate::execution::transition::AttemptKind;
+use crate::execution::views::LinkView;
+use crate::execution::wire::CapacityNow;
+
+const EPOCH: &str = "3f9a2c4e5b6d7081";
+
+fn fixture() -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m3/feed.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn app(shared: &Shared, links: Links) -> Router {
+    routes_with(links).with_state(shared.clone())
+}
+
+async fn call(app: &Router, path: &str, auth: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::builder().uri(path);
+    if let Some(a) = auth {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
+    call(app, path, None).await
+}
+
+/// What a page shows with every observation's age left out: ages count to
+/// the moment of the read (§21.1 leaves them untracked on purpose), and a
+/// worker's `since` is M3-A's builder's (see the report). A pool's members
+/// are compared in worker order, as the fixture lists them; the builder
+/// lists them by label (see the report too).
+fn masked(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| match (k.as_str(), x) {
+                    ("observation", Value::Object(o)) => (k.clone(), json!({ "quality": o.get("quality").cloned().unwrap_or(Value::Null) })),
+                    ("members", Value::Array(a)) => {
+                        let mut a = a.clone();
+                        a.sort_by(|x, y| x["worker"].as_str().cmp(&y["worker"].as_str()));
+                        (k.clone(), Value::Array(a))
+                    }
+                    _ => (k.clone(), masked(x)),
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(masked).collect()),
+        x => x.clone(),
+    }
+}
+
+/// An error body less its correlation, which is each answer's own.
+fn uncorrelated(v: &Value) -> Value {
+    let mut v = v.clone();
+    v["error"].as_object_mut().unwrap().remove("correlation");
+    v
+}
+
+fn wid(hex: &str) -> WorkerId {
+    WorkerId::parse(hex).unwrap()
+}
+
+fn rid(hex: &str) -> RunId {
+    RunId::parse(hex).unwrap()
+}
+
+/// A change through the store's own commit path, so `Store::changed` hears it.
+fn commit(shared: &Shared, sql: &str, p: impl rusqlite::Params) {
+    shared.lock().store.write(|tx| Ok(tx.conn().execute(sql, p)?)).unwrap();
+}
+
+fn newest(shared: &Shared) -> u64 {
+    bounds(shared.lock().store.conn()).unwrap().newest
+}
+
+// ---- m3/feed.json -------------------------------------------------------------------------
+
+/// mbp's link as the fixture shows it: its last report and its session.
+struct FixtureLinks {
+    mbp: WorkerId,
+    capacity: CapacityNow,
+    link: LinkView,
+    draining: AtomicBool,
+}
+
+impl LinkSource for FixtureLinks {
+    fn capacity(&self, w: WorkerId) -> Option<CapacityNow> {
+        (w == self.mbp).then(|| CapacityNow { draining: self.draining.load(Ordering::SeqCst), ..self.capacity.clone() })
+    }
+
+    fn link(&self, w: WorkerId) -> Option<LinkView> {
+        (w == self.mbp).then(|| self.link.clone())
+    }
+
+    fn runtimes(&self, _: WorkerId) -> Option<Vec<views::RuntimeSeen>> {
+        None
+    }
+}
+
+/// A worker's row as its view in the fixture shows it.
+fn worker_row(c: &Connection, v: &Value, quality: &str) {
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, last_seen_at, obs_quality, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '2026-12-01T00:00:00.000Z', '2026-12-13T10:00:00.000Z')",
+        params![
+            v["worker"].as_str().unwrap(),
+            v["kind"].as_str().unwrap(),
+            v["label"].as_str().unwrap(),
+            format!("ed25519:{}", v["worker"].as_str().unwrap().repeat(2)),
+            v["enrollment"].as_i64().unwrap(),
+            v["state"].as_str().unwrap(),
+            v["grant"].to_string(),
+            v["capabilities"].to_string(),
+            v["last_seen_at"].as_str(),
+            quality,
+        ],
+    )
+    .unwrap();
+    c.execute("UPDATE exec_workers SET revision = ?2 WHERE worker_id = ?1", params![v["worker"].as_str().unwrap(), v["revision"].as_i64().unwrap()]).unwrap();
+}
+
+/// The fixture's world at cursor 1342: the studio (embedded), mbp and
+/// mini, pool mac, D-12 with its head at 907 and D-12/r2 running on mbp
+/// (an isolated Git run placed auto), its slot claimed.
+fn feed_world(f: &Value) -> Core {
+    let mut core = crate::hub::test_core();
+    core.clock = Arc::new(FakeClock::at("2026-12-13T10:00:02.200Z"));
+    let item = |page: usize, i: usize| f["snapshot"][page]["response"]["body"]["items"][i]["object"].clone();
+    let (run, studio, mbp, mini) = (item(0, 0), item(0, 1), item(0, 2), item(1, 0));
+    let c = core.store.conn();
+    worker_row(c, &studio, "current");
+    worker_row(c, &mbp, "current");
+    worker_row(c, &mini, "unreachable");
+    c.execute("INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 2, ?1, ?1)", ["2026-12-01T00:00:00.000Z"]).unwrap();
+
+    // D-12/r1 ended weeks ago: no snapshot shows it, and r2 is its second run.
+    let spec: RunSpec = serde_json::from_value(f["given"]["run_spec"].clone()).unwrap();
+    let bytes = crate::execution::digest::canonical(&spec);
+    let digest = crate::execution::digest::spec_digest(&spec);
+    let new_run = |id: RunId, at: &'static str| cs::NewRun {
+        run_id: id,
+        docket: "D-12",
+        spec: &spec,
+        spec_bytes: &bytes,
+        spec_digest: &digest,
+        policy: "{}",
+        principal: "owner",
+        origin: "api",
+        made_docket: false,
+        parent_run: None,
+        at,
+        project: None,
+        origin_worker: None,
+    };
+    let old = RunId(Id128::from_bytes([1; 16]));
+    cs::insert_run(c, &new_run(old, "2026-11-01T00:00:00.000Z")).unwrap();
+    c.execute("UPDATE exec_runs SET status = 'ended', outcome = 'completed', updated_at = '2026-11-01T01:00:00.000Z' WHERE run_id = ?1", [old.hex()]).unwrap();
+    let r2 = rid(run["run"].as_str().unwrap());
+    assert_eq!(cs::insert_run(c, &new_run(r2, "2026-12-13T09:58:00.000Z")).unwrap(), 2);
+    c.execute(
+        "UPDATE exec_runs SET status = 'running', revision = 3, current_n = 1, created_at = '2026-12-13T09:58:00.000Z', updated_at = '2026-12-13T09:59:30.000Z' WHERE run_id = ?1",
+        [r2.hex()],
+    )
+    .unwrap();
+    let m = wid(mbp["worker"].as_str().unwrap());
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: r2,
+            n: 1,
+            worker_id: m,
+            kind: AttemptKind::Remote,
+            phase: crate::execution::state::AttemptPhase::Running,
+            offer_id: Some(OfferId(cs::new_id())),
+            workspace_key: Some("git:acme/api:isolated:d3a8b6676c7f581c469403bd19b45747.1"),
+            placement: None,
+            at: "2026-12-13T09:58:01.000Z",
+        },
+    )
+    .unwrap();
+    // `current` as of a moment ago: the attempt's age counts on the real clock.
+    c.execute("UPDATE exec_attempts SET revision = 6, obs_quality = 'current', obs_at = ?2 WHERE run_id = ?1", params![r2.hex(), crate::time::now_ms()]).unwrap();
+    cs::allocate(c, AttemptRef { run: r2, n: 1 }, &cs::slot_class(m), 1, "claimed", "2026-12-13T09:58:01.000Z").unwrap();
+
+    // D-12's head is journal entry 907.
+    c.execute(
+        "INSERT INTO entries (docket, node, seq, journal, id, chain, kind, at, keyid, envelope) VALUES ('D-12', '', 1, 907, 'sha256:aa', '', 'note', ?1, 'k', '{}')",
+        ["2026-12-13T09:59:30.000Z"],
+    )
+    .unwrap();
+    c.execute("INSERT INTO dockets (id, n, state) VALUES ('D-12', 12, '{\"status\":\"in_progress\"}')", []).unwrap();
+
+    // The feed as the fixture has it: its epoch, its floor, and the newest change at 1342.
+    c.execute_batch(
+        "DELETE FROM exec_changes;
+         INSERT INTO exec_changes (seq, subject, revision, op, docket, at) VALUES (1342, 'docket:D-12', 907, 'upsert', 'D-12', '2026-12-13T09:59:30.000Z');",
+    )
+    .unwrap();
+    c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2), (?3, '1200')", params![cs::META_CHANGES_EPOCH, EPOCH, META_CHANGES_FLOOR]).unwrap();
+    core
+}
+
+/// `m3/feed.json`, replayed through the routes (§29.2): the snapshot's
+/// two pages and their token; the rows §21.7's triggers write after it;
+/// the changes page, collapsed and ordered by `seq` (an attempt's change
+/// with no run revision, a member's drain reaching its pool, a removal);
+/// an empty long poll whose `next` is the highest seq scanned; the three
+/// 410s; and the hint on `/api/events`. Objects are compared whole, but
+/// for observations' ages. The fixture's 25 s long poll waits 300 ms here.
+#[tokio::test]
+async fn m3_feed_json_replays_through_the_routes() {
+    let f = fixture();
+    let shared = Shared::new(feed_world(&f));
+    let mbp = f["snapshot"][0]["response"]["body"]["items"][2]["object"].clone();
+    let links = Arc::new(FixtureLinks {
+        mbp: wid(mbp["worker"].as_str().unwrap()),
+        capacity: serde_json::from_value(mbp["capacity"].clone()).unwrap(),
+        link: serde_json::from_value(mbp["link"].clone()).unwrap(),
+        draining: AtomicBool::new(false),
+    });
+    let given = links.clone();
+    let app = app(&shared, Arc::new(move |_: &Core| given.clone() as Arc<dyn LinkSource + Send + Sync>));
+
+    // The snapshot, page by page.
+    for p in f["snapshot"].as_array().unwrap() {
+        let (status, body) = get(&app, p["request"]["path"].as_str().unwrap()).await;
+        assert_eq!(status.as_u16(), p["response"]["status"].as_u64().unwrap() as u16);
+        assert_eq!(masked(&body), masked(&p["response"]["body"]), "{}", p["request"]["path"]);
+    }
+
+    // The hint follows the commits below.
+    let mut events = shared.lock().events.subscribe();
+    tokio::spawn(hints_every(shared.clone(), HINT_GAP));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // What the triggers write after it, each row as the fixture has it.
+    let r2 = f["snapshot"][0]["response"]["body"]["items"][0]["subject"]["run"].as_str().unwrap().to_string();
+    let mini = f["snapshot"][1]["response"]["body"]["items"][0]["subject"]["worker"].as_str().unwrap().to_string();
+    let m = mbp["worker"].as_str().unwrap().to_string();
+    commit(&shared, "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = '2026-12-13T10:00:31.000Z' WHERE run_id = ?1 AND n = 1", [&r2]);
+    commit(&shared, "UPDATE exec_workers SET obs_quality = 'unreachable' WHERE worker_id = ?1", [&m]);
+    commit(&shared, "UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [&m]);
+    links.draining.store(true, Ordering::SeqCst);
+    commit(&shared, "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [&mini]);
+    let rows: Vec<Value> = {
+        let core = shared.lock();
+        let mut st = core.store.conn().prepare("SELECT seq, subject, revision, op, docket FROM exec_changes WHERE seq > 1342 ORDER BY seq").unwrap();
+        st.query_map([], |r| {
+            Ok(json!({ "seq": r.get::<_, i64>(0)?, "subject": r.get::<_, String>(1)?, "revision": r.get::<_, i64>(2)?, "op": r.get::<_, String>(3)?, "docket": r.get::<_, Option<String>>(4)? }))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let want: Vec<Value> = f["writes_after"].as_array().unwrap().iter().map(|w| w["row"].clone()).collect();
+    assert_eq!(rows, want, "the triggers write the fixture's rows");
+    let (r2, m) = (rid(&r2), wid(&m));
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        assert_eq!(cs::run(c, r2).unwrap().unwrap().revision, 3, "an observation flip leaves the run's revision alone (M3r1-B1)");
+        assert_eq!(views::worker_view(c, m, &NoLinks, "2026-12-13T10:00:40.000Z").unwrap().unwrap().revision, 8);
+    }
+
+    // One hint for the four commits, naming the newest change (§21.4).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut hints = Vec::new();
+    while let Ok(v) = events.try_recv() {
+        hints.push(v);
+    }
+    assert_eq!(hints, [f["hint"].clone()]);
+
+    // The changes pages and the 410s.
+    for p in f["changes"].as_array().unwrap() {
+        let path = &p["request"]["path"].as_str().unwrap().replace("wait_ms=25000", "wait_ms=300");
+        let started = Instant::now();
+        let (status, body) = get(&app, path).await;
+        assert_eq!(status.as_u16(), p["response"]["status"].as_u64().unwrap() as u16, "{path}: {body}");
+        if status == StatusCode::OK {
+            assert_eq!(masked(&body), masked(&p["response"]["body"]), "{path}");
+            if body["changes"].as_array().unwrap().is_empty() {
+                assert!(started.elapsed() >= Duration::from_millis(300), "{path}: an empty page waits its wait_ms out");
+            }
+        } else {
+            assert_eq!(uncorrelated(&body), uncorrelated(&p["response"]["body"]), "{path}");
+        }
+    }
+}
+
+// ---- no hole, and below the run row ----------------------------------------------------
+
+/// A hub on a database file, so reads take readers of their own and never
+/// the hub lock, with its embedded worker.
+fn on_disk(name: &str) -> (Core, crate::hub::TestDir) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("wh-test-changes-{name}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut core = Core::new(crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
+    at::enroll(&mut core);
+    (core, crate::hub::TestDir(dir))
+}
+
+fn host(shared: &Shared, n: u8, label: &str, pools: &[&str]) -> WorkerId {
+    let w = WorkerId(Id128::from_bytes([n; 16]));
+    let grant = json!({ "revision": 1, "roles": ["agent"], "pools": pools, "max_slots": 2, "trust": "owner" });
+    commit(
+        shared,
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', ?2, ?3, 1, 'active', ?4, ?5, ?5)",
+        params![w.hex(), label, format!("ed25519:{}", w.hex().repeat(2)), grant.to_string(), crate::time::now_ms()],
+    );
+    w
+}
+
+/// §21.3 3: whatever changes after a snapshot's cursor, while its pages
+/// are read, is in the first `changes` page from that cursor, on a page
+/// already read and on one still to come.
+#[tokio::test]
+async fn no_hole_between_a_snapshot_and_its_first_changes() {
+    let (core, _dir) = on_disk("hole");
+    let shared = Shared::new(core);
+    let (a, b) = (host(&shared, 0x11, "alpha", &[]), host(&shared, 0x22, "beta", &[]));
+    let app = app(&shared, hub_links());
+
+    let (_, p1) = get(&app, "/api/v1/snapshot?kinds=worker&limit=1").await;
+    let cursor = p1["cursor"].as_str().unwrap().to_string();
+    assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["items"][0]["subject"]["worker"], a.hex(), "workers by id: alpha's first");
+    // Both change between the pages: alpha was shown already, beta wasn't.
+    commit(&shared, "UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [a.hex()]);
+    commit(&shared, "UPDATE exec_workers SET label = 'gamma' WHERE worker_id = ?1", [b.hex()]);
+    let token = p1["page"].as_str().unwrap();
+    let (_, p2) = get(&app, &format!("/api/v1/snapshot?kinds=worker&limit=1&page={token}")).await;
+    assert_eq!(p2["cursor"], cursor.as_str(), "one cursor for every page");
+    // Later pages read current state; the embedded worker sorts after both.
+    assert_eq!(p2["items"][0]["object"]["label"], "gamma");
+    let (_, c) = get(&app, &format!("/api/v1/changes?cursor={cursor}")).await;
+    let got: Vec<(&str, &str)> = c["changes"].as_array().unwrap().iter().map(|x| (x["subject"]["worker"].as_str().unwrap(), x["object"]["state"].as_str().unwrap())).collect();
+    assert_eq!(got, [(a.hex().as_str(), "draining"), (b.hex().as_str(), "active")]);
+    assert!(c["changes"].as_array().unwrap().iter().all(|x| x["seq"].as_u64().unwrap() > Cursor(cursor.clone()).parts().unwrap().1));
+}
+
+/// M3r1-B1: an attempt's observation flips with no run revision, and the
+/// client still gets the run, at a higher `seq`, with the new observation.
+#[tokio::test]
+async fn an_observation_flip_reaches_a_client_with_no_run_revision() {
+    let (core, _dir) = on_disk("flip");
+    let shared = Shared::new(core);
+    let (acc, me, _) = at::running(&mut shared.lock(), "11111111111111111111111111111111", "b1");
+    let app = app(&shared, hub_links());
+    let (_, snap) = get(&app, &format!("/api/v1/snapshot?kinds=run&docket={}", acc.docket)).await;
+    let held = snap["items"][0].clone();
+    let revision = held["revision"].as_u64().unwrap();
+    commit(&shared, "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, crate::time::now_ms()]);
+    let (_, c) = get(&app, &format!("/api/v1/changes?cursor={}&kinds=run", snap["cursor"].as_str().unwrap())).await;
+    let ch = &c["changes"][0];
+    assert_eq!(ch["subject"]["run"], acc.run.hex());
+    assert!(ch["seq"].as_u64() > held["seq"].as_u64(), "ordered by seq: the client keeps this one");
+    assert_eq!(ch["revision"].as_u64(), Some(revision), "no run revision");
+    assert_eq!(ch["object"]["attempts"][0]["observation"]["quality"], "unreachable");
+}
+
+// ---- the long poll --------------------------------------------------------------------------
+
+fn page_at(seq: u64, changes: Vec<Change>) -> ChangesPage {
+    ChangesPage { changes, next: Cursor::at(EPOCH, seq), more: false }
+}
+
+/// §21.4 4 (M3r1-S14): the wait is armed before the read, so a commit
+/// that lands just after a read that found nothing still wakes it. Armed
+/// after the read, it would sleep until its deadline.
+#[tokio::test]
+async fn the_long_poll_arms_before_it_reads() {
+    let changed = Notify::new();
+    let started = Instant::now();
+    let mut reads = Vec::new();
+    let page = follow(&changed, started + Duration::from_secs(5), 5, |from| {
+        reads.push(from);
+        if reads.len() == 1 {
+            // The commit lands between this read and the wait.
+            changed.notify_waiters();
+            return Ok(page_at(from, Vec::new()));
+        }
+        let ch = Change { seq: 6, subject: Subject::Pool { pool: "mac".into() }, op: ChangeOp::Remove, revision: 1, object: None };
+        Ok(page_at(6, vec![ch]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads, [5, 5]);
+    assert_eq!(page.changes.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(2), "woken, not timed out: {:?}", started.elapsed());
+}
+
+/// The long poll through the route: it holds no reader while it waits, and
+/// a commit during the wait answers it at once.
+#[tokio::test]
+async fn a_commit_during_the_wait_answers_the_long_poll() {
+    let (core, _dir) = on_disk("poll");
+    let shared = Shared::new(core);
+    let app = app(&shared, hub_links());
+    let (_, snap) = get(&app, "/api/v1/snapshot").await;
+    let cursor = snap["cursor"].as_str().unwrap().to_string();
+    let started = std::time::Instant::now();
+    let waiting = tokio::spawn({
+        let app = app.clone();
+        async move { get(&app, &format!("/api/v1/changes?cursor={cursor}&wait_ms=25000")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The waiter holds no lock and no read transaction: a write goes through.
+    let w = host(&shared, 0x33, "late", &[]);
+    let (status, body) = waiting.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["changes"][0]["subject"]["worker"], w.hex());
+    assert!(started.elapsed() < Duration::from_secs(20), "answered by the commit, not the deadline");
+}
+
+// ---- 410, 400 and 403 ---------------------------------------------------------------------
+
+/// §21.4 1 and §21.3 4: another epoch, below the floor, past the newest
+/// change: 410 `cursor_expired`, for a cursor and for a page token; a
+/// cursor at the floor is fine; one that isn't a cursor is 400.
+#[tokio::test]
+async fn expired_cursors_and_page_tokens_are_410() {
+    let shared = Shared::new(at::core());
+    for (n, label) in [(0x41u8, "a"), (0x42, "b"), (0x43, "c")] {
+        host(&shared, n, label, &[]);
+    }
+    let app = app(&shared, hub_links());
+    let b = bounds(shared.lock().store.conn()).unwrap();
+    assert!(b.newest >= 3);
+    commit(&shared, "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_CHANGES_FLOOR, (b.newest - 1).to_string()]);
+    let gone = |v: &Value| v["error"]["code"] == "cursor_expired" && v["error"]["retry"] == "never";
+    for seq in [b.newest - 2, b.newest + 1] {
+        let (s, v) = get(&app, &format!("/api/v1/changes?cursor=c1.{}.{seq}", b.epoch)).await;
+        assert!(s == StatusCode::GONE && gone(&v), "{seq}: {s} {v}");
+    }
+    let (s, v) = get(&app, &format!("/api/v1/changes?cursor=c1.0000000000000001.{}", b.newest)).await;
+    assert!(s == StatusCode::GONE && gone(&v), "another epoch: {v}");
+    let (s, v) = get(&app, &format!("/api/v1/changes?cursor=c1.{}.{}", b.epoch, b.newest - 1)).await;
+    assert_eq!(s, StatusCode::OK, "at the floor: {v}");
+
+    // A page token: its cursor checked as a cursor is.
+    let worker = WorkerId(Id128::from_bytes([0x41; 16])).hex();
+    for (epoch, seq) in [(b.epoch.as_str(), b.newest - 2), (b.epoch.as_str(), b.newest + 1), ("0000000000000001", b.newest)] {
+        let (s, v) = get(&app, &format!("/api/v1/snapshot?page=p1.{epoch}.{seq}.worker.{worker}")).await;
+        assert!(s == StatusCode::GONE && gone(&v), "{epoch}.{seq}: {s} {v}");
+    }
+    let (s, _) = get(&app, &format!("/api/v1/snapshot?page=p1.{}.{}.worker.{worker}", b.epoch, b.newest)).await;
+    assert_eq!(s, StatusCode::OK);
+
+    for bad in [
+        "/api/v1/changes",
+        "/api/v1/changes?cursor=c1.nope.1",
+        "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.01",
+        "/api/v1/snapshot?page=p1.x",
+        "/api/v1/snapshot?page=p1.3f9a2c4e5b6d7081.4.effect.x",
+    ] {
+        let (s, v) = get(&app, bad).await;
+        assert!(s == StatusCode::BAD_REQUEST && v["error"]["code"] == "malformed", "{bad}: {s} {v}");
+    }
+    for bad in ["limit=x", "wait_ms=-1"] {
+        let (s, _) = get(&app, &format!("/api/v1/changes?cursor=c1.{}.{}&{bad}", b.epoch, b.newest)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// §21.4 5: every page rechecks its caller; a run's token (or any bearer)
+/// is refused on both routes.
+#[tokio::test]
+async fn a_token_is_refused_on_every_page() {
+    let shared = Shared::new(at::core());
+    let app = app(&shared, hub_links());
+    let b = bounds(shared.lock().store.conn()).unwrap();
+    for path in ["/api/v1/snapshot".to_string(), format!("/api/v1/changes?cursor=c1.{}.{}", b.epoch, b.newest)] {
+        for token in ["Bearer whrun1_abcdef", "Bearer whsbx1.eyJ2IjoxfQ.c2ln", "Bearer x"] {
+            let (s, v) = call(&app, &path, Some(token)).await;
+            assert!(s == StatusCode::FORBIDDEN && v["error"]["code"] == "forbidden", "{path} {token}: {s} {v}");
+        }
+        let (s, _) = get(&app, &path).await;
+        assert_eq!(s, StatusCode::OK, "the owner, with no credential: {path}");
+    }
+}
+
+// ---- filters ------------------------------------------------------------------------------
+
+/// §21.4 3 (M3r1-S14): a filtered poll's `next` is the highest seq it
+/// scanned, matched or not, and `more` says rows lie past it; a page
+/// with more answers at once, waiting for nothing.
+#[tokio::test]
+async fn a_filtered_polls_next_is_the_highest_seq_scanned() {
+    let shared = Shared::new(at::core());
+    let app = app(&shared, hub_links());
+    let from = newest(&shared);
+    let e = bounds(shared.lock().store.conn()).unwrap().epoch;
+    for (n, label) in [(0x51u8, "a"), (0x52, "b"), (0x53, "c")] {
+        host(&shared, n, label, &[]);
+    }
+    let last = newest(&shared);
+    let started = Instant::now();
+    let (_, v) = get(&app, &format!("/api/v1/changes?cursor=c1.{e}.{from}&kinds=run&limit=2&wait_ms=25000")).await;
+    assert_eq!(v["changes"], json!([]));
+    assert_eq!((v["next"].as_str(), v["more"].as_bool()), (Some(format!("c1.{e}.{}", from + 2).as_str()), Some(true)));
+    assert!(started.elapsed() < Duration::from_secs(5), "more: asked again at once, not held");
+    let started = Instant::now();
+    let (_, v) = get(&app, &format!("/api/v1/changes?cursor={}&kinds=run&wait_ms=300", v["next"].as_str().unwrap())).await;
+    assert_eq!((v["next"].as_str(), v["more"].as_bool()), (Some(format!("c1.{e}.{last}").as_str()), Some(false)), "the tail isn't scanned again");
+    assert!(started.elapsed() >= Duration::from_millis(300), "nothing for it: waited");
+    // Unfiltered, the same rows are three workers.
+    let (_, v) = get(&app, &format!("/api/v1/changes?cursor=c1.{e}.{from}")).await;
+    assert_eq!(v["changes"].as_array().unwrap().len(), 3);
+}
+
+/// `kinds=` and `docket=`: a docket's runs and its hint, never a worker or
+/// a pool (they have no docket), in the snapshot and the changes alike;
+/// an ended run stays in a snapshot 7 days, or always with `docket=`; a
+/// revoked worker, a closed docket and a kind this build doesn't serve
+/// are left out.
+#[tokio::test]
+async fn kinds_and_docket_filter_both_routes() {
+    let mut core = at::core();
+    let (acc, _, _) = at::running(&mut core, "22222222222222222222222222222222", "b2");
+    let shared = Shared::new(core);
+    let other = host(&shared, 0x61, "other", &["mac"]);
+    let gone = host(&shared, 0x62, "gone", &[]);
+    commit(&shared, "INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [crate::time::now_ms()]);
+    commit(&shared, "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [gone.hex()]);
+    let app = app(&shared, hub_links());
+    let subjects = |v: &Value, key: &str| -> Vec<String> { v[key].as_array().unwrap().iter().map(|c| key_of(&c["subject"])).collect() };
+
+    let (_, all) = get(&app, "/api/v1/snapshot").await;
+    let s = subjects(&all, "items");
+    let run = format!("run:{}", acc.run.hex());
+    assert!(s.contains(&run) && s.contains(&format!("worker:{}", other.hex())) && s.contains(&"pool:mac".to_string()) && s.contains(&format!("docket:{}", acc.docket)), "{s:?}");
+    assert!(!s.contains(&format!("worker:{}", gone.hex())), "revoked: removed");
+    let (_, d) = get(&app, &format!("/api/v1/snapshot?docket={}", acc.docket.to_lowercase())).await;
+    assert_eq!(subjects(&d, "items"), [run.clone(), format!("docket:{}", acc.docket)]);
+    let (_, k) = get(&app, "/api/v1/snapshot?kinds=pool,effect").await;
+    assert_eq!(subjects(&k, "items"), ["pool:mac"]);
+
+    // The run ended 8 days ago: gone from a plain snapshot, still on its docket's.
+    commit(&shared, "UPDATE exec_runs SET status = 'ended', outcome = 'completed', updated_at = '2020-01-01T00:00:00.000Z' WHERE run_id = ?1", [acc.run.hex()]);
+    let (_, all) = get(&app, "/api/v1/snapshot?kinds=run").await;
+    assert!(subjects(&all, "items").is_empty());
+    let (_, d) = get(&app, &format!("/api/v1/snapshot?kinds=run&docket={}", acc.docket)).await;
+    assert_eq!(subjects(&d, "items"), std::slice::from_ref(&run));
+
+    // The changes from the start: the docket's own rows only.
+    let e = bounds(shared.lock().store.conn()).unwrap().epoch;
+    let (_, c) = get(&app, &format!("/api/v1/changes?cursor=c1.{e}.0&docket={}", acc.docket)).await;
+    let s = subjects(&c, "changes");
+    assert!(s.iter().all(|x| x == &run || x == &format!("docket:{}", acc.docket)), "{s:?}");
+    assert!(s.contains(&run));
+    let (_, c) = get(&app, &format!("/api/v1/changes?cursor=c1.{e}.0&kinds=worker")).await;
+    let s = subjects(&c, "changes");
+    assert!(s.contains(&format!("worker:{}", gone.hex())), "a revoked worker's last change is its removal");
+    let removal = c["changes"].as_array().unwrap().iter().find(|x| x["subject"]["worker"] == gone.hex()).unwrap();
+    assert_eq!((removal["op"].as_str(), removal.get("object")), (Some("remove"), None));
+}
+
+/// A subject's key from its JSON.
+fn key_of(v: &Value) -> String {
+    serde_json::from_value::<Subject>(v.clone()).unwrap().key().unwrap()
+}
+
+// ---- the hint -------------------------------------------------------------------------------
+
+/// §21.4: a hint after a commit that wrote a change row, naming the
+/// newest, at most one per gap (1 s here, for margin; 250 ms in `serve`);
+/// a commit that writes none sends none.
+#[tokio::test]
+async fn the_hint_comes_at_most_once_per_gap() {
+    let shared = Shared::new(at::core());
+    let mut events = shared.lock().events.subscribe();
+    tokio::spawn(hints_every(shared.clone(), Duration::from_secs(1)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let got = |events: &mut tokio::sync::broadcast::Receiver<Value>| {
+        let mut out = Vec::new();
+        while let Ok(v) = events.try_recv() {
+            out.push(v);
+        }
+        out
+    };
+    assert!(got(&mut events).is_empty(), "nothing at start");
+
+    // A burst of five commits: one hint, for the newest.
+    for n in 0..5u8 {
+        host(&shared, 0x80 + n, &format!("w{n}"), &[]);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(got(&mut events), [hint(newest(&shared))]);
+
+    // Another within the gap waits for its end, then comes alone.
+    host(&shared, 0x90, "late", &[]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(got(&mut events).is_empty(), "still inside the gap");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(got(&mut events), [hint(newest(&shared))]);
+
+    // A write with no change row: no hint.
+    commit(&shared, "UPDATE exec_workers SET last_seen_at = ?2 WHERE worker_id = ?1", params![at::WORKER, crate::time::now_ms()]);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(got(&mut events).is_empty());
+}
