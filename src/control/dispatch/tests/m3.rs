@@ -1250,3 +1250,25 @@ fn fairness_forgets_a_quiet_flow_after_an_hour() {
     assert_eq!(runs.fair.served.keys().cloned().collect::<Vec<_>>(), [flow("repo:a"), flow("repo:c")], "a: queued; c: placed within the hour; b: gone");
     assert_eq!(runs.fair_at.len(), 2);
 }
+
+/// S1's safety net: a constraint the store refuses inside one offer's
+/// savepoint (here a trigger refusing one run's attempt) skips that offer,
+/// and the rest of the plan commits; never the pass's error. (At
+/// `35b5e4a` it rolled back the whole commit, every pass.)
+#[test]
+fn a_constraint_inside_one_offer_is_skipped_not_the_pass() {
+    let mut core = at::core();
+    host(&mut core, 0xa3, "mbp", 4, &["acme/api"]);
+    let a = queued(&mut core, git("acme/api", auto()), "c5000000000000000000000000000001");
+    let b = queued(&mut core, git("acme/api", auto()), "c5000000000000000000000000000002");
+    core.store
+        .conn()
+        .execute_batch(&format!("CREATE TEMP TRIGGER refuse_one BEFORE INSERT ON exec_attempts WHEN NEW.run_id = '{}' BEGIN SELECT RAISE(ABORT, 'refused'); END;", a.hex()))
+        .unwrap();
+    let (snap, plan, f) = planned(&core, &[a, b]);
+    assert_eq!(plan.offers.len(), 2);
+    let done = commit_plan(&mut core, &plan, &snap, &f).expect("one offer's fault isn't the pass's");
+    assert_eq!(done.skipped, 1);
+    assert_eq!((run_of(&core, a).status, run_of(&core, b).status), (RunStatus::Queued, RunStatus::Placing));
+    assert!(cs::attempts(core.store.conn(), a).unwrap().is_empty(), "nothing written for the refused one");
+}
