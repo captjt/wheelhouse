@@ -510,9 +510,10 @@ case "${1:-}" in
       close)
         # block close -s SESSION BLOCK: the pane goes, and an empty window
         # with it; a program it really runs is ended, as Rex hangs it up.
-        # The next "fail_close" closes fail, the pane staying.
-        if [ "$(q '$w.fail_close // 0')" != 0 ]; then
-          edit '.fail_close -= 1'
+        # The next "fail_close" closes fail, the pane staying. Two closes at
+        # once may both fail on its last one; it never goes below zero.
+        if [ "$(q '($w.fail_close // 0) > 0')" = true ]; then
+          edit '.fail_close |= (if (. // 0) > 0 then . - 1 else 0 end)'
           echo "Error: block close: the pane didn't close" >&2
           exit 1
         fi

@@ -37,7 +37,10 @@ impl World {
         }
         let mut v = self.read();
         f(&mut v);
-        std::fs::write(&self.0, v.to_string()).unwrap();
+        // Whole or not at all, as fake-rex writes it: a read never sees half.
+        let tmp = PathBuf::from(format!("{}.edit", self.0.display()));
+        std::fs::write(&tmp, v.to_string()).unwrap();
+        std::fs::rename(&tmp, &self.0).unwrap();
         std::fs::remove_dir(&lock).unwrap();
     }
 

@@ -187,6 +187,12 @@ impl Runs {
         self.linked = false;
     }
 
+    /// For a test: a new boot, whose boot step hasn't run yet.
+    #[cfg(test)]
+    pub(crate) fn reboot(&mut self) {
+        self.recovered = false;
+    }
+
     /// The embedded worker's ID, once there's one.
     pub fn embedded(&self) -> Option<WorkerId> {
         self.worker.as_ref().map(|w| w.worker)

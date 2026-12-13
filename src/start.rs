@@ -2146,6 +2146,301 @@ mod tests {
             }
         }
 
+        // ---- The cancel family's table (review m1-d1 r3) ----
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum When {
+            /// In the accept's own hold: before Rex is asked.
+            Before,
+            /// While Rex makes the pane: its reply held (basic), or its
+            /// create slow (embedded).
+            During,
+            /// Once Registered, before it runs: its docket held, so A10
+            /// withholds the Activate. Embedded only: a basic create's
+            /// reply binds the pane and goes Running in one commit (A31).
+            Bound,
+            /// Once it runs.
+            Running,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Made {
+            Yes,
+            No,
+            Unknown,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum At {
+            Never,
+            /// While the create's outcome is still to come.
+            BeforeOutcome,
+            AfterOutcome,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Case {
+            basic: bool,
+            when: When,
+            made: Made,
+            fail_close: bool,
+            restart: At,
+            share: At,
+        }
+
+        /// A new boot, in process: its boot step (V11c), then its first sweep
+        /// (V13a). The embedded worker's own restart is its journal's
+        /// recovery, which `worker::tests` crosses (`probe_r3_…`, `r3_…`).
+        async fn restart(h: &Scratch) {
+            h.shared.lock().runs.reboot();
+            dispatch::settle_left(&h.shared);
+            sweep_once(h).await;
+        }
+
+        async fn sweep_once(h: &Scratch) {
+            let now = std::time::Instant::now();
+            let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
+            crate::control::liveness::sweep(&h.shared, &mut st, now).await;
+        }
+
+        /// A share of the docket, as `team::member::share` does it for the
+        /// runs: the wait, then the recheck that marks lost or refuses.
+        async fn share(shared: Shared, docket: String) {
+            if dispatch::clear_for_share(&shared, &docket, std::time::Duration::from_secs(3)).await.is_ok() {
+                let _ = dispatch::settle_for_share(&mut shared.lock(), &docket);
+            }
+        }
+
+        /// One case of the table, driven to its end by the system's own sweeps
+        /// and the tracker. Asserts the run ends exactly once, with at most
+        /// one claim and one release, one `run ended`, and no pane of it left
+        /// in fake-rex's world, with nothing from the owner but the cancel.
+        async fn family_case(h: &Scratch, c: Case) {
+            let Case { basic, when, made, fail_close, restart: re, share: sh } = c;
+            let what = format!("{} cancel {when:?}, made {made:?}, close fails {fail_close}, restart {re:?}, share {sh:?}", if basic { "basic" } else { "embedded" });
+            let host = if basic { Some("mini") } else { None };
+            let knob = |v: &mut Value, k: &str, x: Value| match host {
+                Some(hh) => v["hosts"][hh][k] = x,
+                None => v[k] = x,
+            };
+            let held = when == When::During && made != Made::No;
+            h.world.edit(|v| {
+                for k in ["hold_reply", "open_reply", "fail_open", "fail_close", "open_delay"] {
+                    knob(v, k, Value::Null);
+                }
+                match made {
+                    Made::No => knob(v, "fail_open", json!(true)),
+                    Made::Unknown => knob(v, "open_reply", json!("lost")),
+                    Made::Yes => {}
+                }
+                if held {
+                    knob(v, if basic { "hold_reply" } else { "open_delay" }, if basic { json!(true) } else { json!(0.6) });
+                }
+            });
+            let legacy = crate::control::normalize::Legacy {
+                app: "claude".into(),
+                cwd: if basic { "/srv/app".into() } else { h.work.to_string_lossy().into() },
+                prompt: Some(what.clone()),
+                host: basic.then(|| "rex:mini".into()),
+                ..Default::default()
+            };
+            let worker = h.shared.lock().runs.embedded();
+            let spec = crate::control::normalize::legacy(&legacy, &crate::control::normalize::Ctx::here(worker)).unwrap();
+            let plain = || Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None };
+            let (run, docket) = {
+                // Accepted in one hold with what must come first: the cancel
+                // (before the create), or the docket's hold (an embedded run
+                // registered and not yet activated, A10).
+                let mut core = h.shared.lock();
+                let acc = dispatch::submit_in(&mut core, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default()).unwrap();
+                match when {
+                    When::Before => drop(dispatch::cancel_locked(&mut core, &Submitter::Owner, acc.run, plain()).unwrap()),
+                    When::Bound if !basic => drop(core.append(&acc.docket, "set", &crate::hub::Who::Owner, None, json!({ "hold": "the table" })).unwrap()),
+                    _ => {}
+                }
+                (acc.run, acc.docket)
+            };
+            let mine = |h: &Scratch| {
+                h.world.blocks(host).into_iter().filter(|b| b["label"].as_str().is_some_and(|l| l == docket || l.starts_with(&format!("{docket}-")))).collect::<Vec<_>>()
+            };
+            let binding = |h: &Scratch| cs::binding_of(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap();
+            let failing = |h: &Scratch| {
+                if fail_close {
+                    h.world.edit(|v| knob(v, "fail_close", json!(1)));
+                }
+            };
+            match when {
+                When::Before => {}
+                When::During if made == Made::No => {
+                    // Rex refuses at once: the cancel finds it ending or ended.
+                    let _ = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain());
+                }
+                When::During => {
+                    if basic {
+                        h.until(&format!("{what}: Rex made its pane, its reply held"), || !mine(h).is_empty()).await;
+                    } else {
+                        h.until(&format!("{what}: its create under way"), || h.world.read()["opening"].as_u64().unwrap_or(0) > 0 || !mine(h).is_empty()).await;
+                    }
+                    failing(h);
+                    let _ = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain());
+                }
+                When::Bound => {
+                    h.until(&format!("{what}: Registered"), || {
+                        binding(h).is_some_and(|b| crate::control::admit::registered(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }, b.binding_id).unwrap())
+                    })
+                    .await;
+                    assert_ne!(attempt(h, run).phase, AttemptPhase::Running, "{what}: not running yet");
+                    failing(h);
+                    let _ = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain());
+                }
+                When::Running => {
+                    h.until(&format!("{what}: Running"), || attempt(h, run).phase == AttemptPhase::Running).await;
+                    failing(h);
+                    let _ = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain());
+                }
+            }
+            // Before the outcome: only while a create is in flight.
+            let mut sharing = None;
+            if held {
+                if re == At::BeforeOutcome {
+                    // The last boot's create dies with it: its reply is never
+                    // heard (in process, it fails).
+                    h.world.edit(|v| knob(v, "open_reply", json!("lost")));
+                    restart(h).await;
+                }
+                if sh == At::BeforeOutcome {
+                    sharing = Some(tokio::spawn(share(h.shared.clone(), docket.clone())));
+                    tokio::task::yield_now().await;
+                }
+            }
+            // The outcome comes: the reply let go, the docket's hold lifted.
+            h.world.edit(|v| knob(v, "hold_reply", Value::Null));
+            if when == When::Bound && !basic {
+                let _ = h.shared.lock().append(&docket, "set", &crate::hub::Who::Owner, None, json!({ "hold": null }));
+            }
+            if held || when == When::During {
+                h.until(&format!("{what}: the create's outcome"), || {
+                    let a = attempt(h, run);
+                    a.phase != AttemptPhase::Starting && (a.phase != AttemptPhase::Stopping || binding(h).is_none_or(|b| b.block.is_some()) || !basic)
+                })
+                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            if re == At::AfterOutcome {
+                restart(h).await;
+            }
+            if sh == At::AfterOutcome {
+                sweep_once(h).await;
+                share(h.shared.clone(), docket.clone()).await;
+            }
+            if let Some(t) = sharing {
+                t.await.unwrap();
+            }
+            // Driven to its end: the sweeps close again what a cancel left
+            // open (V13a), and the tracker ends a run whose pane is gone, for
+            // its whole grace (here at once, `gone_for_good`): once its mirror
+            // shows it gone, or Rex's world has on eight reads in a row (a
+            // host's mirror follows by polling).
+            let mut absent = 0;
+            let now = std::time::Instant::now();
+            let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
+            for _ in 0..200 {
+                let ended = attempt(h, run).phase == AttemptPhase::Ended;
+                let panes = mine(h);
+                if ended && panes.is_empty() {
+                    break;
+                }
+                absent = if panes.is_empty() { absent + 1 } else { 0 };
+                if !ended
+                    && panes.is_empty()
+                    && let Some(b) = binding(h).and_then(|b| b.block)
+                    && (absent >= 8 || !h.shared.lock().mirror.panes.contains_key(&b))
+                {
+                    crate::agents::gone_for_good(&mut h.shared.lock(), &b);
+                }
+                crate::control::liveness::sweep(&h.shared, &mut st, std::time::Instant::now()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let core = h.shared.lock();
+            let a = cs::attempt(core.store.conn(), AttemptRef { run, n: cs::run(core.store.conn(), run).unwrap().unwrap().current_n.unwrap() }).unwrap().unwrap();
+            assert_eq!(a.phase, AttemptPhase::Ended, "{what}: it ends");
+            // Nothing here resolves or marks lost: an attempt that needed the
+            // owner (A33's Quarantined) never ends, and fails above.
+            let e: Vec<_> = crate::control::admit::tests::entries(&core, &docket).into_iter().filter(|x| x.data["run"] == run.hex() || x.data["block"].is_string()).collect();
+            let ended: Vec<_> = e.iter().filter(|x| x.data["event"] == "ended" && x.data["run"] == run.hex()).collect();
+            assert_eq!(ended.len(), 1, "{what}: one run ended");
+            assert!(e.iter().filter(|x| x.kind == "claim").count() <= 1, "{what}: one claim at most");
+            assert!(e.iter().filter(|x| x.kind == "release").count() <= 1, "{what}: one release at most");
+            drop(core);
+            let left = mine(h);
+            let seen: Vec<String> = left
+                .iter()
+                .map(|b| {
+                    let id = b["block_id"].as_str().unwrap_or_default();
+                    let core = h.shared.lock();
+                    format!("{id}: mirror {:?}, tracked on {:?}", core.mirror.panes.get(id).map(|p| (&p.label, p.is_agent())), core.agents.by_block.get(id).map(|t| &t.docket))
+                })
+                .collect();
+            assert!(left.is_empty(), "{what}: no pane of it left: {seen:?}");
+        }
+
+        /// The net for the cancel family (review m1-d1 r3), over the basic and
+        /// the embedded paths. It crosses when the cancel comes (before the
+        /// create, during it, once Bound or Registered, once Running), the
+        /// create's outcome (made, not made, unknown), a close that fails once,
+        /// a restart (none, before the outcome, after it), and a share of the
+        /// docket (the same). Only crossings that exist are run: a cancel
+        /// before the create has no outcome, and one after Registered or
+        /// Running only `made`; a basic create has no Bound before Running;
+        /// a create Rex refuses at once has no pane to fail closing and no
+        /// outcome to come; "before the outcome" needs a create in flight.
+        #[tokio::test]
+        async fn r5_table_the_cancel_family_ends_once() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("family").await;
+            // One wheelhouse session on mini, with an id of its own, that a
+            // pane of its own keeps from emptying: every basic create opens in
+            // it (fake-rex would otherwise give each new one the same id).
+            // The same on this Mac, for the embedded worker's panes.
+            let keep = |sid: &str, block: &str| {
+                json!([{ "session_id": sid, "label": "wheelhouse", "windows": [{ "window_id": format!("window:{block}"), "label": "keep",
+                    "blocks": [{ "block_id": block, "label": "keep", "cwd": "/srv", "process": "zsh", "records": [] }] }] }])
+            };
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["sessions"] = keep("session:mini-wh", "block:mini-keep");
+                v["sessions"] = keep("session:here-wh", "block:here-keep");
+            });
+            h.until("the hub knows both wheelhouse sessions", || {
+                let core = h.shared.lock();
+                ["session:mini-wh", "session:here-wh"].iter().all(|s| core.mirror.sessions.contains_key(*s))
+            })
+            .await;
+            let mut cases = Vec::new();
+            for basic in [true, false] {
+                for when in [When::Before, When::During, When::Bound, When::Running] {
+                    if when == When::Bound && basic {
+                        continue;
+                    }
+                    let outcomes: &[Made] = if when == When::During { &[Made::Yes, Made::No, Made::Unknown] } else { &[Made::Yes] };
+                    for &made in outcomes {
+                        let closes: &[bool] = if when == When::Before || made == Made::No { &[false] } else { &[false, true] };
+                        let ats: &[At] = if when == When::During && made != Made::No { &[At::Never, At::BeforeOutcome, At::AfterOutcome] } else { &[At::Never, At::AfterOutcome] };
+                        for &fail_close in closes {
+                            for &restart in ats {
+                                for &share in ats {
+                                    cases.push(Case { basic, when, made, fail_close, restart, share });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(cases.len(), 112);
+            for c in cases {
+                family_case(&h, c).await;
+            }
+        }
+
         /// A basic run accepted and placed (A30) on a hub with no loop: its
         /// create is the test's to run.
         fn placed() -> (Shared, crate::control::accept::Accepted) {
