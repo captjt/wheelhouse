@@ -1,5 +1,5 @@
 {
-  "about": "M3: 429s (§20). Over the submitter's token bucket, over the fleet's queue cap, a 9th register at once; and a replay, which is never limited.",
+  "about": "M3: 429s (§20), round 2. Over the submitter's token bucket, over the fleet's queue cap, over a project's cap (on the legacy route too), a 9th register at once; and a replay, which is never limited.",
   "cases": [
     {
       "name": "bucket",
@@ -59,10 +59,41 @@
       }
     },
     {
+      "name": "project",
+      "given": {
+        "project": "repo:acme/api",
+        "queued_in_project": 200,
+        "max_queued_per_project": 200,
+        "jitter_ms": 88,
+        "checked": "in submit_spec, after normalization made the project key (M3r1-S18)"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/agents/start",
+        "body_note": "the legacy start route reaches the same check: it calls submit_spec"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "6"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "acme/api has 200 runs waiting: try again in a few seconds.",
+            "retry": "later",
+            "correlation": "b70c11e4",
+            "retry_after_ms": 5088
+          },
+          "code": "admission_pressure"
+        }
+      }
+    },
+    {
       "name": "register",
       "given": {
         "registers_running": 8,
-        "registers_waiting": 5,
+        "refused_last_second": 5,
         "jitter_ms": 300
       },
       "request": {
@@ -72,7 +103,7 @@
       "response": {
         "status": 429,
         "headers": {
-          "retry-after": "2",
+          "retry-after": "3",
           "x-wh-control-sig": "<signed as V14e says>"
         },
         "body": {
@@ -81,11 +112,11 @@
             "message": "Eight workers are registering: try again shortly.",
             "retry": "later",
             "correlation": "2f8e6a10",
-            "retry_after_ms": 1550
+            "retry_after_ms": 2050
           }
         }
       },
-      "note": "retry_after_ms = min(2000, 250 × 5) + 300 of jitter."
+      "note": "retry_after_ms = 500 + 250 × min(6, 5 refused in the last second) + 300 of jitter (M3r1-S18). The limit stays in worker_api::Links (M3-E)."
     },
     {
       "name": "replay",

@@ -1,5 +1,23 @@
 {
-  "about": "M4: results (§26.6, §27.3). The claude reviewer hands in its draft, then a second version after a delta moved the head; the codex reviewer's attempt ends with no draft. The checker gets the admitted draft as inputs; the claude reviewer ends completed and the codex one exited, result_missing.",
+  "about": "M4: results (§26.6, §27.3), round 2. The claude reviewer hands in its draft (read stably, its version journaled in wj_results), then a second version after a delta moved the head; the codex reviewer's attempt ends with no draft. The checker gets the admitted draft as inputs; Review finishes the claude reviewer, which ends completed, and the codex one exited, result_missing.",
+  "wj_results": [
+    {
+      "control": "<the Studio>",
+      "run_id": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "n": 1,
+      "name": "draft",
+      "version": 1,
+      "sent": 1
+    },
+    {
+      "control": "<the Studio>",
+      "run_id": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "n": 1,
+      "name": "draft",
+      "version": 2,
+      "sent": 1
+    }
+  ],
   "contents": {
     "claude review.json v1": "{\"event\":\"COMMENT\",\"findings\":[{\"id\":\"B1\",\"severity\":\"blocking\",\"title\":\"Retries aren't bounded.\"}]}\n",
     "claude report.md": "# Report\n\nOne blocking finding.\n",
@@ -77,7 +95,7 @@
     {
       "run": "b32cf326f93f2360f0eb63a6f7be0d67",
       "edge": "A19t",
-      "release": "the tracker saw the pane close after the post",
+      "release": "Review finished the run (dispatch::finish: its draft is admitted, desired stays run): the control plane closed its pane after the commit, and the tracker released it",
       "required": [
         "draft"
       ],
@@ -85,7 +103,11 @@
         "draft"
       ],
       "outcome": "completed",
-      "reason": "pane_closed"
+      "reason": "pane_closed",
+      "exec_runs": {
+        "finish_requested_at": "2026-12-13T12:10:00.000Z",
+        "desired": "run"
+      }
     },
     {
       "run": "5c1adc0dc18fd6895320da48974f8b9d",

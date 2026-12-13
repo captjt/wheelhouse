@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: compacting exec_events (§21.6). An attempt that ended 8 days ago has its event bytes dropped (tombstones keep the digest); a resend with the same digest is a duplicate as before. At 30 days the rows go and the stream gets a floor; a resend at or below it is acknowledged and admits nothing (stale epoch).",
+  "about": "M3, on the Studio: compacting exec_events (§21.6). An attempt that ended 8 days ago has its event bytes dropped (tombstones keep the digest); a resend with the same digest is a duplicate as before. At 30 days the rows go and the stream gets a floor; a resend at or below it is acknowledged, admits nothing, and is logged below_floor (round 2's name: \"stale epoch\" is the feed's word).",
   "given": {
     "events_keep": "7d",
     "events_drop": "30d",
@@ -147,7 +147,7 @@
       "bytes": "{\"type\":\"finishing\"}"
     },
     "disposition": "stale",
-    "reason": "stale_epoch",
+    "reason": "below_floor",
     "stored": "nothing",
     "ack": {
       "stream": {

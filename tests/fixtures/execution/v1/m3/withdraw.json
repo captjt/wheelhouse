@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: A3w (§18.8, §27.1). An auto run offered to the laptop, which then stops reporting, is withdrawn after 120 s (no Bind was ever issued, so nothing was created), requeued without counting, and placed on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is refused. A run pinned to the laptop keeps its offer.",
+  "about": "M3, on the Studio: A3w (§18.8, §27.1), round 2. An auto run offered to the laptop, which then stops reporting, is withdrawn at the start of the first pass 150 s (stale_after 30 s + withdraw_after 120 s) after the laptop's last exchange: no Bind was ever issued, so nothing was created. Its pending Offer is voided, the requeue is uncounted and keeps queue_seq and queued_at, and the same pass places it on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is stored late (the run has a newer current attempt). A run pinned to the laptop keeps its offer; a canceled run in Stopping with no Bind is withdrawn canceled.",
   "given": {
     "stale_after_ms": 30000,
     "withdraw_after_ms": 120000,
@@ -44,7 +44,9 @@
         },
         "priority": "interactive"
       },
-      "requeues": 0
+      "requeues": 3,
+      "queue_seq": 812,
+      "queued_at": "2026-12-13T09:55:00.000Z"
     }
   },
   "steps": [
@@ -80,6 +82,7 @@
           "lane": "run",
           "run_id": "942234f00aa9918b2a35da71fa2c382b",
           "n": 1,
+          "state": "pending",
           "body": {
             "type": "offer",
             "body": {
@@ -114,7 +117,7 @@
     },
     {
       "at_ms": 5000,
-      "what": "mbp's last exchange; it journals Reserved (seq 1) but its lid closes before the next exchange",
+      "what": "mbp's last exchange; it journals Reserved (seq 1) but its lid closes before the next exchange, so neither the Offer's ack nor the Reserved reaches the Studio",
       "worker_journal": {
         "wj_reservations": [
           {
@@ -135,7 +138,7 @@
     },
     {
       "at_ms": 35000,
-      "what": "mbp is unreachable: 30 s with no exchange",
+      "what": "mbp is unreachable: 30 s since its last exchange",
       "observation": {
         "quality": "unreachable",
         "since": "2026-12-13T10:00:35.000Z"
@@ -143,7 +146,10 @@
     },
     {
       "at_ms": 155000,
-      "what": "drive: 120 s unreachable, no Bind issued, not a pin: A3w",
+      "what": "the start of a pass, under its lock: 150 s since the last exchange, no Bind issued, not a pin: A3w (M3r1-S9)",
+      "link_facts": {
+        "since_last_exchange_ms": 150000
+      },
       "step": {
         "attempt": {
           "phase": "offered",
@@ -181,10 +187,17 @@
       "outbox": [
         {
           "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "cmd_seq": 17,
+          "state": "void",
+          "note": "the pending Offer, voided (M3r1-S9d)"
+        },
+        {
+          "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
           "cmd_seq": 18,
           "lane": "run",
           "run_id": "942234f00aa9918b2a35da71fa2c382b",
           "n": 1,
+          "state": "pending",
           "body": {
             "type": "release_offer",
             "body": {
@@ -207,7 +220,8 @@
           "attempt_ended": {
             "outcome": "not_started",
             "retryable": true,
-            "requeues": 0
+            "requeues": 3,
+            "counted": false
           }
         },
         "result": {
@@ -217,17 +231,20 @@
       },
       "run": {
         "status": "queued",
-        "requeues": 0,
+        "requeues": 3,
+        "queue_seq": 812,
+        "queued_at": "2026-12-13T09:55:00.000Z",
         "queue": {
           "code": "withdrawn",
           "text": "Waiting · taken back from mbp, which stopped reporting"
         }
       },
+      "note": "requeues is already 3: an uncounted requeue passes anyway (M3r1-S4), and queue_seq and queued_at are kept (M3r1-S5).",
       "record": []
     },
     {
       "at_ms": 155000,
-      "what": "the same pass places it on studio (a slot freed meanwhile)",
+      "what": "the same pass plans after the withdrawal, and places it on studio (a slot freed meanwhile)",
       "attempt": {
         "attempt": {
           "run": "942234f00aa9918b2a35da71fa2c382b",
@@ -241,7 +258,8 @@
       "run": {
         "status": "placing",
         "current_n": 2,
-        "requeues": 0
+        "requeues": 3,
+        "queue": null
       }
     },
     {
@@ -283,7 +301,7 @@
     },
     {
       "at_ms": 600500,
-      "what": "mbp's unacked Reserved arrives; the attempt is Ended, so it's refused and the cursor moves past it",
+      "what": "mbp's unacked Reserved arrives; its attempt isn't the run's current one (n = 2), so it's stored late and the cursor moves past it (M3r1-S9c)",
       "event": {
         "stream": {
           "kind": "attempt",
@@ -296,21 +314,9 @@
         "bytes": "{\"type\":\"reserved\",\"offer\":\"49a711a2f346ca9af4ad9c55d976fb24\",\"workspace\":\"git:acme/web:isolated:942234f00aa9918b2a35da71fa2c382b.1\"}",
         "digest": "sha256:e1a4c8cc080c21550f995243902eb83a980d11f225ba7858dc63f16381a15a76"
       },
-      "step": {
-        "attempt": {
-          "phase": "ended",
-          "prior": null,
-          "kind": "remote"
-        },
-        "event": "reserved",
-        "actor": "worker",
-        "result": {
-          "refused": "no_edge"
-        }
-      },
       "exec_events": {
-        "disposition": "refused",
-        "reason": "no_edge"
+        "disposition": "late",
+        "reason": null
       },
       "ack": {
         "stream": {
@@ -351,5 +357,61 @@
       "stage": "preparation",
       "text": "Offered to mbp, which isn't reporting: it starts when mbp is back"
     }
+  },
+  "stopping": {
+    "about": "S-72/r1 was canceled while its offer to mbp was pending, before any Bind (A20: Stopping). mbp is asleep, so no Stopped can come; A3w ends it canceled and frees its permit (M3r1-S8).",
+    "run": {
+      "status": "ended",
+      "outcome": "canceled"
+    },
+    "at_ms": 155000,
+    "step": {
+      "attempt": {
+        "phase": "stopping",
+        "prior": null,
+        "kind": "remote"
+      },
+      "event": "withdraw",
+      "actor": "scheduler",
+      "result": {
+        "edge": "A3w",
+        "to": "ended"
+      }
+    },
+    "attempt": {
+      "attempt": {
+        "run": "543a7f18d29dbf1641a75b39d0d245d5",
+        "n": 1
+      },
+      "phase": "ended",
+      "outcome": "canceled",
+      "end_reason": "canceled_by_owner"
+    },
+    "allocations": [
+      {
+        "class": "slot:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "amount": 1,
+        "state": "released"
+      },
+      {
+        "class": "permit:claude",
+        "amount": 1,
+        "state": "released"
+      }
+    ],
+    "record": [
+      {
+        "kind": "observed",
+        "data": {
+          "what": "run",
+          "v": 1,
+          "event": "ended",
+          "run": "543a7f18d29dbf1641a75b39d0d245d5",
+          "attempt": 1,
+          "outcome": "canceled",
+          "reason": "canceled_by_owner"
+        }
+      }
+    ]
   }
 }

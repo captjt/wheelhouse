@@ -1,9 +1,10 @@
 {
-  "about": "M3, on the Studio: the change feed (§21). A snapshot in two pages from cursor 1342; a changes page where run D-12/r2 changed twice (sent once, at its last row) and a worker was revoked (a removal); an empty long poll; and 410 for a cursor below the floor and for another epoch. The epoch and floor are meta exec.changes_epoch and exec.changes_floor.",
+  "about": "M3, on the Studio: the change feed (§21), round 2. A snapshot in two pages from cursor 1342 (each item carries the cursor's seq). Then mbp stops reporting: the freshness sweep writes exec_attempts.obs_quality and exec_workers.obs_quality, and their triggers write change rows 1343 and 1344 with no run revision (M3r1-B1). The owner drains mbp (1345) and mini is revoked (1346, a removal). The changes page sends each subject once at its last row; clients keep the object from the higher seq, so the run's object at revision 3 with an unreachable attempt replaces the snapshot's at revision 3. Then an empty long poll, and 410 for a cursor below the floor, above the newest row, and of another epoch.",
   "given": {
     "epoch": "3f9a2c4e5b6d7081",
     "floor": 1200,
-    "max_seq_at_snapshot": 1342
+    "max_seq_at_snapshot": 1342,
+    "store_instance": "9d3e5f1a2b4c6d8e0f1a3b5c7d9e1f20"
   },
   "snapshot": [
     {
@@ -17,7 +18,7 @@
           "cursor": "c1.3f9a2c4e5b6d7081.1342",
           "items": [
             {
-              "seq": 0,
+              "seq": 1342,
               "subject": {
                 "kind": "run",
                 "run": "d3a8b6676c7f581c469403bd19b45747"
@@ -40,13 +41,32 @@
                 "priority": "interactive",
                 "created_at": "2026-12-13T09:58:00.000Z",
                 "updated_at": "2026-12-13T09:59:30.000Z",
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "worker_label": "mbp",
+                    "activation": "required",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "current",
+                      "age_ms": 1200
+                    },
+                    "revision": 6,
+                    "created_at": "2026-12-13T09:58:01.000Z"
+                  }
+                ],
                 "permitted": [
                   "cancel"
                 ]
               }
             },
             {
-              "seq": 0,
+              "seq": 1342,
               "subject": {
                 "kind": "worker",
                 "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
@@ -116,7 +136,21 @@
                   "inventory_rev": 41,
                   "last_register_at": "2026-12-13T09:58:00.000Z"
                 },
-                "attempts": [],
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "current",
+                      "age_ms": 1200
+                    },
+                    "held": false
+                  }
+                ],
                 "quarantine": null,
                 "last_seen_at": "2026-12-13T10:00:01.000Z"
               }
@@ -137,7 +171,7 @@
           "cursor": "c1.3f9a2c4e5b6d7081.1342",
           "items": [
             {
-              "seq": 0,
+              "seq": 1342,
               "subject": {
                 "kind": "pool",
                 "pool": "mac"
@@ -147,6 +181,7 @@
               "object": {
                 "name": "mac",
                 "kind": "host",
+                "generation": 2,
                 "projects": [],
                 "roles": [],
                 "members": [
@@ -165,7 +200,7 @@
               }
             },
             {
-              "seq": 0,
+              "seq": 1342,
               "subject": {
                 "kind": "docket",
                 "docket": "D-12"
@@ -183,34 +218,54 @@
       }
     }
   ],
-  "exec_changes_after": [
+  "writes_after": [
     {
-      "seq": 1343,
-      "subject": "run:d3a8b6676c7f581c469403bd19b45747",
-      "revision": 4,
-      "op": "upsert",
-      "docket": "D-12"
+      "sql": "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = … WHERE run_id = <r12> AND n = 1",
+      "trigger": "exec_changes_attempt",
+      "row": {
+        "seq": 1343,
+        "subject": "run:d3a8b6676c7f581c469403bd19b45747",
+        "revision": 3,
+        "op": "upsert",
+        "docket": "D-12"
+      },
+      "exec_runs_revision": 3
     },
     {
-      "seq": 1344,
-      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
-      "revision": 7,
-      "op": "upsert",
-      "docket": null
+      "sql": "UPDATE exec_workers SET obs_quality = 'unreachable' WHERE worker_id = <mbp>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1344,
+        "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "revision": 7,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_workers_revision": 7
     },
     {
-      "seq": 1345,
-      "subject": "run:d3a8b6676c7f581c469403bd19b45747",
-      "revision": 5,
-      "op": "upsert",
-      "docket": "D-12"
+      "sql": "UPDATE exec_workers SET state = 'draining' WHERE worker_id = <mbp>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1345,
+        "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "revision": 8,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_workers_revision": 8
     },
     {
-      "seq": 1346,
-      "subject": "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
-      "revision": 3,
-      "op": "remove",
-      "docket": null
+      "sql": "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = <mini>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1346,
+        "subject": "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+        "revision": 4,
+        "op": "remove",
+        "docket": null
+      },
+      "exec_workers_revision": 4
     }
   ],
   "changes": [
@@ -224,30 +279,78 @@
         "body": {
           "changes": [
             {
-              "seq": 1344,
+              "seq": 1343,
+              "subject": {
+                "kind": "run",
+                "run": "d3a8b6676c7f581c469403bd19b45747"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "run": "d3a8b6676c7f581c469403bd19b45747",
+                "alias": "D-12/r2",
+                "docket": "D-12",
+                "role": {
+                  "kind": "agent"
+                },
+                "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+                "desired": "run",
+                "status": "running",
+                "revision": 3,
+                "current": 1,
+                "project": "folder:/Users/you/git/api",
+                "priority": "interactive",
+                "created_at": "2026-12-13T09:58:00.000Z",
+                "updated_at": "2026-12-13T09:59:30.000Z",
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "worker_label": "mbp",
+                    "activation": "required",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "unreachable",
+                      "since": "2026-12-13T10:00:31.000Z"
+                    },
+                    "revision": 6,
+                    "created_at": "2026-12-13T09:58:01.000Z"
+                  }
+                ],
+                "permitted": [
+                  "cancel"
+                ]
+              }
+            },
+            {
+              "seq": 1345,
               "subject": {
                 "kind": "worker",
                 "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
               },
               "op": "upsert",
-              "revision": 7,
+              "revision": 8,
               "object": {
                 "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
                 "label": "mbp",
                 "kind": "host",
                 "state": "draining",
                 "enrollment": 1,
-                "revision": 7,
+                "revision": 8,
                 "observation": {
-                  "quality": "current",
-                  "age_ms": 800
+                  "quality": "unreachable",
+                  "since": "2026-12-13T10:00:31.000Z"
                 },
                 "capacity": {
                   "slots_free": 3,
                   "slots_total": 4,
                   "unmanaged_agents": 0,
                   "disk_free_mb": 30000,
-                  "draining": false
+                  "draining": true
                 },
                 "charged": 1,
                 "slots": 4,
@@ -294,38 +397,23 @@
                   "inventory_rev": 41,
                   "last_register_at": "2026-12-13T09:58:00.000Z"
                 },
-                "attempts": [],
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "unreachable",
+                      "since": "2026-12-13T10:00:31.000Z"
+                    },
+                    "held": false
+                  }
+                ],
                 "quarantine": null,
                 "last_seen_at": "2026-12-13T10:00:01.000Z"
-              }
-            },
-            {
-              "seq": 1345,
-              "subject": {
-                "kind": "run",
-                "run": "d3a8b6676c7f581c469403bd19b45747"
-              },
-              "op": "upsert",
-              "revision": 5,
-              "object": {
-                "run": "d3a8b6676c7f581c469403bd19b45747",
-                "alias": "D-12/r2",
-                "docket": "D-12",
-                "role": {
-                  "kind": "agent"
-                },
-                "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
-                "desired": "run",
-                "status": "stopping",
-                "revision": 5,
-                "current": 1,
-                "project": "folder:/Users/you/git/api",
-                "priority": "interactive",
-                "created_at": "2026-12-13T09:58:00.000Z",
-                "updated_at": "2026-12-13T10:01:10.000Z",
-                "permitted": [
-                  "cancel"
-                ]
               }
             },
             {
@@ -335,19 +423,19 @@
                 "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"
               },
               "op": "remove",
-              "revision": 3
+              "revision": 4
             }
           ],
           "next": "c1.3f9a2c4e5b6d7081.1346",
           "more": false
         }
       },
-      "note": "Row 1343 is collapsed into 1345: one change per subject per page, at its last row, with the object as it is now."
+      "note": "Row 1344 collapses into 1345 (one change per subject per page, at its last row). The run change keeps revision 3: its attempt changed, not its run row. A client holding the snapshot's run (seq 1342) keeps this one (seq 1343)."
     },
     {
       "request": {
         "method": "GET",
-        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1346&wait_ms=25000"
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1346&kinds=run&wait_ms=25000"
       },
       "response": {
         "status": 200,
@@ -357,7 +445,7 @@
           "more": false
         }
       },
-      "note": "Nothing after 1346 for 25 s: an empty page."
+      "note": "Armed on Store::changed before reading; nothing after 1346 for 25 s: an empty page. With a filter, next is the highest seq scanned."
     },
     {
       "request": {
@@ -380,6 +468,24 @@
     {
       "request": {
         "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1500"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is newer than any change here: the store was replaced. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "41aa09d3"
+          }
+        }
+      },
+      "note": "1500 is above MAX(seq) (1346): a store copied from a backup that kept its epoch (M3r1-S14)."
+    },
+    {
+      "request": {
+        "method": "GET",
         "path": "/api/v1/changes?cursor=c1.0000000000000001.1345"
       },
       "response": {
@@ -393,7 +499,7 @@
           }
         }
       },
-      "note": "Another epoch: the store was restored since."
+      "note": "Another epoch: the store was restored since (its store_instance didn't match the file beside it, so the epoch rotated)."
     }
   ],
   "hint": {

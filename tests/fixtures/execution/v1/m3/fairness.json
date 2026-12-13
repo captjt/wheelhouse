@@ -10,6 +10,7 @@
           "kind": "embedded",
           "state": "active",
           "enrollment": 1,
+          "revision": 1,
           "reachable": true,
           "grant": {
             "revision": 1,
@@ -62,6 +63,7 @@
           "kind": "host",
           "state": "active",
           "enrollment": 1,
+          "revision": 1,
           "reachable": true,
           "grant": {
             "revision": 1,
@@ -112,6 +114,7 @@
       "pools": [],
       "host_pools": {},
       "accounts": [],
+      "locked": [],
       "tuning": {
         "interactive_reserve": 1,
         "max_offers_per_pass": 64,
@@ -119,7 +122,8 @@
         "normal_ages_ms": 600000,
         "background_ages_ms": 1800000,
         "project_max_active": null,
-        "min_disk_mb": 2048
+        "min_disk_mb": 2048,
+        "declined_for_ms": 600000
       }
     },
     "tuning": {
@@ -129,7 +133,8 @@
       "normal_ages_ms": 600000,
       "background_ages_ms": 1800000,
       "project_max_active": null,
-      "min_disk_mb": 2048
+      "min_disk_mb": 2048,
+      "declined_for_ms": 600000
     },
     "noisy": [
       {
@@ -258,18 +263,18 @@
       "waits": [
         {
           "alias": "D-80/r3",
-          "code": "interactive_reserve",
-          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r4",
-          "code": "interactive_reserve",
-          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r5",
-          "code": "interactive_reserve",
-          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 10 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "more": 7
@@ -336,7 +341,7 @@
         {
           "alias": "D-80/r5",
           "code": "interactive_reserve",
-          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 9 min)"
+          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 9 min)"
         },
         {
           "more": 7
@@ -399,18 +404,18 @@
       "waits": [
         {
           "alias": "D-80/r4",
-          "code": "interactive_reserve",
-          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r5",
-          "code": "interactive_reserve",
-          "text": "Waiting · mbp's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r6",
-          "code": "interactive_reserve",
-          "text": "Waiting · studio's last free slot is kept for interactive work (this run counts as interactive in 8 min)"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "more": 6
@@ -470,18 +475,18 @@
       "waits": [
         {
           "alias": "D-80/r5",
-          "code": "no_capacity",
-          "text": "Waiting · no free slot: mbp 2 of 2, studio 2 of 2"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r6",
-          "code": "no_capacity",
-          "text": "Waiting · no free slot: studio 2 of 2, mbp 2 of 2"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "alias": "D-80/r7",
-          "code": "no_capacity",
-          "text": "Waiting · no free slot: mbp 2 of 2, studio 2 of 2"
+          "code": "fair_share",
+          "text": "Waiting · other runs took the free slots first this pass"
         },
         {
           "more": 5
