@@ -630,9 +630,13 @@ pub enum Instance {
 
 /// §21.5's store-instance check, at every open: a database copied from a
 /// backup brings an `exec.store_instance` that doesn't match the file
-/// beside it (or there's no file), so every client's cursor is made stale
-/// (a new `exec.changes_epoch`, 410 for each) and `exec.authority` rises
-/// (WH-FLEET §13), before anything is served.
+/// beside it (or there's no file), and a store older than M3 copied where
+/// an M3 store was has none while the file is there; either way every
+/// client's cursor is made stale (a new `exec.changes_epoch`, 410 for each)
+/// and `exec.authority` rises (WH-FLEET §13), before anything is served.
+/// A whole folder restored with its file (Time Machine, `cp -R` of
+/// `WH_STATE`) can't be told from a restart: `wh store restore` is the
+/// supported path, and `wh store rotate` (M3-F) follows a folder restore.
 pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance> {
     let had: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_STORE_INSTANCE], |r| r.get(0)).optional()?;
     let beside = match std::fs::read_to_string(file) {
@@ -640,15 +644,18 @@ pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(anyhow!(e).context(format!("reading {}", file.display()))),
     };
-    match had {
-        None => {
+    match (had, beside) {
+        // A store older than M3 where an M3 store's file is: a restore of
+        // an older backup over it (review r1, item 6).
+        (None, Some(_)) => rotate_instance(c, file),
+        (None, None) => {
             let made = new_instance();
             c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_STORE_INSTANCE, made])?;
             write_instance(file, &made)?;
             Ok(Instance::Made)
         }
-        Some(m) if beside.as_deref() == Some(m.as_str()) => Ok(Instance::Kept),
-        Some(_) => rotate_instance(c, file),
+        (Some(m), Some(b)) if b == m => Ok(Instance::Kept),
+        (Some(_), _) => rotate_instance(c, file),
     }
 }
 

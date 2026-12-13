@@ -569,3 +569,30 @@ fn restore_from_moves_the_live_store_aside_and_says_whose_the_copy_is() {
     assert_eq!(r2.before, d.join("wheelhouse.db.before-restore.2"));
     assert!(aside.exists());
 }
+
+/// Review r1 item 6: a store older than M3 copied over an M3 one (a hand
+/// restore of an older backup) has no instance, while the file beside it
+/// names the store it replaced. That's a restore: rotated, with the copy's
+/// authority raised by one.
+#[test]
+fn a_store_older_than_m3_copied_over_an_m3_one_is_rotated() {
+    let d = scratch("pre-m3-copy");
+    let path = d.join("wheelhouse.db");
+    drop(crate::store::Store::open(&path).unwrap());
+    assert!(d.join(STORE_INSTANCE_FILE).exists());
+    let other = scratch("pre-m3-copy-src");
+    let src = other.join("wheelhouse.db");
+    Connection::open(&src).unwrap().execute_batch(&std::fs::read_to_string(fixtures().join("m1.sql")).unwrap()).unwrap();
+    std::fs::copy(&src, &path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    super::migrate_m3(&c, AT).unwrap();
+    let got = check_instance(&c, &d.join(STORE_INSTANCE_FILE)).unwrap();
+    assert!(matches!(got, Instance::Rotated { authority: 2, .. }), "{got:?}");
+    let made: String = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_STORE_INSTANCE], |r| r.get(0)).unwrap();
+    assert_eq!(std::fs::read_to_string(d.join(STORE_INSTANCE_FILE)).unwrap().trim(), made);
+    // A new store in a folder with no file is only made.
+    let fresh = scratch("pre-m3-fresh");
+    let c = Connection::open(fresh.join("wheelhouse.db")).unwrap();
+    c.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
+    assert_eq!(check_instance(&c, &fresh.join(STORE_INSTANCE_FILE)).unwrap(), Instance::Made);
+}

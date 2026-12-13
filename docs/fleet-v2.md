@@ -4686,6 +4686,7 @@ pub struct ChangesPage {
 - **Floor.** `control::compact::changes`, hourly, deletes `exec_changes` rows older than `execution.changes_keep` (7 days) but always keeps the newest 100,000, in batches of 5,000 per transaction under the lock. It writes meta `exec.changes_floor` = the lowest kept `seq` − 1. A cursor below it gets 410.
 - **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. Every older cursor gets 410 once it changes. A new epoch never reuses an old one's sequence within one store: `seq` is `AUTOINCREMENT`.
 - **A restored store rotates it (M3r1-S14).** At its first open the hub writes a random `exec.store_instance` (32 hex) into `meta` and a copy into `<WH_STATE>/store-instance`, a file beside the database, outside it. At every open, `Store::open` compares them: a database copied from a backup brings an old `store_instance` that doesn't match the file (or there's no file), so the hub makes a new epoch, a new `store_instance` in both places, and raises `exec.authority` (WH-FLEET §13), before serving anything. And `wh store restore <backup>` (the CLI is M3-F's, `Store::restore_from` M3-A's), run with the hub stopped, copies the backup into place and does the same explicitly, saying so.
+- **What the check sees, and what it can't (M3-A r1).** A store older than M3 copied over an M3 store (no `exec.store_instance`, the file present) rotates too. `restore_from` copies the backup beside the store, checks it (`meta` and `entries`, SQLite's `quick_check`) and rotates the copy before anything is replaced; then the live store and its `-wal` and `-shm` move aside as `wheelhouse.db.before-restore`, and it says when the copy's `exec.control_id` differs. A whole-folder restore (Time Machine, `cp -R` of `WH_STATE`) brings the file with it, so it can't be told from a restart: `wh store restore` is the supported path, and after a folder restore the owner runs `wh store rotate` (M3-F), which rotates the epoch and raises the authority as a restore does.
 
 ### 21.6 Compacting the event store (§10.5's "M3")
 
@@ -4917,6 +4918,7 @@ Every command below takes `--json` and prints the API's body, or `{"error": ApiE
 | `wh providers ls\|show\|drain\|undrain\|revoke\|grant` | `/api/v1/providers…` | M5 (M3r1-S19). |
 | `wh worker status` | the local journal and links | The full `WorkerStatus` (§23.4). |
 | `wh worker rotate` | `POST /worker/v1/enroll` | New (§19.4). |
+| `wh store restore <backup>`, `wh store rotate` | the store, with the hub stopped | New (§21.5, M3-A r1): `restore` on `Store::restore_from`; `rotate` on `control::store::rotate_instance`, for after a whole-folder restore. |
 
 ### 23.2 `WorkerView`, complete
 
