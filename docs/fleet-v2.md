@@ -3260,7 +3260,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 
 **The lost-acknowledgment example** (WH-FLEET §6), as these rules play it: the worker has acks through 12, journals 13 (`Ended`, a receipt), sends it; the control plane commits 13, the receipt and the run's end; the reply is lost. On reconnect `Register.cursors.written` says 13 and `Welcome.acks` says 13: the worker marks 13 acked. If it resends 13 first, the same digest returns cursor 13, with no second result, notification or checker run. Different bytes stop the stream. A missing 12 holds 13 until 12 arrives. A newer attempt's win makes 13 `late`. W08 tests all four across a real database restart.
 
-**Trimming.** A worker drops an event's bytes only after the ack is committed in its journal. The control plane keeps `exec_events.bytes` through M2; compaction that keeps only digests (and refuses stale epochs) is M3.
+**Trimming.** A worker drops an event's bytes only after the ack is committed in its journal. The control plane keeps `exec_events.bytes` through M2; compaction that keeps only digests is M3 (§21.6): **(M3)** after `execution.events_keep` an event keeps its digest and loses its bytes, after `execution.events_drop` its row goes and its stream gets a floor, and a resend at or below the floor is acknowledged and admits nothing (`below_floor`).
 
 ### 10.6 Commands and what each one does
 

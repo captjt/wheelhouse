@@ -2,8 +2,10 @@
 //! replayed through the routes; no hole between a snapshot and its first
 //! changes; an observation flip reaching a client with no run revision;
 //! the long poll arming before it reads; 410 on the floor, past the newest
-//! change and by epoch; a filtered poll's `next`; and the hint.
+//! change and by epoch; a filtered poll's `next`; and T16's feed part, a
+//! client that follows every change and recovers from a gap.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
@@ -582,6 +584,148 @@ async fn kinds_and_docket_filter_both_routes() {
 /// A subject's key from its JSON.
 fn key_of(v: &Value) -> String {
     serde_json::from_value::<Subject>(v.clone()).unwrap().key().unwrap()
+}
+
+// ---- T16: a client that follows every change -----------------------------------------------
+
+/// A client as §21.8 says: a snapshot, then changes from its cursor;
+/// each subject's object kept only from a higher `seq`; a removal drops
+/// it; a 410 drops everything and takes a new snapshot.
+#[derive(Default)]
+struct Client {
+    cursor: String,
+    /// subject → (seq, object; none once removed)
+    held: BTreeMap<String, (u64, Option<Value>)>,
+    snapshots: usize,
+}
+
+impl Client {
+    async fn snapshot(&mut self, app: &Router) {
+        self.held.clear();
+        self.snapshots += 1;
+        let mut page: Option<String> = None;
+        loop {
+            let path = match &page {
+                Some(p) => format!("/api/v1/snapshot?limit=2&page={p}"),
+                None => "/api/v1/snapshot?limit=2".into(),
+            };
+            let (s, v) = get(app, &path).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let p: SnapshotPage = serde_json::from_value(v).unwrap();
+            self.cursor = p.cursor.0;
+            for c in p.items {
+                self.take(c);
+            }
+            match p.page {
+                Some(next) => page = Some(next),
+                None => return,
+            }
+        }
+    }
+
+    fn take(&mut self, c: Change) {
+        let key = c.subject.key().unwrap();
+        if self.held.get(&key).is_some_and(|(seq, _)| *seq >= c.seq) {
+            return;
+        }
+        let object = match c.op {
+            ChangeOp::Upsert => c.object,
+            ChangeOp::Remove => None,
+        };
+        self.held.insert(key, (c.seq, object));
+    }
+
+    /// Changes until there are no more; a 410 starts it again.
+    async fn sync(&mut self, app: &Router) {
+        loop {
+            let (s, v) = get(app, &format!("/api/v1/changes?cursor={}&limit=3", self.cursor)).await;
+            if s == StatusCode::GONE {
+                self.snapshot(app).await;
+                continue;
+            }
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let p: ChangesPage = serde_json::from_value(v).unwrap();
+            for c in p.changes {
+                self.take(c);
+            }
+            self.cursor = p.next.0;
+            if !p.more {
+                return;
+            }
+        }
+    }
+
+    /// What it shows: runs, workers and pools (a closed docket's hint
+    /// leaves a snapshot but not a client's cache).
+    fn shown(&self) -> BTreeMap<String, Value> {
+        self.held.iter().filter(|(k, _)| !k.starts_with("docket:")).filter_map(|(k, (_, o))| o.as_ref().map(|o| (k.clone(), masked(o)))).collect()
+    }
+}
+
+/// What a fresh snapshot shows now: the truth a client must match.
+async fn truth(app: &Router) -> BTreeMap<String, Value> {
+    let mut c = Client::default();
+    c.snapshot(app).await;
+    c.shown()
+}
+
+/// T16's feed part (§29.2): a client follows every change, including
+/// those below the run row (an attempt's observation, a binding, an
+/// allocation), a worker's drain reaching its pool, a pool's removal and a
+/// worker's revoke; then compaction raises the floor past its cursor, and
+/// it recovers with a 410 and a snapshot. After each step it shows what a
+/// fresh snapshot shows.
+#[tokio::test]
+async fn t16_a_client_follows_every_change_and_recovers_from_a_gap() {
+    let (core, _dir) = on_disk("t16");
+    let shared = Shared::new(core);
+    let app = app(&shared, hub_links());
+    let mut client = Client::default();
+    client.snapshot(&app).await;
+    let check = |client: &Client, truth: &BTreeMap<String, Value>, step: &str| assert_eq!(&client.shown(), truth, "{step}");
+
+    let (acc, me, binding) = at::running(&mut shared.lock(), "33333333333333333333333333333333", "b3");
+    client.sync(&app).await;
+    check(&client, &truth(&app).await, "a run driven to Running");
+    let run = format!("run:{}", acc.run.hex());
+    let rev = |client: &Client| client.held[&run].1.as_ref().unwrap()["revision"].as_u64().unwrap();
+    let before = rev(&client);
+
+    commit(&shared, "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, crate::time::now_ms()]);
+    commit(&shared, "UPDATE exec_bindings SET label = 'renamed' WHERE binding_id = ?1", [binding.hex()]);
+    commit(&shared, "UPDATE exec_allocations SET amount = 2 WHERE run_id = ?1", [me.run.hex()]);
+    client.sync(&app).await;
+    check(&client, &truth(&app).await, "below the run row");
+    assert_eq!(rev(&client), before, "none of it moved the run's revision");
+    assert_eq!(client.held[&run].1.as_ref().unwrap()["attempts"][0]["observation"]["quality"], "unreachable");
+    assert_eq!(client.held[&format!("worker:{}", at::WORKER)].1.as_ref().unwrap()["charged"], 2, "the allocation reached the worker");
+
+    commit(&shared, "INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [crate::time::now_ms()]);
+    let w = host(&shared, 0x71, "mini", &["mac"]);
+    commit(&shared, "UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w.hex()]);
+    client.sync(&app).await;
+    check(&client, &truth(&app).await, "a member's drain");
+    assert_eq!(client.held["pool:mac"].1.as_ref().unwrap()["members"][0]["state"], "draining");
+
+    commit(&shared, "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [w.hex()]);
+    commit(&shared, "UPDATE exec_pools SET updated_at = ?1 WHERE name = 'mac'", [crate::time::now_ms()]);
+    commit(&shared, "DELETE FROM exec_pools WHERE name = 'mac'", []);
+    client.sync(&app).await;
+    check(&client, &truth(&app).await, "a revoke and a pool's removal");
+    assert!(client.held[&format!("worker:{}", w.hex())].1.is_none() && client.held["pool:mac"].1.is_none());
+    assert_eq!(client.snapshots, 1, "no gap yet");
+
+    // A gap: three more changes, then the floor rises past the client's cursor.
+    for label in ["one", "two", "three"] {
+        commit(&shared, "UPDATE exec_workers SET label = ?2 WHERE worker_id = ?1", params![at::WORKER, label]);
+    }
+    let now = shared.lock().clock.wall();
+    let deleted = shared.lock().store.write(|tx| crate::control::compact::changes_batch(tx.conn(), &now, 0, 1, 10_000)).unwrap();
+    assert!(deleted > 0);
+    client.sync(&app).await;
+    assert_eq!(client.snapshots, 2, "410, then a new snapshot");
+    check(&client, &truth(&app).await, "after the gap");
+    assert_eq!(client.held[&format!("worker:{}", at::WORKER)].1.as_ref().unwrap()["label"], "three");
 }
 
 // ---- the hint -------------------------------------------------------------------------------
