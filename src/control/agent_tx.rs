@@ -426,7 +426,8 @@ fn receipt(
         class,
         control: cs::control_id(c).expect("the control ID is made on first ask"),
         worker,
-        enrollment: 1,
+        // Its worker's enrollment as it moved (an embedded rekey raises it, §19.4 r2-N1).
+        enrollment: a.enrollment.unwrap_or(1),
         boot: control_boot(),
         attempt: a.attempt_ref(),
         binding: Some((b.binding_id, b.generation)),

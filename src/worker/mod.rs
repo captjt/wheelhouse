@@ -14,6 +14,8 @@
 //! - [`link`]: `ControlLink`, the one way it talks to a control plane.
 //! - [`remote`]: `ControlLink::Remote`, enrollment and the pins (§10, M2).
 //! - [`rex`] and [`observe`]: its Rex (§8.7) and the mirror it reads.
+//! - [`workspace`]: isolated Git workspaces from its own clones, released
+//!   on every end, and their sweeper (§18.11, M3).
 //!
 //! Locks (§8.1, N8): the journal's lock is never held while the hub's is
 //! taken; the partition's lock is a leaf; the receipt signer has none.
@@ -31,9 +33,11 @@ pub mod readiness;
 pub mod recover;
 pub mod remote;
 pub mod rex;
+pub mod rotate;
 pub mod signer;
 #[cfg(test)]
 mod tests;
+pub mod workspace;
 pub mod wrapper;
 
 use anyhow::{Context, Result};
@@ -88,6 +92,10 @@ pub struct Settings {
     /// M3: what lists the repos it can prepare from a clone of its own
     /// (§18.11), read at each Register; none lists nothing (tests).
     pub repos: Option<fn() -> std::collections::BTreeSet<String>>,
+    /// M3: how it prepares isolated Git workspaces (§18.11): the clones
+    /// Build and Review configure, unless a test gives its own, and the git
+    /// it runs.
+    pub workspace: workspace::Settings,
 }
 
 impl Settings {
@@ -104,6 +112,7 @@ impl Settings {
             rex_check: Duration::from_secs(30),
             slots: u32::MAX,
             repos: None,
+            workspace: Default::default(),
         }
     }
 
@@ -466,10 +475,22 @@ pub fn expose(core: &mut crate::hub::Core, w: &Worker) {
 /// shared. It reads the hub's mirror from now on, runs §8.6's recovery,
 /// then sweeps: deadlines, the wrappers' liveness, and recovery again
 /// whenever Rex's `instance_id` changes. Recovery never blocks new starts (S7).
+/// Beside it, isolated worktrees go as their attempts end (§18.11).
 pub async fn run_embedded(shared: crate::hub::Shared) {
     let Some(w) = installed() else { return };
     if let Some(l) = LATER.get() {
         l.set(Arc::new(observe::MirrorObserve(shared)));
     }
-    w.run().await
+    // Stopped with the worker, even when its run unwinds.
+    let _releases = AbortOnDrop(tokio::spawn(workspace::run(w.clone())));
+    w.run().await;
+}
+
+/// A task aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

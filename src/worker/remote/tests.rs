@@ -567,7 +567,7 @@ async fn t08_a_slow_client_is_disconnected() {
     let k = Key::from_seed("worker", &[8u8; 32]).unwrap();
     let e = crate::control::enroll::enroll(
         &a.shared,
-        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key: k.keyid(), label: "slow".into(), capabilities: None },
+        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key: k.keyid(), label: "slow".into(), capabilities: None, prior: None },
     )
     .unwrap();
     crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));

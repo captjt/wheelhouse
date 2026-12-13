@@ -49,8 +49,16 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
         let key = w.signer.keyid();
         let at = crate::time::now_ms();
         let control = core.store.write(|tx| {
-            let control = cs::control_id(tx.conn())?;
-            cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at)?;
+            let c = tx.conn();
+            let control = cs::control_id(c)?;
+            // A key made while the hub was down is a rekey too (r2-N1):
+            // never a key changed in place under its enrollment.
+            if cs::embedded_worker(c)? == Some(w.worker) {
+                rekey(c, w.worker, &key, &at)?;
+            }
+            cs::enroll_embedded(c, w.worker, &label, &key, &at)?;
+            let n = cs::worker(c, w.worker)?.map_or(1, |r| r.enrollment);
+            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3)", params![w.worker.hex(), i64::from(n), key])?;
             Ok(control)
         })?;
         core.runs.worker = Some(w.clone());
@@ -63,17 +71,50 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
     Ok(())
 }
 
-/// The embedded worker made a new key (`wh worker leave --new-key`): this
-/// control plane checks its receipts by that one from now on (N8).
+/// The embedded worker made a new key (`wh worker leave --new-key`, or a
+/// rotation with a remote control plane): this control plane takes it as
+/// a rotation (§19.4, r2-N1), so its receipts are checked by the key of
+/// their own enrollment from now on.
 pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
+    rekeyed_to(shared, w, &w.signer.keyid())
+}
+
+/// `rekeyed` with the key the worker is about to sign with: called before
+/// its signer swaps, so no tracker receipt names the old enrollment with
+/// the new key (review r1 N3). The same key again changes nothing.
+pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
     let mut core = shared.lock();
     if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
         return Ok(());
     }
-    let label = core.fleet.node().unwrap_or("this-mac").to_string();
-    let key = w.signer.keyid();
     let at = crate::time::now_ms();
-    core.store.write(|tx| cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at))
+    let moved = core.store.write(|tx| rekey(tx.conn(), w.worker, key, &at))?;
+    if moved {
+        core.runs.wake();
+        say!("runs: this hub's own worker has a new key (enrollment raised)");
+    }
+    Ok(())
+}
+
+/// r2-N1: the embedded worker's new `key` applied as §19.4 step 3 does,
+/// with no invite or `prior` (the process that holds the old key is the one
+/// asking), in the caller's transaction: `enrollment` + 1, the key in
+/// `exec_worker_keys` and the old one retired, every attempt not Ended
+/// moved to the new enrollment, audited `rotate`. Its commands and
+/// principal stream go on as they are: both ends are this process, so
+/// nothing from the old enrollment is sent again. The same key again
+/// changes nothing. True when it moved.
+pub fn rekey(c: &rusqlite::Connection, worker: WorkerId, key: &str, at: &str) -> Result<bool> {
+    let Some(row) = cs::worker(c, worker)? else { return Ok(false) };
+    if row.key.as_deref() == Some(key) {
+        return Ok(false);
+    }
+    let n = row.enrollment;
+    c.execute("UPDATE exec_workers SET key = ?2, enrollment = ?3, updated_at = ?4 WHERE worker_id = ?1", params![worker.hex(), key, i64::from(n + 1), at])?;
+    crate::control::enroll::worker_keys(c, worker, Some((n, row.key.as_deref())), n + 1, key, at)?;
+    crate::control::enroll::move_enrollment(c, worker, n, n + 1, false, at)?;
+    crate::control::enroll::audit(c, "owner", "rotate", &cs::worker_principal(worker), Some("rekey"), at)?;
+    Ok(true)
 }
 
 /// `install` with the worker `wh serve` booted, if it booted one.
@@ -100,7 +141,10 @@ pub async fn run(shared: Shared) {
         }
     };
     loop {
-        if let Err(e) = w.pump(link.clone()).await {
+        // A switch of Rex's backend changes RuntimeCap: register again
+        // (§22.3), counted before the pump's register reads it (M3-C r1 N3).
+        let seen = w.rex.switch_count();
+        if let Err(e) = w.rex.until_switched_from(seen, w.pump(link.clone())).await {
             say!("runs: the embedded link stopped: {e:#}; it starts again in a second");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -188,14 +232,24 @@ pub struct Embedded {
     control: ControlId,
     worker: WorkerId,
     outbox: Arc<tokio::sync::Notify>,
+    /// The worker itself: its grant is set before the commands of the reply
+    /// that carries it (§19.2), as a remote link's is. None in tests that
+    /// drive the link alone.
+    w: Option<Worker>,
 }
 
 impl Embedded {
     pub fn new(shared: &Shared, w: &Worker) -> Result<Embedded> {
         let mut core = shared.lock();
         let control = core.store.write(|tx| cs::control_id(tx.conn()))?;
-        Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone() })
+        Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone(), w: Some(w.clone()) })
     }
+}
+
+/// The embedded worker's grant as stored, if it reads as one.
+fn grant_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<crate::execution::worker::Grant>> {
+    let g: Option<String> = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(g.and_then(|g| serde_json::from_str(&g).ok()))
 }
 
 impl ControlLink for Embedded {
@@ -221,7 +275,7 @@ impl ControlLink for Embedded {
             let at = crate::time::now_ms();
             let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose()?;
             let mut core = self.shared.lock();
-            let (connection, authority, acks, resume) = core.store.write(|tx| {
+            let (connection, authority, acks, resume, grant) = core.store.write(|tx| {
                 let c = tx.conn();
                 c.execute(
                     "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5 WHERE worker_id = ?1",
@@ -259,10 +313,21 @@ impl ControlLink for Embedded {
                     };
                     resume.push(ResumeVerdict { attempt, verdict });
                 }
-                Ok((connection as u64, cs::authority(c)?, acks, resume))
+                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?))
             })?;
+            // Its capacity and runtimes, for the views (§23.2): it has no
+            // link of its own to show.
+            core.workers.embedded_registered(worker, &r);
+            if let Some(g) = &grant {
+                core.workers.grant_went(worker, g.revision, true);
+            }
             core.runs.set_linked();
             core.runs.wake();
+            drop(core);
+            // Its grant, before anything the link brings next (§19.2).
+            if let (Some(g), Some(w)) = (&grant, &self.w) {
+                w.set_grant(self.control, r.principal.enrollment(), g.clone());
+            }
             let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
             Ok(Welcome {
                 header: Header {
@@ -276,7 +341,7 @@ impl ControlLink for Embedded {
                     boot: r.boot,
                 },
                 features,
-                grant: None,
+                grant,
                 tuning: wire::Tuning::default(),
                 acks,
                 resume,
@@ -328,13 +393,24 @@ impl ControlLink for Embedded {
             };
             loop {
                 let notified = self.outbox.notified();
-                let commands = {
+                let (commands, grant, links) = {
                     let core = self.shared.lock();
-                    cs::outbox_pending(core.store.conn(), &principal)?
+                    (cs::outbox_pending(core.store.conn(), &principal)?, grant_of(core.store.conn(), worker)?, core.workers.clone())
                 };
-                let done = !commands.is_empty() || !req.events.is_empty() || tokio::time::Instant::now() >= deadline;
+                // §19.2: a changed grant answers a waiting exchange, and goes
+                // on every reply until the next Register.
+                let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(worker, g.revision));
+                let done = !commands.is_empty() || !req.events.is_empty() || granted || tokio::time::Instant::now() >= deadline;
                 if done {
-                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant: None });
+                    let grant = grant.filter(|g| links.grant_due(worker, g.revision));
+                    if let Some(g) = &grant {
+                        links.grant_went(worker, g.revision, false);
+                        // Applied before the reply's commands (§19.2, M3r1-S12).
+                        if let Some(w) = &self.w {
+                            w.set_grant(self.control, req.header.principal.enrollment(), g.clone());
+                        }
+                    }
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant });
                 }
                 tokio::select! {
                     _ = notified => {}
@@ -345,5 +421,7 @@ impl ControlLink for Embedded {
     }
 }
 
+#[cfg(test)]
+mod m3;
 #[cfg(test)]
 pub(crate) mod tests;

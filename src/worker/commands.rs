@@ -15,10 +15,26 @@ use crate::execution::spec::WorkspaceSpec;
 use crate::execution::transition::MAX_SPAWN;
 use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, Offer, Prepare, ReleaseOffer, Settle, Stream, WireCommand, WorkspaceDisposition};
 
+/// What a Prepare's check came to, beyond a refusal.
+enum Prepared {
+    /// A Prepare for an offer prepared, or being prepared, already.
+    Again,
+    /// A folder, ready now.
+    Folder(String),
+    /// An isolated worktree, made by a task of its own.
+    Git { repo: String, head: crate::execution::ids::GitOid },
+}
+
 impl Worker {
     /// Apply one command from `control`'s link, in its `cmd_seq` order.
     pub async fn apply(&self, control: ControlId, cmd: &WireCommand) -> Result<()> {
         if self.read(|t| t.command(control, cmd))?.is_some() {
+            return Ok(());
+        }
+        // A command a rotation moved to the new enrollment (§19.4) that was
+        // journaled under the old one: journaled again at its new cmd_seq,
+        // never applied twice (M3-E, review r1 B1).
+        if self.moved_command(control, cmd)? {
             return Ok(());
         }
         match &cmd.body {
@@ -112,17 +128,33 @@ impl Worker {
         // Read before the journal's lock: the mirror is the hub's (§5.4).
         let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
+        // The key the reservation keeps is checked against the workspace
+        // offered, so what the key says is the spec's (M3-I r1, S7).
+        let misfit = super::workspace::key_fits(&o.workspace, &o.workspace_key.0, o.attempt).err();
+        if let Some(why) = &misfit {
+            say!("worker: {}'s Offer is declined: {why}", o.attempt);
+        }
+        // §19.2: judged by the grant this control plane last sent, applied
+        // before this reply's commands; a grant reason is never permanent
+        // (M3r1-S12; M3-E, review r1 B1).
+        let by_grant = self.grant_refuses(control, o);
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             let decline = |reason, permanent| t.event(control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason, permanent }).map(|_| false);
             if t.fenced(control, o.attempt)? {
                 return decline(ReasonCode::CanceledByOwner, true);
             }
+            if misfit.is_some() {
+                return decline(ReasonCode::UnsupportedMode, true);
+            }
             if stopped {
                 return decline(ReasonCode::Declined, false);
             }
             if full {
                 return decline(ReasonCode::DiskLow, false);
+            }
+            if let Some(reason) = by_grant {
+                return decline(reason, false);
             }
             if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(self.settings.slots) {
                 return decline(ReasonCode::NoCapacity, false);
@@ -151,10 +183,14 @@ impl Worker {
     }
 
     /// A Folder's Prepare is a path check: `Prepared` with no `Preparing`
-    /// (A5). M1's worker prepares folders only; git workspaces are M3 and M4.
+    /// (A5). An isolated Git workspace is checked from the command first
+    /// (A6r's refusals), then made from this Mac's own clone by a task of its
+    /// own (§18.11, `workspace`): `Preparing`, then `Prepared` or
+    /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
-        let space = self.mem(|m| m.spaces.get(&p.offer).map(|s| s.0.clone()));
+        let (space, ready) = self.mem(|m| m.spaces.get(&p.offer).map(|s| (Some(s.0.clone()), s.1.is_some())).unwrap_or_default());
+        let making = self.making_now(p.attempt);
         let stream = Stream::Attempt { attempt: p.attempt };
         let prepared = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -163,6 +199,13 @@ impl Worker {
             if t.reservation(p.offer)?.is_some_and(|r| r.control != control) {
                 let detail = "this worker holds no such offer for this control plane".to_string();
                 return t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason: ReasonCode::OfferExpired, permanent: false, detail }).map(|_| None);
+            }
+            // A second Prepare for what's being prepared, prepared already,
+            // or bound, is ignored: what the first made stands, and its
+            // reservation with it (M3-I r1, S5).
+            let state = t.reservation(p.offer)?.map(|r| r.state);
+            if matches!(state, Some(ReservationState::Preparing | ReservationState::Launched)) || (state == Some(ReservationState::Held) && (ready || making)) {
+                return Ok(Some(Prepared::Again));
             }
             let failed = |reason, permanent, detail: String| {
                 t.set_reservation(p.offer, ReservationState::Released)?;
@@ -175,19 +218,25 @@ impl Worker {
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
                     t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None })?;
-                    Ok(Some(path))
+                    Ok(Some(Prepared::Folder(path)))
                 }
                 Some(WorkspaceSpec::Folder { path }) => failed(ReasonCode::PrepareFailed, true, format!("{path} isn't a folder on this Mac")),
-                Some(WorkspaceSpec::Git { .. }) => failed(ReasonCode::UnsupportedMode, true, "this worker prepares folders only".into()),
+                Some(WorkspaceSpec::Git { repo, head, mode, .. }) => match super::workspace::check(p.source.as_ref(), &repo, mode) {
+                    Ok(()) => Ok(Some(Prepared::Git { repo, head })),
+                    Err(r) => failed(r.reason, r.permanent, r.detail),
+                },
                 None => failed(ReasonCode::OfferExpired, false, "this worker restarted since the offer".into()),
             }
         })?;
-        if let Some(cwd) = prepared {
-            self.mem(|m| {
+        match prepared {
+            Some(Prepared::Again) => say!("worker: a second Prepare for {} is ignored: it's prepared, or being prepared, already", p.attempt),
+            Some(Prepared::Folder(cwd)) => self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&p.offer) {
                     s.1 = Some(cwd);
                 }
-            });
+            }),
+            Some(Prepared::Git { repo, head }) => self.start_prepare(control, p.offer, p.attempt, repo, head, p.lease_ms),
+            None => {}
         }
         self.events.notify_waiters();
         Ok(())
@@ -225,8 +274,8 @@ impl Worker {
         if let Some(other) = self.read(|t| t.latest_launch(b.binding))?.filter(|l| l.control != control) {
             anyhow::bail!("binding {} is another control plane's here ({})", b.binding.short(), other.control.short());
         }
-        // The folder Prepare checked. A restart since then lost it: nothing
-        // is created, which is definite (A8a, then A8).
+        // The folder or worktree Prepare made ready. A restart since then
+        // lost it: nothing is created, which is definite (A8a, then A8).
         let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
@@ -240,7 +289,7 @@ impl Worker {
                 return Ok(Some("the run was canceled".to_string()));
             }
             if cwd.is_none() {
-                return Ok(Some("this worker has no prepared folder for the attempt (it restarted since)".to_string()));
+                return Ok(Some("this worker has no prepared workspace for the attempt (it restarted since)".to_string()));
             }
             t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
             t.set_launch_label(b.binding, b.spawn, &format!("{}/{label}", b.session_label))?;
@@ -383,16 +432,29 @@ impl Worker {
 
     /// §8.3 step 4's first half: journal the Activate, then wake the
     /// wrapper's poll, which consumes it. Delayed past its TTL, for an older
-    /// generation, after a Cancel, or for a void launch: refused.
+    /// generation, after a Cancel, or for a void launch: refused. An
+    /// isolated Git attempt's agent runs in this worker's own worktree
+    /// (§18.11): the Launch's `cwd` is set to it, and one naming any other
+    /// path is refused.
     fn activate(&self, control: ControlId, cmd: &WireCommand, a: &Activate) -> Result<()> {
         let stream = Stream::Attempt { attempt: a.attempt };
         let deadline = self.mono_ms() + u64::from(a.ttl_ms);
+        let cwd = self.launch_cwd(control, a.attempt, &a.launch.cwd);
+        let mut a = a.clone();
+        if let Some(cwd) = &cwd {
+            a.launch.cwd.clone_from(cwd);
+        }
+        let a = &a;
         let refused = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             let refuse = |reason| t.event(control, &stream, Lane::Control, &EventBody::ActivationRefused { activation: a.activation, reason }).map(|_| true);
             let launch = t.latest_launch(a.binding)?;
             match launch {
                 _ if t.fenced(control, a.attempt)? => refuse(ReasonCode::CanceledByOwner),
+                _ if cwd.is_none() => {
+                    say!("worker: {}'s Activate names {}, not its own worktree: refused", a.attempt, a.launch.cwd);
+                    refuse(ReasonCode::ActivationRefused)
+                }
                 None => refuse(ReasonCode::ActivationRefused),
                 Some(l) if l.control != control || l.void.is_some() || l.generation != a.generation || l.attempt != a.attempt => refuse(ReasonCode::ActivationRefused),
                 Some(l) if l.activation.is_some() => refuse(ReasonCode::ActivationRefused),
@@ -507,8 +569,15 @@ impl Worker {
     }
 
     /// B1: the control plane ended the attempt itself. Free its reservation
-    /// and lock, keep the workspace, and send nothing more for it.
+    /// and lock, and send nothing more for it. Its workspace goes as
+    /// `Settle.workspace` says (none: `released`, M3r1-S15): an isolated
+    /// worktree is removed, unless the end retains or keeps it; a folder is
+    /// never touched.
     fn settle(&self, control: ControlId, cmd: &WireCommand, s: &Settle) -> Result<()> {
+        // Noted before the reservation ends, so no look sees the end without
+        // it; only for this control plane's own isolated attempt. Whatever
+        // it says, a worktree whose pane is still open stays until it closes.
+        self.keep_workspace(control, s.attempt, s.workspace, &crate::time::now_ms())?;
         let blocks = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(r) = t.reservation_of(control, s.attempt)? {
@@ -519,6 +588,8 @@ impl Worker {
         for b in blocks {
             self.release_block(control, &b);
         }
+        // Settle journals no event: wake the look itself.
+        self.release_soon();
         Ok(())
     }
 

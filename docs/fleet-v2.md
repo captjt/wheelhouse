@@ -2910,7 +2910,7 @@ WH-FLEET §6 step 4 says not to assume Rex supports create-by-idempotency-key. T
 
 Rules:
 
-1. A worker whose `RexAdapter` uses the Api backend sends `wh-<binding id>-<spawn>` on the create call, and says `create_idempotency: server_lifetime`.
+1. A worker whose `RexAdapter` uses the Api backend sends `wh-<binding id>-<spawn>` on the create call, and says `create_idempotency: server_lifetime`. It says so only once its creates carry the key (`worker::rex::KEYS_WIRED`, turned on with the line in `worker::commands` that passes it); until then, `none` (M3-C r1).
 2. The key never replaces the journal: the launch intent is committed before the call, and recovery after a restart searches by correlation (§8.6), as deckhand records each task's session on its volume before typing.
 3. The Cli backend (M1's only one) says `none`. The wrapper and journal carry the guarantee alone.
 
@@ -3006,7 +3006,7 @@ impl RexAdapter {
     pub async fn close(&self, block: &str) -> Result<()>;
 }
 
-pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Cli in M1, Auto from M2
+pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Cli until the Api backend's hardware qualification (§22.3, M3-C r1)
 ```
 
 | Operation | Api backend (rex-rs) | Cli backend (`src/runtime/rex.rs`) |
@@ -3260,7 +3260,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
 
 **The lost-acknowledgment example** (WH-FLEET §6), as these rules play it: the worker has acks through 12, journals 13 (`Ended`, a receipt), sends it; the control plane commits 13, the receipt and the run's end; the reply is lost. On reconnect `Register.cursors.written` says 13 and `Welcome.acks` says 13: the worker marks 13 acked. If it resends 13 first, the same digest returns cursor 13, with no second result, notification or checker run. Different bytes stop the stream. A missing 12 holds 13 until 12 arrives. A newer attempt's win makes 13 `late`. W08 tests all four across a real database restart.
 
-**Trimming.** A worker drops an event's bytes only after the ack is committed in its journal. The control plane keeps `exec_events.bytes` through M2; compaction that keeps only digests (and refuses stale epochs) is M3.
+**Trimming.** A worker drops an event's bytes only after the ack is committed in its journal. The control plane keeps `exec_events.bytes` through M2; compaction that keeps only digests is M3 (§21.6): **(M3)** after `execution.events_keep` an event keeps its digest and loses its bytes, after `execution.events_drop` its row goes and its stream gets a floor, and a resend at or below the floor is acknowledged and admits nothing (`below_floor`).
 
 ### 10.6 Commands and what each one does
 
@@ -4298,7 +4298,7 @@ pub enum PlacementDefault { Auto, Worker { worker: WorkerId }, Pool { pool: Stri
 | Capabilities | `WorkspaceCaps.modes ∋ isolated`, `local_clone: true`, and the new `WorkspaceCaps.repos` (§28.2): each `owner/name` whose clone is configured on this Mac, as Build and Review name them (`[repos.<owner/name>] checkout`, `build::config`, `review::config`). Reported by `worker::link`'s capabilities (M3-A, M3r1-B4). Sent at Register; a change re-registers. |
 | `Prepare { source: LocalClone { repo } }` | Resolve `repo` to its configured checkout, never to a path from the control plane (WH-FLEET §8). `git fetch --no-tags origin <head>` there with the owner's own access, then `git worktree add --detach <WH_STATE>/worker/ws/<run>.<n> <head>`. Verify `rev-parse HEAD` equals `head`. **Fetches and worktree changes on one clone are serialized** by a per-clone lock in the worker, since the clone is the owner's live Build and Review checkout; a git lock error (`index.lock`, `shallow.lock`) is `PrepareFailed { reason: workspace_locked, permanent: false }`, retried, never permanent (M3r1-S15). |
 | Answer | `Preparing` while it fetches (renewing the lease), then `Prepared { cwd, head }`; `PrepareFailed { revision_unavailable, permanent: false }` when the fetch can't find `head`, `{no_source, permanent: true}` when the repo isn't configured here. |
-| Release (M3r1-S15) | **An isolated worktree is removed when its attempt ends**, whatever ended it: a receipt's `WorkspaceDisposition::Released`, a `Settle` (the tracker's end of an embedded attempt), a `Void` verdict or `ReleaseOffer` (A3, A3w), a decline, and A6 and A6r's failed preparations. The one exception is an end that keeps it: `retained` (a failure kept for inspection) or, in M4, `kept` for a lineage handoff (§26.5). `Settle` gains `workspace: WorkspaceDisposition` (§28.2); the tracker sends `released` unless the run's policy says otherwise. A **sweeper** (`worker::workspace::sweep`, hourly) removes `retained` worktrees after 7 days and any worktree under `worker/ws/` that no journal row names, with `git worktree prune` on each clone. |
+| Release (M3r1-S15) | **An isolated worktree is removed when its attempt ends**, whatever ended it: a receipt's `WorkspaceDisposition::Released`, a `Settle` (the tracker's end of an embedded attempt), a `Void` verdict or `ReleaseOffer` (A3, A3w), a decline, and A6 and A6r's failed preparations. The one exception is an end that keeps it: `retained` (a failure kept for inspection) or, in M4, `kept` for a lineage handoff (§26.5). `Settle` gains `workspace: WorkspaceDisposition` (§28.2); the tracker sends `released` unless the run's policy says otherwise. A **sweeper** (`worker::workspace::sweep`, hourly) removes `retained` worktrees after 7 days and any worktree under `worker/ws/` that no journal row names. It never runs a blanket `git worktree prune` in a clone: of a clone's `worktrees/` entries it drops only its own, those whose `gitdir` resolves to a folder right under the real `worker/ws/`, once that folder is gone (M3-I r1). |
 
 On the control plane, `dispatch::prepare` (`src/control/dispatch.rs:689`) fills `Prepare.source = LocalClone { repo }` for a Git workspace on a worker whose `repos` has it, and the workspace key follows §3.8 exactly (`git:<repo>:isolated:<run>.<n>`): `place_in` builds `git:<repo>:<lineage or run>` today, which M3 corrects. A5's check (prepared head equals the spec's) is already there.
 
@@ -4383,7 +4383,7 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`. 
 | `execution.min_disk` | `2048` (MB) | control plane | Row 12. |
 | `execution.withdraw_after` | `120` (s) | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
 | `execution.declined_for` | `600` (s) | control plane | Row 0 (M3r1-S3). |
-| `execution.rex` | `auto` | each worker | §22.3 (M1's `cli` default changes). |
+| `execution.rex` | `cli` | each worker | §22.3: `cli` until the Api backend is qualified on real hardware, then `auto` (M3-C r1, the lead's decision). |
 | `execution.admission` | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | control plane | §20.1 (r2-A3). An object: a missing key takes its default; 0 turns that limit off; any other key, or a value that isn't a non-negative integer, is refused when it's set. |
 | `execution.events_keep`, `execution.events_drop` | `604800`, `2592000` (s: 7 and 30 days) | control plane | §21.6. |
 | `execution.changes_keep` | `604800` (s: 7 days) | control plane | §21.5. |
@@ -4672,13 +4672,14 @@ pub struct ChangesPage {
 2. **Later pages** carry `(cursor, kind, last id)` in their token, and read objects after it. They read current state, not state as of the cursor.
 3. **No hole.** Anything that changed after the cursor was read has a change row after it, so the first `changes` call from `cursor` delivers it, even if a page already showed it. Clients keep the object from the higher `seq` (§21.8), so seeing a newer object twice is harmless. This is the "no hole between last page and first delta" WH-FLEET §4 asks for, without holding a read transaction across requests.
 4. A page token from another epoch, or whose cursor fell below the floor or above `MAX(seq)` (§21.5), is 410 `cursor_expired`.
+5. **(M3-D r1)** A subject whose object can't be built from what the store holds (a grant that isn't JSON) is left out of the page and logged with a correlation; the page is served. A provider's pool is left out until M5 serves its change rows (§17.2).
 
 ### 21.4 `GET /api/v1/changes`
 
 `?cursor=<c>&limit=500&wait_ms=25000&kinds=…&docket=…`.
 
 1. Parse the cursor: another epoch, `seq < floor`, or **`seq > MAX(seq)`** (a store restored by copying keeps its sequence below a client's cursor, M3r1-S14) is **410** `cursor_expired` ("Take a fresh snapshot"). A malformed one is 400.
-2. Read rows with `seq > cursor's seq`, in order, up to `limit` rows **scanned**, keeping those that match `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction.
+2. Read rows with `seq > cursor's seq`, in order, up to `limit` rows **scanned**, keeping those that match `kinds` and `docket`. **Collapse:** a subject that appears more than once in the page is sent once, at its last row's place. Each change's `object` is the subject's current one, read in the same read transaction. **(M3-D r1)** A subject whose object can't be built is sent as a `remove` and logged with a correlation; only the database's own failure (busy, full, broken) fails a page, as 503.
 3. `next` is the cursor of **the highest seq scanned**, matched or not (M3r1-S14), so a filtered poll never rescans the tail; `more` says whether a row past it exists.
 4. **Long poll.** With no matching row after the cursor: **arm** the wait on `Store::changed` first (`Notify::notified()` created and enabled before reading, since `notify_waiters` doesn't reach a waiter that arms later), **then** read once more, release the reader, and wait up to `wait_ms` (≤ 25,000) (M3r1-S14). Answer an empty page at the deadline. A new request from the same client replaces nothing: they're independent reads.
 5. Every page rechecks the caller (WH-FLEET §4: "recheck grants on every page"). In M3 the only principal with access is the owner; a run token gets 403 (§9.6 has no route here).
@@ -4688,6 +4689,7 @@ pub struct ChangesPage {
 ### 21.5 Feed compaction and epochs
 
 - **Floor.** `control::compact::changes`, hourly, deletes `exec_changes` rows older than `execution.changes_keep` (7 days) but always keeps the newest 100,000, in batches of 5,000 per transaction under the lock. It writes meta `exec.changes_floor` = the lowest kept `seq` − 1. A cursor below it gets 410.
+- **What goes, exactly (M3-D r1).** Only a prefix by `seq`: a row's age is its `at` (the subject's `updated_at`, or an entry's `at`, when the trigger wrote it), so an old row after a young one waits, and the floor says exactly what's gone. A row whose `at` is older than its writing (an observation's flip keeps its attempt's `updated_at`) may go sooner than 7 days after it was written: never a silent hole, at worst an earlier 410. At least the newest row always stays, and the feed's `MAX(seq)` is read as never below the floor, so a snapshot's cursor is never one that's already 410.
 - **Epoch.** Meta `exec.changes_epoch`, 16 random hex digits, made by the migration. Every older cursor gets 410 once it changes. A new epoch never reuses an old one's sequence within one store: `seq` is `AUTOINCREMENT`.
 - **A restored store rotates it (M3r1-S14).** At its first open the hub writes a random `exec.store_instance` (32 hex) into `meta` and a copy into `<WH_STATE>/store-instance`, a file beside the database, outside it. At every open, `Store::open` compares them: a database copied from a backup brings an old `store_instance` that doesn't match the file (or there's no file), so the hub makes a new epoch, a new `store_instance` in both places, and raises `exec.authority` (WH-FLEET §13), before serving anything. And `wh store restore <backup>` (the CLI is M3-F's, `Store::restore_from` M3-A's), run with the hub stopped, copies the backup into place and does the same explicitly, saying so.
 - **What the check sees, and what it can't (M3-A r1).** A store older than M3 copied over an M3 store (no `exec.store_instance`, the file present) rotates too. `restore_from` copies the backup beside the store, checks it (`meta` and `entries`, SQLite's `quick_check`) and rotates the copy before anything is replaced; then the live store and its `-wal` and `-shm` move aside as `wheelhouse.db.before-restore`, and it says when the copy's `exec.control_id` differs. A whole-folder restore (Time Machine, `cp -R` of `WH_STATE`) brings the file with it, so it can't be told from a restart: `wh store restore` is the supported path, and after a folder restore the owner runs `wh store rotate` (M3-F), which rotates the epoch and raises the authority as a restore does.
@@ -4704,6 +4706,14 @@ pub struct ChangesPage {
 ```sql
 ALTER TABLE exec_cursors ADD COLUMN floor INTEGER NOT NULL DEFAULT 0;  -- events at or below it were dropped (§21.6)
 ```
+
+**Batches and their cost (M3-D r1).** Each batch holds to 5,000 rows and 2 MiB of event bytes (its first row always goes, however large), in its own transaction under the lock, which is let go between batches. Ended attempts are found by an index of their own, made at every open right after `migrate_m3`, partial so no query of another phase reads it (the attention list keeps `exec_attempts_active`):
+
+```sql
+CREATE INDEX IF NOT EXISTS exec_attempts_ended ON exec_attempts(ended_at) WHERE phase = 'ended';
+```
+
+A held attempt (V8) keeps its events whole until it's released; a live stream a conflict stopped keeps its marker, as a tombstone, so it stays stopped. Every resend found at or below a floor is counted (`compact::below_floor_seen`), and compaction's hourly log line gives the hour's count.
 
 Receipts aren't events: their blobs, named by the record, are never compacted. An event whose `entry` names a record entry loses only its bytes; the entry has everything a reader needs. A worker's journal trims on ack as it does now (§10.5), so the only thing a below-floor resend can be is a worker restored from an old backup, which §10.4's Register reconciles anyway. The floor's check is a line in `admit::batch` (M3-B's file), sent by M3-D (M3r1-B4).
 
@@ -4915,22 +4925,23 @@ pub struct ApiRex {
 | Operation | Api backend (rex-rs 0.1.1, API revision 31) | Cli backend (unchanged) |
 | --- | --- | --- |
 | ids | `server.status` → `host_id` (instance), `instance_id` (boot), on each connection and reconnection | `rex api server.status` on the follower's reconnect (N5) |
-| create, no session yet | `api::session::Create { label: Some(session_label), initial_windows: [InitialWindow { window_label: Some(label), layout: Layout::terminal(ShellOptions::command(argv).cwd(cwd)) }], idempotency_key: Some(key) }`, then `client.attach(session_id)`. No `env` option: nothing secret or per-run goes into Rex's saved environment (§3.12) | `Rex::start` (`rex new`) |
+| create, no session yet | `api::session::Create { label: Some(session_label), initial_windows: [InitialWindow { window_label: Some(label), layout: Layout::terminal(ShellOptions::command(argv).cwd(cwd)).label(label) }], idempotency_key: Some(key) }`. No `client.attach`: every connection calls `session.attach_all` (scope `all`), which lets it call methods on every session without joining one (M3-C). No `env` option: nothing secret or per-run goes into Rex's saved environment (§3.12) | `Rex::start` (`rex new`) |
 | create, in a session | `api::session::NewWindow { session_id, window_label: Some(label), layout, idempotency_key: Some(key) }`; `Place::Beside` is `api::session::NewSplit { …, idempotency_key }` beside the anchor | `Rex::run_in` |
 | outcomes | `Ok(output)`: `Created` with its ids. A server error with a status that says it refused (`err.code()` not found, invalid, conflict): `NotCreated`. `Error::ConnectionLost`, a timeout, or any other error: §22.5, then `Unknown`. | M0's three outcomes |
 | rename | `api::session::SetBlockLabel` (cosmetic, never fails a launch) | `block rename` |
 | close | `api::block::Close` (`block.close`) | `close_block` |
 | records | `call_block(block, terminal::ProgramStatus {})` | `rex api … program_status` |
 | foreground | `call_block(block, terminal::Process {})` | `com.superlogical.terminal.process` |
-| capture | `call_block(block, terminal::Format::default())` (the screen) | `rex capture` |
-| type_text | `call_block(block, terminal::Write { data })` with bracketed paste, then a `Write` of Enter, then the same `check: true` read `runtime::Runtime::submit_checked` does; a lost connection after the paste is `Typed::Maybe` | `Rex::paste`, `submit` |
+| capture | rex-rs's `Terminal::format` (text, trimmed): replies of at most `max_bytes`, the rest by `blob_read`, since Rex refuses a reply past its 1 MiB message cap and a long-lived pane's scrollback is larger; then the last lines, as `rex capture --trim` (M3-C r1) | `rex capture` |
+| type_text | the same `check: true` read `runtime::Runtime::submit_checked` does; `block.event` paste (Rex brackets it when the program asked); then Enter as Rex's key event, a press then a release, as `rex send-key enter` sends it, retried on a new connection when one dropped. A failure after the paste is `Typed::Maybe`, never a second paste (M3-C r1) | `Rex::paste`, `submit` |
+| keys | `block.event` key events, a press then a release each, with the fields `rex send-key` sends (`key`, `text`, `unshifted_codepoint`), so a program in the kitty keyboard protocol reads what the CLI would give it (M3-C r1) | `rex send-key` |
 | inventory | the follower's mirror (§22.4) | the follower's mirror |
 
-`RuntimeCap` from the Api backend says `create_idempotency: server_lifetime`; from the Cli backend, `none` (§8.4).
+`RuntimeCap` from the Api backend says `create_idempotency: server_lifetime` once its creates carry the key; before that, and from the Cli backend, `none` (§8.4, M3-C r1).
 
 ### 22.3 Choosing the backend, and falling back
 
-`execution.rex` (`auto`, `api`, `cli`) changes its default from `cli` to `auto` in M3.
+`execution.rex` (`auto`, `api`, `cli`) keeps its default, `cli`, in this release (M3-C r1, the lead's decision, amending X18). `auto` moves every hub's local follower to rex-rs, not only fleet runs, and the Api backend has no end-to-end coverage yet (`WH_REX` keeps the CLI in e2e) and hasn't run against real Claude Code or Antigravity. The default moves to `auto` after that qualification on the user's hardware. `auto` and `api` work as built meanwhile, and M3-Q's P01 on the Api backend stays.
 
 | Setting | At worker boot, and after every Rex restart (a new `instance_id`) |
 | --- | --- |
@@ -4946,7 +4957,7 @@ The hub's follower of the local Rex server (`runtime::rex::follow` → `follow_s
 
 1. Subscribe first (`client.events()`), then `session.attach_all`: its sessions and the `seq` it was read at; then `session.view` for each, and `program_status` and `process` for each block, as `follow_once`'s `snapshot` does. Apply the snapshot to the mirror with the same `install` (`src/runtime/rex.rs:796`).
 2. Then apply events with `seq` above the snapshot's, in order, through the same `apply_event_on` (`src/runtime/rex.rs:1095`), fed each event's JSON (`serde_json::to_value(&event.event)`, which is the frame `rex events` prints). The mirror, M0's coverage, `agents::reconcile` and the worker's `Observe` don't change.
-3. `Error::EventsLost(n)` (the subscriber fell behind): every session's coverage goes partial (as `resync_all`), then a fresh `attach_all` snapshot. Never silently missed (I07).
+3. `Error::EventsLost(n)` (the subscriber fell behind): the server's link and every pane on it go partial, and every session on it unread (`Failed`), so a pane made in the window and missing from the mirror is unknown, never gone (M3-C r1). Then a fresh `attach_all` snapshot. Never silently missed (I07).
 4. `Error::ConnectionLost`: `lost()` as today (`src/runtime/rex.rs:683`); reconnect; read `server.status`; a changed `instance_id` re-runs §8.6's recovery (B4, B5), as the Cli backend's reconnect does.
 5. Remote Rex hosts (`follow_hosts`, `src/runtime/rex.rs:1149`, basic `rex -S` hosts) keep the CLI in M3: they're legacy, and rex-rs would need its `tls` feature and Tailscale endpoints there (§17.2).
 
@@ -4958,7 +4969,7 @@ Rex dedupes an `idempotency_key` only against an earlier **successful** call by 
 
 1. The key is `wh-<binding id>-<spawn>` (§8.4), journaled with the intent in `wj_launches.idempotency_key` before the call (§8.3 step 1). It's sent on every create, so a resend Rex does dedupe costs nothing.
 2. **Never resend while the first call may still be running.** On `Error::Timeout` (rex-rs: "the server may still finish it", `error.rs:147`), the worker waits for the call's own reply or for the connection's close; it doesn't resend meanwhile.
-3. **A lost reply, same server:** once the connection has closed (`ConnectionLost`), the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to, it **looks first**: `session.view` of the target session for a block labeled with the launch's unique name, or a wrapper status record whose `title` is its correlation (§8.3 step 2). Found: the outcome is `Created` with those ids, and nothing is sent. Not found, with that read complete: it sends the same call with the same key **once**. Rex returns the first call's answer if it ran and still dedupes, or creates now. A read that fails, or a second failure, is `Unknown` (`CreateUncertain`, A9).
+3. **A lost reply, same server:** once the connection has closed (`ConnectionLost`), the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to, it **looks first**, reading every terminal pane of the target session (`session.list_blocks`) and its status, and matching as the sweep does (`worker::recover`'s `facts`, M3-C r1): the pane whose wrapper status record has its correlation as `title` (§8.3 step 2); else the one pane with the launch's name, when no other pane has the name, no other create in flight makes it, it isn't held for another launch (the partition), and it carries no wrapper's record. Found: the outcome is `Created` with those ids, and nothing is sent. A name that can't be told is `Unknown`. Not found, with that read complete: it sends the same call with the same key **once**, but only when the first call didn't go past its wait (`waits.create`) before its connection closed, since such a call may still run on the server, and only when it has a key (M3-C r1). Rex returns the first call's answer if it ran and still dedupes, or creates now. A read that fails, a call past its wait, a call with no key, or a second failure is `Unknown` (`CreateUncertain`, A9), for §8.6's recovery.
 4. **A Rex restart in between** (another `instance_id`): never resend. The outcome is `Unknown` (A9), and §8.6's recovery finds the pane by the wrapper's status record and correlation, or proves it absent, as it does for the Cli backend today.
 5. **A new spawn** (A8a, or §8.5 rule 6) has a new key (`…-2`): a key is never reused across spawns.
 6. The key is never a reason to skip the journal's intent, and a create with a key is never treated as "can't have happened" without §8.6's evidence. So a second pane with one correlation (A26) can't come from a resend: the look in step 3 sees the first. `rex::testing::MockServer` can script drops and replies (`on`, `drop_controls`) but doesn't implement keys, so M3-C's tests exercise this logic, not Rex's dedupe.
@@ -6160,7 +6171,7 @@ Decided in round 1 (X1 to X26), each marked **[decided here]** in its section; i
 | X15 | The change feed's rows are written by SQLite triggers; the snapshot reads current objects after fixing its starting cursor (§21; ordering by X27). | No code path can forget a change row, and no read transaction spans HTTP requests. |
 | X16 | Event-store compaction: tombstones after 7 days, rows dropped and a per-stream floor after 30; a resend below the floor is acked and admits nothing (§21.6). | §10.5's "M3", keeping dedupe as long as a worker could resend. |
 | X17 | rex-rs from crates.io, `=0.1.1` (tag `v0.1.1`), no default features, with `serde`, `serde_json` and `bytes` raised to what it needs (§22.1). | Builds from a clean clone; the same library as deckhand; exact because it speaks exactly one API revision. |
-| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). | Every e2e suite keeps its stand-in; real Rex gets rex-rs. |
+| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). **Amended (M3-C r1, lead):** the default stays `cli` in this release, and moves to `auto` after the Api backend's hardware qualification. | Every e2e suite keeps its stand-in; real Rex gets rex-rs. Amended: `auto` would move every hub's follower to rex-rs on upgrade, before the Api backend has run end to end or against real agents. |
 | X19 | The key is best-effort: a create is resent once, only to the same `instance_id`, only after the connection closed and `session.view` shows nothing, never on a timeout (§22.5, M3r1-S13). | Rex states no dedupe window; across a restart, and whenever in doubt, the journal decides. |
 | X20 | Controllers take new work only where `execution.control` is unset, and where `controllers::on` and `may_run` allow (§25.1, M4r1-B4). Jordan confirmed it (#23). | One consumer per source; the laptop's in-flight `D-` work finishes where it is (D3). |
 | X21 | Every outward write is an effect; a preflight lookup before every send, by X47's rules; leases on every push; one in flight per repo (§25). | T15 and T14 without trusting the ledger's own memory; a restore is safe (T20). |

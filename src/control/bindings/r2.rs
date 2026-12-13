@@ -29,7 +29,7 @@ async fn r2_the_ttl_is_checked_again_right_before_the_key() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let (_d, _a, b, pin, _, bound, block) = running("r2ttl").await;
     let base = keys(&b, &block).len();
-    pane(&b, &block, blocked("perm-1", "2026-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-1", "2099-12-13T10:00:01Z", "Bash: ls", "claude-code"), None).await;
     let held = crate::approve::Answering::take(&block).expect("the pane's answer lock");
     let release = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -39,7 +39,7 @@ async fn r2_the_ttl_is_checked_again_right_before_the_key() {
         nonce: DeliveryId(cs::new_id()),
         binding: bound.binding_id,
         generation: bound.generation,
-        prompt: digest("perm-1", "2026-12-13T10:00:01Z", "Bash: ls"),
+        prompt: digest("perm-1", "2099-12-13T10:00:01Z", "Bash: ls"),
         choice: AnswerChoice::Approve,
         issued_at_ms: crate::fleet::link::now_ms() as u64 - 28_500,
         ttl_ms: 30_000,
@@ -61,14 +61,14 @@ async fn r2_the_keys_are_the_matched_prompts_own_agents() {
         &b,
         &block,
         json!([
-            { "id": "a-root", "state": "idle", "app": "claude-code", "updated_at": "2026-12-13T10:00:02Z" },
-            { "id": "perm-2", "state": "blocked", "kind": "permission", "app": "codex", "msg": "Bash: ls", "updated_at": "2026-12-13T10:00:02Z" },
+            { "id": "a-root", "state": "idle", "app": "claude-code", "updated_at": "2099-12-13T10:00:02Z" },
+            { "id": "perm-2", "state": "blocked", "kind": "permission", "app": "codex", "msg": "Bash: ls", "updated_at": "2099-12-13T10:00:02Z" },
         ]),
         None,
     )
     .await;
     let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
-    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), digest("perm-2", "2026-12-13T10:00:02Z", "Bash: ls")))).await;
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), digest("perm-2", "2099-12-13T10:00:02Z", "Bash: ls")))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
     assert!(v["why"].as_str().unwrap().contains("Codex"), "{v}");
     assert_eq!(keys(&b, &block).len(), base);
@@ -82,14 +82,14 @@ async fn r2_a_second_tap_after_an_uncertain_answer_is_told_so() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let (_d, a, b, _pin, docket, bound, block) = running("r2unsure").await;
     let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
-    pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
     b.world.edit(|w| w["drop_keys_reply"] = json!(true));
-    let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), digest("perm-6", "2026-12-13T10:00:06Z", "Bash: ls")))).await;
+    let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), digest("perm-6", "2099-12-13T10:00:06Z", "Bash: ls")))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
     b.world.edit(|w| w["drop_keys_reply"] = json!(false));
     let pressed = keys(&b, &block).len();
-    pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
-    let seen = json!({ "record": "perm-6", "updated_at": "2026-12-13T10:00:06Z", "msg": "Bash: ls", "nonce": cs::new_id() });
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
+    let seen = json!({ "record": "perm-6", "updated_at": "2099-12-13T10:00:06Z", "msg": "Bash: ls", "nonce": cs::new_id() });
     let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/approve"), Some(seen)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let said = v["error"].as_str().unwrap_or_default();
@@ -106,18 +106,18 @@ async fn r2_a_second_tap_after_an_uncertain_answer_is_told_so() {
 async fn r2_a_nonce_is_one_control_planes_never_anothers() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let (_d, a, b, pin, _, bound, block) = running("r2nonce").await;
-    pane(&b, &block, blocked("perm-6", "2026-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: ls", "claude-code"), None).await;
     b.world.edit(|w| w["drop_keys_reply"] = json!(true));
     let n6 = DeliveryId(cs::new_id());
     let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
-    let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(n6, digest("perm-6", "2026-12-13T10:00:06Z", "Bash: ls")))).await;
+    let (s, _) = owner(&a.shared, "POST", &uri, Some(ask(n6, digest("perm-6", "2099-12-13T10:00:06Z", "Bash: ls")))).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "this control plane's: uncertain");
     b.world.edit(|w| w["drop_keys_reply"] = json!(false));
     let replay = Answer {
         nonce: n6,
         binding: bound.binding_id,
         generation: 1,
-        prompt: digest("perm-6", "2026-12-13T10:00:06Z", "Bash: ls"),
+        prompt: digest("perm-6", "2099-12-13T10:00:06Z", "Bash: ls"),
         choice: AnswerChoice::Approve,
         issued_at_ms: crate::fleet::link::now_ms() as u64,
         ttl_ms: 30_000,
