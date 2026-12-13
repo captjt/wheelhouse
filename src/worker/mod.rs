@@ -480,7 +480,16 @@ pub async fn run_embedded(shared: crate::hub::Shared) {
     if let Some(l) = LATER.get() {
         l.set(Arc::new(observe::MirrorObserve(shared)));
     }
-    let releases = tokio::spawn(workspace::run(w.clone()));
+    // Stopped with the worker, even when its run unwinds.
+    let _releases = AbortOnDrop(tokio::spawn(workspace::run(w.clone())));
     w.run().await;
-    releases.abort();
+}
+
+/// A task aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

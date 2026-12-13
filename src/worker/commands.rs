@@ -17,6 +17,8 @@ use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, O
 
 /// What a Prepare's check came to, beyond a refusal.
 enum Prepared {
+    /// A Prepare for an offer prepared, or being prepared, already.
+    Again,
     /// A folder, ready now.
     Folder(String),
     /// An isolated worktree, made by a task of its own.
@@ -120,11 +122,20 @@ impl Worker {
         // Read before the journal's lock: the mirror is the hub's (§5.4).
         let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
+        // The key the reservation keeps is checked against the workspace
+        // offered, so what the key says is the spec's (M3-I r1, S7).
+        let misfit = super::workspace::key_fits(&o.workspace, &o.workspace_key.0, o.attempt).err();
+        if let Some(why) = &misfit {
+            say!("worker: {}'s Offer is declined: {why}", o.attempt);
+        }
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             let decline = |reason, permanent| t.event(control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason, permanent }).map(|_| false);
             if t.fenced(control, o.attempt)? {
                 return decline(ReasonCode::CanceledByOwner, true);
+            }
+            if misfit.is_some() {
+                return decline(ReasonCode::UnsupportedMode, true);
             }
             if stopped {
                 return decline(ReasonCode::Declined, false);
@@ -165,7 +176,8 @@ impl Worker {
     /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
-        let space = self.mem(|m| m.spaces.get(&p.offer).map(|s| s.0.clone()));
+        let (space, ready) = self.mem(|m| m.spaces.get(&p.offer).map(|s| (Some(s.0.clone()), s.1.is_some())).unwrap_or_default());
+        let making = self.making_now(p.attempt);
         let stream = Stream::Attempt { attempt: p.attempt };
         let prepared = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -174,6 +186,13 @@ impl Worker {
             if t.reservation(p.offer)?.is_some_and(|r| r.control != control) {
                 let detail = "this worker holds no such offer for this control plane".to_string();
                 return t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason: ReasonCode::OfferExpired, permanent: false, detail }).map(|_| None);
+            }
+            // A second Prepare for what's being prepared, prepared already,
+            // or bound, is ignored: what the first made stands, and its
+            // reservation with it (M3-I r1, S5).
+            let state = t.reservation(p.offer)?.map(|r| r.state);
+            if matches!(state, Some(ReservationState::Preparing | ReservationState::Launched)) || (state == Some(ReservationState::Held) && (ready || making)) {
+                return Ok(Some(Prepared::Again));
             }
             let failed = |reason, permanent, detail: String| {
                 t.set_reservation(p.offer, ReservationState::Released)?;
@@ -197,6 +216,7 @@ impl Worker {
             }
         })?;
         match prepared {
+            Some(Prepared::Again) => say!("worker: a second Prepare for {} is ignored: it's prepared, or being prepared, already", p.attempt),
             Some(Prepared::Folder(cwd)) => self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&p.offer) {
                     s.1 = Some(cwd);
@@ -541,8 +561,10 @@ impl Worker {
     /// worktree is removed, unless the end retains or keeps it; a folder is
     /// never touched.
     fn settle(&self, control: ControlId, cmd: &WireCommand, s: &Settle) -> Result<()> {
-        // Noted before the reservation ends, so no look sees the end without it.
-        self.keep_workspace(s.attempt, s.workspace, &crate::time::now_ms())?;
+        // Noted before the reservation ends, so no look sees the end without
+        // it; only for this control plane's own isolated attempt. Whatever
+        // it says, a worktree whose pane is still open stays until it closes.
+        self.keep_workspace(control, s.attempt, s.workspace, &crate::time::now_ms())?;
         let blocks = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(r) = t.reservation_of(control, s.attempt)? {

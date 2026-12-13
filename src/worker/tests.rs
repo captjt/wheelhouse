@@ -2198,8 +2198,9 @@ async fn capabilities_report_slots_repos_and_disk() {
 /// §18.11, T09's clean Git, end to end: an isolated workspace prepared
 /// from the configured clone (a scratch one), its pane made in the
 /// worktree, and the real wrapper running the agent there, though the
-/// Activate's Launch named no folder. The tracker's `Settle` ends it, and
-/// the worktree goes, from the clone's list too.
+/// Activate's Launch named no folder. The tracker's `Settle` ends it with
+/// the pane still open, so the worktree stays; once the pane closes, it
+/// goes, from the clone's list too.
 #[tokio::test]
 async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     use crate::execution::spec::IsolationMode;
@@ -2250,7 +2251,15 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     assert!(line.contains(&format!("pwd={} ", real.display())) || line.contains(&format!("pwd={} ", wt.display())), "{line}");
     assert_eq!(std::fs::read_to_string(wt.join("README.md")).unwrap(), "acme/api\n");
 
-    h.apply(Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed, workspace: None })).await;
+    // The tracker's end with the pane still open (`/clear`, say): kept.
+    h.apply(Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::NewSession, workspace: None })).await;
+    assert!(crate::worker::workspace::release(&h.w).await.unwrap().is_empty(), "its pane is open");
+    assert!(wt.join("README.md").is_file());
+    // Once the pane closes, it goes.
+    let l = h.launch(binding);
+    let block = l.block().unwrap().to_string();
+    h.w.rex.close(l.session().unwrap(), &block).await.unwrap();
+    h.until("the mirror shows the pane closed", || matches!(h.w.observe.pane(&block), Seen::Gone) && !h.w.fresh(&block)).await;
     assert_eq!(crate::worker::workspace::release(&h.w).await.unwrap(), std::slice::from_ref(&wt));
     assert!(!wt.exists());
     assert_eq!(scratch.worktrees().len(), 1, "{:?}", scratch.worktrees());

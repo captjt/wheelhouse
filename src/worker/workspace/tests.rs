@@ -109,10 +109,51 @@ fn wrapper(dir: &Path, name: &str, body: &str) -> PathBuf {
     p
 }
 
+/// The mirror as a test sets it: complete coverage, and each pane open
+/// (here) or closed (gone).
+#[derive(Default)]
+struct Panes(Mutex<HashMap<String, Option<crate::worker::observe::PaneView>>>);
+
+impl Panes {
+    fn open(&self, block: &str) {
+        let p = crate::worker::observe::PaneView { block: block.into(), session: "session:wh".into(), session_label: "wheelhouse".into(), current: true, ..Default::default() };
+        self.0.lock().unwrap().insert(block.into(), Some(p));
+    }
+
+    /// The mirror can't say: its server isn't followed now.
+    fn unknown(&self, block: &str) {
+        self.0.lock().unwrap().insert(block.into(), None);
+    }
+
+    fn close(&self, block: &str) {
+        self.0.lock().unwrap().remove(block);
+    }
+}
+
+impl crate::worker::observe::Observe for Panes {
+    fn coverage(&self) -> crate::mirror::Coverage {
+        crate::mirror::Coverage::Complete
+    }
+    fn connected(&self) -> bool {
+        true
+    }
+    fn pane(&self, block: &str) -> crate::worker::observe::Seen {
+        match self.0.lock().unwrap().get(block) {
+            Some(Some(p)) => crate::worker::observe::Seen::Here(p.clone()),
+            Some(None) => crate::worker::observe::Seen::Unknown,
+            None => crate::worker::observe::Seen::Gone,
+        }
+    }
+    fn panes(&self) -> Vec<crate::worker::observe::PaneView> {
+        self.0.lock().unwrap().values().flatten().cloned().collect()
+    }
+}
+
 struct H {
     _dir: crate::hub::TestDir,
     s: Scratch,
     w: Worker,
+    panes: Arc<Panes>,
     control: ControlId,
     seq: Mutex<u64>,
 }
@@ -130,12 +171,13 @@ impl H {
         settings.workspace.clones = Some([("acme/api".to_string(), s.clone.clone())].into());
         settings.workspace.env = HERMETIC.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         tune(&mut settings, &s);
-        let w = H::open(&dir.0, settings);
-        H { _dir: dir, s, w, control: ControlId(random_id()), seq: Mutex::new(0) }
+        let panes = Arc::new(Panes::default());
+        let w = H::open(&dir.0, settings, panes.clone());
+        H { _dir: dir, s, w, panes, control: ControlId(random_id()), seq: Mutex::new(0) }
     }
 
-    fn open(dir: &Path, settings: WorkerSettings) -> Worker {
-        Worker::open(&dir.join("worker"), settings, Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default())).unwrap()
+    fn open(dir: &Path, settings: WorkerSettings, panes: Arc<Panes>) -> Worker {
+        Worker::open(&dir.join("worker"), settings, panes, crate::worker::rex::RexAdapter::open(Default::default())).unwrap()
     }
 
     fn cmd(&self, body: Command) -> WireCommand {
@@ -155,11 +197,19 @@ impl H {
 
     /// Offer an attempt with `ws`, and Prepare it from `source`.
     async fn offer_and_prepare(&self, ws: WorkspaceSpec, source: Option<CodeSource>) -> (AttemptRef, OfferId) {
+        let (a, offer) = self.offer(ws, None).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000 })).await;
+        (a, offer)
+    }
+
+    /// Offer an attempt with `ws`, under `key` or the one §3.8 gives it.
+    async fn offer(&self, ws: WorkspaceSpec, key: Option<&str>) -> (AttemptRef, OfferId) {
         let a = AttemptRef { run: RunId(random_id()), n: 1 };
         let offer = OfferId(random_id());
-        let key = match &ws {
-            WorkspaceSpec::Git { repo, .. } => format!("git:{repo}:isolated:{a}"),
-            WorkspaceSpec::Folder { path } => format!("folder:{}:{path}", self.w.worker),
+        let key = match (&ws, key) {
+            (_, Some(k)) => k.replace("<a>", &a.to_string()).replace("<run>", &a.run.hex()),
+            (WorkspaceSpec::Git { repo, mode, .. }, None) => format!("git:{repo}:{}:{a}", word(mode)),
+            (WorkspaceSpec::Folder { path }, None) => format!("folder:{}:{path}", self.w.worker),
         };
         self.apply(Command::Offer(Offer {
             offer,
@@ -174,7 +224,6 @@ impl H {
             ttl_ms: 60_000,
         }))
         .await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000 })).await;
         (a, offer)
     }
 
@@ -200,7 +249,7 @@ impl H {
     async fn answered(&self, a: AttemptRef) -> Value {
         for _ in 0..600 {
             let done = self.kinds(a).iter().any(|k| k == "prepared" || k == "prepare_failed");
-            if done && !making().contains(&self.w.ws_path(a)) {
+            if done && !making().contains(&a) {
                 return self.events(a).into_iter().rev().find(|e| e["type"] == "prepared" || e["type"] == "prepare_failed").unwrap();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -483,8 +532,8 @@ async fn a_head_that_doesnt_check_out_clean_here_is_refused() {
 /// refuses it, whatever the volume, and removes what it made.
 #[tokio::test]
 async fn a_worktree_that_comes_out_dirty_is_refused() {
-    // `-C <clone> -c … -c … worktree add --quiet --detach <path> <head>`: the path is the 11th.
-    let body = "if [ \"$7\" = worktree ] && [ \"$8\" = add ]; then {real} \"$@\" || exit $?; echo stray > \"${11}/stray.txt\"; exit 0; fi";
+    // `… worktree add --quiet --detach <path> <head>`: the path follows `--detach`.
+    let body = "case \" $* \" in *\" worktree add \"*) {real} \"$@\" || exit $?; next=; for x; do [ -n \"$next\" ] && { wt=$x; break; }; [ \"$x\" = --detach ] && next=1; done; echo stray > \"$wt/stray.txt\"; exit 0;; esac";
     let h = H::new("dirtied", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-dirty", &body.replace("{real}", &real_git())));
     let (a, _) = h.prepare(&h.s.first).await;
     let (reason, permanent, detail) = refusal(&h.answered(a).await);
@@ -498,7 +547,7 @@ async fn a_worktree_that_comes_out_dirty_is_refused() {
 /// retried, never permanent (M3r1-S15).
 #[tokio::test]
 async fn a_git_lock_in_the_clone_is_retryable() {
-    let body = "[ \"$7\" = worktree ] && { echo \"fatal: Unable to create '$2/.git/index.lock': File exists.\" >&2; echo \"Another git process seems to be running in this repository\" >&2; exit 128; }";
+    let body = "case \" $* \" in *\" worktree add \"*) { echo \"fatal: Unable to create '$2/.git/index.lock': File exists.\" >&2; echo \"Another git process seems to be running in this repository\" >&2; exit 128; };; esac";
     let h = H::new("locked", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-locked", body));
     let (a, _) = h.prepare(&h.s.first).await;
     let (reason, permanent, detail) = refusal(&h.answered(a).await);
@@ -513,7 +562,7 @@ async fn a_git_lock_in_the_clone_is_retryable() {
 /// the clone lacks, at once, each fetch logged as it starts and ends.
 #[tokio::test]
 async fn fetches_on_one_clone_are_serialized() {
-    let body = "if [ \"$3\" = fetch ]; then echo start >> \"$WS_LOG\"; sleep 0.4; {real} \"$@\"; rc=$?; echo end >> \"$WS_LOG\"; exit $rc; fi";
+    let body = "case \" $* \" in *\" fetch \"*) echo start >> \"$WS_LOG\"; sleep 0.4; {real} \"$@\"; rc=$?; echo end >> \"$WS_LOG\"; exit $rc;; esac";
     let h = H::new("serial", |s, scratch| {
         s.workspace.git = wrapper(&scratch.root, "git-slow-fetch", &body.replace("{real}", &real_git()));
         s.workspace.env.push(("WS_LOG".into(), scratch.root.join("fetches.log").to_string_lossy().into_owned()));
@@ -583,7 +632,7 @@ async fn every_end_releases_its_worktree() {
     // A new boot voids what never launched (§8.6 step 1); the launched one stays.
     let (held, _) = prepared(&h).await;
     let settings = h.w.settings.clone();
-    let reopened = H::open(&h._dir.0, settings);
+    let reopened = H::open(&h._dir.0, settings, h.panes.clone());
     assert_eq!(release(&reopened).await.unwrap(), [reopened.ws_path(held)]);
     assert!(reopened.ws_path(launched).is_dir());
 }
@@ -593,7 +642,7 @@ async fn every_end_releases_its_worktree() {
 /// removed by the prepare itself.
 #[tokio::test]
 async fn a_cancel_while_preparing_leaves_nothing() {
-    let body = "[ \"$3\" = fetch ] && sleep 0.5";
+    let body = "case \" $* \" in *\" fetch \"*) sleep 0.5;; esac";
     let h = H::new("cancel", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-slow", body));
     let head = h.s.push("late.txt", "late\n");
     let (a, _) = h.prepare(&head).await;
@@ -607,12 +656,12 @@ async fn a_cancel_while_preparing_leaves_nothing() {
     assert_eq!(h.kinds(a), ["reserved", "preparing", "stopped"]);
     // The prepare's own end: it finishes, says nothing, and removes what it made.
     for _ in 0..400 {
-        if !making().contains(&h.w.ws_path(a)) {
+        if !making().contains(&a) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!making().contains(&h.w.ws_path(a)));
+    assert!(!making().contains(&a));
     assert_eq!(h.kinds(a), ["reserved", "preparing", "stopped"]);
     assert!(!h.w.ws_path(a).exists());
     assert_eq!(h.s.worktrees().len(), 1, "{:?}", h.s.worktrees());
@@ -647,35 +696,20 @@ async fn a_retained_worktree_is_swept_after_seven_days() {
     assert_eq!(h.s.worktrees().len(), 1);
 }
 
-/// M4's `kept` (a lineage's handoff) is never swept by age.
+/// The sweep removes only what the worker made and nothing names (S3, S1):
+/// a link where a worktree was (the link alone, never followed), and the
+/// clone's entry for a worktree removed by hand. A name that isn't an
+/// attempt's, or an attempt this journal never reserved, is left; a keep
+/// whose worktree is gone is forgotten.
 #[tokio::test]
-async fn a_kept_worktree_stays() {
-    let h = H::new("kept", |_, _| {});
-    let (a, _) = prepared(&h).await;
-    h.apply(Command::Settle(Settle {
-        attempt: a,
-        outcome: crate::execution::codes::Outcome::Exited,
-        reason: ReasonCode::AgentExited,
-        workspace: Some(WorkspaceDisposition::Kept),
-    }))
-    .await;
-    let clock = FakeClock::at(&crate::time::now_ms());
-    clock.advance(30 * 24 * 3600 * 1000);
-    assert!(sweep(&h.w, &clock).await.unwrap().is_empty());
-    assert_eq!(h.listed(), [(a.to_string(), "kept".to_string())]);
-}
-
-/// The sweep removes what no journal row names (a folder nothing reserved,
-/// a stray file, a link: never followed), forgets a keep whose worktree is
-/// gone, and prunes the clone's record of a worktree removed by hand.
-#[tokio::test]
-async fn the_sweep_removes_what_nothing_names_and_prunes_the_clone() {
+async fn the_sweep_removes_only_what_the_worker_made() {
     let h = H::new("sweep", |_, _| {});
-    let (a, _) = prepared(&h).await;
+    let (gone, offer) = prepared(&h).await;
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    // Removed by hand: the clone still lists it until its entry is dropped.
+    std::fs::remove_dir_all(h.w.ws_path(gone)).unwrap();
     let (b, offer) = prepared(&h).await;
     h.w.tx(|t| t.set_reservation(offer, ReservationState::Launched)).unwrap();
-    // Removed by hand: the clone still lists it until a prune.
-    std::fs::remove_dir_all(h.w.ws_path(a)).unwrap();
     assert_eq!(h.s.worktrees().len(), 3);
     let root = h.w.ws_root();
     std::fs::create_dir_all(root.join("leftover/deep")).unwrap();
@@ -684,16 +718,30 @@ async fn the_sweep_removes_what_nothing_names_and_prunes_the_clone() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), "mine").unwrap();
     std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    // A link under an attempt's name this worker reserved and ended.
+    let (linked, offer) = h.offer(H::git_spec("acme/api", &h.s.first, IsolationMode::Isolated), None).await;
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    std::os::unix::fs::symlink(&outside, h.w.ws_path(linked)).unwrap();
+    // An attempt's name this journal never reserved.
+    let foreign = AttemptRef { run: RunId(random_id()), n: 1 };
+    std::fs::create_dir_all(h.w.ws_path(foreign)).unwrap();
     let ghost = AttemptRef { run: RunId(random_id()), n: 2 };
-    h.w.keep_workspace(ghost, Some(WorkspaceDisposition::Retained), &crate::time::now_ms()).unwrap();
+    let keep = serde_json::to_string(&Keep { disposition: WorkspaceDisposition::Retained, at: crate::time::now_ms() }).unwrap();
+    h.w.journal(|j| j.set_meta(&keep_key(ghost), &keep)).unwrap();
     let clock = FakeClock::at(&crate::time::now_ms());
-    let mut gone = sweep(&h.w, &clock).await.unwrap();
-    gone.sort();
-    assert_eq!(gone, [root.join("leftover"), root.join("link"), root.join("stray.txt")]);
-    assert_eq!(entries(&root).into_iter().map(|e| e.0).collect::<Vec<_>>(), [b.to_string()]);
+    assert_eq!(sweep(&h.w, &clock).await.unwrap(), [h.w.ws_path(linked)]);
+    let mut left: Vec<String> = entries(&root).into_iter().map(|e| e.0).collect();
+    left.sort();
+    let mut want = vec![b.to_string(), foreign.to_string(), "leftover".to_string(), "link".to_string(), "stray.txt".to_string()];
+    want.sort();
+    assert_eq!(left, want);
+    let states: BTreeMap<String, String> = list(&h.w).unwrap().into_iter().map(|s| (Path::new(&s.path).file_name().unwrap().to_string_lossy().into_owned(), s.state)).collect();
+    assert_eq!((states["stray.txt"].as_str(), states[&b.to_string()].as_str(), states[&foreign.to_string()].as_str()), ("foreign", "launched", "ended"));
     assert!(outside.join("keep.txt").is_file(), "a link is removed, never followed");
     assert!(h.w.journal(|j| j.metas(KEEP_PREFIX)).unwrap().is_empty());
-    assert_eq!(h.s.worktrees().len(), 2, "pruned: {:?}", h.s.worktrees());
+    let listed = h.s.worktrees();
+    assert_eq!(listed.len(), 2, "its own entry dropped: {listed:?}");
+    assert!(!listed.iter().any(|w| w.ends_with(&gone.to_string())));
 }
 
 /// The look runs by itself as attempts end: woken by `Settle`, which
@@ -822,17 +870,468 @@ async fn a_look_never_removes_what_a_prepare_began_meanwhile() {
     let h = H::new("race", |_, _| {});
     let (a, offer) = prepared(&h).await;
     h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
-    let lock = clone_lock(&h.s.clone);
+    let lock = clone_lock(&common_dir_of(&h.s.clone).unwrap());
     let held = lock.lock().await;
     let w = h.w.clone();
     let look = tokio::spawn(async move { release(&w).await });
     // The look waits on the clone's lock, its mind made up.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!look.is_finished());
-    let making = Making::new(&h.w.ws_path(a));
+    let making = Making::new(a);
     drop(held);
     assert!(look.await.unwrap().unwrap().is_empty());
     assert!(h.w.ws_path(a).is_dir());
     drop(making);
     assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+}
+
+// ---- round 2: delete only what the worker made, never while it's in use ----
+
+fn settle(a: AttemptRef, reason: ReasonCode, workspace: Option<WorkspaceDisposition>) -> Command {
+    Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason, workspace })
+}
+
+/// The attempt's pane, made: its launch with a block, its reservation
+/// launched, and the pane open in the mirror.
+fn in_a_pane(h: &H, a: AttemptRef, offer: OfferId, block: &str) {
+    use crate::execution::ids::{BindingId, CorrelationId};
+    use crate::execution::journal::CreateOutcome;
+    let binding = BindingId(random_id());
+    h.w.tx(|t| {
+        t.put_launch(h.control, a, binding, 1, 1, CorrelationId(random_id()), None)?;
+        t.set_create(binding, 1, &CreateOutcome::Created { session: "session:wh".into(), window: None, block: block.into() })?;
+        t.set_reservation(offer, ReservationState::Launched)
+    })
+    .unwrap();
+    h.panes.open(block);
+}
+
+/// B1: however the attempt ended (`/clear` or another session's resume,
+/// a cancel that keeps the pane, `wh leave`, a join elsewhere, or an end
+/// that releases), its worktree stays while its pane is open, or while the
+/// mirror can't say, and goes once the pane is shown closed.
+#[tokio::test]
+async fn a_worktree_stays_while_its_pane_is_open() {
+    let h = H::new("pane", |_, _| {});
+    let ends = [
+        (ReasonCode::NewSession, None),
+        (ReasonCode::CanceledByOwner, None),
+        (ReasonCode::Left, None),
+        (ReasonCode::JoinedElsewhere, None),
+        (ReasonCode::AgentExited, Some(WorkspaceDisposition::Released)),
+    ];
+    let mut held = Vec::new();
+    for (i, (reason, d)) in ends.into_iter().enumerate() {
+        let (a, offer) = prepared(&h).await;
+        let block = format!("block:{i}");
+        in_a_pane(&h, a, offer, &block);
+        h.apply(settle(a, reason, d)).await;
+        held.push((a, block));
+    }
+    assert!(release(&h.w).await.unwrap().is_empty(), "every pane is open");
+    assert!(list(&h.w).unwrap().iter().all(|s| s.state == "in_use"), "{:?}", list(&h.w).unwrap());
+    let clock = FakeClock::at(&crate::time::now_ms());
+    clock.advance(8 * 24 * 3600 * 1000);
+    assert!(sweep(&h.w, &clock).await.unwrap().is_empty(), "nor does the sweep take one");
+    let (fog, _) = held[0].clone();
+    h.panes.unknown(&held[0].1);
+    assert!(release(&h.w).await.unwrap().is_empty(), "a pane the mirror can't see may be open");
+    for (a, block) in &held {
+        assert!(h.w.ws_path(*a).is_dir());
+        h.panes.close(block);
+        assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(*a)], "gone once {block} closed");
+    }
+    assert!(!h.w.ws_path(fog).exists());
+    assert_eq!(h.s.worktrees().len(), 1);
+}
+
+/// B1: the pane's close is what lets the worktree go: the running look
+/// removes it within seconds of the close, not before.
+#[tokio::test]
+async fn a_worktree_goes_soon_after_its_pane_closes() {
+    let h = H::new("pane-run", |_, _| {});
+    let (a, offer) = prepared(&h).await;
+    in_a_pane(&h, a, offer, "block:7");
+    h.apply(settle(a, ReasonCode::NewSession, None)).await;
+    let looks = tokio::spawn(run(h.w.clone()));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(h.w.ws_path(a).is_dir(), "kept while its pane is open");
+    h.panes.close("block:7");
+    for _ in 0..200 {
+        if !h.w.ws_path(a).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    looks.abort();
+    assert!(!h.w.ws_path(a).exists(), "removed after its pane closed");
+}
+
+/// S2: a link where a worktree was is removed, never followed: the
+/// owner's own worktree it points at stays, with its uncommitted work.
+#[tokio::test]
+async fn a_link_in_ws_is_never_followed() {
+    let h = H::new("link", |_, _| {});
+    let owner = h.s.root.join("owner-feature");
+    git(&h.s.clone, &["worktree", "add", "-q", "-b", "feature", &owner.to_string_lossy()]);
+    std::fs::write(owner.join("wip.txt"), "uncommitted\n").unwrap();
+    let (a, _) = prepared(&h).await;
+    let p = h.w.ws_path(a);
+    git(&h.s.clone, &["worktree", "remove", "--force", &p.to_string_lossy()]);
+    std::os::unix::fs::symlink(&owner, &p).unwrap();
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    assert_eq!(release(&h.w).await.unwrap(), std::slice::from_ref(&p));
+    assert!(std::fs::symlink_metadata(&p).is_err(), "the link went");
+    assert_eq!(std::fs::read_to_string(owner.join("wip.txt")).unwrap(), "uncommitted\n");
+    assert_eq!(h.s.worktrees().len(), 2, "the owner's worktree is still the clone's: {:?}", h.s.worktrees());
+}
+
+/// S2: a folder that git would remove as some other worktree, or as a
+/// worktree of a clone that isn't configured here, is left alone.
+#[tokio::test]
+async fn a_worktree_git_registered_elsewhere_is_left_alone() {
+    let h = H::new("elsewhere", |_, _| {});
+    let owner = h.s.root.join("owner-feature");
+    git(&h.s.clone, &["worktree", "add", "-q", "-b", "feature", &owner.to_string_lossy()]);
+    std::fs::write(owner.join("wip.txt"), "uncommitted\n").unwrap();
+    // Its `.git` names the owner's worktree's entry.
+    let (a, offer) = prepared(&h).await;
+    std::fs::copy(owner.join(".git"), h.w.ws_path(a).join(".git")).unwrap();
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    // A worktree of another repo, under an attempt this worker reserved.
+    let other = h.s.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "other"]);
+    let (b, offer) = h.offer(H::git_spec("acme/api", &h.s.first, IsolationMode::Isolated), None).await;
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    std::fs::create_dir_all(h.w.ws_root()).unwrap();
+    git(&other, &["worktree", "add", "-q", "--detach", &h.w.ws_path(b).to_string_lossy()]);
+    assert!(release(&h.w).await.unwrap().is_empty());
+    assert!(h.w.ws_path(a).is_dir() && h.w.ws_path(b).is_dir());
+    assert_eq!(std::fs::read_to_string(owner.join("wip.txt")).unwrap(), "uncommitted\n");
+    assert_eq!(git(&other, &["worktree", "list", "--porcelain"]).lines().filter(|l| l.starts_with("worktree ")).count(), 2);
+}
+
+/// S1: no blanket prune. The owner's worktree on a volume that's away
+/// keeps its entry (its branch, its staged work); only this worker's own
+/// entries go.
+#[tokio::test]
+async fn only_the_workers_own_worktree_entries_are_dropped() {
+    let h = H::new("prune", |_, _| {});
+    let vol = h.s.root.join("vol");
+    std::fs::create_dir_all(&vol).unwrap();
+    let owner = vol.join("owner-feature");
+    git(&h.s.clone, &["worktree", "add", "-q", "-b", "feature", &owner.to_string_lossy()]);
+    std::fs::write(owner.join("wip.txt"), "staged\n").unwrap();
+    git(&owner, &["add", "wip.txt"]);
+    let away = h.s.root.join("vol.away");
+    std::fs::rename(&vol, &away).unwrap();
+    let (a, _) = prepared(&h).await;
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    let (b, offer) = prepared(&h).await;
+    std::fs::remove_dir_all(h.w.ws_path(b)).unwrap();
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Released)).unwrap();
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+    let clock = FakeClock::at(&crate::time::now_ms());
+    sweep(&h.w, &clock).await.unwrap();
+    std::fs::rename(&away, &vol).unwrap();
+    assert_eq!(git(&owner, &["diff", "--cached", "--name-only"]), "wip.txt", "the owner's staged work is still there");
+    let listed = h.s.worktrees();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().any(|w| w.ends_with("owner-feature")));
+}
+
+/// S3: a `ws/` that's a link (moved to a bigger disk) is never swept,
+/// and nothing is prepared into it.
+#[tokio::test]
+async fn a_linked_ws_root_is_never_used() {
+    let h = H::new("rootlink", |_, _| {});
+    let big = h.s.root.join("BigDisk");
+    std::fs::create_dir_all(big.join("photos")).unwrap();
+    std::fs::write(big.join("photos/a.jpg"), "a").unwrap();
+    std::fs::write(big.join("notes.txt"), "mine").unwrap();
+    let root = h.w.ws_root();
+    let _ = std::fs::remove_dir_all(&root);
+    std::os::unix::fs::symlink(&big, &root).unwrap();
+    let (a, _) = h.prepare(&h.s.first).await;
+    let (reason, _, detail) = refusal(&h.answered(a).await);
+    assert_eq!(reason, "prepare_failed", "{detail}");
+    let clock = FakeClock::at(&crate::time::now_ms());
+    assert!(sweep(&h.w, &clock).await.unwrap().is_empty());
+    assert!(release(&h.w).await.unwrap().is_empty());
+    assert!(big.join("photos/a.jpg").is_file() && big.join("notes.txt").is_file());
+    assert!(!big.join(a.to_string()).exists());
+}
+
+/// S4: a `worktree add` killed mid-checkout (a timeout, the hub stopping)
+/// leaves a locked entry. It's the worker's own, so it goes.
+#[tokio::test]
+async fn a_killed_worktree_add_leaves_no_entry_behind() {
+    let real = real_git();
+    let body = format!("case \" $* \" in *\" worktree add \"*) {real} \"$@\" & pid=$!; sleep 1; kill -9 $pid; echo killed >&2; exit 137;; esac");
+    let h = H::new("killed", |s, scratch| {
+        s.workspace.git = wrapper(&scratch.root, "git-killed", &body);
+        s.workspace.env.extend(
+            [
+                ("GIT_CONFIG_COUNT", "2"),
+                ("GIT_CONFIG_KEY_0", "filter.slow.smudge"),
+                ("GIT_CONFIG_VALUE_0", "sleep 3; cat"),
+                ("GIT_CONFIG_KEY_1", "filter.slow.clean"),
+                ("GIT_CONFIG_VALUE_1", "cat"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+    });
+    h.s.push(".gitattributes", "*.slow filter=slow\n");
+    let head = h.s.push("a.slow", "slow\n");
+    let (a, _) = h.prepare(&head).await;
+    assert_eq!(refusal(&h.answered(a).await).0, "prepare_failed");
+    let clock = FakeClock::at(&crate::time::now_ms());
+    sweep(&h.w, &clock).await.unwrap();
+    assert!(!h.w.ws_path(a).exists());
+    assert_eq!(h.s.worktrees().len(), 1, "no entry left, locked or not: {:?}", h.s.worktrees());
+}
+
+/// S5: a second Prepare for an offer being prepared, or prepared already
+/// (bound or not), is ignored: the worktree isn't touched again, and the
+/// reservation stands.
+#[tokio::test]
+async fn a_second_prepare_never_touches_the_worktree() {
+    let body = "case \" $* \" in *\" worktree add \"*) sleep 0.6;; esac";
+    let h = H::new("again", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-slow-add", body));
+    let (a, offer) = h.prepare(&h.s.first).await;
+    let again = || Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000 });
+    for _ in 0..400 {
+        if h.kinds(a).iter().any(|k| k == "preparing") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.apply(again()).await;
+    assert_eq!(h.answered(a).await["type"], "prepared");
+    let mark = h.w.ws_path(a).join("agent-wrote-this.txt");
+    std::fs::write(&mark, "x").unwrap();
+    h.apply(again()).await;
+    assert_eq!(h.state(offer), ReservationState::Held);
+    h.w.tx(|t| t.set_reservation(offer, ReservationState::Launched)).unwrap();
+    h.apply(again()).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(h.kinds(a), ["reserved", "preparing", "prepared"]);
+    assert_eq!(h.state(offer), ReservationState::Launched);
+    assert!(mark.is_file(), "the prepared worktree wasn't made again");
+}
+
+/// A bare repo at `root/acme/<name>.git` with one commit.
+fn bare_with_commit(root: &Path, name: &str) -> PathBuf {
+    let bare = root.join(format!("acme/{name}.git"));
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let seed = root.join(format!("{name}-seed"));
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join(format!("{name}.txt")), "1\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-q", "-m", "1"]);
+    git(&seed, &["push", "-q", &bare.to_string_lossy(), "HEAD:main"]);
+    bare
+}
+
+const FILE_OK: [(&str, &str); 3] = [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")];
+
+/// S6: a submodule is checked out without a word to the owner's
+/// `.git/config` (no `submodule init`), its relative URL resolved against
+/// the clone's origin.
+#[tokio::test]
+async fn a_submodule_never_writes_the_owners_config() {
+    let h = H::new("subconfig", |s, _| s.workspace.env.extend(FILE_OK.map(|(k, v)| (k.to_string(), v.to_string()))));
+    bare_with_commit(&h.s.root, "lib");
+    git(&h.s.seed, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "../lib.git", "vendor/lib"]);
+    git(&h.s.seed, &["commit", "-q", "-m", "vendor/lib"]);
+    git(&h.s.seed, &["push", "-q", "origin", "HEAD:main"]);
+    let head = GitOid::parse(&git(&h.s.seed, &["rev-parse", "HEAD"])).unwrap();
+    let before = std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap();
+    let (a, _) = h.prepare(&head).await;
+    let e = h.answered(a).await;
+    assert_eq!(e["type"], "prepared", "{e}");
+    assert!(h.w.ws_path(a).join("vendor/lib/lib.txt").is_file());
+    assert_eq!(std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap(), before, "the owner's config is as it was");
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+    assert_eq!(std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap(), before);
+}
+
+/// S7: isolation comes from the offered workspace: a Git workspace offered
+/// under any key but `git:<repo>:isolated:<attempt>`, or a folder under a
+/// `git:` key, is declined, and nothing is reserved.
+#[tokio::test]
+async fn a_workspace_offered_under_another_key_is_declined() {
+    let h = H::new("keys", |_, _| {});
+    let git_ws = H::git_spec("acme/api", &h.s.first, IsolationMode::Isolated);
+    for key in ["folder:x:/elsewhere", "git:acme/api:<run>", "git:acme/web:isolated:<a>", "git:acme/api:isolated:0123456789abcdef0123456789abcdef.1"] {
+        let (a, offer) = h.offer(git_ws.clone(), Some(key)).await;
+        let e = h.last(a);
+        assert_eq!((e["type"].as_str(), e["permanent"].as_bool()), (Some("declined"), Some(true)), "{key}: {e}");
+        assert!(h.w.read(|t| t.reservation(offer)).unwrap().is_none(), "{key}");
+    }
+    let folder = h.s.root.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (f, _) = h.offer(WorkspaceSpec::Folder { path: folder.to_string_lossy().into_owned() }, Some("git:acme/api:isolated:<a>")).await;
+    assert_eq!(h.last(f)["type"], "declined");
+}
+
+/// N1: the fetch never recurses into the owner's submodules, nor runs
+/// their maintenance.
+#[tokio::test]
+async fn the_fetch_never_touches_the_owners_submodules() {
+    let h = H::new("subfetch", |s, _| s.workspace.env.extend(FILE_OK.map(|(k, v)| (k.to_string(), v.to_string()))));
+    let lib = bare_with_commit(&h.s.root, "lib");
+    git(&h.s.seed, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &lib.to_string_lossy(), "vendor/lib"]);
+    git(&h.s.seed, &["commit", "-q", "-m", "vendor/lib"]);
+    git(&h.s.seed, &["push", "-q", "origin", "HEAD:main"]);
+    git(&h.s.clone, &["pull", "-q", "--ff-only"]);
+    git(&h.s.clone, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+    let sub = h.s.clone.join("vendor/lib");
+    // lib moves on, with a new branch, and the superproject follows it.
+    let libseed = h.s.root.join("lib-seed");
+    std::fs::write(libseed.join("lib.txt"), "2\n").unwrap();
+    git(&libseed, &["commit", "-q", "-am", "2"]);
+    git(&libseed, &["push", "-q", &lib.to_string_lossy(), "HEAD:main", "HEAD:refs/heads/extra"]);
+    git(&h.s.seed.join("vendor/lib"), &["-c", "protocol.file.allow=always", "pull", "-q", "origin", "main"]);
+    git(&h.s.seed, &["commit", "-q", "-am", "bump"]);
+    git(&h.s.seed, &["push", "-q", "origin", "HEAD:main"]);
+    let head = GitOid::parse(&git(&h.s.seed, &["rev-parse", "HEAD"])).unwrap();
+    let before = git(&sub, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let (a, _) = h.prepare(&head).await;
+    assert_eq!(h.answered(a).await["type"], "prepared");
+    assert_eq!(git(&sub, &["for-each-ref", "--format=%(refname) %(objectname)"]), before, "the owner's submodule refs didn't move");
+}
+
+/// N2: the owner's `worktree.useRelativePaths` never changes their repo's
+/// format: the worker's worktree is made with absolute paths.
+#[tokio::test]
+async fn the_owners_repo_format_never_changes() {
+    let h = H::new("relpaths", |_, _| {});
+    git(&h.s.clone, &["config", "worktree.useRelativePaths", "true"]);
+    let before = std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap();
+    let (a, _) = h.prepare(&h.s.first).await;
+    assert_eq!(h.answered(a).await["type"], "prepared");
+    assert_eq!(std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap(), before);
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+    assert_eq!(h.s.worktrees().len(), 1);
+}
+
+/// N3: a keep counts only when this control plane's own attempt is the
+/// one kept; and a kept worktree ages out after 7 days too, unless its
+/// pane is still open.
+#[tokio::test]
+async fn a_keep_is_the_attempts_own_and_ages_out() {
+    let h = H::new("keeps", |_, _| {});
+    let (a, _) = prepared(&h).await;
+    let other = ControlId(random_id());
+    let c = h.cmd(settle(a, ReasonCode::AgentExited, Some(WorkspaceDisposition::Retained)));
+    h.w.apply(other, &c).await.unwrap();
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)], "another control plane's keep doesn't count");
+    let (k, _) = prepared(&h).await;
+    h.apply(settle(k, ReasonCode::AgentExited, Some(WorkspaceDisposition::Kept))).await;
+    let (open, offer) = prepared(&h).await;
+    in_a_pane(&h, open, offer, "block:k");
+    h.apply(settle(open, ReasonCode::AgentExited, Some(WorkspaceDisposition::Kept))).await;
+    let clock = FakeClock::at(&crate::time::now_ms());
+    clock.advance(6 * 24 * 3600 * 1000);
+    assert!(sweep(&h.w, &clock).await.unwrap().is_empty());
+    clock.advance(24 * 3600 * 1000 + 1000);
+    assert_eq!(sweep(&h.w, &clock).await.unwrap(), [h.w.ws_path(k)]);
+    assert!(h.w.ws_path(open).is_dir(), "its pane is open");
+}
+
+/// N5: no ssh passphrase can prompt and hold the clone's lock: the fetch
+/// runs ssh in batch mode, keeping the owner's own ssh command.
+#[tokio::test]
+async fn a_fetch_never_waits_on_an_ssh_prompt() {
+    let body = "case \" $* \" in *\" fetch \"*) echo \"$GIT_SSH_COMMAND\" >> \"$WS_LOG\";; esac";
+    let h = H::new("batch", |s, scratch| {
+        s.workspace.git = wrapper(&scratch.root, "git-ssh-log", body);
+        s.workspace.env.push(("WS_LOG".into(), scratch.root.join("ssh.log").to_string_lossy().into_owned()));
+    });
+    let head = h.s.push("one.txt", "1\n");
+    let (a, _) = h.prepare(&head).await;
+    assert_eq!(h.answered(a).await["type"], "prepared");
+    git(&h.s.clone, &["config", "core.sshCommand", "ssh -i ~/.ssh/acme"]);
+    let head = h.s.push("two.txt", "2\n");
+    let (b, _) = h.prepare(&head).await;
+    assert_eq!(h.answered(b).await["type"], "prepared");
+    let log = std::fs::read_to_string(h.s.root.join("ssh.log")).unwrap();
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["ssh -o BatchMode=yes", "ssh -i ~/.ssh/acme -o BatchMode=yes"], "{log}");
+}
+
+/// N5: below the free space `ws/`'s volume keeps, no worktree is made:
+/// `disk_low`, retried, and nothing is left.
+#[tokio::test]
+async fn a_worktree_needs_its_free_space() {
+    let h = H::new("disk", |s, _| s.workspace.min_disk_mb = u64::MAX);
+    let (a, offer) = h.prepare(&h.s.first).await;
+    let (reason, permanent, detail) = refusal(&h.answered(a).await);
+    assert_eq!((reason.as_str(), permanent), ("disk_low", false), "{detail}");
+    assert!(!h.w.ws_path(a).exists());
+    assert_eq!(h.state(offer), ReservationState::Released);
+    assert_eq!(h.s.worktrees().len(), 1);
+}
+
+/// N4: a configured clone that's itself a linked worktree (the owner's
+/// second checkout) works, and its lock is by the common git dir it
+/// shares with the main checkout: the same lock a removal takes.
+#[tokio::test]
+async fn a_clone_that_is_a_linked_worktree_shares_its_lock() {
+    let linked = Arc::new(Mutex::new(PathBuf::new()));
+    let l2 = linked.clone();
+    let h = H::new("linked", move |s, scratch| {
+        let second = scratch.root.join("second");
+        git(&scratch.clone, &["worktree", "add", "-q", "-b", "second", &second.to_string_lossy()]);
+        s.workspace.clones = Some([("acme/api".to_string(), second.clone())].into());
+        *l2.lock().unwrap() = second;
+    });
+    let second = linked.lock().unwrap().clone();
+    let common = common_dir_of(&second).unwrap();
+    assert_eq!(common, common_dir_of(&h.s.clone).unwrap(), "one common git dir for both checkouts");
+    let (a, _) = prepared(&h).await;
+    assert_eq!(common_dir_of(&h.w.ws_path(a)).unwrap(), common, "a removal locks what the prepare locked");
+    h.apply(settle(a, ReasonCode::AgentExited, None)).await;
+    assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
+    assert_eq!(h.s.worktrees().len(), 2, "the owner's two checkouts: {:?}", h.s.worktrees());
+}
+
+#[test]
+fn a_relative_submodule_url_resolves_against_the_origin() {
+    for (base, url, want) in [
+        ("git@github.com:acme/api.git", "../lib.git", Some("git@github.com:acme/lib.git")),
+        ("git@github.com:api.git", "../lib.git", Some("git@github.com:lib.git")),
+        ("https://github.com/acme/api", "../lib", Some("https://github.com/acme/lib")),
+        ("https://github.com/acme/api.git/", "../../dana/lib.git", Some("https://github.com/dana/lib.git")),
+        ("/srv/git/acme/api.git", "./vendor", Some("/srv/git/acme/api.git/vendor")),
+        ("https://github.com/acme/api", "https://example.com/x.git", Some("https://example.com/x.git")),
+        ("https://github.com/api", "../../../x.git", None),
+    ] {
+        assert_eq!(resolve_url(base, url).as_deref(), want, "{base} + {url}");
+    }
+}
+
+#[test]
+fn an_offers_key_must_be_its_workspaces() {
+    let a = AttemptRef { run: RunId(random_id()), n: 2 };
+    let head = GitOid::parse(&"a".repeat(40)).unwrap();
+    let isolated = H::git_spec("acme/api", &head, IsolationMode::Isolated);
+    assert!(key_fits(&isolated, &format!("git:acme/api:isolated:{a}"), a).is_ok());
+    for key in [format!("git:acme/api:isolated:{}.1", a.run), format!("git:acme/web:isolated:{a}"), format!("git:acme/api:{}", a.run), "folder:x:/tmp".into()] {
+        assert!(key_fits(&isolated, &key, a).is_err(), "{key}");
+    }
+    let writable = H::git_spec("acme/api", &head, IsolationMode::Writable);
+    assert!(key_fits(&writable, "git:acme/api:writable:wh/D-40", a).is_ok());
+    assert!(key_fits(&writable, &format!("git:acme/api:isolated:{a}"), a).is_err());
+    let folder = WorkspaceSpec::Folder { path: "/tmp".into() };
+    assert!(key_fits(&folder, "folder:x:/tmp", a).is_ok());
+    assert!(key_fits(&folder, "git:acme/api:main", a).is_ok(), "a folder's lock under any other key, as M2's tests take it");
+    assert!(key_fits(&folder, &format!("git:acme/api:isolated:{a}"), a).is_err());
 }
