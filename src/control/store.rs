@@ -179,6 +179,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) 
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_writer ON exec_attempts(workspace_key) WHERE (phase <> 'ended' OR held = 1) AND workspace_key NOT LIKE 'folder:%';
 CREATE INDEX IF NOT EXISTS exec_attempts_worker ON exec_attempts(worker_id, phase);
 
+-- R5-1 (M1-F): each attempt mark_lost ended (A28) while its run was at
+-- desired = cancel. The cancel stands for its pane (V13a), whatever the run
+-- does next (a retry): it's closed when it turns up by its name.
+CREATE TABLE IF NOT EXISTS exec_canceled_lost (
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (run_id, n),
+  FOREIGN KEY (run_id, n) REFERENCES exec_attempts(run_id, n)
+);
+
 CREATE TABLE IF NOT EXISTS exec_bindings (
   binding_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -1160,6 +1171,18 @@ pub fn held_on_block(c: &Connection, block: &str) -> Result<Vec<AttemptRef>> {
     )?;
     let rows = st.query_map([block], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(|(r, n)| Ok(AttemptRef { run: id(&r, RunId)?, n })).collect()
+}
+
+/// The panes of the attempts marked lost after their run's cancel (R5-1)
+/// that are still held, once a pane was found for them by its name: what
+/// the tracker waits to see gone (V8).
+pub fn held_lost_blocks(c: &Connection) -> Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT DISTINCT b.block FROM exec_attempts a JOIN exec_canceled_lost l ON l.run_id = a.run_id AND l.n = a.n
+         JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n
+         WHERE a.held = 1 AND a.kind = 'basic' AND b.block IS NOT NULL ORDER BY b.block",
+    )?;
+    Ok(st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 // ---- the outbox ---------------------------------------------------------------------------

@@ -1475,3 +1475,74 @@ fn r5_a_canceled_runs_pane_turning_up_after_it_was_marked_lost_closes() {
     on_host(&mut core, "studio", "block:lc2", &acc.docket);
     assert!(core.agents.by_block.contains_key("block:lc2"), "another host's pane is followed as M0 follows it");
 }
+
+/// M1-D1's open item (review m1-f r2): A28 keeps a lost attempt charged
+/// (`held`) until its pane is shown gone, found by its binding's block. A
+/// canceled run's pane found by its name and closed isn't followed, and
+/// its binding had no block, so nothing let go of the slot. The binding
+/// gains the pane as it closes, and the tracker lets go of the slot once
+/// the mirror shows the pane gone for the grace, not while it shows. After
+/// a restart (`load`), its absence is waited for again.
+#[test]
+fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
+    use crate::control::admit::{Effects, End, apply};
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::codes::Outcome;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6", "rex:mini");
+    let c = core.store.conn();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: crate::execution::ids::BindingId(cs::new_id()),
+            attempt: me,
+            generation: 1,
+            worker_id: a.worker_id.unwrap(),
+            instance: "rex-boot-1",
+            session: None,
+            window: None,
+            block: None,
+            label: &acc.docket,
+            agent_session: None,
+            activation: a.activation,
+            correlation: None,
+            state: crate::execution::binding::BindingState::Pending,
+            at: &crate::time::now_ms(),
+        },
+    )
+    .unwrap();
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        apply(tx, s, &r, &a, step, Effects { end: Some(End::new(Outcome::Lost, ReasonCode::Lost)), hold: true, ..Default::default() })
+    })
+    .unwrap();
+    let held = |core: &Core| attempt(core, me).held;
+    assert!(held(&core), "A28 kept it charged");
+    core.mirror.host_links.insert("mini".into(), crate::mirror::Link { connected: true, error: None, installed: true, coverage: crate::mirror::Coverage::Complete });
+    on_host(&mut core, "mini", "block:lh1", &acc.docket);
+    assert!(!core.agents.by_block.contains_key("block:lh1"), "closed, not followed");
+    let block: Option<String> = core.store.conn().query_row("SELECT block FROM exec_bindings WHERE run_id = ?1 AND n = 1", [acc.run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(block.as_deref(), Some("block:lh1"), "its binding has the pane");
+    // While it shows, the slot stays.
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert!(held(&core), "not while the pane shows");
+    // Shown gone, for less than the grace: it stays.
+    core.mirror.panes.remove("block:lh1");
+    assert_eq!(core.mirror.seen("block:lh1"), crate::mirror::Seen::Gone);
+    tick(&mut core);
+    assert!(held(&core), "not before the grace");
+    // A restart: what waited is waited for again.
+    core.agents = Default::default();
+    load(&mut core).unwrap();
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert!(!held(&core), "let go of once the grace is over");
+    assert!(cs::held_on_block(core.store.conn(), "block:lh1").unwrap().is_empty());
+}

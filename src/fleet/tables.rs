@@ -82,6 +82,7 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("exec_deliveries", Class::Local, "Input sent to bindings, and how it went"),
     ("exec_tokens", Class::Local, "Run-scoped wh credentials, by hash only"),
     ("exec_audit", Class::Local, "Owner actions on workers, providers and invites"),
+    ("exec_canceled_lost", Class::Local, "Attempts marked lost while their run was canceled: their panes still close (R5-1)"),
     ("exec_record_outbox", Class::Local, "Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet"),
 ];
 

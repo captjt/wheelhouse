@@ -129,6 +129,11 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     let c = tx.conn();
     // Every edge taken is a committed change: a revision on (§3.1).
     let next = cs::put_attempt_moved(c, a, &next, &at, true)?;
+    // R5-1: marked lost while its run was canceled. The cancel stands for
+    // this attempt's pane, whatever the run does next (a retry).
+    if step.edge == Edge::A28 && run.desired == crate::execution::state::Desired::Cancel {
+        c.execute("INSERT OR IGNORE INTO exec_canceled_lost (run_id, n, at) VALUES (?1, ?2, ?3)", params![me.run.hex(), me.n, at])?;
+    }
 
     // Its binding and what it holds.
     if let Some(b) = &binding {
