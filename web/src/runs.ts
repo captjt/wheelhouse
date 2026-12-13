@@ -113,7 +113,7 @@ export type AttemptState = {
   revision: number;
   reason?: string | null;
   placement?: { codes: string[]; text: string } | null;
-  binding?: { binding?: string; block?: string; label?: string; state?: string; session?: string } | null;
+  binding?: { binding?: string; generation?: number; worker?: string; block?: string; label?: string; state?: string; session?: string } | null;
   end?: { outcome: string; reason: string; at: string; exit?: number | null; late?: string[] } | null;
   created_at: string;
 };
@@ -156,6 +156,8 @@ export type WorkerView = {
   label: string;
   kind: string;
   state: string;
+  /** Its enrollment generation: a drain, undrain or revoke names the one seen (`expected_enrollment`). */
+  enrollment?: number;
   observation: Observation;
   capacity: { slots_free: number; slots_total: number; unmanaged_agents?: number; disk_free_mb?: number; draining?: boolean };
   capabilities?: { os?: string; runtimes?: { kind: string; version?: string }[]; agents?: string[]; tools?: string[] } | null;
