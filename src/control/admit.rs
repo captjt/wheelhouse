@@ -1178,20 +1178,40 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
     if r.attempt != me || r.worker != worker {
         return Ok(None);
     }
-    let Some(key) = key_of(c, worker, r.enrollment)? else { return Ok(None) };
+    let Some(key) = receipt_key(c, worker, me, r.enrollment)? else { return Ok(None) };
     if env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == key).is_err() {
         return Ok(None);
     }
-    let Some(a) = cs::attempt(c, me)? else { return Ok(None) };
-    let now = a.enrollment.unwrap_or(1);
+    Ok(Some(r))
+}
+
+/// §18.12's receipt check (M3r1-B2): the key a receipt naming `enrollment`
+/// verifies by, for `attempt` on `worker`, when `first_enrollment ≤
+/// enrollment ≤ enrollment` of that attempt holds; none otherwise. A
+/// rotation moves an attempt's enrollment forward (§19.4), so an `Ended`
+/// the old key signed, resent after it, still verifies, and a retired key
+/// can't sign for an attempt reserved after it was retired. The one copy
+/// of the rule: `control::enroll`'s tests call it too.
+pub(crate) fn receipt_key(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
+    let Some(a) = cs::attempt(c, attempt)? else { return Ok(None) };
+    if a.worker_id != Some(worker) {
+        return Ok(None);
+    }
+    let now = match a.enrollment {
+        Some(n) => n,
+        None => cs::worker(c, worker)?.map_or(1, |w| w.enrollment),
+    };
     let first = a.first_enrollment.unwrap_or(now);
-    Ok((first <= r.enrollment && r.enrollment <= now).then_some(r))
+    if !(first..=now).contains(&enrollment) {
+        return Ok(None);
+    }
+    key_of(c, worker, enrollment)
 }
 
 /// The key a worker held at `enrollment`: its `exec_worker_keys` row, or,
 /// for its current enrollment with no row (an enrollment made before its
 /// rows were written), its key now.
-fn key_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
+pub(crate) fn key_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
     let kept: Option<String> =
         c.query_row("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), enrollment], |r| r.get(0)).optional()?;
     if kept.is_some() {

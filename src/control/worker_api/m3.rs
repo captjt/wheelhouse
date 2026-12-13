@@ -350,12 +350,12 @@ async fn rotate_json_replays_through_enroll() {
     for (name, x, n) in [("old_key_receipt", a, 1), ("new_key_receipt", b, 2)] {
         let r = &f[name];
         assert_eq!(r["check"]["key_of_enrollment"], n);
-        let key = enroll::receipt_key(c, worker, x, n).unwrap().expect("a key for that enrollment");
+        let key = crate::control::admit::receipt_key(c, worker, x, n).unwrap().expect("a key for that enrollment");
         let env: crate::record::Envelope = serde_json::from_value(r["envelope"].clone()).unwrap();
         env.verify_as(crate::execution::receipt::RECEIPT_PAYLOAD_TYPE, |k| k == key).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     }
-    assert_eq!(enroll::receipt_key(c, worker, a, 3).unwrap(), None, "above the attempt's enrollment");
-    assert_eq!(enroll::receipt_key(c, WorkerId(cs::new_id()), a, 1).unwrap(), None, "another worker's");
+    assert_eq!(crate::control::admit::receipt_key(c, worker, a, 3).unwrap(), None, "above the attempt's enrollment");
+    assert_eq!(crate::control::admit::receipt_key(c, WorkerId(cs::new_id()), a, 1).unwrap(), None, "another worker's");
     assert_eq!(prior.enrollment, 1);
 }
 
@@ -542,9 +542,8 @@ async fn after_a_rotation_the_attempt_stream_goes_on_and_a_new_key_receipt_is_ad
 /// T07 and §18.12 (M3r1-B2): an `Ended` the old key signed before the
 /// rotation (naming enrollment 1), sent after it on the new enrollment's
 /// session, is admitted: the receipt verifies by its own enrollment's key.
-/// Needs M3-B's line in `admit::verified_receipt` (`enroll::receipt_key`).
+/// `admit::verified_receipt`'s check by enrollment (M3-B's, `admit::receipt_key`).
 #[tokio::test]
-#[ignore = "needs M3-B's receipt-by-enrollment line in control/admit.rs (§18.12); un-ignore once both are merged"]
 async fn after_a_rotation_an_old_key_receipt_is_admitted() {
     let shared = studio();
     super::fixtures::to_running(&shared).await;
