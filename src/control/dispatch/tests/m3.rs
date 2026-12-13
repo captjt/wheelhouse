@@ -701,7 +701,10 @@ fn a_basic_run_waits_when_its_rex_was_enrolled_since_accept() {
                 [&at],
             )
             .unwrap();
-        core.store.conn().execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mini', 'a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', ?1)", [&at]).unwrap();
+        core.store
+            .conn()
+            .execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', 'host-mini', 'a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3', ?1)", [&at])
+            .unwrap();
     };
     let setup = || {
         let mut core = at::core();
@@ -731,4 +734,66 @@ fn a_basic_run_waits_when_its_rex_was_enrolled_since_accept() {
     let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
     assert_eq!(done.skipped, 1);
     assert!(cs::attempts(core.store.conn(), basic).unwrap().is_empty());
+}
+
+/// S5, decision V17: wait codes don't churn. Five normal runs on one host
+/// of 2 slots (the reserve keeps one): over passes where a slot frees and
+/// is taken again, the waiting runs' live code moves between `fair_share`
+/// (eligible when the pass began, lost to an earlier placement) and
+/// `interactive_reserve`, both the capacity class, so each run's stored
+/// wait is written once, and its revision moves once. (At `35b5e4a` a
+/// wait was written each time its code changed: every such pass.)
+#[test]
+fn capacity_waits_are_written_once_while_their_code_moves() {
+    let mut core = at::core();
+    let mbp = host(&mut core, 0xa3, "mbp", 2, &["acme/api"]);
+    let normal = || {
+        let mut s = git("acme/api", auto());
+        s.priority = crate::execution::spec::Priority::Normal;
+        s
+    };
+    let runs: Vec<RunId> = (1..=5u8).map(|n| queued(&mut core, normal(), &format!("{n:02x}").repeat(16))).collect();
+    let shared = Shared::new(core);
+    let mbp_as = Principal::Worker { worker: mbp, enrollment: 1 };
+    let mut codes: BTreeMap<RunId, Vec<ReasonCode>> = BTreeMap::new();
+    let mut revisions: BTreeMap<RunId, Vec<u64>> = BTreeMap::new();
+    for round in 0..6u64 {
+        // What this pass plans, from the state it starts with.
+        {
+            let core = shared.lock();
+            let f = facts(&core);
+            let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
+            for w in &crate::scheduler::plan(&snap, &demand, &f.fair).waits {
+                codes.entry(w.run).or_default().push(w.code);
+            }
+        }
+        let _ = pass(&shared);
+        let mut core = shared.lock();
+        for r in &runs {
+            let row = run_of(&core, *r);
+            if row.status == RunStatus::Queued {
+                revisions.entry(*r).or_default().push(row.revision);
+            }
+        }
+        // Every other round, the offered attempt's offer expires at mbp: its
+        // slot frees (A3), and its run queues again.
+        if round % 2 == 1 {
+            continue;
+        }
+        let offered: Vec<cs::AttemptRow> = runs
+            .iter()
+            .filter_map(|r| run_of(&core, *r).current_n.and_then(|n| cs::attempt(core.store.conn(), AttemptRef { run: *r, n }).unwrap()))
+            .filter(|a| a.phase == AttemptPhase::Offered)
+            .collect();
+        for a in offered {
+            let ev = EventBody::Declined { offer: a.offer_id.unwrap(), reason: ReasonCode::OfferExpired, permanent: false };
+            admit::batch(&mut core, &mbp_as, &[at::event(a.attempt_ref(), 1, &ev)]).unwrap();
+        }
+    }
+    let moved = codes.values().any(|c| c.contains(&ReasonCode::FairShare)) && codes.values().any(|c| c.contains(&ReasonCode::InteractiveReserve));
+    assert!(moved, "the live codes moved within the capacity class: {codes:?}");
+    for (r, revs) in &revisions {
+        let writes = revs.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(writes <= 1, "{}: its wait was rewritten as its code moved: revisions {revs:?}, codes {:?}", r.short(), codes.get(r));
+    }
 }

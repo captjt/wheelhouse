@@ -1056,13 +1056,13 @@ pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts)
     Ok(done)
 }
 
-/// A wait's reason, written in its own savepoint only when its code
-/// changed and the run is still at the plan's revision (M3r1-S2d). Whether
-/// it was written.
+/// A wait's reason, written in its own savepoint only when its class
+/// changed (V17: the capacity codes are one class) and the run is still at
+/// the plan's revision (M3r1-S2d). Whether it was written.
 fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &str, at: &str) -> Result<bool> {
     let c = tx.conn();
     let Some(r) = cs::run(c, run)? else { return Ok(false) };
-    if r.revision != revision || r.status != RunStatus::Queued || r.desired != Desired::Run || r.queue.as_ref().is_some_and(|q| q.code == code) {
+    if r.revision != revision || r.status != RunStatus::Queued || r.desired != Desired::Run || r.queue.as_ref().is_some_and(|q| scheduler::same_wait(q.code, code)) {
         return Ok(false);
     }
     let mut next = r.clone();

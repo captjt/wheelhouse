@@ -324,6 +324,17 @@ pub fn stage_of(code: ReasonCode) -> Stage {
     }
 }
 
+/// The class a wait's code is stored by (V17): the capacity class
+/// (`fair_share`, `no_capacity`, `permit_exhausted`, `interactive_reserve`,
+/// `project_cap`) is one, every other code its own. A stored wait is
+/// written only when its class changes, so a run that waits on capacity
+/// keeps the first such code it was given and its revision doesn't churn
+/// pass after pass; the explanation always shows the live code.
+pub fn same_wait(stored: ReasonCode, now: ReasonCode) -> bool {
+    let capacity = |c| matches!(c, ReasonCode::FairShare | ReasonCode::NoCapacity | ReasonCode::PermitExhausted | ReasonCode::InteractiveReserve | ReasonCode::ProjectCap);
+    stored == now || (capacity(stored) && capacity(now))
+}
+
 /// The protocol minor that carries a feature (§28.1): M3's are minor 0's.
 fn minor_of(feature: &str) -> u16 {
     if feature == "activation.exec_gate" { 0 } else { 1 }

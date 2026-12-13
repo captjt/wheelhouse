@@ -4071,7 +4071,7 @@ every run not placed waits, with §18.10's code and text
 
 **`fair_share` (M3r1-S16).** A run that is eligible against the pass's starting snapshot, but whose every eligible candidate lost the slot, the reserve's slot, its preparation room or its permit to an earlier placement in the same pass, waits `fair_share`. So does a run the budget never reached. A run that was ineligible before the pass began waits with its candidates' own code.
 
-A wait is written (`hold`, `src/control/dispatch.rs:629`) only when its code changes, as today, so a queued run's revision doesn't churn with every pass; its stored text can lag behind its numbers ("7 of 8" once a slot frees), and `GET /api/v1/runs/{run}/placement` is always current.
+A wait is written (`dispatch::wait_in`) only when its code's **class** changes (V17), so a queued run's revision doesn't churn with every pass: the capacity class is `fair_share`, `no_capacity`, `permit_exhausted`, `interactive_reserve` and `project_cap`, stored as the first one seen (a run that waits on capacity keeps that code while it moves among them), and every other code is its own class. Its stored code and text can lag behind the pass's ("7 of 8" once a slot frees, `fair_share` for what is now `no_capacity`), and `GET /api/v1/runs/{run}/placement` is always current, with the live code.
 
 What this gives:
 
@@ -4257,7 +4257,7 @@ impl Rank {
 
 **What it never says (WH-FLEET §7 step 6).** No other run's docket, repo or title; `fair_share` names none. Labels are the owner's own workers. A run token can't read any of it (§9.6: no route).
 
-**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code, the dispatcher's current `Facts` and its `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote (when the code changed), so `RunState` alone says why in one line, possibly with older numbers. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24): `scheduler::preview`, with `run`, `revision` and `status` none.
+**Where.** `GET /api/v1/runs/{run}/placement` answers the `Explanation`, computed off the lock on a reader with the same snapshot code, the dispatcher's current `Facts` and its `Fair`; `wh run why RUN [--json]` prints it (§23.1). A queued run's `queue` (§3.3) keeps the code and text the last pass wrote (when its class changed, V17: the capacity codes are one class), so `RunState` alone says why in one line, possibly with an older capacity code or older numbers; the explanation's `code` is always the live one. `POST /api/v1/placement/preview {spec: RawRunSpec}` normalizes and explains a run that doesn't exist yet, writing nothing (§24): `scheduler::preview`, with `run`, `revision` and `status` none.
 
 ```rust
 // src/execution/placement.rs (M3r1-S16): one choice in a client's placement picker (§24.1).
