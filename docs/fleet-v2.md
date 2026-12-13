@@ -2910,7 +2910,7 @@ WH-FLEET §6 step 4 says not to assume Rex supports create-by-idempotency-key. T
 
 Rules:
 
-1. A worker whose `RexAdapter` uses the Api backend sends `wh-<binding id>-<spawn>` on the create call, and says `create_idempotency: server_lifetime`.
+1. A worker whose `RexAdapter` uses the Api backend sends `wh-<binding id>-<spawn>` on the create call, and says `create_idempotency: server_lifetime`. It says so only once its creates carry the key (`worker::rex::KEYS_WIRED`, turned on with the line in `worker::commands` that passes it); until then, `none` (M3-C r1).
 2. The key never replaces the journal: the launch intent is committed before the call, and recovery after a restart searches by correlation (§8.6), as deckhand records each task's session on its volume before typing.
 3. The Cli backend (M1's only one) says `none`. The wrapper and journal carry the guarantee alone.
 
@@ -3006,7 +3006,7 @@ impl RexAdapter {
     pub async fn close(&self, block: &str) -> Result<()>;
 }
 
-pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Cli in M1, Auto from M2
+pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Cli until the Api backend's hardware qualification (§22.3, M3-C r1)
 ```
 
 | Operation | Api backend (rex-rs) | Cli backend (`src/runtime/rex.rs`) |
@@ -4383,7 +4383,7 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`. 
 | `execution.min_disk` | `2048` (MB) | control plane | Row 12. |
 | `execution.withdraw_after` | `120` (s) | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
 | `execution.declined_for` | `600` (s) | control plane | Row 0 (M3r1-S3). |
-| `execution.rex` | `auto` | each worker | §22.3 (M1's `cli` default changes). |
+| `execution.rex` | `cli` | each worker | §22.3: `cli` until the Api backend is qualified on real hardware, then `auto` (M3-C r1, the lead's decision). |
 | `execution.admission` | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | control plane | §20.1 (r2-A3). An object: a missing key takes its default; 0 turns that limit off; any other key, or a value that isn't a non-negative integer, is refused when it's set. |
 | `execution.events_keep`, `execution.events_drop` | `604800`, `2592000` (s: 7 and 30 days) | control plane | §21.6. |
 | `execution.changes_keep` | `604800` (s: 7 days) | control plane | §21.5. |
@@ -4915,22 +4915,23 @@ pub struct ApiRex {
 | Operation | Api backend (rex-rs 0.1.1, API revision 31) | Cli backend (unchanged) |
 | --- | --- | --- |
 | ids | `server.status` → `host_id` (instance), `instance_id` (boot), on each connection and reconnection | `rex api server.status` on the follower's reconnect (N5) |
-| create, no session yet | `api::session::Create { label: Some(session_label), initial_windows: [InitialWindow { window_label: Some(label), layout: Layout::terminal(ShellOptions::command(argv).cwd(cwd)) }], idempotency_key: Some(key) }`, then `client.attach(session_id)`. No `env` option: nothing secret or per-run goes into Rex's saved environment (§3.12) | `Rex::start` (`rex new`) |
+| create, no session yet | `api::session::Create { label: Some(session_label), initial_windows: [InitialWindow { window_label: Some(label), layout: Layout::terminal(ShellOptions::command(argv).cwd(cwd)).label(label) }], idempotency_key: Some(key) }`. No `client.attach`: every connection calls `session.attach_all` (scope `all`), which lets it call methods on every session without joining one (M3-C). No `env` option: nothing secret or per-run goes into Rex's saved environment (§3.12) | `Rex::start` (`rex new`) |
 | create, in a session | `api::session::NewWindow { session_id, window_label: Some(label), layout, idempotency_key: Some(key) }`; `Place::Beside` is `api::session::NewSplit { …, idempotency_key }` beside the anchor | `Rex::run_in` |
 | outcomes | `Ok(output)`: `Created` with its ids. A server error with a status that says it refused (`err.code()` not found, invalid, conflict): `NotCreated`. `Error::ConnectionLost`, a timeout, or any other error: §22.5, then `Unknown`. | M0's three outcomes |
 | rename | `api::session::SetBlockLabel` (cosmetic, never fails a launch) | `block rename` |
 | close | `api::block::Close` (`block.close`) | `close_block` |
 | records | `call_block(block, terminal::ProgramStatus {})` | `rex api … program_status` |
 | foreground | `call_block(block, terminal::Process {})` | `com.superlogical.terminal.process` |
-| capture | `call_block(block, terminal::Format::default())` (the screen) | `rex capture` |
-| type_text | `call_block(block, terminal::Write { data })` with bracketed paste, then a `Write` of Enter, then the same `check: true` read `runtime::Runtime::submit_checked` does; a lost connection after the paste is `Typed::Maybe` | `Rex::paste`, `submit` |
+| capture | rex-rs's `Terminal::format` (text, trimmed): replies of at most `max_bytes`, the rest by `blob_read`, since Rex refuses a reply past its 1 MiB message cap and a long-lived pane's scrollback is larger; then the last lines, as `rex capture --trim` (M3-C r1) | `rex capture` |
+| type_text | the same `check: true` read `runtime::Runtime::submit_checked` does; `block.event` paste (Rex brackets it when the program asked); then Enter as Rex's key event, a press then a release, as `rex send-key enter` sends it, retried on a new connection when one dropped. A failure after the paste is `Typed::Maybe`, never a second paste (M3-C r1) | `Rex::paste`, `submit` |
+| keys | `block.event` key events, a press then a release each, with the fields `rex send-key` sends (`key`, `text`, `unshifted_codepoint`), so a program in the kitty keyboard protocol reads what the CLI would give it (M3-C r1) | `rex send-key` |
 | inventory | the follower's mirror (§22.4) | the follower's mirror |
 
-`RuntimeCap` from the Api backend says `create_idempotency: server_lifetime`; from the Cli backend, `none` (§8.4).
+`RuntimeCap` from the Api backend says `create_idempotency: server_lifetime` once its creates carry the key; before that, and from the Cli backend, `none` (§8.4, M3-C r1).
 
 ### 22.3 Choosing the backend, and falling back
 
-`execution.rex` (`auto`, `api`, `cli`) changes its default from `cli` to `auto` in M3.
+`execution.rex` (`auto`, `api`, `cli`) keeps its default, `cli`, in this release (M3-C r1, the lead's decision, amending X18). `auto` moves every hub's local follower to rex-rs, not only fleet runs, and the Api backend has no end-to-end coverage yet (`WH_REX` keeps the CLI in e2e) and hasn't run against real Claude Code or Antigravity. The default moves to `auto` after that qualification on the user's hardware. `auto` and `api` work as built meanwhile, and M3-Q's P01 on the Api backend stays.
 
 | Setting | At worker boot, and after every Rex restart (a new `instance_id`) |
 | --- | --- |
@@ -4946,7 +4947,7 @@ The hub's follower of the local Rex server (`runtime::rex::follow` → `follow_s
 
 1. Subscribe first (`client.events()`), then `session.attach_all`: its sessions and the `seq` it was read at; then `session.view` for each, and `program_status` and `process` for each block, as `follow_once`'s `snapshot` does. Apply the snapshot to the mirror with the same `install` (`src/runtime/rex.rs:796`).
 2. Then apply events with `seq` above the snapshot's, in order, through the same `apply_event_on` (`src/runtime/rex.rs:1095`), fed each event's JSON (`serde_json::to_value(&event.event)`, which is the frame `rex events` prints). The mirror, M0's coverage, `agents::reconcile` and the worker's `Observe` don't change.
-3. `Error::EventsLost(n)` (the subscriber fell behind): every session's coverage goes partial (as `resync_all`), then a fresh `attach_all` snapshot. Never silently missed (I07).
+3. `Error::EventsLost(n)` (the subscriber fell behind): the server's link and every pane on it go partial, and every session on it unread (`Failed`), so a pane made in the window and missing from the mirror is unknown, never gone (M3-C r1). Then a fresh `attach_all` snapshot. Never silently missed (I07).
 4. `Error::ConnectionLost`: `lost()` as today (`src/runtime/rex.rs:683`); reconnect; read `server.status`; a changed `instance_id` re-runs §8.6's recovery (B4, B5), as the Cli backend's reconnect does.
 5. Remote Rex hosts (`follow_hosts`, `src/runtime/rex.rs:1149`, basic `rex -S` hosts) keep the CLI in M3: they're legacy, and rex-rs would need its `tls` feature and Tailscale endpoints there (§17.2).
 
@@ -4958,7 +4959,7 @@ Rex dedupes an `idempotency_key` only against an earlier **successful** call by 
 
 1. The key is `wh-<binding id>-<spawn>` (§8.4), journaled with the intent in `wj_launches.idempotency_key` before the call (§8.3 step 1). It's sent on every create, so a resend Rex does dedupe costs nothing.
 2. **Never resend while the first call may still be running.** On `Error::Timeout` (rex-rs: "the server may still finish it", `error.rs:147`), the worker waits for the call's own reply or for the connection's close; it doesn't resend meanwhile.
-3. **A lost reply, same server:** once the connection has closed (`ConnectionLost`), the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to, it **looks first**: `session.view` of the target session for a block labeled with the launch's unique name, or a wrapper status record whose `title` is its correlation (§8.3 step 2). Found: the outcome is `Created` with those ids, and nothing is sent. Not found, with that read complete: it sends the same call with the same key **once**. Rex returns the first call's answer if it ran and still dedupes, or creates now. A read that fails, or a second failure, is `Unknown` (`CreateUncertain`, A9).
+3. **A lost reply, same server:** once the connection has closed (`ConnectionLost`), the worker reconnects and reads `server.status`. If `instance_id` is the one the create was sent to, it **looks first**, reading every terminal pane of the target session (`session.list_blocks`) and its status, and matching as the sweep does (`worker::recover`'s `facts`, M3-C r1): the pane whose wrapper status record has its correlation as `title` (§8.3 step 2); else the one pane with the launch's name, when no other pane has the name, no other create in flight makes it, it isn't held for another launch (the partition), and it carries no wrapper's record. Found: the outcome is `Created` with those ids, and nothing is sent. A name that can't be told is `Unknown`. Not found, with that read complete: it sends the same call with the same key **once**, but only when the first call didn't go past its wait (`waits.create`) before its connection closed, since such a call may still run on the server, and only when it has a key (M3-C r1). Rex returns the first call's answer if it ran and still dedupes, or creates now. A read that fails, a call past its wait, a call with no key, or a second failure is `Unknown` (`CreateUncertain`, A9), for §8.6's recovery.
 4. **A Rex restart in between** (another `instance_id`): never resend. The outcome is `Unknown` (A9), and §8.6's recovery finds the pane by the wrapper's status record and correlation, or proves it absent, as it does for the Cli backend today.
 5. **A new spawn** (A8a, or §8.5 rule 6) has a new key (`…-2`): a key is never reused across spawns.
 6. The key is never a reason to skip the journal's intent, and a create with a key is never treated as "can't have happened" without §8.6's evidence. So a second pane with one correlation (A26) can't come from a resend: the look in step 3 sees the first. `rex::testing::MockServer` can script drops and replies (`on`, `drop_controls`) but doesn't implement keys, so M3-C's tests exercise this logic, not Rex's dedupe.
@@ -6160,7 +6161,7 @@ Decided in round 1 (X1 to X26), each marked **[decided here]** in its section; i
 | X15 | The change feed's rows are written by SQLite triggers; the snapshot reads current objects after fixing its starting cursor (§21; ordering by X27). | No code path can forget a change row, and no read transaction spans HTTP requests. |
 | X16 | Event-store compaction: tombstones after 7 days, rows dropped and a per-stream floor after 30; a resend below the floor is acked and admits nothing (§21.6). | §10.5's "M3", keeping dedupe as long as a worker could resend. |
 | X17 | rex-rs from crates.io, `=0.1.1` (tag `v0.1.1`), no default features, with `serde`, `serde_json` and `bytes` raised to what it needs (§22.1). | Builds from a clean clone; the same library as deckhand; exact because it speaks exactly one API revision. |
-| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). | Every e2e suite keeps its stand-in; real Rex gets rex-rs. |
+| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). **Amended (M3-C r1, lead):** the default stays `cli` in this release, and moves to `auto` after the Api backend's hardware qualification. | Every e2e suite keeps its stand-in; real Rex gets rex-rs. Amended: `auto` would move every hub's follower to rex-rs on upgrade, before the Api backend has run end to end or against real agents. |
 | X19 | The key is best-effort: a create is resent once, only to the same `instance_id`, only after the connection closed and `session.view` shows nothing, never on a timeout (§22.5, M3r1-S13). | Rex states no dedupe window; across a restart, and whenever in doubt, the journal decides. |
 | X20 | Controllers take new work only where `execution.control` is unset, and where `controllers::on` and `may_run` allow (§25.1, M4r1-B4). Jordan confirmed it (#23). | One consumer per source; the laptop's in-flight `D-` work finishes where it is (D3). |
 | X21 | Every outward write is an effect; a preflight lookup before every send, by X47's rules; leases on every push; one in flight per repo (§25). | T15 and T14 without trusting the ledger's own memory; a restore is safe (T20). |
