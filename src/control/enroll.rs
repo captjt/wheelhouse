@@ -738,6 +738,12 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
                 revoked(tx, s, worker)?;
+                // M3r1-S7: revoking fences its runtime instance, which is
+                // isolation proof: every held attempt on it lets go of its
+                // allocations and its workspace lock, in this transaction.
+                for a in cs::held_on_worker(tx.conn(), worker)? {
+                    cs::release_held(tx.conn(), a, &at)?;
+                }
                 release_duplicates(tx.conn(), worker, &at)?;
             }
         }

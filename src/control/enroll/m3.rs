@@ -138,3 +138,88 @@ async fn an_invite_names_pools_and_labels() {
     let pool = crate::control::views::pool_view(shared.lock().store.conn(), "mac").unwrap().unwrap();
     assert_eq!(pool.members.len(), 1);
 }
+
+/// An attempt on `w` ended by mark-lost and held (V8): its slot and an
+/// account permit still `claimed`, its workspace lock kept.
+fn held_on(shared: &Shared, w: WorkerId, key: &str) -> crate::execution::ids::AttemptRef {
+    let run = crate::execution::ids::RunId(cs::new_id());
+    let mut spec = crate::control::admit::tests::spec_a();
+    spec.placement = crate::execution::spec::Placement::Pin { worker: w, requires: Default::default() };
+    let bytes = serde_json::to_string(&spec).unwrap();
+    let d = crate::execution::ids::Digest::of(bytes.as_bytes());
+    let at = "2026-12-13T10:00:00.000Z";
+    let a = crate::execution::ids::AttemptRef { run, n: 1 };
+    shared
+        .lock()
+        .store
+        .write(|tx| {
+            let c = tx.conn();
+            let n = cs::NewRun {
+                run_id: run,
+                docket: "D-7",
+                spec: &spec,
+                spec_bytes: &bytes,
+                spec_digest: &d,
+                policy: "{}",
+                principal: "owner",
+                origin: "api",
+                made_docket: false,
+                parent_run: None,
+                at,
+                project: None,
+                origin_worker: None,
+            };
+            cs::insert_run(c, &n)?;
+            cs::insert_attempt(
+                c,
+                &cs::NewAttempt {
+                    run_id: run,
+                    n: 1,
+                    worker_id: w,
+                    kind: crate::execution::transition::AttemptKind::Remote,
+                    phase: crate::execution::state::AttemptPhase::Running,
+                    offer_id: Some(crate::execution::ids::OfferId(cs::new_id())),
+                    workspace_key: Some(key),
+                    placement: None,
+                    at,
+                },
+            )?;
+            c.execute("UPDATE exec_attempts SET phase = 'ended', outcome = 'lost', held = 1 WHERE run_id = ?1", [run.hex()])?;
+            cs::allocate(c, a, &cs::slot_class(w), 1, "claimed", at)?;
+            cs::allocate(c, a, &cs::permit_class("claude"), 1, "claimed", at)?;
+            Ok(())
+        })
+        .unwrap();
+    a
+}
+
+/// M3r1-S7: revoking a worker fences its runtime instance, which is
+/// isolation proof: in the revoke's transaction every held attempt on it
+/// lets go of its slot, its permits and its workspace lock (a new attempt
+/// can take the same key), and `held` clears. Another worker's held
+/// attempt stays held.
+#[tokio::test]
+async fn a_revoke_releases_the_held_attempts_on_its_worker() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let other = Caller::new(&shared, "mini", Key::from_seed("worker", &[5u8; 32]).unwrap());
+    let mine = held_on(&shared, c.worker, "repo:acme/api@lineage-1");
+    let theirs = held_on(&shared, other.worker, "repo:acme/web@lineage-1");
+    let charged = |class: &str| cs::charged(shared.lock().store.conn(), class).unwrap();
+    assert_eq!((charged(&cs::slot_class(c.worker)), charged(&cs::permit_class("claude"))), (1, 2), "held: still charged (I07)");
+    let cmd: WorkerCommand = serde_json::from_value(json!({ "command_id": cs::new_id(), "action": "revoke", "expected_enrollment": 1, "reason": "stolen" })).unwrap();
+    command(&shared, "mbp", &cmd).unwrap();
+    let held = |a| cs::attempt(shared.lock().store.conn(), a).unwrap().unwrap().held;
+    assert!(!held(mine), "released by the revoke");
+    assert_eq!((charged(&cs::slot_class(c.worker)), charged(&cs::permit_class("claude"))), (0, 1), "its slot and its permit");
+    assert!(held(theirs), "another worker's stays held");
+    assert_eq!(charged(&cs::slot_class(other.worker)), 1);
+    // Its workspace lock went with it: the key is free for another attempt.
+    let free: bool = shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT NOT EXISTS (SELECT 1 FROM exec_attempts WHERE workspace_key = 'repo:acme/api@lineage-1' AND (phase <> 'ended' OR held = 1))", [], |r| r.get(0))
+        .unwrap();
+    assert!(free);
+}
