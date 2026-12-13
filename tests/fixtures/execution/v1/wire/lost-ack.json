@@ -80,7 +80,18 @@
           "bytes": "{\"type\":\"ended\" ,\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
         }
       ],
-      "reply_acks": [],
+      "reply_acks": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13
+        }
+      ],
       "disposition": "conflict",
       "attempt_phase": "ended",
       "stream": "stopped",

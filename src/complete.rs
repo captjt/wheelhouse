@@ -506,7 +506,8 @@ mod tests {
         assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
         // The commands are there to complete.
         assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
-        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "help"]);
+        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "drain", "undrain", "revoke", "help"]);
+        assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "leave", "help"]);
         assert_eq!(tab(&["wh", "run", "resolve", "D-1/r1", "--as", ""]), ["lost", "canceled"]);
     }
 

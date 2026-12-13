@@ -12,6 +12,7 @@
 //!   `reconcile_one` for the stall pass (V8).
 //! - [`deliver`] and [`readiness`]: safe input (§8.5).
 //! - [`link`]: `ControlLink`, the one way it talks to a control plane.
+//! - [`remote`]: `ControlLink::Remote`, enrollment and the pins (§10, M2).
 //! - [`rex`] and [`observe`]: its Rex (§8.7) and the mirror it reads.
 //!
 //! Locks (§8.1, N8): the journal's lock is never held while the hub's is
@@ -25,6 +26,7 @@ pub mod local;
 pub mod observe;
 pub mod readiness;
 pub mod recover;
+pub mod remote;
 pub mod rex;
 pub mod signer;
 #[cfg(test)]
@@ -180,6 +182,10 @@ struct Memory {
     /// Panes this boot learned of, and when: the mirror may not show one
     /// yet, so its absence there proves nothing for a while.
     made: HashMap<String, Instant>,
+    /// A remote attempt's agent seen gone, and since when (B1, `remote`).
+    remote_gone: HashMap<(BindingId, u32), Instant>,
+    /// Remote launches whose cancel closes their pane, not proven closed yet.
+    remote_close: std::collections::HashSet<(BindingId, u32)>,
     draining: bool,
     revoked: bool,
 }
@@ -206,6 +212,8 @@ pub struct Inner {
     path_env: OnceLock<String>,
     /// Creates under way: each Bind's runs as a task of its own.
     creates: tokio::sync::watch::Sender<usize>,
+    /// Its remote control planes' links (M2-A).
+    pub remote: remote::Remotes,
 }
 
 /// The worker: a cheap handle, shared by its endpoint, its link and its sweep.
@@ -225,6 +233,8 @@ impl Worker {
     /// the partition is rebuilt from the launches that haven't ended (N8).
     pub fn open(dir: &Path, settings: Settings, observe: Arc<dyn Observe>, rex: rex::RexAdapter) -> Result<Worker> {
         let (mut journal, Identity { worker, key }) = Journal::open(dir)?;
+        // Drained before it stopped: still drained (M2-A r1).
+        let draining = journal.meta("draining")?.as_deref() == Some("1");
         let boot = journal.begin_boot()?;
         let partition = Partition::default();
         journal.tx(|t| {
@@ -253,12 +263,13 @@ impl Worker {
             observe,
             settings,
             admit: OnceLock::new(),
-            mem: Mutex::new(Memory::default()),
+            mem: Mutex::new(Memory { draining, ..Memory::default() }),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
             booted: tokio::sync::watch::Sender::new(false),
             path_env: OnceLock::new(),
             creates: tokio::sync::watch::Sender::new(0),
+            remote: remote::Remotes::default(),
         })))
     }
 

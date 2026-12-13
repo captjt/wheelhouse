@@ -195,6 +195,11 @@ pub fn load(core: &mut Core) -> Result<()> {
             if bound.iter().any(|(b, ..)| *b == a.agent.block) {
                 continue;
             }
+            // A remote worker's pane is never this tracker's: its worker
+            // reports its end (B1, B6; M2-A r1).
+            if remote_bound(core, &st.id, &a.agent.block) {
+                continue;
+            }
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
                 continue;
             }
@@ -204,6 +209,22 @@ pub fn load(core: &mut Core) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `block` on `docket` is a remote attempt's pane: a binding not
+/// released, on that docket's run, of an attempt a remote worker drives.
+/// Its end is its worker's events, never this tracker's (B1, B6). A failed
+/// read counts as remote: the tracker leaves a pane it can't place.
+pub fn remote_bound(core: &Core, docket: &str, block: &str) -> bool {
+    core.store
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM exec_bindings b JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n JOIN exec_runs r ON r.run_id = b.run_id
+              WHERE b.block = ?2 AND b.state <> 'released' AND a.kind = 'remote' AND r.docket = ?1)",
+            rusqlite::params![docket, block],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
 }
 
 /// The panes of the runs the tracker owns the end of (B1), as `load`
@@ -279,7 +300,11 @@ pub fn settle(core: &mut Core, docket: &str) {
         return;
     }
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
-    let gone: Vec<String> = st.own_agents_on(me.as_deref(), core.store.own()).map(|a| a.agent.block.clone()).filter(|b| !core.agents.by_block.contains_key(b)).collect();
+    let gone: Vec<String> = st
+        .own_agents_on(me.as_deref(), core.store.own())
+        .map(|a| a.agent.block.clone())
+        .filter(|b| !core.agents.by_block.contains_key(b) && !remote_bound(core, docket, b))
+        .collect();
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
         // A run's pane ends its attempt here too (§7.3's table, B1).
@@ -1066,7 +1091,7 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
 /// in the same commit): the embedded link's waiting exchange hands it on
 /// now, rather than at its next heartbeat.
 fn settle_wake(core: &Core) {
-    core.runs.outbox.notify_one();
+    core.runs.outbox.notify_waiters();
 }
 
 /// The embedded worker's receipt signer (M1-C's `worker::signer()`), once

@@ -359,6 +359,18 @@ impl Journal {
         &self.path
     }
 
+    /// A new key for the worker, in place of `worker.seed` (written beside
+    /// it, then renamed over it, 0600): `wh worker leave --new-key` (N8).
+    pub fn new_key(&mut self) -> Result<Key> {
+        let dir = self.path.parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
+        let (path, tmp) = (dir.join("worker.seed"), dir.join("worker.seed.new"));
+        let seed = crate::record::keys::random32();
+        std::fs::write(&tmp, format!("{}\n", crate::record::hex::encode(&seed))).with_context(|| format!("writing {}", tmp.display()))?;
+        set_mode(&tmp, 0o600);
+        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        Key::from_seed("worker", &seed)
+    }
+
     pub fn meta(&self, k: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT v FROM wj_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
     }
@@ -366,6 +378,33 @@ impl Journal {
     pub fn set_meta(&mut self, k: &str, v: &str) -> Result<()> {
         self.conn.execute("INSERT INTO wj_meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [k, v])?;
         Ok(())
+    }
+
+    /// Every `wj_meta` row whose key starts with `prefix`, by key.
+    pub fn metas(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT k, v FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1 ORDER BY k")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Forget every `wj_meta` row whose key starts with `prefix`.
+    pub fn forget_meta(&mut self, prefix: &str) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
+    }
+
+    /// A rotation (V14c): `control`'s commands and principal stream of the
+    /// enrollment before are kept apart under `<control>#<enrollment>`, so
+    /// the new enrollment's start at cmd_seq 1 and principal seq 1. Attempt
+    /// streams go on.
+    pub fn retire(&mut self, control: ControlId, enrollment: u32) -> Result<()> {
+        let old = format!("{control}#{enrollment}");
+        self.tx(|t| {
+            t.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
+            for table in ["wj_events", "wj_cursors"] {
+                t.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
+            }
+            Ok(())
+        })
     }
 
     /// A new boot: its ID in `wj_meta` (§8.6 step 1).
@@ -929,6 +968,18 @@ impl Tx<'_> {
     }
 
     // ---- the event outbox (§10.5) ----
+
+    /// The seq the stream's next event gets.
+    pub fn next_seq(&self, control: ControlId, stream: &Stream) -> Result<u64> {
+        let next: Option<i64> =
+            self.tx.query_row("SELECT next_seq FROM wj_cursors WHERE control = ?1 AND stream = ?2", params![control.hex(), stream_name(stream)], |r| r.get(0)).optional()?;
+        Ok(next.unwrap_or(1) as u64)
+    }
+
+    /// How many events wait for `control`'s ack: the outbox's fill (§10.8's backpressure).
+    pub fn unacked_count(&self, control: ControlId) -> Result<u64> {
+        Ok(self.tx.query_row("SELECT count(*) FROM wj_events WHERE control = ?1 AND acked = 0", [control.hex()], |r| r.get::<_, i64>(0))? as u64)
+    }
 
     /// Journal an event's exact bytes, with the stream's next seq.
     pub fn event(&self, control: ControlId, stream: &Stream, lane: Lane, body: &EventBody) -> Result<WireEvent> {

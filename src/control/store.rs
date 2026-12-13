@@ -334,6 +334,10 @@ pub const META_EMBEDDED: &str = "exec.embedded_worker";
 
 /// A new 128-bit ID: 32 lowercase hex on the wire (§2.1).
 pub fn new_id() -> Id128 {
+    #[cfg(test)]
+    if let Some(id) = NEXT_IDS.with(|q| q.borrow_mut().pop_front()) {
+        return id;
+    }
     let r = crate::record::keys::random32();
     let mut b = [0u8; 16];
     b.copy_from_slice(&r[..16]);
@@ -1203,10 +1207,24 @@ pub fn outbox_pending(c: &Connection, principal: &str) -> Result<Vec<crate::exec
     rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test that replays a fixture: the IDs `new_id` gives next, in order.
+    pub static NEXT_IDS: std::cell::RefCell<std::collections::VecDeque<Id128>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Every command issued for an attempt, whatever came of it, oldest first
+/// (what a blob request checks its Prepare against, §10.1).
+pub fn outbox_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::WireCommand>> {
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY rowid")?;
+    let rows = st.query_map(params![a.run.hex(), a.n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+}
+
 /// Every Bind issued for an attempt, oldest first: the spawn a `NotCreated`
 /// names is its place here (A8a, A8).
 pub fn binds_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::Bind>> {
-    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY principal, cmd_seq")?;
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY rowid")?;
     let rows = st.query_map(params![a.run.hex(), a.n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
     for b in rows {
@@ -1263,6 +1281,8 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     let observation = match (obs.0.as_str(), age) {
         ("current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
         ("current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
+        // Its remote worker missed `stale_after` (§10.8, M2-A).
+        ("unreachable", _) => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
         _ => Observation::Unknown { reason: parse_opt(obs.1)?.unwrap_or(ReasonCode::Unreconciled) },
     };
     let binding = match binding_of(c, a.attempt_ref())? {

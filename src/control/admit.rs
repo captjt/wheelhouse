@@ -515,6 +515,10 @@ pub struct Batch {
     pub taken: Vec<Taken>,
     pub acks: Vec<StreamCursor>,
     pub need: Vec<wire::Need>,
+    /// Events on attempts the sender doesn't hold (or that don't exist):
+    /// dropped before anything of them is kept (M2-A r1, Sec-1). Each one's
+    /// place, for its ack (M2-A r2, N1).
+    pub dropped: Vec<(Stream, u64)>,
 }
 
 /// The stream's name in `exec_events` and `exec_cursors`.
@@ -523,6 +527,12 @@ pub fn stream_key(s: &Stream) -> String {
         Stream::Attempt { attempt } => format!("attempt:{attempt}"),
         Stream::Principal => "principal".into(),
     }
+}
+
+/// Where a stream that a conflict stopped keeps its marker: the
+/// conflicting event's bytes, beside the stream (§10.5's `conflict`).
+pub fn conflict_key(s: &Stream) -> String {
+    format!("{}!conflict", stream_key(s))
 }
 
 /// §5.4 #4 and #5: a worker's events, in one commit, each in its stream's
@@ -543,6 +553,16 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             if stopped.contains(&key) {
                 continue;
             }
+            // Sec-1 (M2-A r1): an attempt stream is its worker's alone. An
+            // event on another worker's attempt, or on one that doesn't
+            // exist, is dropped here: nothing of it is kept, no cursor
+            // moves, no attempt is touched.
+            if let Stream::Attempt { attempt } = ev.stream
+                && !cs::attempt(tx.conn(), attempt)?.is_some_and(|a| a.worker_id == Some(worker))
+            {
+                out.dropped.push((ev.stream.clone(), ev.seq));
+                continue;
+            }
             let c = tx.conn();
             let committed: u64 = c
                 .query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, key], |r| r.get::<_, i64>(0))
@@ -559,9 +579,11 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                     continue;
                 }
                 // Another event at a place already taken: the stream stops,
-                // and its attempt is quarantined (A26).
+                // its marker keeps the conflicting bytes, and its attempt is
+                // quarantined (A26). The place stays acknowledged, so the
+                // worker trims it and waits again (M2-A r1).
                 stopped.push(key.clone());
-                out.taken.push(conflict(tx, s, ev)?);
+                out.taken.push(conflict(tx, s, ev, worker, &tag)?);
                 continue;
             }
             if ev.seq != committed + 1 {
@@ -577,9 +599,25 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 params![tag, ev.event.hex()],
                 |r| r.get(0),
             )?;
-            if reused {
+            // A stream a conflict stopped refuses what comes after: kept
+            // with no bytes, its place acknowledged (§10.5, M2-A r1).
+            let was_stopped: bool =
+                tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2)", params![tag, conflict_key(&ev.stream)], |r| r.get(0))?;
+            if reused || was_stopped {
+                if reused {
+                    conflict(tx, s, ev, worker, &tag)?;
+                }
+                tx.conn().execute(
+                    "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, 'stream_conflict', ?7)",
+                    params![tag, key, ev.seq as i64, cs::new_id().hex(), ev.digest.as_str(), if reused { "conflict" } else { "refused" }, crate::time::now_ms()],
+                )?;
+                tx.conn().execute(
+                    "INSERT INTO exec_cursors (principal, stream, committed) VALUES (?1, ?2, ?3) ON CONFLICT (principal, stream) DO UPDATE SET committed = ?3",
+                    params![tag, key, ev.seq as i64],
+                )?;
                 stopped.push(key.clone());
-                out.taken.push(conflict(tx, s, ev)?);
+                let disposition = if reused { Disposition::Conflict } else { Disposition::Refused };
+                out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition, reason: Some(ReasonCode::StreamConflict) });
                 continue;
             }
             // Nothing in a worker's event fails the batch, only the
@@ -638,11 +676,18 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
 }
 
 /// A contradiction on a stream (A26): the place already taken by another
-/// event, or an event ID used before. Nothing is stored for the event; its
-/// attempt is quarantined, unless it's Ended or Quarantined already.
-fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent) -> Result<Taken> {
+/// event, or an event ID used before. The stream's marker keeps the
+/// conflicting bytes (`conflict_key`), so the stream refuses what comes
+/// after; its attempt is quarantined, unless it's Ended or Quarantined
+/// already, and only when the sender holds it (Sec-1).
+fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: WorkerId, tag: &str) -> Result<Taken> {
+    tx.conn().execute(
+        "INSERT OR IGNORE INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'conflict', 'stream_conflict', ?7)",
+        params![tag, conflict_key(&ev.stream), ev.seq as i64, cs::new_id().hex(), ev.digest.as_str(), ev.bytes, crate::time::now_ms()],
+    )?;
     if let Stream::Attempt { attempt } = ev.stream
         && let Some(a) = cs::attempt(tx.conn(), attempt)?
+        && a.worker_id == Some(worker)
         && let Some(run) = cs::run(tx.conn(), attempt.run)?
         && let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer)
     {
@@ -694,6 +739,16 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     // V8 (§4.6 point 5): the worker's stop or absence proof for an attempt
     // `mark_lost` ended and kept charged lets its slot and lock go.
     if a.held && matches!(body, EventBody::Stopped { .. } | EventBody::WrapperGone { .. } | EventBody::NotAdmitted { .. }) {
+        cs::release_held(c, me, &crate::time::now_ms())?;
+        return Ok((Disposition::Admitted, None, None));
+    }
+    // A remote worker's verified receipt is stop proof too (M2-A r1, Proto-S1).
+    if a.held
+        && let EventBody::Ended { receipt } = &body
+    {
+        if verified_receipt(c, worker, me, receipt)?.is_none() {
+            return refused(ReasonCode::IdentityConflict);
+        }
         cs::release_held(c, me, &crate::time::now_ms())?;
         return Ok((Disposition::Admitted, None, None));
     }
@@ -760,9 +815,22 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             fx.reason = Some(ReasonCode::CreateUnknown);
             Event::CreateUncertain
         }
-        EventBody::Started { binding: b, .. } => {
+        EventBody::Started { binding: b, activation, generation } => {
             if binding.as_ref().map(|x| x.binding_id) != Some(*b) {
                 return refused(ReasonCode::IdentityConflict);
+            }
+            // A remote `Started` needs the activation this control plane
+            // issued for its binding and generation, as the embedded path's
+            // admission checks (§4.2 A11's Control check). One it never
+            // issued is a contradiction (A26), never a start (M2-A r1, Proto-S3).
+            if a.kind == AttemptKind::Remote {
+                let issued = cs::activation(c, *activation)?.is_some_and(|(bid, state)| bid == *b && matches!(state.as_str(), "issued" | "consumed"));
+                if !issued || binding.as_ref().is_some_and(|x| x.generation != *generation) {
+                    if let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer) {
+                        apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })?;
+                    }
+                    return refused(ReasonCode::StreamConflict);
+                }
             }
             Event::Started
         }
@@ -808,6 +876,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             Event::Ended
         }
         EventBody::Stopped { never_started, process_gone, .. } => {
+            // A21u (V14d): from Unknown, a stop proves an end only for a run
+            // that was canceled.
+            if a.phase == AttemptPhase::Unknown && run.desired != Desired::Cancel {
+                return refused(ReasonCode::Other);
+            }
             fx.end = Some(End::new(Outcome::Canceled, ReasonCode::CanceledByOwner));
             Event::Stopped { never_started: *never_started, process_gone: *process_gone }
         }
@@ -859,6 +932,12 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     }
     if step.edge == Edge::A20a && matches!(body, EventBody::Started { .. }) {
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));
+    }
+    // A remote attempt's start (A11, A23a): the claim the embedded path's
+    // `started_embedded` writes, its agent on the worker's Rex (M2-A).
+    let remote_start = matches!(step.edge, Edge::A11 | Edge::A23a) && a.kind == AttemptKind::Remote && matches!(body, EventBody::Started { .. });
+    if remote_start && let Some(b) = &binding {
+        fx.claim = Some(remote_claim(tx.conn(), &run, b, worker)?);
     }
     // Same-phase edges that only record a binding's facts (A7, A29).
     match (&body, step.edge) {
@@ -927,6 +1006,19 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         _ => {}
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
+    if remote_start {
+        remote_started(tx, s, &run, binding.as_ref())?;
+    }
+    // A remote end of an agent that ran (A19, and A21 or A21u with its
+    // process gone): the tracker's status rule for a release, the one the
+    // embedded path's A19t takes, V12's included (Proto-S4).
+    let ran = match &body {
+        EventBody::Stopped { process_gone, .. } => *process_gone,
+        _ => true,
+    };
+    if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
+        super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
+    }
     follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
     // that its entries were dropped (V11d's backstop).
@@ -941,6 +1033,61 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         })
     });
     Ok((Disposition::Admitted, None, entry))
+}
+
+/// The claim a remote attempt's start writes (A11's Record column): as
+/// `started_embedded`'s, its pane on the worker's Rex, named by the worker.
+fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::BindingRow, worker: WorkerId) -> Result<Value> {
+    let spec = run.spec()?;
+    let policy = run.policy();
+    let shown = policy.shown.clone().unwrap_or_else(|| match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Folder { path } => crate::paths::tilde(path),
+        crate::execution::spec::WorkspaceSpec::Git { repo, .. } => repo.clone(),
+    });
+    let session = if policy.session_label.is_empty() { crate::start::SESSION.to_string() } else { policy.session_label.clone() };
+    // The worker's name, as `worker:<label>`: never a Rex host's (`rex:`)
+    // nor this Mac's, so nothing here takes the pane for one of its own
+    // (M2-A r1, Proto-B2).
+    let host = format!("worker:{}", cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default());
+    let agent = crate::record::fold::AgentRef {
+        app: cs::word(&spec.agent.app),
+        host,
+        block: b.block.clone().unwrap_or_default(),
+        rex_session: session,
+        pane: b.label.clone(),
+        cwd: Some(shown),
+    };
+    let mut claim = json!({ "source": "wheelhouse", "agent": agent });
+    if let Some(role) = &spec.role.label {
+        claim["role"] = Value::String(role.clone());
+    }
+    Ok(claim)
+}
+
+/// After a remote attempt's start commits its claim: the docket goes
+/// `in_progress` from `todo`, and its prompt is noted, as the embedded
+/// path does (A11's Record column).
+fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&cs::BindingRow>) -> Result<()> {
+    if let Some(b) = b {
+        tx.conn().execute(
+            "UPDATE exec_activations SET state = 'consumed', settled_at = ?2 WHERE binding_id = ?1 AND state = 'issued'",
+            params![b.binding_id.hex(), crate::time::now_ms()],
+        )?;
+    }
+    if s.writable(tx, &run.docket).is_err() {
+        return Ok(());
+    }
+    if tx.state(&run.docket)?.is_some_and(|st| st.status == "todo") {
+        let set = s.sign(tx, &run.docket, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+        tx.append_staged(&set)?;
+    }
+    let prompt = run.spec()?.prompt.map(|p| p.text).filter(|p| !p.is_empty());
+    if let Some(p) = prompt {
+        let block = b.and_then(|b| b.block.clone()).unwrap_or_default();
+        let n = s.sign(tx, &run.docket, "note", &Who::Owner, Some(p), json!({ "via": "prompt", "from": "wheelhouse", "block": block }), Vec::new())?;
+        tx.append_staged(&n)?;
+    }
+    Ok(())
 }
 
 /// A remote worker's receipt, checked (§4.2 A19): it verifies under the

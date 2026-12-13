@@ -58,6 +58,19 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
     Ok(())
 }
 
+/// The embedded worker made a new key (`wh worker leave --new-key`): this
+/// control plane checks its receipts by that one from now on (N8).
+pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
+    let mut core = shared.lock();
+    if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
+        return Ok(());
+    }
+    let label = core.fleet.node().unwrap_or("this-mac").to_string();
+    let key = w.signer.keyid();
+    let at = crate::time::now_ms();
+    core.store.write(|tx| cs::enroll_embedded(tx.conn(), w.worker, &label, &key, &at))
+}
+
 /// `install` with the worker `wh serve` booted, if it booted one.
 pub fn install_booted(shared: &Shared) {
     let Some(w) = crate::worker::installed() else { return };
@@ -132,7 +145,7 @@ impl Admit for HubAdmit {
         match crate::agents::exec_failed(&mut core, &s.block) {
             Ok(()) => {
                 core.live_changed();
-                core.runs.outbox.notify_one();
+                core.runs.outbox.notify_waiters();
             }
             Err(e) => say!("runs: ending {} after its failed exec: {e:#}", s.attempt),
         }

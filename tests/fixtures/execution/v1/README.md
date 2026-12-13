@@ -33,3 +33,12 @@ They sign nothing outside these files. The `api/` files are M1 on one Mac
 (`S-` dockets).
 
 A change to any file here needs a revision of `docs/fleet-v2.md` first.
+
+`wire/exchange.json`'s fourth reply (the Activate) says `intent_revision: 4`,
+the run's revision at A10 by the count `api/success.json` pins; it was 3, and
+was made again with its signature (M2-A r1, lead). `wire/register-welcome.json`
+carries the reply's `x-wh-control-sig` over the Welcome's exact bytes (V14a),
+and `wire/lost-ack.json`'s conflict branch acknowledges the place as stored
+(M2-A r1, lead). The `wire/` files are replayed byte for byte through the
+control plane (`control::worker_api::fixtures`), and its writer makes them
+again: `cargo test write_the_wire_fixtures -- --ignored`.

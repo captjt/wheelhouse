@@ -142,6 +142,9 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::enroll::routes())
+        .merge(crate::control::worker_api::routes(shared.clone()))
+        .merge(crate::worker::remote::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
@@ -225,7 +228,14 @@ pub async fn serve(shared: Shared) -> Result<()> {
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as
 /// `tailscale serve` reports them. Nothing else is trusted there.
-async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+    // A worker's routes are signed by its enrolled key on every request
+    // (docs/fleet-v2.md §10.1): a tagged node or a sandbox carries no
+    // Tailscale login. The host-name check still applies (`guard`).
+    if is_worker_route(req.uri().path()) {
+        req.extensions_mut().insert(TailnetWorker);
+        return next.run(req).await;
+    }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
     match (login, owner) {
@@ -243,14 +253,16 @@ async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) 
 /// Our own host names only (DNS rebinding), and no cross-site writes but
 /// another fleet member's app's (`fleet::web`), on the routes it needs.
 async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
-    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some();
+    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
     let h = req.headers();
     if !host_ok(h, via_tailnet) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
     // A peer's call is signed by its hub key, checked on every route
-    // (`fleet::api`): it's never a browser's, so carries no site to check.
-    let peer = req.uri().path().starts_with("/fleet/v1/");
+    // (`fleet::api`), and a worker's by its enrolled key (`/worker/v1`,
+    // `control::worker_api`): never a browser's, so neither carries a site
+    // to check.
+    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path());
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -317,6 +329,18 @@ fn preflight(origin: &str) -> Response {
 /// Set on requests that came through the tailnet listener, after the owner check.
 #[derive(Clone, Copy)]
 pub(crate) struct ViaTailnet;
+
+/// Set on a worker's request that came through the tailnet listener: no
+/// owner check (it's signed instead), so it's not `ViaTailnet`, but its
+/// tailnet host name is still this Mac's.
+#[derive(Clone, Copy)]
+pub(crate) struct TailnetWorker;
+
+/// The worker transport's routes (docs/fleet-v2.md §10.1), exactly: no
+/// other path under `/worker/v1/` skips a check (M2-A r1).
+fn is_worker_route(path: &str) -> bool {
+    crate::control::worker_api::is_route(path)
+}
 
 /// Loopback names always; a tailnet name only through the tailnet listener,
 /// which has already checked the caller is the owner (`owner_only`).

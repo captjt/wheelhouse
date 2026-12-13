@@ -332,10 +332,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: runs_cli::RunCmd,
     },
-    /// The workers runs go to: ls, show.
+    /// The workers runs go to: ls, show, invite, drain, undrain, revoke.
     Workers {
         #[command(subcommand)]
         cmd: runs_cli::WorkersCmd,
+    },
+    /// This Mac's worker, as another control plane's: enroll, status, leave.
+    Worker {
+        #[command(subcommand)]
+        cmd: runs_cli::WorkerCmd,
     },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
@@ -780,6 +785,7 @@ fn main() {
         }
         Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
         Some(Cmd::Workers { cmd }) => runs_cli::workers(cmd),
+        Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
@@ -1411,6 +1417,8 @@ fn serve() -> Result<()> {
         supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the dispatcher", shared.clone(), control::dispatch::run);
         supervise("the worker's link", shared.clone(), control::embedded::run);
+        supervise("the worker's remote links", shared.clone(), worker::remote::run_installed);
+        supervise("worker freshness", shared.clone(), control::worker_api::run);
         // The stall sweep and its quarantine (docs/fleet-v2.md §4.6, V8).
         supervise("liveness", shared.clone(), control::liveness::run);
         // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).

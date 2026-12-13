@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Fleet v2's worker transport, end to end, on two scratch hubs with
+# stand-ins (docs/fleet-v2.md §10, M2-A): hub A ("the Studio") is the
+# control plane; hub B ("mbp") enrolls its worker with A over loopback
+# HTTP. Each hub has its own WH_STATE, WH_SOCKET, WH_HTTP and fake-rex
+# world, with WH_TAILNET=off and WH_NOTIFY=off. Nothing touches your Rex,
+# your hub, GitHub, Linear or ~/.config.
+#
+#   B enrolls; a run pinned to B goes Running and ends; a cancel follows
+#   the same path; A restarts mid-run, then B does: no second create, and
+#   the Welcome says continue; B is drained, then revoked.
+#
+#   scripts/workers-e2e.sh           # exits non-zero on the first failure
+#   KEEP=1 scripts/workers-e2e.sh    # keep the scratch directory to look at
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+t=$(cd "$(mktemp -d)" && pwd -P)
+port=${PORT:-7790}
+port_b=$((port + 1))
+a_url="http://127.0.0.1:$port"
+b_url="http://127.0.0.1:$port_b"
+pid_a=""
+pid_b=""
+stop() { # pid variable name
+  local p=${!1}
+  if [ -n "$p" ]; then
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  fi
+  eval "$1=''"
+}
+cleanup() {
+  stop pid_a
+  stop pid_b
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t"; fi
+}
+trap cleanup EXIT
+
+step() { printf '\n== %s\n' "$*"; }
+ok() { printf '   ok: %s\n' "$*"; }
+fail() {
+  printf '\nFAIL: %s\n' "$*" >&2
+  printf '\nA (the control plane):\n' >&2
+  tail -30 "$t/a.log" >&2 || true
+  printf '\nB (the worker):\n' >&2
+  tail -30 "$t/b.log" >&2 || true
+  exit 1
+}
+
+[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
+wh="$root/target/release/wh"
+
+# --- Two Macs' worlds: each Rex its own (another host_id), no panes yet --------
+mkdir -p "$t/home" "$t/work" "$t/a" "$t/b"
+for h in a b; do
+  jq -n --arg home "$t/home" --arg id "host-$h" '{home: $home, host_id: $id, instance_id: "rex-boot-1", sessions: [], pasted: [], keys: [], focused: []}' >"$t/rex-$h.json"
+done
+sock_a=$(mktemp -u /tmp/wh-wa.XXXX).sock
+sock_b=$(mktemp -u /tmp/wh-wb.XXXX).sock
+export HOME="$t/home" USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
+  WH_REX="$here/fake-rex" WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
+  WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua"
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
+jq -n '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: []}' >"$t/hc.json"
+
+# A hub's environment: its state, socket, port and Rex world.
+on() { # a|b command...
+  local h=$1
+  shift
+  if [ "$h" = a ]; then
+    WH_STATE="$t/a/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port" WH_WORLD="$t/rex-a.json" WH_BUILD_DATA="$t/a/build" WH_REVIEW_DATA="$t/a/review" "$@"
+  else
+    WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" WH_WORLD="$t/rex-b.json" WH_BUILD_DATA="$t/b/build" WH_REVIEW_DATA="$t/b/review" "$@"
+  fi
+}
+start() { # a|b
+  local h=$1 url
+  # exec: the hub itself is the background job, so stopping it stops it.
+  on "$h" exec "$wh" serve >>"$t/$h.log" 2>&1 &
+  eval "pid_$h=$!"
+  url=$([ "$h" = a ] && echo "$a_url" || echo "$b_url")
+  for _ in $(seq 80); do curl -fsS -H 'x-wheelhouse: 1' "$url/api/state" >/dev/null 2>&1 && return 0; sleep 0.25; done
+  fail "hub $h didn't start"
+}
+api() { # a|b curl-args...
+  local h=$1 url
+  shift
+  url=$([ "$h" = a ] && echo "$a_url" || echo "$b_url")
+  local path=$1
+  shift
+  curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$url$path" "$@"
+}
+until_() { # what seconds command...
+  local what=$1 secs=$2
+  shift 2
+  for _ in $(seq $((secs * 4))); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.25
+  done
+  fail "$what"
+}
+run_is() { # run status
+  [ "$(on a "$wh" run show "$1" --json | jq -r .status)" = "$2" ]
+}
+phase_of() { # run: its current attempt's phase
+  on a "$wh" run show "$1" --json | jq -r '.attempts[-1].phase'
+}
+b_panes() { jq '[.sessions[]?.windows[]?.blocks[]?] | length' "$t/rex-b.json"; }
+a_panes() { jq '[.sessions[]?.windows[]?.blocks[]?] | length' "$t/rex-a.json"; }
+# Rex closes a pane, as when its agent is quit: the worker sees it go.
+quit() { # block
+  until mkdir "$t/rex-b.json.lock" 2>/dev/null; do sleep 0.05; done
+  jq --arg b "$1" '(.sessions[]?.windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' "$t/rex-b.json" >"$t/rex-b.tmp" && mv "$t/rex-b.tmp" "$t/rex-b.json"
+  rmdir "$t/rex-b.json.lock"
+}
+block_of() { # run
+  on a "$wh" run show "$1" --json | jq -r '.attempts[-1].binding.block'
+}
+mbp_current() { on a "$wh" workers show mbp --json | jq -e '.observation.quality == "current" and .state == "active"'; }
+# How many times A's log says mbp registered.
+registers() { grep -c 'mbp ([0-9a-f]*) registered' "$t/a.log" || true; }
+registered_past() { [ "$(registers)" -gt "$1" ]; }
+said_continue() { on b "$wh" worker status --json | jq -e --arg r "$1" '.controls[0].link.resume | any(.attempt.run == $r and .verdict == "continue")'; }
+link_stopped() { on b "$wh" worker status --json | jq -e '.controls[0].link.state == "stopped"'; }
+
+start a
+start b
+
+# --- Enrollment ------------------------------------------------------------------
+
+step "B enrolls its worker with A"
+inv=$(on a "$wh" workers invite mbp --json) || fail "the invite: $inv"
+code=$(jq -r .code <<<"$inv")
+[[ $code == whinv1_*.* ]] || fail "the code: $code"
+grep -q "${code%%.*}" "$t/a.log" && fail "the code is in A's log"
+on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp >/dev/null 2>&1 && fail "a code in argv was taken (V14b)"
+out=$(printf '%s\n' "$code" | on b "$wh" worker enroll --server "$a_url" --code - --name mbp) || fail "enroll: $out"
+grep -q "Enrolled with $a_url as mbp" <<<"$out" || fail "enroll said: $out"
+until_ "B registers with A" 20 mbp_current
+printf '%s\n' "$code" | on b "$wh" worker enroll --server "$a_url" --code - --name mbp >/dev/null 2>&1 && fail "the code enrolled twice"
+st=$(on b "$wh" worker status --json)
+jq -e '.controls[0].link.state == "linked" and .controls[0].label == "mbp"' <<<"$st" >/dev/null || fail "B's status: $st"
+on a "$wh" workers invite mbp >/dev/null 2>&1 && fail "an invite for a live label isn't refused"
+ok "the code shown once and never logged; B enrolled and linked; the code used once"
+
+# --- A run pinned to B ----------------------------------------------------------
+
+step "a run pinned to B goes Running there, and ends when its agent quits"
+r=$(on a "$wh" run start --on mbp -C "$t/work" --json "Fix the flaky retry test") || fail "run start: $r"
+RUN=$(jq -r .run.run <<<"$r")
+until_ "the run runs" 30 run_is "$RUN" running
+[ "$(b_panes)" = 1 ] || fail "B's panes: $(jq -c . "$t/rex-b.json")"
+[ "$(a_panes)" = 0 ] || fail "A opened a pane of its own: $(jq -c . "$t/rex-a.json")"
+jq -e '[.sessions[].windows[].blocks[]][0] | .process == "claude" and (.argv | index("Fix the flaky retry test"))' "$t/rex-b.json" >/dev/null || fail "B's pane: $(jq -c . "$t/rex-b.json")"
+D=$(on a "$wh" run show "$RUN" --json | jq -r .docket)
+api a "/api/dockets/$D/record" | jq -e '[.entries[] | select(.kind == "claim")] | length == 1' >/dev/null || fail "$D's claims: $(api a "/api/dockets/$D/record" | jq -c '[.entries[] | .kind]')"
+quit "$(block_of "$RUN")"
+until_ "the run ends" 40 run_is "$RUN" ended
+[ "$(on a "$wh" run show "$RUN" --json | jq -r '.attempts[-1].end.outcome')" = exited ] || fail "its end: $(on a "$wh" run show "$RUN" --json | jq -c '.attempts[-1].end')"
+ok "$D: Running on B's Rex (one pane, none on A), one claim on A's record, ended exited by B's receipt"
+
+step "a cancel follows the same path"
+r=$(on a "$wh" run start --on mbp -C "$t/work" --json "Cancel me") || fail "run start: $r"
+RUN=$(jq -r .run.run <<<"$r")
+until_ "the run runs" 30 run_is "$RUN" running
+on a "$wh" run cancel "$RUN" --json </dev/null >/dev/null || fail "the cancel"
+until_ "the canceled run ends" 30 run_is "$RUN" ended
+[ "$(on a "$wh" run show "$RUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$RUN" --json | jq -c '.attempts[-1]')"
+[ "$(b_panes)" = 0 ] || fail "its pane stayed: $(jq -c . "$t/rex-b.json")"
+ok "canceled on A, its pane closed on B, ended canceled with B's stop proof"
+
+# --- Restarts --------------------------------------------------------------------
+
+step "A restarts mid-run, then B does: no second create, and the Welcome says continue"
+r=$(on a "$wh" run start --on mbp -C "$t/work" --json "Keep going") || fail "run start: $r"
+RUN=$(jq -r .run.run <<<"$r")
+until_ "the run runs" 30 run_is "$RUN" running
+n=$(registers)
+stop pid_a
+start a
+until_ "B registers again with A" 30 registered_past "$n"
+until_ "B's Welcome says continue after A's restart" 20 said_continue "$RUN"
+run_is "$RUN" running || fail "after A's restart: $(on a "$wh" run show "$RUN" --json | jq -c '{status, attempts: [.attempts[] | {phase, reason}]}')"
+n=$(registers)
+stop pid_b
+start b
+until_ "B's new boot registers" 40 registered_past "$n"
+until_ "B's Welcome says continue after its restart" 20 said_continue "$RUN"
+sleep 2
+run_is "$RUN" running || fail "after B's restart: $(on a "$wh" run show "$RUN" --json | jq -c '{status, attempts: [.attempts[] | {phase, reason}]}')"
+[ "$(b_panes)" = 1 ] || fail "a second pane: $(jq -c . "$t/rex-b.json")"
+[ "$(on a "$wh" run show "$RUN" --json | jq '.attempts | length')" = 1 ] || fail "a second attempt"
+D=$(on a "$wh" run show "$RUN" --json | jq -r .docket)
+api a "/api/dockets/$D/record" | jq -e '[.entries[] | select(.kind == "release")] | length == 0' >/dev/null || fail "$D was released on A: $(api a "/api/dockets/$D/record" | jq -c '[.entries[] | {kind, data}]')"
+# B's own hub still adopts the remote panes as dockets of its own until
+# M2-B's partition check (B6, `agents::served_elsewhere`) lands: said, not failed.
+api b "/api/state" | jq -e '[.dockets[]?] | length == 0' >/dev/null || echo "   note (M2-B, B6): B's own hub adopted the remote panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
+ok "the run kept Running through both restarts, with one pane, one attempt, and no release on A"
+
+# --- Drain, revoke -----------------------------------------------------------------
+
+step "B drained: its running attempt goes on, a new run waits; undrained, it runs"
+on a "$wh" workers drain mbp --reason maintenance >/dev/null || fail "drain"
+r=$(on a "$wh" run start --on mbp -C "$t/work" --json "Later") || fail "run start: $r"
+WAIT=$(jq -r .run.run <<<"$r")
+sleep 2
+on a "$wh" run show "$WAIT" --json | jq -e '.status == "queued" and .queue.code == "pinned_worker_draining"' >/dev/null || fail "the drained wait: $(on a "$wh" run show "$WAIT" --json | jq -c '{status, queue}')"
+run_is "$RUN" running || fail "the running one stopped"
+on a "$wh" workers undrain mbp >/dev/null || fail "undrain"
+until_ "the waiting run runs" 30 run_is "$WAIT" running
+ok "drained: running goes on, new waits pinned_worker_draining; undrained: it runs"
+
+step "B revoked: its live runs go uncertain, its link stops, its next request is 401"
+on a "$wh" workers revoke mbp --reason "e2e" >/dev/null || fail "revoke"
+until_ "the run is uncertain" 10 run_is "$RUN" uncertain
+on a "$wh" run show "$RUN" --json | jq -e '.attempts[-1].phase == "unknown" and .attempts[-1].reason == "worker_revoked"' >/dev/null || fail "after revoke: $(on a "$wh" run show "$RUN" --json | jq -c '.attempts[-1]')"
+until_ "B's link stops" 20 link_stopped
+on a "$wh" workers show mbp --json | jq -e '.state == "revoked"' >/dev/null || fail "A's view: $(on a "$wh" workers show mbp --json | jq -c '{state}')"
+c=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' "$a_url/worker/v1/exchange")
+[ "$c" = 401 ] || fail "an unsigned exchange: $c"
+ok "uncertain (worker_revoked) on A; B's link stopped; A answers 401"
+
+echo
+echo "workers-e2e: all steps passed"

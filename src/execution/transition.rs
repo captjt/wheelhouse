@@ -477,6 +477,8 @@ pub enum Edge {
     A20a,
     A20b,
     A21,
+    /// V14d: a canceled attempt in Unknown whose stop is proven.
+    A21u,
     A22,
     A23,
     A23a,
@@ -500,7 +502,7 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub const ALL: [Edge; 46] = [
+    pub const ALL: [Edge; 47] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -528,6 +530,7 @@ impl Edge {
         Edge::A20a,
         Edge::A20b,
         Edge::A21,
+        Edge::A21u,
         Edge::A22,
         Edge::A23,
         Edge::A23a,
@@ -555,7 +558,7 @@ impl Edge {
             Edge::A3 | Edge::A6 | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
             Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed],
-            Edge::A8s | Edge::A21 | Edge::A31ns => &[Outcome::Canceled],
+            Edge::A8s | Edge::A21 | Edge::A21u | Edge::A31ns => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
             Edge::A28 => &[Outcome::Superseded, Outcome::Lost],
@@ -661,6 +664,7 @@ pub const EDGES: &[Row] = &[
     ),
     row(Edge::A20b, &[Stopping], &[(On::Ended, Worker)], G::Remote, Same),
     row(Edge::A21, &[Stopping], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
+    row(Edge::A21u, &[Unknown], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
     row(Edge::A22, &[Starting, Running, Waiting, Suspended, Finishing, Stopping], &[(On::Reconcile, Observer)], G::Doubt, Phase(Unknown)),
     row(Edge::A23, &[Unknown], &[(On::Reconcile, Observer), (On::Reconcile, Tracker)], G::Restorable, Prior),
     row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)), // V3

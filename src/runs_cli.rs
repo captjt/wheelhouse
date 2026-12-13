@@ -1,5 +1,6 @@
-//! `wh run` and `wh workers` (docs/fleet-v2.md §9.5): the owner API from a
-//! shell, and `wh start`'s request ID and uncertain outcome (§7.2).
+//! `wh run`, `wh workers` and `wh worker` (docs/fleet-v2.md §9.5): the
+//! owner API from a shell, and `wh start`'s request ID and uncertain
+//! outcome (§7.2).
 //!
 //! Exit codes for `wh run` and `wh workers`: 0 done (accepted; for
 //! `follow` and `--wait`, bound, or ended `exited` or `completed`); 1 an
@@ -136,6 +137,100 @@ pub enum WorkersCmd {
     Show {
         #[arg(add = complete::workers())]
         worker: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invite a Mac to enroll as a worker here: prints a one-use code,
+    /// once (it lasts 15 minutes; only its hash is kept).
+    Invite {
+        /// The worker's name (`mbp`).
+        name: String,
+        /// Repos it may take runs for (`captjt/*`), comma-separated; none: folders only.
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        /// The roles it takes (`agent,reviewer`); none: agent.
+        #[arg(long, value_delimiter = ',')]
+        roles: Vec<String>,
+        /// How many runs it takes at once (4 unless set).
+        #[arg(long)]
+        slots: Option<u32>,
+        /// A provider's pool (after M5).
+        #[arg(long)]
+        pool: Option<String>,
+        /// Invite a provider instead of a host (after M5).
+        #[arg(long)]
+        provider: bool,
+        /// How long the code lasts: `15m`, `90s`, `1h`.
+        #[arg(long, default_value = "15m")]
+        ttl: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a worker no new runs; what it runs goes on.
+    Drain {
+        #[arg(add = complete::workers())]
+        worker: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a drained worker runs again.
+    Undrain {
+        #[arg(add = complete::workers())]
+        worker: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a worker: it takes nothing more, its key and session stop
+    /// working, and its live runs go uncertain until they're settled.
+    Revoke {
+        #[arg(add = complete::workers())]
+        worker: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `wh worker` (§9.5): this Mac's worker, as another control plane's.
+#[derive(Subcommand)]
+pub enum WorkerCmd {
+    /// Enroll this Mac's worker with a control plane, with a code from
+    /// `wh workers invite` there: it asks for the code, which never goes
+    /// on the command line; `--code -` reads it from stdin.
+    Enroll {
+        /// The control plane's address: https://studio.<tailnet>.ts.net:7500.
+        #[arg(long)]
+        server: String,
+        /// Only `-`: read the code from stdin. Without it, it's asked for.
+        #[arg(long)]
+        code: Option<String>,
+        /// What it's called there (the invite's name is the one kept).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What this Mac's worker is enrolled with, and how each link is.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget a control plane: this worker takes nothing more from it.
+    /// Refused while runs from it haven't ended here.
+    Leave {
+        /// Which control plane, by its ID (when there's more than one).
+        #[arg(long)]
+        control: Option<String>,
+        /// Make this worker a new key too, so it enrolls as a machine of its
+        /// own (after a clone). Refused while another control plane is
+        /// still pinned, or this hub's runs are live here.
+        #[arg(long)]
+        new_key: bool,
         #[arg(long)]
         json: bool,
     },
@@ -529,6 +624,9 @@ fn follow(run: &str, json_out: bool, until_bound: bool) -> Result<()> {
 }
 
 pub fn workers(cmd: WorkersCmd) -> Result<()> {
+    if !matches!(cmd, WorkersCmd::Ls { .. } | WorkersCmd::Show { .. }) {
+        return workers_m2(cmd);
+    }
     match cmd {
         WorkersCmd::Ls { json: json_out } => {
             let a = ask("GET", "/api/v1/workers", &[], None, json_out, "")?;
@@ -573,7 +671,184 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
             }
             Ok(())
         }
+        _ => unreachable!("handled by workers_m2"),
     }
+}
+
+/// `wh workers invite|drain|undrain|revoke` (§9.5, M2).
+fn workers_m2(cmd: WorkersCmd) -> Result<()> {
+    match cmd {
+        WorkersCmd::Invite { name, projects, roles, slots, pool, provider, ttl, json: json_out } => {
+            let ttl_s = duration_s(&ttl).ok_or_else(|| exit(2, Some(format!("{ttl} isn't a duration: say 15m, 90s or 1h"))))?;
+            let mut grant = json!({});
+            if !projects.is_empty() {
+                grant["projects"] = json!(projects);
+            }
+            if !roles.is_empty() {
+                grant["roles"] = json!(roles);
+            }
+            if let Some(n) = slots {
+                grant["max_slots"] = json!(n);
+            }
+            if let Some(p) = pool {
+                grant["pools"] = json!([p]);
+            }
+            let body = json!({ "label": name, "kind": if provider { "provider" } else { "host" }, "grant": grant, "ttl_s": ttl_s });
+            let a = ask("POST", "/api/v1/workers/invites", &[], Some(&body), json_out, "wh workers ls shows the workers")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+                return Ok(());
+            }
+            print!("{}", invite_text(&name, &a.body));
+            Ok(())
+        }
+        WorkersCmd::Drain { worker, reason, json: json_out } => worker_command(&worker, "drain", reason, json_out),
+        WorkersCmd::Undrain { worker, reason, json: json_out } => worker_command(&worker, "undrain", reason, json_out),
+        WorkersCmd::Revoke { worker, reason, json: json_out } => worker_command(&worker, "revoke", Some(reason), json_out),
+        WorkersCmd::Ls { .. } | WorkersCmd::Show { .. } => unreachable!("handled by workers"),
+    }
+}
+
+/// What `wh workers invite` prints: the code once, and what to run on the worker.
+pub fn invite_text(name: &str, v: &Value) -> String {
+    let code = v["code"].as_str().unwrap_or("?");
+    let until = v["expires_at"].as_str().map(|t| t.replace('T', " ")).unwrap_or_default();
+    let server = v["control"]["endpoint"].as_str().filter(|e| !e.is_empty()).unwrap_or("https://<this Mac>.<tailnet>.ts.net:7500");
+    let fp = v["control"]["fingerprint"].as_str().unwrap_or("?");
+    format!(
+        "Invite for {name}, good until {until}:\n  {code}\nOn {name}: wh worker enroll --server {server}\nIt asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
+    )
+}
+
+/// A duration as `15m`, `90s`, `1h` or plain seconds, in seconds.
+pub fn duration_s(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (n, mul) = match s.chars().last()? {
+        's' => (&s[..s.len() - 1], 1),
+        'm' => (&s[..s.len() - 1], 60),
+        'h' => (&s[..s.len() - 1], 3600),
+        _ => (s, 1),
+    };
+    n.trim().parse::<u64>().ok().and_then(|n| n.checked_mul(mul))
+}
+
+/// Drain, undrain or revoke, checked against the enrollment just read.
+fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: bool) -> Result<()> {
+    let a = ask("GET", &format!("/api/v1/workers/{}", seg(worker)), &[], None, json_out, "")?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    let id = a.body["worker"].as_str().unwrap_or(worker).to_string();
+    let enrollment = a.body["enrollment"].as_u64().unwrap_or(1);
+    let body = json!({ "command_id": new_id(), "action": action, "expected_enrollment": enrollment, "reason": reason });
+    let a = ask("POST", &format!("/api/v1/workers/{}/commands", seg(&id)), &[], Some(&body), json_out, &format!("wh workers show {worker} shows it"))?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    if json_out {
+        println!("{}", a.body);
+    } else {
+        let done = match action {
+            "drain" => "is draining: it gets no new runs",
+            "undrain" => "takes runs again",
+            _ => "is revoked: its key stops working, and its live runs go uncertain until they're settled",
+        };
+        println!("{} {done}.", a.body["label"].as_str().unwrap_or(worker));
+    }
+    Ok(())
+}
+
+/// `wh worker enroll|status|leave` (§9.5): this hub's worker.
+pub fn worker(cmd: WorkerCmd) -> Result<()> {
+    match cmd {
+        WorkerCmd::Enroll { server, code, name, json: json_out } => {
+            // V14b: the code never goes in argv, where `ps` shows it.
+            let code = match code.as_deref() {
+                Some("-") => crate::text_or_stdin(Some("-".into()))?.trim().to_string(),
+                Some(_) => return Err(exit(2, Some("The code never goes on the command line: leave --code out to be asked for it, or give --code - and pipe it in.".into()))),
+                None => rpassword::prompt_password("Invite code (from wh workers invite): ")?.trim().to_string(),
+            };
+            let body = json!({ "server": server, "code": code, "name": name });
+            let a = ask("POST", "/api/v1/worker/enroll", &[], Some(&body), json_out, "wh worker status shows what it's enrolled with")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                let p = &a.body["pin"];
+                println!(
+                    "Enrolled with {} as {} (worker {}, enrollment {}). Its key is pinned: wh worker status shows the link.",
+                    p["endpoint"].as_str().unwrap_or("?"),
+                    p["label"].as_str().unwrap_or("?"),
+                    p["worker"].as_str().map(|w| &w[..8.min(w.len())]).unwrap_or("?"),
+                    p["enrollment"]
+                );
+            }
+            Ok(())
+        }
+        WorkerCmd::Status { json: json_out } => {
+            let a = ask("GET", "/api/v1/worker", &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", worker_status_text(&a.body));
+            }
+            Ok(())
+        }
+        WorkerCmd::Leave { control, new_key, json: json_out } => {
+            let body = json!({ "control": control, "new_key": new_key });
+            let a = ask("POST", "/api/v1/worker/leave", &[], Some(&body), json_out, "wh worker status")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                if let Some(e) = a.body["left"]["endpoint"].as_str() {
+                    println!("Left {e}: this worker takes nothing more from it.");
+                }
+                if let Some(k) = a.body["key"].as_str() {
+                    println!("This worker has a new key ({}): enroll it with a new invite, as a machine of its own.", &k[..k.len().min(24)]);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// What `wh worker status` prints.
+pub fn worker_status_text(v: &Value) -> String {
+    let mut out = format!("Worker {} · {} live\n", v["worker"].as_str().map(|w| &w[..8.min(w.len())]).unwrap_or("?"), v["live"].as_u64().unwrap_or(0));
+    let cs = v["controls"].as_array().cloned().unwrap_or_default();
+    if cs.is_empty() {
+        out.push_str("  Not enrolled with another control plane (wh worker enroll).\n");
+    }
+    for c in cs {
+        let l = &c["link"];
+        let state = l["state"].as_str().filter(|s| !s.is_empty()).unwrap_or(if c["stopped"].is_string() { "stopped" } else { "starting" });
+        let ago = l["last_exchange_ms"].as_u64().map(|ms| format!(" · last exchange {} s ago", ms / 1000)).unwrap_or_default();
+        out.push_str(&format!("  {} as {} · {state}{ago} · enrollment {}\n", c["endpoint"].as_str().unwrap_or("?"), c["label"].as_str().unwrap_or("?"), c["enrollment"]));
+        if l["draining"] == true {
+            out.push_str("    drained: it sends no new runs\n");
+        }
+        if let Some(e) = l["error"].as_str().or(c["stopped"].as_str()) {
+            out.push_str(&format!("    {e}\n"));
+        }
+        let o = &c["outbox"];
+        if o["full"] == true {
+            out.push_str(&format!("    outbox full ({} events unsent): new runs are declined until it drains\n", o["unacked"]));
+        } else if o["unacked"].as_u64().unwrap_or(0) > 0 {
+            out.push_str(&format!("    {} events to send\n", o["unacked"]));
+        }
+    }
+    out
 }
 
 /// One worker in `wh workers ls`: label, kind, state, what's seen of it,
@@ -686,6 +961,41 @@ mod tests {
         assert!(said.ends_with("request d799ea38: wh run show 7c1e5a0b"), "{said}");
         let said = uncertain_start(&json!({ "error": "Rex didn't answer", "code": "outcome_unknown" }), "abcdef01", |_| None);
         assert_eq!(said, "Rex didn't answer\nrequest abcdef01: wh run ls shows the runs");
+    }
+
+    /// `wh workers invite`'s TTL, and what it prints: the code once, the
+    /// command to run on the worker, the key's fingerprint (M2-A).
+    #[test]
+    fn an_invite_prints_its_code_once_with_what_to_run() {
+        assert_eq!(
+            [duration_s("15m"), duration_s("90s"), duration_s("1h"), duration_s("600"), duration_s("x"), duration_s("")],
+            [Some(900), Some(90), Some(3600), Some(600), None, None]
+        );
+        let fp = "0123456789abcdef0123456789abcdef";
+        let v = json!({ "invite": "0".repeat(32), "code": format!("whinv1_abc.{fp}"), "expires_at": "2026-12-12T18:19:11.120Z",
+            "control": { "id": "c9f0f895fb98ab9159f51fd0297e236d", "fingerprint": fp, "endpoint": "https://studio.tail1.ts.net:7500" } });
+        assert_eq!(
+            invite_text("mbp", &v),
+            format!(
+                "Invite for mbp, good until 2026-12-12 18:19:11.120Z:\n  whinv1_abc.{fp}\nOn mbp: wh worker enroll --server https://studio.tail1.ts.net:7500\nIt asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
+            )
+        );
+    }
+
+    /// `wh worker status` says each link, a drain, an error and the outbox.
+    #[test]
+    fn worker_status_says_each_link() {
+        let v = json!({ "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3", "live": 1, "controls": [
+            { "endpoint": "https://studio.tail1.ts.net:7500", "label": "mbp", "enrollment": 2,
+              "link": { "state": "linked", "draining": true, "last_exchange_ms": 4200 }, "outbox": { "unacked": 3, "full": false } },
+            { "endpoint": "http://127.0.0.1:7501", "label": "mbp", "enrollment": 1, "stopped": "refused: This worker isn't enrolled here, or it was revoked.",
+              "link": { "state": "stopped" }, "outbox": { "unacked": 20000, "full": true } },
+        ] });
+        assert_eq!(
+            worker_status_text(&v),
+            "Worker a3c5e7f9 · 1 live\n  https://studio.tail1.ts.net:7500 as mbp · linked · last exchange 4 s ago · enrollment 2\n    drained: it sends no new runs\n    3 events to send\n  http://127.0.0.1:7501 as mbp · stopped · enrollment 1\n    refused: This worker isn't enrolled here, or it was revoked.\n    outbox full (20000 events unsent): new runs are declined until it drains\n"
+        );
+        assert!(worker_status_text(&json!({ "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3", "live": 0, "controls": [] })).contains("Not enrolled"));
     }
 
     #[test]

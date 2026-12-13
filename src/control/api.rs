@@ -578,8 +578,16 @@ fn shown_gone(core: &crate::hub::Core, run: &str) -> Option<(String, bool)> {
     let c = core.store.conn();
     let r = cs::run(c, find_run(c, run).ok()?).ok()??;
     let a = cs::attempt(c, AttemptRef { run: r.run_id, n: r.current_n? }).ok()??;
-    let block = cs::binding_of(c, a.attempt_ref()).ok()??.block?;
-    let gone = core.mirror.seen(&block) == crate::mirror::Seen::Gone;
+    let b = cs::binding_of(c, a.attempt_ref()).ok()??;
+    let block = b.block.clone()?;
+    // A remote attempt's pane is on its worker's Rex: only its worker shows
+    // it gone (its inventory, an Inspect's answer, a `Stopped`), never this
+    // Mac's mirror (M2-A r1, Proto-B2).
+    let gone = if a.kind == crate::execution::transition::AttemptKind::Remote {
+        crate::control::worker_api::shown_gone_by_worker(core, &a, &b)
+    } else {
+        core.mirror.seen(&block) == crate::mirror::Seen::Gone
+    };
     Some((block, gone))
 }
 
@@ -852,6 +860,9 @@ pub struct WorkerView {
     pub label: String,
     pub kind: String,
     pub state: String,
+    /// Its enrollment generation: a drain, undrain or revoke names the one
+    /// it saw (`expected_enrollment`, §9.2, M2-A).
+    pub enrollment: crate::execution::ids::EnrollmentGen,
     pub observation: Observation,
     pub capacity: CapacityNow,
     /// A summary of its last `Capabilities`: os, runtimes, agents, tools.
@@ -905,12 +916,13 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
     }
 }
 
-fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
-    type Row = (String, String, String, String, Option<String>, Option<String>);
-    let (label, kind, state, grant, caps, seen): Row =
-        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+pub(crate) fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
+    type Row = (String, String, String, String, Option<String>, Option<String>, i64);
+    let (label, kind, state, grant, caps, seen, enrollment): Row =
+        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at, enrollment FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })?;
+    let enrollment = enrollment as crate::execution::ids::EnrollmentGen;
     let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
     let caps: Option<Value> = caps.and_then(|c| serde_json::from_str(&c).ok());
     let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND (phase <> 'ended' OR held = 1) ORDER BY created_at, run_id, n")?;
@@ -942,7 +954,7 @@ fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Resu
             "tools": c.get("tools").cloned().unwrap_or_else(|| json!([])),
         })
     });
-    Ok(WorkerView { worker: w, label, kind, state, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
+    Ok(WorkerView { worker: w, label, kind, state, enrollment, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
 }
 
 /// A worker not heard from for three exchange intervals is unreachable

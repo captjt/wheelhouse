@@ -370,6 +370,12 @@ impl Worker {
 
     async fn settle_launch(&self, l: &Launch, panes: &[PaneView], complete: bool, pass: Pass) -> Option<Evidence> {
         let f = self.facts(l, panes, complete);
+        // A remote attempt whose agent ran ends by its worker's events (B1).
+        match self.settle_remote(l, &f, pass.full()).await {
+            Ok(Some(ev)) => return ev,
+            Ok(None) => {}
+            Err(e) => say!("worker: settling {}: {e:#}", l.attempt),
+        }
         let step = judge(l, &f, pass);
         let r = self.act(l, &f, step).await;
         match r {
