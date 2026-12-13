@@ -238,3 +238,27 @@ test("the whole state, or a delta over nothing it can place, isn't folded", () =
   assert.equal(cursorOf(null), null);
   assert.equal(cursorOf({ cursor: "" }), null);
 });
+
+// The owner API's `run` event (docs/fleet-v2.md §9.2): only the views of
+// runs read again for it (src/runs.ts).
+const RUN = "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c";
+
+test("a run event names its run for the views of runs, and makes nothing else read again", () => {
+  const c = burst({ type: "run", run: RUN, docket: "D-57", revision: 4 }, { type: "run", run: RUN, docket: "D-57", revision: 6 });
+  assert.equal(c.all, false, "before, a run event read as anything: every read fetched again");
+  assert.deepEqual([...c.runs], [[RUN, { docket: "D-57", revision: 6 }]]);
+  assert.equal(affects(state, c), false, "the hub's state doesn't read again for a run's revision");
+  assert.equal(affects({ docket: "D-57" }, c), false, "nor its docket's page");
+  assert.equal(
+    affects((x) => x.runs.size > 0, c),
+    true,
+    "a view of runs does",
+  );
+  // With a docket's own event in the same burst, its page reads as before.
+  assert.equal(affects({ docket: "D-57" }, burst({ type: "run", run: RUN, docket: "D-57", revision: 7 }, { type: "docket", docket: "D-57" })), true);
+  // A run event it can't read is anything.
+  assert.equal(burst({ type: "run", docket: "D-57" }).all, true);
+  // Two bursts merged keep each run's newest revision.
+  const m = merge(burst({ type: "run", run: RUN, docket: "D-57", revision: 9 }), burst({ type: "run", run: RUN, docket: "D-57", revision: 8 }));
+  assert.equal(m.runs.get(RUN)?.revision, 9);
+});

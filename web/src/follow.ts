@@ -6,8 +6,9 @@
 // `docket` {docket}, `turn` {docket, block}, `needs` {docket, block},
 // `build` {docket}, `review` {docket?}, `live` {dockets?} (some agent's live
 // state; at most every 300 ms), `message` {id, …}, `team`, `notify`
-// {docket?}. `hello` is a named event the stream starts with; the app sees
-// the stream open instead.
+// {docket?}, `run` {run, docket, revision} (a run's new revision,
+// docs/fleet-v2.md §9.2: only the views of runs read it again). `hello` is a
+// named event the stream starts with; the app sees the stream open instead.
 
 /** What changed over one burst of events. */
 export type Change = {
@@ -25,6 +26,8 @@ export type Change = {
   types: Set<string>;
   /** Keys and doc/file tags named in `settings` events (e.g. `review.max_rounds`, `doc:guide/pr-style.md`). */
   settingsChanged: Set<string>;
+  /** Runs `run` events named, each with its docket and the newest revision said. Only reads of runs follow them. */
+  runs: Map<string, { docket: string; revision: number }>;
   /** When the burst's last event arrived (performance.now()): a read begun after it has it all already. */
   at: number;
 };
@@ -38,10 +41,14 @@ export type Change = {
  * - a function: decides for itself. */
 export type Deps = "any" | "none" | { docket: string; live?: boolean } | ((c: Change) => boolean);
 
-export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), settingsChanged: new Set(), at });
+export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), settingsChanged: new Set(), runs: new Map(), at });
 
 /** Whether anything is in it. */
-export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0 && c.settingsChanged.size === 0;
+export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0 && c.settingsChanged.size === 0 && c.runs.size === 0;
+
+/** Whether it says anything but which runs moved: what every read but a run's follows. */
+const beyondRuns = (c: Change) =>
+  c.all || c.refresh || c.anyDocket || c.live || c.dockets.size > 0 || c.settingsChanged.size > 0 || [...c.types].some((t) => t !== "run");
 
 /** One change from two: `a` then `b` (`a` is changed and returned). */
 export function merge(a: Change, b: Change): Change {
@@ -54,6 +61,10 @@ export function merge(a: Change, b: Change): Change {
   b.dockets.forEach((d) => a.dockets.add(d));
   b.types.forEach((t) => a.types.add(t));
   b.settingsChanged.forEach((k) => a.settingsChanged.add(k));
+  b.runs.forEach((r, id) => {
+    const had = a.runs.get(id);
+    if (!had || had.revision < r.revision) a.runs.set(id, r);
+  });
   return a;
 }
 
@@ -106,6 +117,19 @@ export function addEvent(c: Change, data: string, now: number): Change {
     case "settings":
       if (Array.isArray(ev.changed)) ev.changed.forEach((k) => typeof k === "string" && k && c.settingsChanged.add(k));
       break;
+    case "run": {
+      // A run's new revision: its views read it again, and nothing else
+      // does. What it puts on the record comes as its docket's own event.
+      const run = typeof ev.run === "string" ? ev.run : "";
+      const revision = typeof ev.revision === "number" ? ev.revision : 0;
+      if (!run || !docket) {
+        c.all = true;
+        break;
+      }
+      const had = c.runs.get(run);
+      if (!had || had.revision < revision) c.runs.set(run, { docket, revision });
+      break;
+    }
     default:
       c.all = true;
   }
@@ -117,9 +141,11 @@ export function affects(deps: Deps, c: Change): boolean {
   if (c.refresh) return true;
   if (deps === "none") return false;
   if (isEmpty(c)) return false;
+  if (typeof deps === "function") return c.all || deps(c);
+  // A run's revision is for the views of runs (runs.ts), which follow it with a function.
+  if (!beyondRuns(c)) return false;
   if (deps === "any") return true;
   if (c.all) return true;
-  if (typeof deps === "function") return deps(c);
   if (c.anyDocket || c.dockets.has(deps.docket)) return true;
   return c.live && deps.live !== false;
 }
