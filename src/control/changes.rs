@@ -263,6 +263,13 @@ impl Token {
 /// that's gone.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
     let Some(subject) = Subject::from_key(key) else { return Ok(None) };
+    if matches!(subject, Subject::Provider { .. } | Subject::Other) {
+        return Ok(None);
+    }
+    // A removal needs no object.
+    if let Some((ChangeOp::Remove, revision)) = row {
+        return Ok(Some(Change { seq, subject, op: ChangeOp::Remove, revision, object: None }));
+    }
     let value = |v: Result<Value, serde_json::Error>| v.map_err(|e| anyhow!("{key}'s object: {e}"));
     // (object, its revision, whether it's gone)
     let current: Option<(Value, u64, bool)> = match &subject {
@@ -284,12 +291,10 @@ fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, lin
         }),
         Subject::Provider { .. } | Subject::Other => return Ok(None),
     };
-    let removed = matches!(row, Some((ChangeOp::Remove, _)));
     Ok(match (current, row) {
-        (Some((object, revision, false)), _) if !removed => Some(Change { seq, subject, op: ChangeOp::Upsert, revision, object: Some(object) }),
-        (current, Some((_, revision))) => {
-            Some(Change { seq, subject, op: ChangeOp::Remove, revision: if removed { revision } else { current.map_or(revision, |c| c.1) }, object: None })
-        }
+        (Some((object, revision, false)), _) => Some(Change { seq, subject, op: ChangeOp::Upsert, revision, object: Some(object) }),
+        // Gone since its row was written: a removal, at the object's last revision.
+        (current, Some((_, revision))) => Some(Change { seq, subject, op: ChangeOp::Remove, revision: current.map_or(revision, |c| c.1), object: None }),
         (_, None) => None,
     })
 }
