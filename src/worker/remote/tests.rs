@@ -394,6 +394,7 @@ async fn a_pinned_run_goes_running_on_the_remote_worker_and_ends() {
     b.until("the run ended", || a.run(run).status == RunStatus::Ended).await;
     let e = entries(&a, &r.docket);
     assert_eq!(e.iter().filter(|x| x.kind == "release").count(), 1, "one release");
+    assert_eq!(a.shared.lock().store.state(&r.docket).unwrap().unwrap().status, "done", "the last agent off it: done, as the tracker's rule");
     assert!(e.iter().any(|x| x.kind == "observed" && x.data["event"] == "ended" && x.data["outcome"] == "exited"));
     // A cancel follows the same path: Stopping, the pane closed, Stopped {process_gone} (A21).
     let run2 = a.submit(pin.worker, &b.work, "Second");
