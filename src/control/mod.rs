@@ -20,6 +20,8 @@
 //!   §9.2's M2 rows); the sandbox credential's check (S5, contract only).
 //! - `worker_api`: the worker transport, `/worker/v1/*` (§10.1, §10.2,
 //!   §10.4–§10.8): signed requests, register, exchange, blobs, freshness.
+//! - `views`: what the owner API and the change feed serve for a run, a
+//!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
 
 pub mod accept;
 pub mod admit;
@@ -32,4 +34,5 @@ pub mod liveness;
 pub mod normalize;
 pub mod record_outbox;
 pub mod store;
+pub mod views;
 pub mod worker_api;
