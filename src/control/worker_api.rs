@@ -981,17 +981,27 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
 /// Queue `Inspect {attempt}` for `worker` unless one is pending for it
 /// already: one at a time per attempt (M2-A r1).
 pub fn inspect(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<bool> {
+    inspect_seq(c, worker, attempt, revision, at).map(|(_, new)| new)
+}
+
+/// `inspect`, with the `cmd_seq` of the Inspect pending for `attempt` (the
+/// one already there, or the one queued now), and whether it's new: V8's
+/// sweep counts a remote pass once the worker acknowledges it (Open 3).
+pub fn inspect_seq(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<(u64, bool)> {
     let principal = cs::worker_principal(worker);
-    let pending: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND run_id = ?2 AND n = ?3 AND json_extract(body, '$.body.type') = 'inspect')",
-        params![principal, attempt.run.hex(), attempt.n],
-        |r| r.get(0),
-    )?;
-    if pending {
-        return Ok(false);
+    let pending: Option<i64> = c
+        .query_row(
+            "SELECT cmd_seq FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND run_id = ?2 AND n = ?3 AND json_extract(body, '$.body.type') = 'inspect'
+             ORDER BY cmd_seq LIMIT 1",
+            params![principal, attempt.run.hex(), attempt.n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = pending {
+        return Ok((seq as u64, false));
     }
-    cs::outbox_push(c, &principal, Lane::Control, Some(attempt), Some(revision), Command::Inspect(wire::Inspect { attempt: Some(attempt) }), at)?;
-    Ok(true)
+    let cmd = cs::outbox_push(c, &principal, Lane::Control, Some(attempt), Some(revision), Command::Inspect(wire::Inspect { attempt: Some(attempt) }), at)?;
+    Ok((cmd.cmd_seq, true))
 }
 
 /// An Inspect for each of `worker`'s live attempts.
