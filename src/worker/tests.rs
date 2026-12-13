@@ -1024,7 +1024,7 @@ fn pane(process: &str, pid: u32, record: bool) -> PaneView {
 }
 
 fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> Facts {
-    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false, labelled: None }
+    Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false, labelled: None, ambiguous: false }
 }
 
 /// §8.6's table, each row at boot (a full pass), with this boot's activations.
@@ -2005,6 +2005,95 @@ async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
     assert_eq!(kinds.iter().filter(|k| *k == "not_created").count(), 2, "both spawns' NotCreated: {kinds:?}");
 }
 
+/// PROBE r3-W2: R2-4's "a pane by the name its Bind gave it". A Cancel
+/// during a create whose reply is lost, and Rex in fact made nothing (here
+/// its pane taken out of the world unseen): the fenced launch waits, with no
+/// block, for the absence grace. Meanwhile the next start on the same docket
+/// gets the same name (no pane shows it), and Rex shows its pane before its
+/// reply. Is the new launch's pane left alone?
+#[tokio::test]
+async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_name() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = Harness::new("probe-r3-w2", json!({ "exec_argv": false, "play_wrapper": false }), |s| s.gone_grace = Duration::from_secs(10)).await;
+    let folder = h.work.to_string_lossy().into_owned();
+    let offer_prepare = async |a: AttemptRef, offer: OfferId| {
+        h.apply(Command::Offer(Offer {
+            offer,
+            attempt: a,
+            spec_digest: crate::execution::ids::Digest::of(b"spec"),
+            docket: "D-82".into(),
+            role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+            agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+            workspace: WorkspaceSpec::Folder { path: folder.clone() },
+            workspace_key: WorkspaceKey(format!("folder:{}:{folder}", h.w.worker)),
+            resources: Resources { slots: 1 },
+            ttl_ms: 30_000,
+        }))
+        .await;
+        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000 })).await;
+    };
+    // Attempt A: its reply lost, canceled while Rex worked.
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (ab, ac) = (BindingId(random_id()), CorrelationId(random_id()));
+    offer_prepare(a, OfferId(random_id())).await;
+    h.world.edit(|w| {
+        w["open_delay"] = json!(1);
+        w["open_reply"] = json!("lost");
+    });
+    let bind = h.cmd(Command::Bind(Bind {
+        attempt: a,
+        binding: ab,
+        generation: 1,
+        spawn: 1,
+        correlation: ac,
+        session_label: "wheelhouse".into(),
+        label: "D-82".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind).await.unwrap();
+    let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
+    h.w.apply(h.control, &cancel).await.unwrap();
+    h.w.until_created().await;
+    // Rex made nothing after all.
+    h.world.edit(|w| {
+        w["sessions"] = json!([]);
+        w["open_delay"] = json!(0);
+        w["open_reply"] = Value::Null;
+    });
+    h.until("the mirror shows no pane", || h.w.observe.panes().is_empty()).await;
+    eprintln!("PROBE r3-W2: A is {:?} with no block: {:?}", h.launch(ab).create, h.kinds(a));
+    // Attempt B, the next start on D-82: its reply held, so its pane shows first.
+    let b = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (bb, bc) = (BindingId(random_id()), CorrelationId(random_id()));
+    offer_prepare(b, OfferId(random_id())).await;
+    h.world.edit(|w| w["hold_reply"] = json!(true));
+    let bind_b = h.cmd(Command::Bind(Bind {
+        attempt: b,
+        binding: bb,
+        generation: 1,
+        spawn: 1,
+        correlation: bc,
+        session_label: "wheelhouse".into(),
+        label: "D-82".into(),
+        place: Place::Tab,
+    }));
+    h.w.apply(h.control, &bind_b).await.unwrap();
+    h.until("B's pane shows", || h.w.observe.panes().iter().any(|p| p.label.starts_with("D-82"))).await;
+    let b_pane = h.w.observe.panes().into_iter().find(|p| p.label.starts_with("D-82")).unwrap();
+    // V13c: A's open launch holds D-82, so B's pane gets a name of its own.
+    assert_eq!(b_pane.label, "D-82-2", "B's own name");
+    let b_block = b_pane.block.clone();
+    for _ in 0..3 {
+        h.w.sweep(Pass::Tick).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("PROBE r3-W2: A's launch now {:?}; A's events {:?}; B's pane {b_block} there: {}", h.launch(ab).create, h.kinds(a), h.world.block(&b_block).is_some());
+    h.world.edit(|w| w["hold_reply"] = json!(false));
+    h.w.until_created().await;
+    eprintln!("PROBE r3-W2: B's launch {:?}; B's events {:?}", h.launch(bb).create, h.kinds(b));
+    assert!(h.world.block(&b_block).is_some(), "PROBE r3-W2: the canceled launch A took B's pane by its name and closed it");
+}
+
 /// PROBE r3-W3: V11b re-drives a stuck close for a basic or attached
 /// attempt only. An embedded agent that ran, canceled with close_pane: the
 /// worker's one close fails (`fail_close`). Does anything close it again?
@@ -2036,4 +2125,25 @@ async fn probe_r3_an_embedded_agent_whose_cancel_close_failed_is_closed_again() 
         h.kinds(s.a)
     );
     assert!(h.world.block(&block).is_none(), "PROBE r3-W3: the canceled embedded agent keeps running; nothing closes it again");
+}
+
+/// V13c (review m1-d1 r3): a fenced launch with no pane known looks for its
+/// pane by its name only when the name is its own: with two panes carrying
+/// it (or another create in flight using it), the judge finds doubt and
+/// moves nothing, never taking the first; with one, it identifies it.
+#[test]
+fn r5_v13c_a_name_two_panes_carry_moves_nothing() {
+    let boot = BootId(random_id());
+    let mut l = launch(CreateOutcome::Unknown { why: "the reply was lost".into() }, None, None);
+    l.fenced = true;
+    l.label = Some("wheelhouse/D-84".into());
+    let mut f = facts(Seen::Unknown, None, true, boot);
+    f.ambiguous = true;
+    for pass in [Pass::Tick, Pass::One, Pass::Boot] {
+        assert_eq!(judge(&l, &f, pass), Step::Keep(Some(Evidence::Doubt)), "{pass:?}");
+    }
+    let mut one = pane("claude", 7, false);
+    one.label = "D-84".into();
+    let f = Facts { ambiguous: false, labelled: Some(one.clone()), ..facts(Seen::Unknown, None, true, boot) };
+    assert_eq!(judge(&l, &f, Pass::Tick), Step::Created(one), "one pane by its name: its own");
 }

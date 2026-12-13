@@ -160,6 +160,11 @@ impl Worker {
         if let Ok(names) = self.pending_names() {
             taken.extend(names);
         }
+        // V13c: an open launch's name is taken, a fenced one with no pane
+        // known included: it may still find its pane by that name.
+        if let Ok(open) = self.read(super::open_launches) {
+            taken.extend(open.into_iter().filter_map(|l| l.label).filter_map(|n| n.split_once('/').filter(|(s, _)| *s == session_label).map(|(_, l)| l.to_string())));
+        }
         if !taken.contains(base) {
             return base.to_string();
         }

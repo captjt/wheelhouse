@@ -463,7 +463,19 @@ pub(crate) fn prompt_args(app: &str, p: &str) -> Vec<String> {
 /// The new pane's name: the docket's (`D-12`), or with agents on it already,
 /// the first of `D-12-2`, `D-12-3`, … that no pane in the session has.
 fn pane_name(core: &crate::hub::Core, docket: &str) -> String {
-    let taken = |n: &str| core.mirror.panes.values().any(|p| p.label == n && core.mirror.session_label(&p.session_id) == SESSION);
+    // V13c: a name a live basic run's binding holds is taken too, pending or
+    // Unknown included, though no pane shows it: a canceled Unknown run could
+    // still claim a pane by it.
+    let held: std::collections::BTreeSet<String> = core
+        .store
+        .conn()
+        .prepare("SELECT b.label FROM exec_bindings b JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n WHERE a.kind = 'basic' AND a.phase <> 'ended'")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))?.collect())
+        .unwrap_or_else(|e| {
+            say!("runs: the basic runs' pane names couldn't be read: {e}");
+            Default::default()
+        });
+    let taken = |n: &str| held.contains(n) || core.mirror.panes.values().any(|p| p.label == n && core.mirror.session_label(&p.session_id) == SESSION);
     if !taken(docket) {
         return docket.to_string();
     }
@@ -2169,6 +2181,56 @@ mod tests {
             assert!(h.world.blocks(Some("mini")).is_empty(), "PROBE r3-C1: the canceled run's agent keeps running, and nothing closes it again");
         }
 
+        /// PROBE r3-C2: a basic start's outcome is unknown (A31u) and Rex in
+        /// fact made nothing; the owner, after the 502, looks, finds no pane,
+        /// and cancels it (A20u: Unknown, desired = cancel). They start again
+        /// on the same docket and host. The new pane gets the same name (no
+        /// pane shows it), and Rex shows it before its reply. Is the new
+        /// run's agent left alone?
+        #[tokio::test]
+        async fn probe_r3_a_canceled_unknown_run_adopts_and_closes_the_next_runs_pane() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p3c2").await;
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["open_reply"] = json!("lost");
+                v["hosts"]["mini"]["fail_view"] = json!(true);
+            });
+            let (run1, d) = submit(&h, "First try");
+            h.until("A31u", || attempt(&h, run1).phase == AttemptPhase::Unknown).await;
+            // Rex made nothing after all (here: its pane taken out of the world unseen).
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["sessions"] = json!([]);
+                v["hosts"]["mini"]["open_reply"] = serde_json::Value::Null;
+                v["hosts"]["mini"]["fail_view"] = json!(false);
+            });
+            dispatch::cancel(&h.shared, &Submitter::Owner, run1, Cancel { expected_revision: None, expected_attempt: None, pane: Pane::Close, reason: None, command: None })
+                .unwrap();
+            assert_eq!(attempt(&h, run1).phase, AttemptPhase::Unknown, "A20u");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // The second start, on the same docket and host; its reply held, so Rex shows its pane first.
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(true));
+            let b = crate::control::normalize::Legacy {
+                app: "claude".into(),
+                cwd: "/srv/app".into(),
+                prompt: Some("Second try".into()),
+                host: Some("rex:mini".into()),
+                docket: Some(d.clone()),
+                ..Default::default()
+            };
+            let worker = h.shared.lock().runs.embedded();
+            let spec = crate::control::normalize::legacy(&b, &crate::control::normalize::Ctx::here(worker)).unwrap();
+            let acc2 = dispatch::submit_spec(&h.shared, &Submitter::Owner, RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default()).unwrap();
+            let block2 = held_pane(&h).await;
+            let label2 = h.world.blocks(Some("mini"))[0]["label"].as_str().unwrap_or_default().to_string();
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let first = attempt(&h, run1);
+            eprintln!("PROBE r3-C2: run 2's pane {block2} named {label2:?}; run 1 is {:?}; panes on mini {}", first.phase, h.world.blocks(Some("mini")).len());
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(false));
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let second = attempt(&h, acc2.run);
+            eprintln!("PROBE r3-C2: after run 2's reply: run 1 {:?}, run 2 {:?}, panes on mini {}", attempt(&h, run1).phase, second.phase, h.world.blocks(Some("mini")).len());
+            assert_eq!(h.world.blocks(Some("mini")).len(), 1, "PROBE r3-C2: run 2's new agent was closed as run 1's (canceled) pane");
+        }
     }
 
     // ==== Review m1-d1 r1, D1-5 and D1-7: the route's answer

@@ -1148,3 +1148,38 @@ fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
     let next = submit_in(&mut core, &Submitter::Owner, crate::execution::ids::RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default());
     assert!(next.is_ok(), "a start on it is accepted: {:?}", next.err().map(|e| e.message));
 }
+
+/// V13c (review m1-d1 r3): two panes carrying a canceled Unknown basic
+/// run's name: the adoption by name finds doubt and takes neither.
+#[test]
+fn r5_v13c_two_panes_by_one_name_move_nothing() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::mirror::{Coverage, Session};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7", "rex:mini");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let sid = "session:mini-wh";
+    crate::runtime::rex::remember(sid, Some("mini"));
+    core.mirror.sessions.insert(
+        sid.into(),
+        Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: sid.into(),
+            label: crate::start::SESSION.into(),
+            windows: vec![],
+            host: Some("mini".into()),
+            coverage: Coverage::Complete,
+        },
+    );
+    for b in ["block:tw1", "block:tw2"] {
+        crate::runtime::rex::remember(b, Some("mini"));
+        let mut p = crate::mirror::Pane::new(sid, b);
+        p.label = acc.docket.clone();
+        p.host = Some("mini".into());
+        p.process = Some("claude".into());
+        core.mirror.panes.insert(b.into(), p);
+    }
+    reconcile(&mut core, ["block:tw1".to_string(), "block:tw2".to_string()]);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "neither adopted");
+    assert!(!core.agents.by_block.get("block:tw1").is_some_and(|t| t.docket == acc.docket) && !core.agents.by_block.get("block:tw2").is_some_and(|t| t.docket == acc.docket));
+}

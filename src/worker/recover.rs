@@ -70,6 +70,9 @@ pub struct Facts {
     /// that no other launch made: Rex made it, and its wrapper says nothing
     /// (R2-4).
     pub labelled: Option<PaneView>,
+    /// V13c: its name isn't its own to go by: two panes carry it, or
+    /// another create in flight is using it. Doubt: acted on neither way.
+    pub ambiguous: bool,
 }
 
 /// What a launch comes to.
@@ -137,6 +140,8 @@ pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
             (Some(_), _) => Step::StopFenced { close: !gone },
             // Created after all, by its wrapper's record: identify it first.
             (None, Some(p)) => Step::Created(p.clone()),
+            // V13c: a name that isn't its own to go by moves nothing.
+            (None, None) if f.ambiguous => Step::Keep(Some(Evidence::Doubt)),
             // Made by the name it was given, its wrapper saying nothing (a
             // reply lost, an earlier boot's create): identify it, then the
             // next pass closes it with proof (R2-4).
@@ -288,12 +293,19 @@ impl Worker {
         let register_late = l.registered.is_none()
             && matches!(l.create, CreateOutcome::Created { .. })
             && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.settings.register_deadline;
-        let labelled = match (l.block(), l.label.as_deref()) {
-            (None, Some(name)) => panes
-                .iter()
-                .find(|p| format!("{}/{}", p.session_label, p.label) == name && !self.partition.contains(&p.block) && !p.records.iter().any(|r| r.is_wrapper()))
-                .cloned(),
-            _ => None,
+        let (labelled, ambiguous) = match (l.block(), l.label.as_deref()) {
+            (None, Some(name)) => {
+                let named: Vec<&PaneView> = panes.iter().filter(|p| format!("{}/{}", p.session_label, p.label) == name).collect();
+                let bare = name.split_once('/').map_or(name, |(_, l)| l);
+                let in_flight = self.mem(|m| m.names.iter().any(|(k, n)| *k != key && n == bare));
+                let ours: Vec<&PaneView> = named.iter().copied().filter(|p| !self.partition.contains(&p.block) && !p.records.iter().any(|r| r.is_wrapper())).collect();
+                match ours.as_slice() {
+                    _ if named.len() > 1 || in_flight => (None, true),
+                    [one] => (Some((*one).clone()), false),
+                    _ => (None, false),
+                }
+            }
+            _ => (None, false),
         };
         let bad = match &pane {
             Seen::Here(p) => l.registered.as_ref().is_some_and(|r| !p.runs(&self.settings.wrapper_name(), r.pid)) && !l.consumed(),
@@ -301,7 +313,7 @@ impl Worker {
             // A fenced launch with no pane known, none by its record or its
             // name: absent only once that holds for the grace, as the
             // mirror can show a new pane a read late (R2-4).
-            Seen::Unknown => l.fenced && l.block().is_none() && record.is_none() && labelled.is_none(),
+            Seen::Unknown => l.fenced && l.block().is_none() && record.is_none() && labelled.is_none() && !ambiguous,
         };
         let settled = self.mem(|m| {
             if bad {
@@ -312,7 +324,7 @@ impl Worker {
             }
         });
         let in_flight = self.mem(|m| m.names.contains_key(&key));
-        Facts { pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight, labelled }
+        Facts { ambiguous, pane, record, complete, wrapper: self.settings.wrapper_name(), boot: self.boot, now_mono: self.mono_ms(), register_late, settled, in_flight, labelled }
     }
 
     /// One pass over the launches that haven't ended. Returns what it found
