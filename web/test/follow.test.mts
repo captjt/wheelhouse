@@ -4,7 +4,7 @@
 // keeps what didn't change the same object.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, type Change, type Cursored, type Deps } from "../src/follow.ts";
+import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, liveKey, memoryDeps, merge, share, stateDeps, type Change, type Cursored, type Deps, type StateLike } from "../src/follow.ts";
 
 /** The change a burst of events makes. */
 const burst = (...events: unknown[]): Change => {
@@ -262,3 +262,25 @@ test("a run event names its run for the views of runs, and makes nothing else re
   const m = merge(burst({ type: "run", run: RUN, docket: "D-57", revision: 9 }), burst({ type: "run", run: RUN, docket: "D-57", revision: 8 }));
   assert.equal(m.runs.get(RUN)?.revision, 9);
 });
+
+test("r2 item 2: the hub's state reads again for a run its attention names, and for a run on a docket whose pen is away", () => {
+  const held: StateLike = {
+    attention: [{ run: RUN }],
+    dockets: [
+      { id: "D-57", written_here: true, writer: "mbp" },
+      { id: "D-61", written_here: false, writer: "studio" },
+    ],
+  };
+  const hub = stateDeps(() => held);
+  // Mark lost or Retry from anywhere takes its item away: the run's revision says so.
+  assert.equal(affects(hub, burst({ type: "run", run: RUN, docket: "D-57", revision: 9 })), true);
+  // With the pen away, a quarantine's record entries wait and send no docket event.
+  assert.equal(affects(hub, burst({ type: "run", run: "b".repeat(32), docket: "D-61", revision: 6 })), true);
+  // Any other run's revision: no read of the state.
+  assert.equal(affects(hub, burst({ type: "run", run: "c".repeat(32), docket: "D-57", revision: 2 })), false);
+  // Every other event, as before.
+  assert.equal(affects(hub, burst({ type: "docket", docket: "D-57" })), true);
+  assert.equal(affects(hub, { ...emptyChange(), all: true }), true);
+  assert.equal(affects(stateDeps(() => null), burst({ type: "run", run: RUN, docket: "D-57", revision: 9 })), false);
+});
+

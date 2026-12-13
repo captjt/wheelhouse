@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
-import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, type Change, type Cursored, type Deps, type Paged } from "./follow";
+import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, stateDeps, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet, type FleetMessage } from "./fleet";
 import { mergeStates, onPeers, peers, phoneApp, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
 import { useToast } from "./ui";
@@ -96,7 +96,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
           const es = new EventSource(`${base}/api/events`);
           o.es = es;
           es.onmessage = (m: MessageEvent<string>) => {
-            addEvent(pending, m.data, performance.now());
+            addEvent(pending, m.data, performance.now(), true);
             schedule();
           };
           // Everything read again only as it comes or goes, never on each failed retry.
@@ -362,7 +362,11 @@ function PeerState({ node, base, onRead }: { node: string; base: string; onRead:
 }
 
 export function HubProvider({ children }: { children: ReactNode }) {
-  const { data: own, error, reload } = useData<HubState>("/api/state", "any", { delta: true });
+  // Every event, and the runs' revisions that change it (follow.ts's stateDeps).
+  const held = useRef<HubState | null>(null);
+  const follows = useMemo(() => stateDeps(() => held.current), []);
+  const { data: own, error, reload } = useData<HubState>("/api/state", follows, { delta: true });
+  held.current = own;
   // Before anything renders a docket id from this state: which are this hub's own.
   setFleet(own?.fleet);
   // The other Macs read directly, each at its own address.

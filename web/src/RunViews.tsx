@@ -1,6 +1,7 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Docket } from "./api";
-import { ago, go, useChanges, useClock, useRoute } from "./live";
+import { docketFrom } from "./hubs";
+import { ago, go, useChanges, useClock, useHub, useRoute } from "./live";
 import {
   actionsFor,
   attemptShort,
@@ -69,11 +70,12 @@ function useBook(): number {
   );
 }
 
-/** A docket's runs, live ones first, read once and then as `run` events name them. */
-export function useDocketRuns(docket: string): { runs: RunState[] | undefined; more: boolean; error: string | null } {
+/** A docket's runs, live ones first, read once and then as `run` events name them. Null: none to read here. */
+export function useDocketRuns(docket: string | null): { runs: RunState[] | undefined; more: boolean; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    if (!docket) return;
     const hide = runBook.showList(docket);
     runBook.readList(docket).then(
       () => setError(null),
@@ -81,19 +83,26 @@ export function useDocketRuns(docket: string): { runs: RunState[] | undefined; m
     );
     return hide;
   }, [docket]);
+  if (!docket) return { runs: undefined, more: false, error: null };
   return { runs: runBook.list(docket), more: runBook.more(docket), error };
 }
 
-/** One run with what it permits: read on its own when what's held doesn't say. */
+/**
+ * One run with what it permits. It's read once as it's shown (a 304 when
+ * what's held is current), and again whenever what's held doesn't say what
+ * it permits (a command's answer).
+ */
 export function useRun(id: string | null): { run: RunState | undefined; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
   const run = id ? runBook.run(id) : undefined;
   const needs = !!id && !run?.permitted;
   const rev = run?.revision;
+  const readFor = useRef<string | null>(null);
   useEffect(() => (id ? runBook.showRun(id) : undefined), [id]);
   useEffect(() => {
-    if (!id || !needs) return;
+    if (!id || (readFor.current === id && !needs)) return;
+    readFor.current = id;
     runBook.readRun(id).then(
       () => setError(null),
       (e: Error) => setError(e.message),
@@ -124,7 +133,8 @@ const ENDED_SHOWN = 5;
 export function RunsPanel({ d }: { d: Docket }) {
   useClock();
   const route = useRoute();
-  const { runs, more } = useDocketRuns(d.id);
+  // Another Mac's docket (fleet phase 8) has its runs on that Mac's hub, not this one.
+  const { runs, more } = useDocketRuns(docketFrom(d.id) ? null : d.id);
   const [open, setOpen] = useState<{ id: string; action?: Action } | null>(null);
   const [all, setAll] = useState(false);
   // `#/d/D-57/run/r1` opens r1's detail (the workers view and the Inbox link here).
@@ -316,6 +326,7 @@ function RunActions({ r, onPick }: { r: RunState; onPick: (a: Action) => void })
  */
 function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDone: () => void }) {
   const toast = useToast();
+  const hub = useHub();
   const [cmd, setCmd] = useState<Command>(() => commandFor(r, action));
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<Sent | null>(null);
@@ -331,6 +342,8 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
     setBusy(false);
     if (out.kind === "done") {
       runBook.put(out.run);
+      // Its attention item may go with it, and with the pen away no docket event says so.
+      hub.reload();
       toast(`${out.run.alias} ${statusWord(out.run)}`);
       onDone();
       return;

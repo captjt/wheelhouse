@@ -15,6 +15,7 @@ import {
   endWords,
   kindWords,
   orderRuns,
+  quarantinedPlace,
   RunBook,
   runHref,
   runTone,
@@ -392,4 +393,65 @@ test("a command's answer is kept, but never over a newer revision, and a list ne
   b.put(run({ revision: 6, status: "running" }));
   assert.equal(b.run(RUN)?.revision, 7);
   assert.equal(b.run(RUN)?.permitted, undefined, "a command's answer doesn't say: the detail reads it");
+});
+
+// ---- review r1 (round 2) ----
+
+test("r2 item 1: a run shown on its own is forgotten when its view hides, so the next view reads it fresh", async () => {
+  // The reviewer's probe: Inspect from the Inbox at revision 5, close it,
+  // the run moves on with no view following it, Inspect again.
+  let rev = 5;
+  let n = 1;
+  const asked: { path: string; etag?: string | null }[] = [];
+  const quarantined = () =>
+    run({ revision: rev, current: n, status: "uncertain", permitted: ["retry", "resolve", "mark_lost"], attempts: [attempt({ attempt: { run: RUN, n }, alias: `D-57/r1.${n}`, phase: "quarantined" })] });
+  const b = new RunBook(
+    async (path, init = {}) => {
+      asked.push({ path, etag: init.etag ?? null });
+      return { status: 200, etag: `"r${rev}"`, body: quarantined() };
+    },
+    { gap: 0 },
+  );
+  const hide = b.showRun(RUN);
+  await b.readRun(RUN);
+  hide();
+  rev = 9;
+  n = 2;
+  assert.equal(b.run(RUN), undefined, "nothing followed it once hidden: no old copy, with old actions, is kept");
+  b.showRun(RUN);
+  await b.readRun(RUN);
+  assert.equal(b.run(RUN)?.revision, 9);
+  assert.equal(currentAttempt(b.run(RUN)!)?.alias, "D-57/r1.2");
+  // A run a shown list holds stays when its detail hides: the list follows it.
+  const listPath = "/api/v1/runs?docket=D-57&status=all&limit=200";
+  const { b: b2 } = book({ [listPath]: () => ({ status: 200, etag: null, body: { runs: [run()], next: null } }) });
+  b2.showList("D-57");
+  await b2.readList("D-57");
+  b2.showRun(RUN)();
+  assert.ok(b2.run(RUN));
+});
+
+test("r2 item 3: another Mac's quarantined item offers no actions here, and says where it lives", () => {
+  const item = { docket: "S-61", title: "Fix it", kind: "quarantined", run: "a".repeat(32), text: "S-61/r1.1 stalled starting: inspect it, retry it, or mark it lost", actions: ["wh run show S-61/r1", "wh run retry S-61/r1 --supersede", "wh run mark-lost S-61/r1 --reason TEXT"] };
+  assert.deepEqual(quarantinedPlace(item, "", "Mac Studio"), { here: true });
+  assert.deepEqual(quarantinedPlace(item, "http://studio.local:7437", "Mac Studio"), {
+    here: false,
+    words: "It's on Mac Studio: wh run show S-61/r1 there, and retry or mark it lost there.",
+  });
+  // Without its actions, the alias comes from its text.
+  assert.deepEqual(quarantinedPlace({ ...item, actions: undefined }, "http://studio.local:7437", "Mac Studio"), {
+    here: false,
+    words: "It's on Mac Studio: wh run show S-61/r1 there, and retry or mark it lost there.",
+  });
+});
+
+test("r2 item 3: another Mac's run event reads nothing on this hub", async () => {
+  const c = emptyChange();
+  addEvent(c, JSON.stringify({ type: "run", run: RUN, docket: "S-61", revision: 4 }), 100, true);
+  assert.equal(c.runs.size, 0);
+  assert.equal(c.all, false);
+  const { b, asked } = book({});
+  b.showList("S-61");
+  await Promise.all(b.follow(c));
+  assert.equal(asked.length, 0);
 });

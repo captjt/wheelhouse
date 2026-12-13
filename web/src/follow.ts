@@ -70,8 +70,12 @@ export function merge(a: Change, b: Change): Change {
 
 const docketOf = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 
-/** Add one event (the SSE message's data) to `c`, which arrived at `now`. */
-export function addEvent(c: Change, data: string, now: number): Change {
+/**
+ * Add one event (the SSE message's data) to `c`, which arrived at `now`.
+ * `peer`: it came from another Mac's hub (fleet phase 8). A peer's `run`
+ * event names a run this hub doesn't have, so it reads nothing here.
+ */
+export function addEvent(c: Change, data: string, now: number, peer = false): Change {
   c.at = Math.max(c.at, now);
   let ev: Record<string, unknown>;
   try {
@@ -120,6 +124,7 @@ export function addEvent(c: Change, data: string, now: number): Change {
     case "run": {
       // A run's new revision: its views read it again, and nothing else
       // does. What it puts on the record comes as its docket's own event.
+      if (peer) break;
       const run = typeof ev.run === "string" ? ev.run : "";
       const revision = typeof ev.revision === "number" ? ev.revision : 0;
       if (!run || !docket) {
@@ -148,6 +153,37 @@ export function affects(deps: Deps, c: Change): boolean {
   if (c.all) return true;
   if (c.anyDocket || c.dockets.has(deps.docket)) return true;
   return c.live && deps.live !== false;
+}
+
+/** As much of the hub's state as `stateDeps` reads. */
+export type StateLike =
+  | {
+      attention?: { run?: string | null }[] | null;
+      dockets?: { id: string; written_here?: boolean; writer?: string | null }[] | null;
+    }
+  | null
+  | undefined;
+
+/**
+ * What the hub's state follows: every event but a run's revision, and a
+ * run's revision when it can change the state with no `docket` event of its
+ * own to say so:
+ * - a run its attention list names: Mark lost or Retry takes its item away;
+ * - a run on a docket whose pen is away (as fleet.ts's `penAway`): its
+ *   record entries wait for the pen and send no `docket` event, so a
+ *   quarantine's item comes only with the run's revision.
+ * `get` gives the state as it's held now.
+ */
+export function stateDeps(get: () => StateLike): (c: Change) => boolean {
+  return (c) => {
+    if (beyondRuns(c)) return true;
+    if (c.runs.size === 0) return false;
+    const s = get();
+    const named = new Set((s?.attention ?? []).map((a) => a.run).filter((r): r is string => !!r));
+    const away = new Set((s?.dockets ?? []).filter((d) => d.written_here === false && !!d.writer).map((d) => d.id));
+    for (const [run, r] of c.runs) if (named.has(run) || away.has(r.docket)) return true;
+    return false;
+  };
 }
 
 /** What Memory's pages follow: events on the repos' memory dockets (a

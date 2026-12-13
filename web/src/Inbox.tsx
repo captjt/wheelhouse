@@ -76,7 +76,8 @@ import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { AwayMacs } from "./Away";
 import { RunDetail } from "./RunViews";
-import type { Action } from "./runs";
+import { docketFrom } from "./hubs";
+import { quarantinedPlace, type Action } from "./runs";
 import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
@@ -1600,24 +1601,40 @@ export function InboxView() {
                           )}
                           <InlineMd text={a.text} links={false} />
                         </span>
-                        {a.kind === "quarantined" && a.run && (
-                          <span className="inbox-actions att-run-actions">
-                            {QUARANTINED_ACTIONS.map((x) => (
-                              <button
-                                key={x.label}
-                                type="button"
-                                className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  setRunAsk({ id: a.run!, action: x.action });
-                                }}
-                              >
-                                {x.label}
-                              </button>
-                            ))}
-                          </span>
-                        )}
+                        {a.kind === "quarantined" &&
+                          a.run &&
+                          (() => {
+                            // Another Mac's run (fleet phase 8) isn't on this hub: say where it is.
+                            const place = quarantinedPlace(
+                              a,
+                              a.docket ? docketFrom(a.docket) : "",
+                              macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? ""),
+                            );
+                            if (!place.here)
+                              return (
+                                <span className="inbox-stale-note att-run-there">
+                                  {place.words}
+                                </span>
+                              );
+                            return (
+                              <span className="inbox-actions att-run-actions">
+                                {QUARANTINED_ACTIONS.map((x) => (
+                                  <button
+                                    key={x.label}
+                                    type="button"
+                                    className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setRunAsk({ id: a.run!, action: x.action });
+                                    }}
+                                  >
+                                    {x.label}
+                                  </button>
+                                ))}
+                              </span>
+                            );
+                          })()}
                       </span>
                     </a>
                   );

@@ -462,10 +462,16 @@ export class RunBook {
     };
   }
 
-  /** A view shows one run (its detail) until the function it gets back is called. */
+  /**
+   * A view shows one run (its detail) until the function it gets back is
+   * called. Then, if no view shows it, it's forgotten: nothing follows its
+   * events, so the next view to show it reads it fresh.
+   */
   showRun(id: string): () => void {
     RunBook.count(this.shownRuns, id, 1);
-    return () => void RunBook.count(this.shownRuns, id, -1);
+    return () => {
+      if (RunBook.count(this.shownRuns, id, -1) === 0 && !this.shown(id) && this.runs.delete(id)) this.changed();
+    };
   }
 
   /** Whether a view shows a run: on its own, or in a docket's list that's shown. */
@@ -662,4 +668,19 @@ export function runHref(alias: string): string {
   const docket = alias.slice(0, i);
   const n = alias.slice(i + 1).split(".")[0];
   return `#/d/${docket}/run/${n}`;
+}
+
+// ---- the Inbox's quarantined item (§4.6) ----
+
+/**
+ * Where a quarantined attention item's run is acted on. This hub's own (no
+ * `base`): Inspect, Retry and Mark lost here. Another Mac's (fleet phase 8:
+ * `base` is that hub's address, `mac` its name): this hub has no such run,
+ * so no actions here, and words that say where it is and what works there.
+ */
+export function quarantinedPlace(a: { text: string; actions?: string[] | null }, base: string, mac: string): { here: true } | { here: false; words: string } {
+  if (!base) return { here: true };
+  const show = (a.actions ?? []).find((x) => x.startsWith("wh run show "));
+  const alias = show ? show.slice("wh run show ".length).trim() : (a.text.split(/[\s:]/)[0] ?? "").replace(/\.\d+$/, "");
+  return { here: false, words: alias ? `It's on ${mac}: wh run show ${alias} there, and retry or mark it lost there.` : `It's on ${mac}: settle it there.` };
 }
