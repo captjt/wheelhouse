@@ -292,6 +292,70 @@
   margin-top: 8px;
 }
 
+/* Inviting a Mac, and its code shown once (Settings › Workers). */
+.worker-invite {
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+}
+.worker-invite .run-field {
+  margin-bottom: 10px;
+}
+.worker-invite select.run-input {
+  max-width: 220px;
+}
+.worker-code {
+  border-color: var(--line-2);
+}
+.worker-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 6px 0;
+}
+.worker-code-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--recessed);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.worker-code-cmd {
+  user-select: text;
+}
+.worker-code-row .btn {
+  flex-shrink: 0;
+}
+.worker-code-once {
+  margin: 4px 0 12px;
+  color: var(--blocked);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.worker-code-on {
+  margin: 0;
+}
+/* Revoke: the one worker action that can't be taken back. */
+.btn.worker-revoke {
+  color: var(--error);
+}
+.btn.btn-primary.worker-revoke-go:not(:disabled) {
+  background: var(--error);
+  border-color: var(--error);
+  color: var(--on-accent);
+}
+.worker-elsewhere {
+  margin-top: 16px;
+}
+
 @media (max-width: 760px) {
   /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
   .run-line,
@@ -304,7 +368,8 @@
   }
   .run-actions .btn,
   .run-form-foot .btn,
-  .att-run-actions .btn {
+  .att-run-actions .btn,
+  .worker-code-row .btn {
     min-height: 44px;
     flex: 1 1 auto;
   }
@@ -314,6 +379,9 @@
   .set-input.run-input {
     height: 44px;
     font-size: 16px;
+  }
+  .worker-invite select.run-input {
+    max-width: none;
   }
   .worker-attempt {
     min-height: 44px;
