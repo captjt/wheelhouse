@@ -1,29 +1,38 @@
 //! Every file in `tests/fixtures/execution/v1/`, decoded into the §3 types
-//! and round-tripped (sorted JSON equal), with every digest and signature the
-//! fixtures carry checked (docs/fleet-v2.md §14.1). The keys come from the
-//! fixed test seeds the fixtures name. The stories the fixtures tell are
-//! also walked through `transition::step`.
+//! (and M3's, §18 to §21, for `m3/`) and round-tripped (sorted JSON equal),
+//! with every digest, tie hash and signature the fixtures carry checked
+//! (docs/fleet-v2.md §14.1, §29.1). The keys come from the fixed test seeds
+//! the fixtures name. The stories the fixtures tell are also walked through
+//! `transition::step`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::binding::{Binding, BindingState};
 use super::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use super::digest::{SPEC_DOMAIN, canonical, canonical_json, canonical_value, spec_digest};
-use super::ids::{BindingId, CommandId, CorrelationId, Digest, OfferId, RequestId, RunId, WorkerId, hex};
-use super::journal::{ExecReport, JournalLaunch};
+use super::feed::{Change, ChangeOp, ChangesPage, Cursor, SnapshotPage, Subject};
+use super::ids::{AttemptRef, BindingId, CommandId, ControlId, CorrelationId, Digest, EventId, Id128, InviteId, OfferId, RequestId, RunId, WorkerId, hex};
+use super::journal::{ExecReport, JournalLaunch, ReservationState};
+use super::placement::{CandidateView, Explanation, PlacementDefault, PlacementTargets, Rank, Stage, TargetKind};
 use super::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt, ReceiptClass};
-use super::spec::{RawRunSpec, RoleSpec, RunRequest, RunSpec};
-use super::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, RunState, RunStatus};
+use super::spec::{AgentApp, Placement, Priority, RawRunSpec, RoleKind, RoleSpec, RunRequest, RunSpec, Target, WorkspaceSpec};
+use super::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, Desired, Observation, PlacementNote, RunState, RunStatus};
 use super::transition::{
-    Actor, Attempt, AttemptKind, Classified, Edge, Event, Evidence, On, Run, RunEdge, RunEvent, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late, run_status, run_step,
-    status_of, step,
+    Actor, Attempt, AttemptKind, Classified, Edge, Event, Evidence, MAX_REQUEUES, On, Run, RunEdge, RunEvent, Step, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late,
+    run_status, run_step, status_of, step,
 };
-use super::wire::{Command, EventBody, ExchangeRequest, ExchangeResponse, Launch, Need, Register, Settle, StreamCursor, Welcome, WireEvent, exchange_reply_lines};
+use super::views::{PoolView, WorkerView};
+use super::wire::{
+    CapacityNow, Command, EventBody, ExchangeRequest, ExchangeResponse, Lane, Launch, Need, Register, ResumeVerdict, Settle, Stream, StreamCursor, Tuning, Verdict, Welcome,
+    WireEvent, exchange_reply_lines,
+};
+use super::worker::{Capabilities, Grant, WorkerKind, WorkerState};
 use super::workspace::WorkspaceKey;
 
 const FILES: &[&str] = &[
@@ -43,6 +52,14 @@ const FILES: &[&str] = &[
     "wire/exchange.json",
     "wire/lost-ack.json",
     "wire/register-welcome.json",
+    "m3/admission.json",
+    "m3/compaction.json",
+    "m3/fairness.json",
+    "m3/feed.json",
+    "m3/placement.json",
+    "m3/rotate.json",
+    "m3/targets.json",
+    "m3/withdraw.json",
 ];
 
 fn dir() -> PathBuf {
@@ -148,7 +165,11 @@ fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
 /// A receipt's envelope: one signature by `key` over its payload, which is
 /// a `Receipt` serialized exactly as the types do.
 fn receipt(envelope: &str, key: &str) -> Receipt {
-    let env: Value = serde_json::from_str(envelope).unwrap();
+    receipt_of(&serde_json::from_str(envelope).unwrap(), key)
+}
+
+/// `receipt`, for an envelope a fixture carries as a JSON object.
+fn receipt_of(env: &Value, key: &str) -> Receipt {
     assert_eq!(env["payloadType"], RECEIPT_PAYLOAD_TYPE);
     let sigs = env["signatures"].as_array().unwrap();
     assert_eq!(sigs.len(), 1, "one signature");
@@ -233,7 +254,7 @@ fn record_entry(e: &Value) {
 #[test]
 fn every_fixture_file_is_decoded_here() {
     let mut found = Vec::new();
-    for sub in ["", "api", "wire"] {
+    for sub in ["", "api", "wire", "m3"] {
         for e in std::fs::read_dir(dir().join(sub)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "json") {
@@ -691,6 +712,7 @@ fn fixture_event(v: &Value) -> Event {
         On::Release => Event::Release,
         On::Stalled => Event::Stalled,
         On::MarkLost => Event::MarkLost,
+        On::Withdraw => Event::Withdraw,
         other => panic!("no fixture event {other:?}"),
     }
 }
@@ -883,4 +905,1279 @@ fn api_pen_away() {
     }
     assert_eq!(f["steps"][1]["exec_record_outbox"], serde_json::json!([]));
     assert_eq!(f["steps"][1]["settle_releases"], 0, "settle finds the release and writes nothing");
+}
+
+// ---- M3's fixtures (§29.1) ------------------------------------------------------------
+//
+// `placement.json` and `fairness.json` are scheduler snapshots and plans,
+// which `src/scheduler/fixtures.rs` (M3-B) decodes and replays. Here only
+// their parts that are execution types are decoded (capabilities, grants,
+// specs, ranks, notes, reasons, explanations), and the rules those parts
+// carry are checked: tie hashes, scores, row order, aging and the notes' words.
+
+const FAIR_SHARE: &str = "Waiting · other runs took the free slots first this pass";
+
+/// A query parameter of a fixture's request path.
+fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    path.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// An enum's serde name.
+fn name<T: Serialize>(t: &T) -> String {
+    serde_json::to_value(t).unwrap().as_str().expect("a unit variant").to_string()
+}
+
+/// `worker:<id>`, as `exec_outbox` and `exec_events` name a principal.
+fn worker_principal(v: &Value) -> WorkerId {
+    let p = s(v, "principal");
+    WorkerId::parse(p.strip_prefix("worker:").unwrap_or_else(|| panic!("{p} isn't a worker"))).unwrap()
+}
+
+/// The run a fixture's alias names, by its `aliases`.
+fn run_of(aliases: &Value, alias: &str) -> RunId {
+    let (run, _) = aliases.as_object().unwrap().iter().find(|(_, a)| a.as_str() == Some(alias)).unwrap_or_else(|| panic!("no run {alias}"));
+    RunId::parse(run).unwrap()
+}
+
+/// §18.4's tie: the first 8 bytes of SHA-256 over `wh-rank/v1`, the run's
+/// hex and the worker's, a line each, as 16 lowercase hex digits.
+fn tie_hash(run: &str, worker: &str) -> String {
+    Digest::of(format!("wh-rank/v1\n{run}\n{worker}").as_bytes()).hex()[..16].to_string()
+}
+
+/// §18.4's display score; 0 for a candidate that isn't eligible.
+fn score(rank: &Rank, eligible: bool) -> u32 {
+    if !eligible {
+        return 0;
+    }
+    u32::from(rank.affinity) * 100 + u32::from(rank.free_permille) / 20 + if rank.origin { 10 } else { 0 }
+}
+
+/// The row of §18.3 a reason fails at.
+fn row_of(code: ReasonCode) -> u8 {
+    use ReasonCode::*;
+    match code {
+        DeclinedHere => 0,
+        WorkerDraining | WorkerQuarantined => 1,
+        WorkerUnreachable => 2,
+        NotInPool => 3,
+        GrantRole => 4,
+        GrantProject => 5,
+        MissingFeature => 6,
+        OsMismatch => 7,
+        MissingTool => 8,
+        MissingAgent => 9,
+        RuntimeUnavailable => 10,
+        UnsupportedMode | NoSource | WorkspaceLocked => 11,
+        DiskLow => 12,
+        NoCapacity => 13,
+        InteractiveReserve => 14,
+        PreparingFull => 15,
+        PermitExhausted => 16,
+        other => panic!("{other:?} isn't a row of §18.3"),
+    }
+}
+
+fn in_row_order(codes: &[ReasonCode], what: &str) {
+    assert!(codes.windows(2).all(|w| row_of(w[0]) <= row_of(w[1])), "{what}: {codes:?} isn't in §18.3's order");
+}
+
+/// A candidate's failing rows, as the fixtures list them: known reasons, in §18.3's order.
+fn rows_of(v: &Value, what: &str) -> Vec<ReasonCode> {
+    let codes: Vec<ReasonCode> = v.as_array().unwrap_or_else(|| panic!("{what}: {v}")).iter().map(reason).collect();
+    in_row_order(&codes, what);
+    codes
+}
+
+/// §18.10: the stage a waiting run's code puts it at.
+fn stage_of(code: ReasonCode) -> Stage {
+    match code {
+        ReasonCode::FairShare => Stage::Queue,
+        c => match row_of(c) {
+            16 => Stage::Permits,
+            13..=15 => Stage::Capacity,
+            _ => Stage::Eligibility,
+        },
+    }
+}
+
+/// §18.10: a waiting run's code is the first failing row of the candidate
+/// that got furthest down §18.3's rows, and its text names that candidate.
+fn furthest(tried: &[(String, Vec<ReasonCode>)]) -> (String, ReasonCode) {
+    let far = tried.iter().map(|(_, r)| row_of(r[0])).max().expect("a candidate");
+    let at: Vec<&(String, Vec<ReasonCode>)> = tried.iter().filter(|(_, r)| row_of(r[0]) == far).collect();
+    assert_eq!(at.len(), 1, "one candidate got furthest here (else the rank breaks the tie): {at:?}");
+    (at[0].0.clone(), at[0].1[0])
+}
+
+/// §18.6's aging: normal counts as interactive after `normal_ages_ms`;
+/// background as normal after `background_ages_ms`, and as interactive after both.
+fn aged(asked: Priority, waited_ms: u64, tuning: &Value) -> Priority {
+    let normal = tuning["normal_ages_ms"].as_u64().unwrap();
+    let background = tuning["background_ages_ms"].as_u64().unwrap();
+    match asked {
+        Priority::Normal if waited_ms >= normal => Priority::Interactive,
+        Priority::Background if waited_ms >= background + normal => Priority::Interactive,
+        Priority::Background if waited_ms >= background => Priority::Normal,
+        p => p,
+    }
+}
+
+/// §18.7: min(grant.max_slots, caps.limits.slots), each 0 or `u32::MAX`
+/// read as unlimited; `u32::MAX` is unlimited.
+fn effective_slots(grant: &Grant, caps: &Capabilities) -> u32 {
+    let n = |s: u32| if s == 0 { u32::MAX } else { s };
+    n(grant.max_slots).min(n(caps.limits.slots))
+}
+
+/// What these tests read of a scheduler snapshot's worker. `Candidate` is
+/// M3-B's to decode; of it, only `caps` and `grant` are execution types.
+struct SnapWorker {
+    worker: WorkerId,
+    label: String,
+    reachable: bool,
+    grant: Grant,
+    caps: Capabilities,
+    slots: u32,
+    charged: u32,
+    unmanaged: u32,
+}
+
+impl SnapWorker {
+    /// Slots in use after a pass: charged, unmanaged, and what the pass placed here.
+    fn used(&self, placed: &BTreeMap<WorkerId, u32>) -> u32 {
+        self.charged + self.unmanaged + placed.get(&self.worker).copied().unwrap_or(0)
+    }
+}
+
+fn snapshot_workers(snap: &Value) -> Vec<SnapWorker> {
+    let workers = snap["workers"].as_array().unwrap().iter().map(|w| {
+        let label = s(&w["label"], "label").to_string();
+        round::<WorkerKind>(&w["kind"], "WorkerKind");
+        round::<WorkerState>(&w["state"], "WorkerState");
+        let grant: Grant = round(&w["grant"], &label);
+        let caps: Capabilities = round(&w["caps"], &label);
+        let slots = effective_slots(&grant, &caps);
+        assert_eq!(w["slots"].as_u64(), Some(u64::from(slots)), "{label}: §18.7's effective slots");
+        let repos: BTreeSet<String> = serde_json::from_value(w["repos"].clone()).unwrap();
+        assert_eq!(repos, caps.workspace.repos, "{label}: a candidate's repos are its WorkspaceCaps.repos (§18.11)");
+        let n = |k: &str| u32::try_from(w[k].as_u64().unwrap()).unwrap();
+        let (charged, unmanaged) = (n("charged"), n("unmanaged"));
+        SnapWorker { worker: id(&w["worker"], "worker", WorkerId::parse), reachable: w["reachable"].as_bool().unwrap(), grant, caps, slots, charged, unmanaged, label }
+    });
+    workers.collect()
+}
+
+fn snap_worker(workers: &[SnapWorker], w: WorkerId) -> &SnapWorker {
+    workers.iter().find(|x| x.worker == w).unwrap_or_else(|| panic!("{w} isn't in the snapshot"))
+}
+
+/// §18.4: (slots − charged − unmanaged − this pass's − this run's) × 1000 / slots,
+/// saturating at 0; 1000 when unlimited.
+fn free_permille(w: &SnapWorker, placed: &BTreeMap<WorkerId, u32>, slots: u32) -> u16 {
+    if w.slots == u32::MAX {
+        return 1000;
+    }
+    let free = w.slots.saturating_sub(w.used(placed) + slots);
+    u16::try_from(u64::from(free) * 1000 / u64::from(w.slots)).unwrap()
+}
+
+/// A scheduler `Demand`'s parts that are execution types: its normalized
+/// spec, its origin and its declines' reasons. Its project is the spec's
+/// (`repo:<owner/name>` for Git, `folder:<path>` else, §18.2).
+fn demand(d: &Value, what: &str) -> RunSpec {
+    let spec: RunSpec = round(&d["spec"], what);
+    assert_eq!(spec.target, Target::Docket { docket: s(&d["docket"], "docket").to_string() }, "{what}");
+    let project = match &spec.workspace {
+        WorkspaceSpec::Git { repo, .. } => format!("repo:{repo}"),
+        WorkspaceSpec::Folder { path } => format!("folder:{path}"),
+    };
+    assert_eq!(d["project"], project, "{what}: its ProjectKey");
+    for k in ["origin", "lineage_home"] {
+        if !d[k].is_null() {
+            id(&d[k], k, WorkerId::parse);
+        }
+    }
+    for x in d["declined"].as_array().unwrap() {
+        id(&x["worker"], "declined.worker", WorkerId::parse);
+        reason(&x["reason"]);
+    }
+    spec
+}
+
+/// A fairness flow as the fixtures write it: `<project>|<role kind>`.
+fn flow(d: &Value, spec: &RunSpec) -> String {
+    format!("{}|{}", s(&d["project"], "project"), name(&spec.role.kind))
+}
+
+/// `Fair.served` as the fixtures write it, `[{project, role, at}]` (r2 notes).
+fn served(v: &Value) -> BTreeMap<String, u64> {
+    let served = v.as_array().unwrap().iter().map(|x| {
+        let role: RoleKind = round(&x["role"], "role");
+        (format!("{}|{}", s(&x["project"], "project"), name(&role)), x["at"].as_u64().unwrap())
+    });
+    served.collect()
+}
+
+/// §18.4's placement note: its codes in order and true of the rank, and its
+/// text the place and each code's words, joined by ` · `.
+fn placement_note(v: &Value, place: &str, rank: &Rank) -> PlacementNote {
+    let note: PlacementNote = round(v, "PlacementNote");
+    let words = |c: ReasonCode| match c {
+        ReasonCode::Pinned => (0, "pinned"),
+        ReasonCode::OnlyWorker => (1, "the only worker"),
+        ReasonCode::RepoCached => (2, "checkout here"),
+        ReasonCode::HoldsLineage => (2, "holds the workspace"),
+        ReasonCode::Origin => (3, "where you started it"),
+        ReasonCode::MostFree => (4, "most free"),
+        c => panic!("{c:?} isn't a placement note's code"),
+    };
+    assert!(note.codes.windows(2).all(|w| words(w[0]).0 < words(w[1]).0), "{:?} isn't in §18.4's order", note.codes);
+    let parts: Vec<&str> = std::iter::once(place).chain(note.codes.iter().map(|c| words(*c).1)).collect();
+    assert_eq!(note.text, parts.join(" · "));
+    assert_eq!(note.codes.contains(&ReasonCode::RepoCached), rank.affinity == 1, "repo_cached is affinity 1");
+    assert_eq!(note.codes.contains(&ReasonCode::HoldsLineage), rank.affinity == 2, "holds_lineage is affinity 2");
+    assert_eq!(note.codes.contains(&ReasonCode::Origin), rank.origin, "origin is the rank's");
+    note
+}
+
+/// An explanation's candidate (§18.10): a snapshot worker by its own label,
+/// its rows in order, its slots (charged + unmanaged + this pass's, slots),
+/// and §18.4's score.
+fn candidate_view(c: &CandidateView, workers: &[SnapWorker], placed: &BTreeMap<WorkerId, u32>) {
+    let w = snap_worker(workers, c.worker.expect("a worker candidate names its worker"));
+    assert_eq!((c.kind.as_str(), c.label.as_str()), ("worker", w.label.as_str()));
+    in_row_order(&c.reasons, &c.label);
+    assert_eq!(c.eligible, c.reasons.is_empty(), "{}: eligible when no row fails", c.label);
+    assert_eq!(c.slots, (w.slots != u32::MAX).then_some((w.used(placed), w.slots)), "{}", c.label);
+    assert_eq!(c.score, c.rank.as_ref().map_or(0, |r| score(r, c.eligible)), "{}: §18.4's score", c.label);
+    assert!(c.eligible || !c.chosen, "{}: only an eligible candidate is chosen", c.label);
+}
+
+/// An explanation's permits (§18.9): each account at the snapshot's charge
+/// plus this pass's offers.
+fn permit_views(ex: &Explanation, accounts: &[Value], charged: &BTreeMap<String, u32>) {
+    assert_eq!(ex.permits.len(), accounts.len());
+    for (p, a) in ex.permits.iter().zip(accounts) {
+        assert_eq!(a["name"], p.account.as_str());
+        assert_eq!(a["max"].as_u64(), Some(u64::from(p.max)));
+        assert_eq!(a["charged"].as_u64().unwrap() + u64::from(charged.get(&p.account).copied().unwrap_or(0)), u64::from(p.charged), "{}", p.account);
+    }
+}
+
+#[test]
+fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
+    let f = load("m3/placement.json");
+    let (g, plan) = (&f["given"], &f["plan"]);
+    let (facts, snap) = (&g["facts"], &g["snapshot"]);
+    let tuning = &snap["tuning"];
+    let embedded = id(&snap["embedded"], "embedded", WorkerId::parse);
+    let workers = snapshot_workers(snap);
+
+    // The facts: each link's last report, and who is reachable (§18.3 row 2:
+    // under stale_after_ms since its last exchange; the embedded worker by its link).
+    let stale = u64::from(Tuning::default().stale_after_ms);
+    for (w, link) in facts["links"].as_object().unwrap() {
+        WorkerId::parse(w).unwrap();
+        if !link["capacity"].is_null() {
+            round::<CapacityNow>(&link["capacity"], "CapacityNow");
+        }
+    }
+    for w in &workers {
+        let reachable =
+            if w.worker == embedded { facts["embedded_linked"].as_bool() } else { facts["links"][w.worker.hex()]["since_last_exchange_ms"].as_u64().map(|ms| ms < stale) };
+        assert_eq!(Some(w.reachable), reachable, "{}", w.label);
+    }
+    for p in snap["host_pools"].as_object().unwrap().values() {
+        round::<BTreeSet<RoleKind>>(&p["roles"], "a host pool's roles");
+    }
+    let accounts = snap["accounts"].as_array().unwrap();
+    for a in accounts {
+        round::<BTreeSet<AgentApp>>(&a["apps"], "an account's apps");
+    }
+
+    // The demand, and each run's effective priority (§18.6).
+    let aliases = &g["aliases"];
+    let mut demand_of: BTreeMap<RunId, (&Value, RunSpec)> = BTreeMap::new();
+    for d in g["demand"].as_array().unwrap() {
+        let run = id(&d["run"], "run", RunId::parse);
+        let alias = s(&aliases[run.hex()], "alias");
+        let spec = demand(d, alias);
+        let effective: Priority = round(&g["effective"][alias], "effective");
+        assert_eq!(effective, aged(spec.priority, d["waited_ms"].as_u64().unwrap(), tuning), "{alias}: §18.6's aging");
+        demand_of.insert(run, (d, spec));
+    }
+
+    // Each try: the run's class and flow, and every candidate's failing rows.
+    let mut last_rows: BTreeMap<RunId, Vec<(String, Vec<ReasonCode>)>> = BTreeMap::new();
+    for r in f["rows"].as_array().unwrap() {
+        let alias = s(&r["run"], "run");
+        let run = run_of(aliases, alias);
+        let (d, spec) = &demand_of[&run];
+        assert_eq!(round::<Priority>(&r["class"], "class"), round::<Priority>(&g["effective"][alias], "effective"), "{alias}: tried in its effective class");
+        assert_eq!(r["flow"], flow(d, spec), "{alias}'s flow");
+        let tried = r["rows"].as_object().unwrap().iter().map(|(label, codes)| {
+            assert!(workers.iter().any(|w| &w.label == label), "{label}");
+            (label.clone(), rows_of(codes, label))
+        });
+        last_rows.insert(run, tried.collect());
+    }
+
+    // The offers, in commit order: each rank's tie hash, affinity, origin,
+    // free share and score, and its note.
+    let mut placed: BTreeMap<WorkerId, u32> = BTreeMap::new();
+    let mut permits: BTreeMap<String, u32> = BTreeMap::new();
+    let mut clock = g["fair"]["clock"].as_u64().unwrap();
+    let mut fair = served(&g["fair"]["served"]);
+    let mut decided = BTreeSet::new();
+    for o in plan["offers"].as_array().unwrap() {
+        let run = id(&o["run"], "run", RunId::parse);
+        let alias = s(&o["alias"], "alias");
+        assert_eq!(aliases[run.hex()], alias);
+        let (d, spec) = &demand_of[&run];
+        assert_eq!(o["revision"], d["revision"], "{alias}");
+        assert_eq!(o["to"]["kind"], "worker");
+        let worker = id(&o["to"]["worker"], "to.worker", WorkerId::parse);
+        let kind: AttemptKind = round(&o["to"]["attempt_kind"], "attempt_kind");
+        assert_eq!(kind, if worker == embedded { AttemptKind::Embedded } else { AttemptKind::Remote }, "{alias}");
+        let w = snap_worker(&workers, worker);
+        assert_eq!(o["slots"].as_u64(), Some(u64::from(spec.resources.slots)));
+        let rank: Rank = round(&o["rank"], "Rank");
+        assert_eq!(rank.tie, tie_hash(&run.hex(), &worker.hex()), "{alias}: §18.4's tie hash");
+        let WorkspaceSpec::Git { repo, .. } = &spec.workspace else { panic!("{alias}: a Git run") };
+        assert_eq!(rank.affinity, u8::from(w.caps.workspace.repos.contains(repo)), "{alias}: affinity 1 for a local clone");
+        let origin = d["origin"].as_str() == Some(worker.hex().as_str()) && matches!(spec.placement, Placement::Auto { .. });
+        assert_eq!(rank.origin, origin, "{alias}: its submitting worker, for auto");
+        assert_eq!(rank.free_permille, free_permille(w, &placed, spec.resources.slots), "{alias}: §18.4's free share");
+        assert_eq!(o["score"].as_u64(), Some(u64::from(score(&rank, true))), "{alias}: §18.4's score");
+        placement_note(&o["note"], if worker == embedded { "This Mac" } else { w.label.as_str() }, &rank);
+        assert_eq!(round::<Priority>(&o["effective"], "effective"), round::<Priority>(&g["effective"][alias], "effective"));
+        assert_eq!((&o["flow"]["project"], round::<RoleKind>(&o["flow"]["role"], "role")), (&d["project"], spec.role.kind));
+        for a in o["permits"].as_array().unwrap() {
+            let a = s(a, "permit");
+            let account = accounts.iter().find(|x| x["name"] == a).unwrap_or_else(|| panic!("no account {a}"));
+            assert!(round::<BTreeSet<AgentApp>>(&account["apps"], "apps").contains(&spec.agent.app), "{alias}: {a} applies to its app (§18.9)");
+            *permits.entry(a.to_string()).or_default() += 1;
+        }
+        *placed.entry(worker).or_default() += spec.resources.slots;
+        clock += 1;
+        fair.insert(flow(d, spec), clock);
+        assert!(decided.insert(run), "{alias} placed twice");
+    }
+    assert_eq!((plan["fair"]["clock"].as_u64(), served(&plan["fair"]["served"])), (Some(clock), fair), "§18.6: the clock moves once a placement");
+
+    // The waits: every other run, with its live code and text (§18.10).
+    let mut waits = BTreeMap::new();
+    for x in plan["waits"].as_array().unwrap() {
+        let run = id(&x["run"], "run", RunId::parse);
+        let alias = s(&x["alias"], "alias");
+        assert_eq!(aliases[run.hex()], alias);
+        assert_eq!(x["revision"], demand_of[&run].0["revision"], "{alias}");
+        let (code, text) = (reason(&x["code"]), s(&x["text"], "text"));
+        if code == ReasonCode::FairShare {
+            assert_eq!(text, FAIR_SHARE, "{alias}");
+        } else {
+            let (label, far) = furthest(&last_rows[&run]);
+            assert_eq!(code, far, "{alias}: the code of the candidate that got furthest");
+            let w = workers.iter().find(|w| w.label == label).unwrap();
+            match code {
+                ReasonCode::NoCapacity => assert_eq!(text, format!("Waiting · no free slot: {label} {} of {}", w.used(&placed), w.slots)),
+                _ => assert!(text.starts_with("Waiting · ") && text.contains(&label), "{alias}: {text}"),
+            }
+        }
+        assert!(decided.insert(run), "{alias} both placed and waiting");
+        waits.insert(run, (code, text));
+    }
+    assert_eq!(decided, demand_of.keys().copied().collect(), "every run in the demand is placed or waits");
+
+    // One run's explanation: the plan's wait, its queue and its candidates after the pass.
+    let ex: Explanation = round(&f["explanation"], "Explanation");
+    let run = ex.run.expect("a run's explanation names it");
+    let (d, spec) = &demand_of[&run];
+    let alias = s(&aliases[run.hex()], "alias");
+    let (code, text) = waits[&run];
+    assert_eq!((ex.revision, ex.status, ex.code, ex.stage), (d["revision"].as_u64(), Some(RunStatus::Queued), Some(code), stage_of(code)));
+    assert_eq!(ex.text, text);
+    let q = ex.queue.as_ref().expect("a queued run's queue view");
+    assert_eq!((q.priority, q.effective, q.waited_ms), (spec.priority, round(&g["effective"][alias], "effective"), d["waited_ms"].as_u64().unwrap()));
+    let (mut ahead, mut flows) = (0, BTreeSet::new());
+    for r in waits.keys() {
+        let (x, xs) = &demand_of[r];
+        if g["effective"][s(&aliases[r.hex()], "alias")] == g["effective"][alias] {
+            flows.insert(flow(x, xs));
+        }
+        if flow(x, xs) == flow(d, spec) && x["queue_seq"].as_u64() < d["queue_seq"].as_u64() {
+            ahead += 1;
+        }
+    }
+    assert_eq!((q.ahead_in_flow as usize, q.flows as usize), (ahead, flows.len()), "older runs of its flow, and its class's flows, still queued");
+    assert_eq!(ex.candidates.len(), workers.len());
+    for c in &ex.candidates {
+        candidate_view(c, &workers, &placed);
+        let (_, last) = last_rows[&run].iter().find(|(l, _)| *l == c.label).expect("a candidate the pass tried");
+        assert_eq!(&c.reasons, last, "{}: its rows at the run's last try", c.label);
+    }
+    permit_views(&ex, accounts, &permits);
+    assert_eq!(ex.at, s(&facts["now"], "now"));
+
+    // A preview: a run not made, explained with the same pass, writing nothing (M3r1-S16).
+    let p = &f["preview"];
+    assert_eq!((p["request"]["method"].as_str(), p["request"]["path"].as_str()), (Some("POST"), Some("/api/v1/placement/preview")));
+    let raw: RawRunSpec = round(&p["request"]["body"]["spec"], "RawRunSpec");
+    let (_, d62) = demand_of.values().find(|(d, _)| d["docket"] == "D-62").expect("D-62/r1");
+    assert_eq!((&raw.role, &raw.workspace), (&d62.role, &d62.workspace), "D-62/r1's role and workspace, not yet normalized");
+    assert_eq!(p["response"]["status"], 200);
+    let pv: Explanation = round(&p["response"]["body"], "the preview's Explanation");
+    assert!(pv.run.is_none() && pv.revision.is_none() && pv.status.is_none() && pv.queue.is_none(), "a run not made has none");
+    let tried: Vec<(String, Vec<ReasonCode>)> = pv.candidates.iter().map(|c| (c.label.clone(), c.reasons.clone())).collect();
+    let (_, code) = furthest(&tried);
+    assert_eq!((pv.code, pv.stage), (Some(code), stage_of(code)));
+    assert_eq!(code, ReasonCode::PermitExhausted);
+    pv.candidates.iter().for_each(|c| candidate_view(c, &workers, &placed));
+    permit_views(&pv, accounts, &permits);
+    let applies = |a: &&super::placement::PermitView| {
+        accounts.iter().any(|x| x["name"] == a.account.as_str() && x["apps"].as_array().unwrap().contains(&Value::from(raw.agent.app.as_str())))
+    };
+    let account = pv.permits.iter().find(applies).expect("an account for its app");
+    assert_eq!(pv.text, format!("Waiting · the {} account is at its limit ({} of {})", account.account, account.charged, account.max));
+    assert_eq!(pv.at, ex.at);
+
+    // A run on a held docket isn't in the demand: Stage::Held, with its stored reason (M3r1-B3).
+    let h = &f["held"];
+    let run = id(&h["run"], "run", RunId::parse);
+    assert!(g["held"].as_array().unwrap().contains(&Value::from(run.hex())));
+    assert!(!demand_of.contains_key(&run) && h["in_demand"] == false, "never planned");
+    assert_eq!(aliases[run.hex()], h["alias"]);
+    assert_eq!(facts["held"][s(&h["docket"], "docket")], h["facts_held"]);
+    let ex: Explanation = round(&h["explanation"], "the held run's Explanation");
+    assert_eq!((ex.run, ex.status, ex.stage, ex.code), (Some(run), Some(RunStatus::Queued), Stage::Held, Some(reason(&h["facts_held"]))));
+    assert!(ex.candidates.is_empty() && ex.queue.is_none(), "nothing is tried");
+
+    // The tie: two candidates equal but for it, and the lower hash wins (§18.4).
+    let te = &f["tie_example"];
+    let run = id(&te["run"], "run", RunId::parse);
+    let ranks = te["candidates"].as_array().unwrap().iter().map(|c| {
+        let worker = id(&c["worker"], "worker", WorkerId::parse);
+        // The fixture writes the line with its newlines escaped.
+        assert_eq!(s(&c["line"], "line").replace("\\n", "\n"), format!("wh-rank/v1\n{run}\n{worker}"));
+        let tie = tie_hash(&run.hex(), &worker.hex());
+        assert_eq!(c["tie"], tie.as_str());
+        (worker, Rank { affinity: 1, origin: false, free_permille: 500, tie })
+    });
+    let ranks: Vec<(WorkerId, Rank)> = ranks.collect();
+    let (best, rank) = ranks.iter().max_by(|a, b| a.1.key().cmp(&b.1.key())).unwrap();
+    assert_eq!(*best, id(&te["winner"], "winner", WorkerId::parse));
+    assert!(ranks.iter().all(|(_, r)| r.tie >= rank.tie), "the lower tie wins");
+}
+
+#[test]
+fn m3_fairness_ages_normal_work_into_the_reserve() {
+    let f = load("m3/fairness.json");
+    let g = &f["given"];
+    let snap = &g["snapshot"];
+    let tuning = &snap["tuning"];
+    let embedded = id(&snap["embedded"], "embedded", WorkerId::parse);
+    let workers = snapshot_workers(snap);
+    let aliases = &g["aliases"];
+
+    // Each run, and when it arrived: the noisy project's at 0, the late one at `late_arrives_at_ms`.
+    let late_at = g["late_arrives_at_ms"].as_u64().unwrap();
+    let mut runs: BTreeMap<&str, (RunId, &Value, RunSpec, u64)> = BTreeMap::new();
+    for (d, arrived) in g["noisy"].as_array().unwrap().iter().map(|d| (d, 0)).chain([(&g["late"], late_at)]) {
+        let run = id(&d["run"], "run", RunId::parse);
+        let alias = s(&aliases[run.hex()], "alias");
+        runs.insert(alias, (run, d, demand(d, alias), arrived));
+    }
+    assert_eq!(runs.len(), aliases.as_object().unwrap().len());
+
+    let mut last_in_demand: BTreeMap<&str, u64> = BTreeMap::new();
+    let (mut clock, mut fair) = (0, BTreeMap::new());
+    for p in f["passes"].as_array().unwrap() {
+        let n = p["pass"].as_u64().unwrap();
+        let at = p["at_ms"].as_u64().unwrap();
+        if let Some(a) = p["arrived"].as_str() {
+            assert_eq!(runs[a].3, at, "pass {n}: {a} arrives");
+        }
+        for a in p["ended_before"].as_array().unwrap() {
+            assert!(runs.contains_key(s(a, "ended_before")));
+        }
+        // The runs that wait, each at its effective priority by §18.6's aging.
+        let effective = p["effective"].as_object().unwrap();
+        for (alias, e) in effective {
+            let (_, _, spec, arrived) = &runs[alias.as_str()];
+            assert_eq!(round::<Priority>(e, "effective"), aged(spec.priority, at - arrived, tuning), "pass {n}: {alias}");
+            last_in_demand.insert(alias.as_str(), at);
+        }
+        let waits = p["waits"].as_array().unwrap();
+        let more: u64 = waits.iter().filter_map(|w| w.get("more")).map(|m| m.as_u64().unwrap()).sum();
+        let shown: Vec<&Value> = waits.iter().filter(|w| w.get("alias").is_some()).collect();
+        assert_eq!(shown.len() as u64 + more, effective.len() as u64, "pass {n}: every run not placed waits");
+        for w in shown {
+            let alias = s(&w["alias"], "alias");
+            assert!(effective.contains_key(alias), "pass {n}: {alias} waits");
+            let text = s(&w["text"], "text");
+            match reason(&w["code"]) {
+                ReasonCode::FairShare => assert_eq!(text, FAIR_SHARE),
+                ReasonCode::InteractiveReserve => {
+                    let (_, _, spec, arrived) = &runs[alias];
+                    assert_eq!(spec.priority, Priority::Normal, "pass {n}: {alias}");
+                    let min = (tuning["normal_ages_ms"].as_u64().unwrap() - (at - arrived)).div_ceil(60_000);
+                    let tail = format!("'s last free slot is kept for interactive work (this run counts as interactive in {min} min)");
+                    assert!(text.starts_with("Waiting · ") && text.ends_with(&tail), "pass {n}: {text}");
+                }
+                c => panic!("pass {n}: {alias} waits {c:?}"),
+            }
+        }
+        // The offers: tie hashes, notes, and a tie that decides between equals.
+        for o in p["offers"].as_array().unwrap() {
+            let alias = s(&o["alias"], "alias");
+            let (run, d, spec, _) = &runs[alias];
+            let worker = id(&o["worker"], "worker", WorkerId::parse);
+            let w = snap_worker(&workers, worker);
+            assert_eq!(o["label"], w.label.as_str());
+            let rank: Rank = round(&o["rank"], "Rank");
+            assert_eq!(rank.tie, tie_hash(&run.hex(), &worker.hex()), "pass {n}: {alias}'s tie hash");
+            let WorkspaceSpec::Git { repo, .. } = &spec.workspace else { panic!("{alias}: a Git run") };
+            assert_eq!(rank.affinity, u8::from(w.caps.workspace.repos.contains(repo)), "{alias}: affinity 1 for a local clone");
+            let note = placement_note(&o["note"], if worker == embedded { "This Mac" } else { w.label.as_str() }, &rank);
+            // Neither the only candidate nor the most free: every other one
+            // ranked the same but for the tie, and lost it.
+            if !note.codes.contains(&ReasonCode::OnlyWorker) && !note.codes.contains(&ReasonCode::MostFree) {
+                for other in workers.iter().filter(|x| x.worker != worker) {
+                    let rival = Rank { tie: tie_hash(&run.hex(), &other.worker.hex()), ..rank.clone() };
+                    assert!(rank.key() > rival.key(), "pass {n}: {alias} goes to the lower tie");
+                }
+            }
+            last_in_demand.insert(alias, at);
+            clock += 1;
+            fair.insert(flow(d, spec), clock);
+        }
+        assert_eq!((p["fair"]["clock"].as_u64(), served(&p["fair"]["served"])), (Some(clock), fair.clone()), "pass {n}: §18.6's clock and served");
+    }
+    // Each demand's `waited_ms` is its wait at the last pass it was in. The
+    // fixture doesn't say so: the given demand isn't one moment's (§18.2's
+    // `waited_ms` is now − queued_at), so a replay recomputes it per pass.
+    for (alias, (_, d, _, arrived)) in &runs {
+        assert_eq!(d["waited_ms"].as_u64(), Some(last_in_demand[alias] - arrived), "{alias}");
+    }
+}
+
+#[test]
+fn m3_targets_are_the_pickers_choices() {
+    let f = load("m3/targets.json");
+    let path = s(&f["request"]["path"], "path");
+    assert!(path.starts_with("/api/v1/placement/targets?"), "{path}");
+    let docket = query(path, "docket").expect("a docket");
+    assert_eq!(f["response"]["status"], 200);
+    let t: PlacementTargets = round(&f["response"]["body"], "PlacementTargets");
+
+    // Read with placement.json's snapshot, after its pass.
+    let p = load("m3/placement.json");
+    let snap = &p["given"]["snapshot"];
+    let embedded = id(&snap["embedded"], "embedded", WorkerId::parse);
+    let workers = snapshot_workers(snap);
+    let mut placed: BTreeMap<WorkerId, u32> = BTreeMap::new();
+    for o in p["plan"]["offers"].as_array().unwrap() {
+        *placed.entry(id(&o["to"]["worker"], "worker", WorkerId::parse)).or_default() += u32::try_from(o["slots"].as_u64().unwrap()).unwrap();
+    }
+    assert_eq!(t.targets[0].kind, TargetKind::Auto, "auto first");
+    let mut seen = BTreeSet::new();
+    for x in &t.targets {
+        match x.kind {
+            TargetKind::Auto => {
+                assert!(x.worker.is_none() && x.pool.is_none() && x.slots.is_none() && x.members.is_empty());
+                assert_eq!((x.label.as_str(), x.reachable), ("Auto", workers.iter().any(|w| w.reachable)));
+            }
+            TargetKind::Worker => {
+                let w = snap_worker(&workers, x.worker.expect("a worker target names it"));
+                assert!(x.pool.is_none() && x.members.is_empty());
+                assert_eq!(x.label, if w.worker == embedded { "This Mac" } else { w.label.as_str() });
+                assert_eq!(x.reachable, w.reachable, "{}", x.label);
+                let used = w.used(&placed);
+                assert_eq!(x.slots, Some((used, w.slots)), "{}", x.label);
+                let note = if !w.reachable {
+                    "isn't reporting".to_string()
+                } else if used >= w.slots {
+                    "full".to_string()
+                } else {
+                    format!("{} of {} free", w.slots - used, w.slots)
+                };
+                assert_eq!(x.note, note);
+                seen.insert(w.worker);
+            }
+            TargetKind::Pool => {
+                let pool = x.pool.as_deref().expect("a pool target names it");
+                assert!(snap["host_pools"].get(pool).is_some(), "{pool} is a host pool");
+                let members: Vec<&SnapWorker> = workers.iter().filter(|w| w.grant.pools.contains(pool)).collect();
+                assert_eq!(x.members, members.iter().map(|w| w.label.clone()).collect::<Vec<_>>(), "its members by grant.pools (§19.1)");
+                assert_eq!((x.label.as_str(), x.reachable, x.slots), (pool, members.iter().any(|w| w.reachable), None));
+                assert_eq!(x.note, format!("{} workers", members.len()));
+            }
+        }
+    }
+    assert_eq!(seen.len(), workers.len(), "every worker is a choice");
+    // The default is what the docket's last run asked for, not where it went (r2-N7).
+    let last = p["given"]["demand"].as_array().unwrap().iter().rfind(|d| d["docket"] == docket).expect("a run on the docket");
+    assert!(matches!(round::<RunSpec>(&last["spec"], "RunSpec").placement, Placement::Auto { .. }));
+    assert!(matches!(t.default, PlacementDefault::Auto));
+}
+
+/// A fixture's `step`: `{attempt: {phase, prior, kind}, event, actor, result: {edge, to}}`, walked through `step()`.
+fn walk(v: &Value) -> Step {
+    let a = &v["attempt"];
+    let attempt = Attempt { phase: round(&a["phase"], "phase"), prior: round(&a["prior"], "prior"), kind: round(&a["kind"], "kind") };
+    let x = step(&attempt, &fixture_event(&v["event"]), round(&v["actor"], "actor")).unwrap_or_else(|r| panic!("{r}"));
+    assert_eq!((x.edge, x.to), (round::<Edge>(&v["result"]["edge"], "edge"), round::<AttemptPhase>(&v["result"]["to"], "to")));
+    x
+}
+
+/// A fixture's run as `run_step()` sees it: `{status, desired, outcome}`.
+fn fixture_run(v: &Value) -> Run {
+    Run { status: round(&v["status"], "status"), desired: round(&v["desired"], "desired"), outcome: round(&v["outcome"], "outcome") }
+}
+
+/// An ended attempt's row, `{attempt, phase, outcome, end_reason}`, as the step left it.
+fn ended(v: &Value, attempt: AttemptRef, x: &Step) -> (Outcome, ReasonCode) {
+    assert_eq!(round::<AttemptRef>(&v["attempt"], "AttemptRef"), attempt);
+    assert_eq!(round::<AttemptPhase>(&v["phase"], "phase"), x.to);
+    let outcome: Outcome = round(&v["outcome"], "outcome");
+    assert!(x.outcomes().contains(&outcome), "{} may end {outcome:?}", x.edge);
+    (outcome, reason(&v["end_reason"]))
+}
+
+/// An attempt's allocations, each of amount 1 in `state`: its worker's slot, then its permits.
+fn allocations(v: &Value, worker: WorkerId, state: &str) {
+    let rows = v.as_array().unwrap();
+    for a in rows {
+        assert_eq!((a["amount"].as_u64(), a["state"].as_str()), (Some(1), Some(state)));
+    }
+    assert_eq!(rows[0]["class"], format!("slot:{worker}"));
+    assert!(rows[1..].iter().all(|a| s(&a["class"], "class").starts_with("permit:")));
+}
+
+/// An `exec_outbox` row of a command for an attempt: its principal, lane and attempt.
+fn outbox_row(row: &Value, worker: WorkerId, attempt: AttemptRef) {
+    assert_eq!(worker_principal(&row["principal"]), worker);
+    assert_eq!(round::<Lane>(&row["lane"], "lane"), Lane::Run);
+    assert_eq!((id(&row["run_id"], "run_id", RunId::parse), row["n"].as_u64()), (attempt.run, Some(u64::from(attempt.n))));
+    assert_eq!(row["state"], "pending");
+}
+
+#[test]
+fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
+    let f = load("m3/withdraw.json");
+    let g = &f["given"];
+    let tuning = Tuning::default();
+    let stale = u64::from(tuning.stale_after_ms);
+    assert_eq!(g["stale_after_ms"].as_u64(), Some(stale));
+    let withdraw_after = g["withdraw_after_ms"].as_u64().unwrap();
+    let mut label = BTreeMap::new();
+    for w in g["workers"].as_array().unwrap() {
+        let kind: WorkerKind = round(&w["kind"], "WorkerKind");
+        label.insert(id(&w["worker"], "worker", WorkerId::parse), (s(&w["label"], "label"), kind));
+    }
+    let r = &g["run"];
+    let run = id(&r["run"], "run", RunId::parse);
+    let spec: RunSpec = round(&r["spec"], "RunSpec");
+    let requeues = r["requeues"].as_u64().unwrap();
+    let steps = f["steps"].as_array().unwrap();
+
+    // A1: auto offers it to mbp. The Offer names the spec's digest and §3.8's workspace key.
+    let a1 = &steps[0];
+    let first: AttemptRef = round(&a1["attempt"]["attempt"], "AttemptRef");
+    assert_eq!(first.run, run);
+    assert_eq!(round::<AttemptKind>(&a1["attempt"]["kind"], "kind"), AttemptKind::Remote);
+    assert_eq!(round::<AttemptPhase>(&a1["attempt"]["phase"], "phase"), AttemptPhase::Offered);
+    let mbp = id(&a1["attempt"]["worker"], "worker", WorkerId::parse);
+    assert_eq!(label[&mbp].1, WorkerKind::Host);
+    let offer = id(&a1["attempt"]["offer_id"], "offer_id", OfferId::parse);
+    allocations(&a1["allocations"], mbp, "provisional");
+    let row = &a1["outbox"][0];
+    outbox_row(row, mbp, first);
+    let Command::Offer(o) = round::<Command>(&row["body"], "Offer") else { panic!("an Offer") };
+    assert_eq!((o.offer, o.attempt, &o.spec_digest), (offer, first, &spec_digest(&spec)), "the Offer names the spec's digest");
+    assert_eq!(Target::Docket { docket: o.docket.clone() }, spec.target);
+    assert_eq!((&o.role, &o.agent, &o.workspace, &o.resources), (&spec.role, &spec.agent, &spec.workspace, &spec.resources));
+    let WorkspaceSpec::Git { repo, mode, .. } = &spec.workspace else { panic!("a Git run") };
+    assert_eq!(o.workspace_key.0, format!("git:{repo}:{}:{first}", name(mode)), "§3.8's key: one attempt");
+    assert_eq!(o.ttl_ms, tuning.offer_ttl_ms);
+
+    // mbp journals Reserved, then its lid closes before the next exchange.
+    let s1 = &steps[1];
+    let last_exchange = s1["at_ms"].as_u64().unwrap();
+    let j = &s1["worker_journal"];
+    assert_eq!(id(&j["wj_reservations"][0]["offer_id"], "offer_id", OfferId::parse), offer);
+    assert_eq!(round::<ReservationState>(&j["wj_reservations"][0]["state"], "state"), ReservationState::Held);
+    let journaled = &j["wj_events"][0];
+    assert_eq!(journaled["stream"], format!("attempt:{first}"));
+    let reserved = s(&journaled["bytes"], "bytes");
+    assert_eq!(digest(&journaled["digest"], "digest"), Digest::of(reserved.as_bytes()));
+    let body: EventBody = round_bytes(reserved, "Reserved");
+    assert!(same_bytes(&body, reserved), "the type writes the journaled bytes");
+    assert!(matches!(&body, EventBody::Reserved { offer: x, workspace: Some(k) } if *x == offer && *k == o.workspace_key));
+    assert_eq!(journaled["acked"], 0);
+
+    // Unreachable once stale_after_ms has passed.
+    let s2 = &steps[2];
+    assert_eq!(s2["at_ms"].as_u64(), Some(last_exchange + stale));
+    assert!(matches!(round::<Observation>(&s2["observation"], "Observation"), Observation::Unreachable { .. }));
+
+    // A3w at the start of a pass, stale_after + withdraw_after since the last exchange (§18.8).
+    let s3 = &steps[3];
+    let since = s3["link_facts"]["since_last_exchange_ms"].as_u64().unwrap();
+    assert_eq!(since, s3["at_ms"].as_u64().unwrap() - last_exchange);
+    assert!(since >= stale + withdraw_after);
+    let x = walk(&s3["step"]);
+    assert_eq!(x.edge, Edge::A3w);
+    assert_eq!(ended(&s3["attempt"], first, &x), (Outcome::NotStarted, ReasonCode::Withdrawn));
+    allocations(&s3["allocations"], mbp, "released");
+    let (void, release) = (&s3["outbox"][0], &s3["outbox"][1]);
+    assert_eq!((&void["cmd_seq"], void["state"].as_str()), (&row["cmd_seq"], Some("void")), "the pending Offer is voided (M3r1-S9d)");
+    outbox_row(release, mbp, first);
+    assert_eq!(release["cmd_seq"].as_u64(), row["cmd_seq"].as_u64().map(|n| n + 1));
+    let Command::ReleaseOffer(ro) = round::<Command>(&release["body"], "ReleaseOffer") else { panic!("a ReleaseOffer") };
+    assert_eq!((ro.offer, ro.attempt), (offer, first));
+    // R4, uncounted: requeues is already MAX_REQUEUES, and the run requeues anyway (§27.2).
+    let rs = &s3["run_step"];
+    let placing = fixture_run(&rs["run"]);
+    let e = &rs["event"]["attempt_ended"];
+    assert_eq!(e["requeues"].as_u64(), Some(requeues));
+    assert_eq!(requeues, u64::from(MAX_REQUEUES));
+    let ended_ev = |counted| RunEvent::AttemptEnded {
+        outcome: round(&e["outcome"], "outcome"),
+        retryable: e["retryable"].as_bool().unwrap(),
+        requeues: u32::try_from(requeues).unwrap(),
+        counted,
+    };
+    let counted = e["counted"].as_bool().unwrap();
+    assert!(!counted, "a withdrawal is never counted");
+    let rx = run_step(&placing, &ended_ev(counted), Actor::Control).unwrap();
+    assert_eq!((rx.edge, rx.to), (round::<RunEdge>(&rs["result"]["edge"], "edge"), round::<RunStatus>(&rs["result"]["to"], "to")));
+    assert_eq!(run_step(&placing, &ended_ev(true), Actor::Control).map(|x| x.edge), Ok(RunEdge::R6), "counted, it would have ended the run");
+    let after = &s3["run"];
+    assert_eq!(round::<RunStatus>(&after["status"], "status"), rx.to);
+    assert_eq!((after["requeues"].as_u64(), &after["queue_seq"], &after["queued_at"]), (Some(requeues), &r["queue_seq"], &r["queued_at"]), "uncounted, its place kept (M3r1-S5)");
+    assert_eq!(reason(&after["queue"]["code"]), ReasonCode::Withdrawn);
+    assert_eq!(after["queue"]["text"], format!("Waiting · taken back from {}, which stopped reporting", label[&mbp].0));
+    assert_eq!(s3["record"], serde_json::json!([]));
+
+    // The same pass places it on the Studio (R3).
+    let s4 = &steps[4];
+    assert_eq!(s4["at_ms"], s3["at_ms"]);
+    let second: AttemptRef = round(&s4["attempt"]["attempt"], "AttemptRef");
+    assert_eq!((second.run, second.n), (run, first.n + 1));
+    let studio = id(&s4["attempt"]["worker"], "worker", WorkerId::parse);
+    assert_eq!(label[&studio].1, WorkerKind::Embedded);
+    assert_eq!(round::<AttemptKind>(&s4["attempt"]["kind"], "kind"), AttemptKind::Embedded);
+    assert_eq!(round::<AttemptPhase>(&s4["attempt"]["phase"], "phase"), AttemptPhase::Offered);
+    assert_ne!(id(&s4["attempt"]["offer_id"], "offer_id", OfferId::parse), offer);
+    let r3 = run_step(&Run { status: rx.to, desired: placing.desired, outcome: None }, &RunEvent::Dispatch, Actor::Scheduler).unwrap();
+    assert_eq!((r3.edge, r3.to), (RunEdge::R3, round::<RunStatus>(&s4["run"]["status"], "status")));
+    assert_eq!((s4["run"]["current_n"].as_u64(), s4["run"]["requeues"].as_u64(), &s4["run"]["queue"]), (Some(u64::from(second.n)), Some(requeues), &Value::Null));
+
+    // mbp registers: Void for the old offer, and the ReleaseOffer waiting for it.
+    let s5 = &steps[5];
+    let held = &s5["register_inventory_reservations"][0];
+    assert_eq!(id(&held["offer"], "offer", OfferId::parse), offer);
+    assert_eq!((round::<AttemptRef>(&held["attempt"], "attempt"), round::<ReservationState>(&held["state"], "state")), (first, ReservationState::Held));
+    let resume: Vec<ResumeVerdict> = round(&s5["welcome_resume"], "resume");
+    assert_eq!(resume.iter().map(|v| (v.attempt, v.verdict)).collect::<Vec<_>>(), [(first, Verdict::Void)]);
+    assert_eq!((&s5["commands"][0]["cmd_seq"], &s5["commands"][0]["type"]), (&release["cmd_seq"], &release["body"]["type"]));
+    assert_eq!(round::<ReservationState>(&s5["worker_after"]["wj_reservations"][0]["state"], "state"), ReservationState::Void);
+
+    // The Reserved it journaled arrives: stored late, and acked (M3r1-S9c).
+    let s6 = &steps[6];
+    let late = &s6["event"];
+    let stream: Stream = round(&late["stream"], "Stream");
+    assert_eq!(stream, Stream::Attempt { attempt: first });
+    assert_eq!((s(&late["bytes"], "bytes"), digest(&late["digest"], "digest")), (reserved, Digest::of(reserved.as_bytes())), "the bytes it journaled");
+    assert_eq!(late["seq"], journaled["seq"]);
+    assert_eq!((s6["exec_events"]["disposition"].as_str(), &s6["exec_events"]["reason"]), (Some("late"), &Value::Null));
+    assert!(is_late(first.n, Some(second.n)), "the run has a newer current attempt");
+    let ack: StreamCursor = round(&s6["ack"], "StreamCursor");
+    assert_eq!((ack.stream, Some(ack.seq)), (stream, late["seq"].as_u64()));
+
+    // A run pinned to mbp keeps its offer.
+    let p = &f["pinned"];
+    let pa = &p["attempt"];
+    let pinned: AttemptRef = round(&pa["attempt"], "AttemptRef");
+    assert_eq!(pinned.run, id(&p["run"], "run", RunId::parse));
+    let pw = id(&pa["worker"], "worker", WorkerId::parse);
+    assert!(matches!(round::<Placement>(&p["placement"], "Placement"), Placement::Pin { worker, .. } if worker == pw), "pinned to its offer's worker");
+    assert_eq!(round::<AttemptPhase>(&pa["phase"], "phase"), AttemptPhase::Offered);
+    id(&pa["offer_id"], "offer_id", OfferId::parse);
+    assert!(matches!(round::<Observation>(&pa["observation"], "Observation"), Observation::Unreachable { .. }));
+    assert_eq!(p["withdrawn"], false);
+    // Its explanation, in part: the stage and §18.10's preparation words for a pin.
+    assert_eq!(round::<Stage>(&p["explanation"]["stage"], "Stage"), Stage::Preparation);
+    let l = label[&pw].0;
+    assert_eq!(p["explanation"]["text"], format!("Offered to {l}, which isn't reporting: it starts when {l} is back"));
+
+    // A canceled run in Stopping, with no Bind: A3w ends it canceled, and R6 the run.
+    let st = &f["stopping"];
+    let x = walk(&st["step"]);
+    assert_eq!(x.edge, Edge::A3w);
+    let stopped: AttemptRef = round(&st["attempt"]["attempt"], "AttemptRef");
+    let (outcome, why) = ended(&st["attempt"], stopped, &x);
+    assert_eq!((outcome, why), (Outcome::Canceled, ReasonCode::CanceledByOwner));
+    allocations(&st["allocations"], mbp, "released");
+    let canceled = Run { status: RunStatus::Stopping, desired: Desired::Cancel, outcome: None };
+    let r6 = run_step(&canceled, &RunEvent::AttemptEnded { outcome, retryable: false, requeues: 0, counted: true }, Actor::Control).unwrap();
+    assert_eq!((r6.edge, r6.to, r6.outcome), (RunEdge::R6, round::<RunStatus>(&st["run"]["status"], "status"), Some(round::<Outcome>(&st["run"]["outcome"], "outcome"))));
+    records(st);
+    let entry = &st["record"][0]["data"];
+    assert_eq!((id(&entry["run"], "run", RunId::parse), entry["attempt"].as_u64()), (stopped.run, Some(u64::from(stopped.n))));
+    assert_eq!((round::<Outcome>(&entry["outcome"], "outcome"), reason(&entry["reason"])), (outcome, why));
+}
+
+/// A `WorkerView` (§23.2): its pools are its grant's and its slots the
+/// effective ones (none when unlimited).
+fn worker_view(w: &WorkerView) {
+    assert_eq!(w.pools, w.grant.pools.iter().cloned().collect::<Vec<_>>(), "{}: grant.pools, for display", w.label);
+    let caps = w.capabilities.as_ref().expect("a registered worker's capabilities");
+    let slots = effective_slots(&w.grant, caps);
+    assert_eq!(w.slots, (slots != u32::MAX).then_some(slots), "{}: effective slots", w.label);
+    // One view per RuntimeCap. Gap: feed.json's `runtimes[0]` names another
+    // instance and boot than `capabilities.runtimes[0]` (§23.2 builds each view
+    // from a RuntimeCap), so only the count is checked.
+    assert_eq!(w.runtimes.len(), caps.runtimes.len(), "{}: a view per RuntimeCap", w.label);
+}
+
+/// A feed change (§21.2): its subject's key round-trips, and its object is
+/// the subject's type at the change's revision (a run's `permitted` aside).
+/// Returns each attempt's observation it shows.
+fn change(c: &Change) -> Vec<(AttemptRef, Observation)> {
+    let key = c.subject.key().expect("a subject this build serves");
+    assert_eq!(Subject::from_key(&key).as_ref(), Some(&c.subject), "{key}");
+    let Some(obj) = &c.object else {
+        assert_eq!(c.op, ChangeOp::Remove, "{key}: only a removal has no object");
+        return vec![];
+    };
+    assert_eq!(c.op, ChangeOp::Upsert, "{key}");
+    match &c.subject {
+        Subject::Run { run } => {
+            // `RunState` and what it permits now (§9.2), flattened: that wrapper isn't in src/execution.
+            let mut v = obj.clone();
+            let permitted = v.as_object_mut().unwrap().remove("permitted").expect("a run says what it permits");
+            round::<Vec<String>>(&permitted, "permitted");
+            let state: RunState = round(&v, "RunState");
+            assert_eq!((state.run, state.revision), (*run, c.revision));
+            state.attempts.into_iter().map(|a| (a.attempt, a.observation)).collect()
+        }
+        Subject::Worker { worker } => {
+            let w: WorkerView = round(obj, "WorkerView");
+            assert_eq!((w.worker, w.revision), (*worker, c.revision));
+            worker_view(&w);
+            w.attempts.into_iter().map(|a| (a.attempt, a.observation)).collect()
+        }
+        Subject::Pool { pool } => {
+            let p: PoolView = round(obj, "PoolView");
+            assert_eq!((&p.name, p.revision), (pool, c.revision));
+            vec![]
+        }
+        Subject::Docket { docket } => {
+            // A hint, not a type: `{docket, head, status}`, its revision the head (§21.7).
+            assert_eq!(obj.as_object().unwrap().len(), 3, "{obj}");
+            assert_eq!((obj["docket"].as_str(), obj["head"].as_u64()), (Some(docket.as_str()), Some(c.revision)));
+            s(&obj["status"], "status");
+            vec![]
+        }
+        other => panic!("{other:?} isn't served in M3"),
+    }
+}
+
+/// Where a subject's kind sorts in a snapshot (§21.3).
+fn kind_order(subject: &Subject) -> u8 {
+    match subject {
+        Subject::Run { .. } => 0,
+        Subject::Worker { .. } => 1,
+        Subject::Pool { .. } => 2,
+        Subject::Docket { .. } => 3,
+        other => panic!("{other:?} isn't in M3's snapshot"),
+    }
+}
+
+/// Every attempt a page shows has one observation, in its run's object and its worker's.
+fn same_observations(seen: Vec<(AttemptRef, Observation)>) {
+    let mut by: BTreeMap<AttemptRef, Observation> = BTreeMap::new();
+    for (a, o) in seen {
+        if let Some(was) = by.insert(a, o.clone()) {
+            assert_eq!(was, o, "{a}: the run and its worker show one observation");
+        }
+    }
+}
+
+#[test]
+fn m3_feed_orders_changes_by_seq() {
+    let f = load("m3/feed.json");
+    let g = &f["given"];
+    let epoch = s(&g["epoch"], "epoch");
+    let floor = g["floor"].as_u64().unwrap();
+    let at_snapshot = g["max_seq_at_snapshot"].as_u64().unwrap();
+    Id128::parse(s(&g["store_instance"], "store_instance")).expect("32 hex (§21.5)");
+
+    // The snapshot, page by page: one cursor, each item at its seq, in kind order.
+    let (mut token, mut order, mut snapshot_run) = (None::<String>, vec![], None);
+    for p in f["snapshot"].as_array().unwrap() {
+        let path = s(&p["request"]["path"], "path");
+        assert_eq!(query(path, "page"), token.as_deref(), "each page asks with the last one's token");
+        assert_eq!(p["response"]["status"], 200);
+        let page: SnapshotPage = round(&p["response"]["body"], "SnapshotPage");
+        assert_eq!(page.cursor.parts(), Some((epoch, at_snapshot)), "every page names the snapshot's cursor");
+        let mut seen = vec![];
+        for c in &page.items {
+            assert_eq!(c.seq, at_snapshot, "an item carries its cursor's seq");
+            seen.extend(change(c));
+            order.push((kind_order(&c.subject), c.subject.key().unwrap()));
+            if matches!(c.subject, Subject::Run { .. }) {
+                snapshot_run = Some(c.clone());
+            }
+        }
+        same_observations(seen);
+        token = page.page.clone();
+    }
+    assert!(token.is_none(), "the last page has no token");
+    // Gap: §21.3 serves every worker not removed, but the snapshot shows mbp
+    // only. The studio (a member of pool mac) and mini (removed at 1346, after
+    // the cursor) are live at 1342, so completeness isn't checked, only order.
+    // Gap: the run's spec_digest is vector A's, a folder run pinned to the
+    // studio, yet its attempt runs on mbp (§18.3 row 3, §18.5).
+    assert!(order.is_sorted(), "run, worker, pool, docket, each by id: {order:?}");
+
+    // The rows written after it, in order. They predate r2-N3 (a known gap):
+    // under §21.7 the attempt's observation change also writes a worker row,
+    // and mbp's drain a `pool:mac` row, so the rows aren't checked against
+    // the triggers. The changes page is checked against these rows as given.
+    let rows = f["writes_after"].as_array().unwrap();
+    let mut newest = at_snapshot;
+    for r in rows {
+        let row = &r["row"];
+        assert_eq!(row["seq"].as_u64(), Some(newest + 1), "rows follow the snapshot's cursor");
+        newest += 1;
+        let subject = Subject::from_key(s(&row["subject"], "subject")).expect("a subject");
+        assert_ne!(subject, Subject::Other);
+        round::<ChangeOp>(&row["op"], "op");
+        assert_eq!(row["docket"].is_null(), !matches!(subject, Subject::Run { .. }), "a run's row carries its docket");
+        let table = ["exec_runs_revision", "exec_workers_revision"].iter().find_map(|k| r.get(*k)).expect("the table's revision");
+        assert_eq!(&row["revision"], table, "a row is written at its subject's revision");
+    }
+
+    // The changes pages, and the 410s.
+    let mut pages = 0;
+    for c in f["changes"].as_array().unwrap() {
+        let path = s(&c["request"]["path"], "path");
+        let asked = Cursor(query(path, "cursor").expect("a cursor").to_string());
+        let (e, from) = asked.parts().expect("a cursor this build writes (else 400)");
+        let expired = e != epoch || from < floor || from > newest;
+        assert_eq!(c["response"]["status"] == 410, expired, "{path}: §21.4's 410s: another epoch, below the floor, above MAX(seq)");
+        if expired {
+            assert_eq!(api_error(&c["response"]["body"], &c["response"]["status"]).code, ErrorCode::CursorExpired);
+            continue;
+        }
+        assert_eq!(c["response"]["status"], 200);
+        let page: ChangesPage = round(&c["response"]["body"], "ChangesPage");
+        assert!(page.changes.windows(2).all(|w| w[0].seq < w[1].seq), "{path}: ordered by seq");
+        assert!(page.changes.first().is_none_or(|c| c.seq > from), "{path}: after the cursor");
+        assert_eq!(page.next.parts(), Some((epoch, newest)), "{path}: next is the highest seq scanned");
+        assert!(!page.more);
+        // Each subject once, at its last row's place (§21.4's collapse), of the kinds asked for.
+        let kinds: Option<Vec<&str>> = query(path, "kinds").map(|k| k.split(',').collect());
+        let mut last: BTreeMap<&str, (u64, ChangeOp, u64)> = BTreeMap::new();
+        for r in rows.iter().map(|r| &r["row"]).filter(|r| r["seq"].as_u64().unwrap() > from) {
+            let key = s(&r["subject"], "subject");
+            if kinds.as_ref().is_none_or(|k| k.contains(&key.split_once(':').unwrap().0)) {
+                last.insert(key, (r["seq"].as_u64().unwrap(), round(&r["op"], "op"), r["revision"].as_u64().unwrap()));
+            }
+        }
+        let mut want: Vec<(u64, String, ChangeOp, u64)> = last.into_iter().map(|(k, (seq, op, rev))| (seq, k.to_string(), op, rev)).collect();
+        want.sort_by_key(|x| x.0);
+        let got: Vec<(u64, String, ChangeOp, u64)> = page.changes.iter().map(|c| (c.seq, c.subject.key().unwrap(), c.op, c.revision)).collect();
+        assert_eq!(got, want, "{path}: each subject once, at its last row");
+        same_observations(page.changes.iter().flat_map(change).collect());
+        // An attempt's observation changed; the run's revision didn't (M3r1-B1).
+        let before = snapshot_run.as_ref().unwrap();
+        if let Some(now) = page.changes.iter().find(|c| c.subject == before.subject) {
+            assert!(now.seq > before.seq && now.revision == before.revision && now.object != before.object, "a newer object at the same revision");
+        }
+        pages += 1;
+    }
+    assert_eq!(pages, 2, "a page of changes and an empty long poll");
+    assert_eq!((f["hint"]["type"].as_str(), f["hint"]["seq"].as_u64()), (Some("changes"), Some(newest)), "the /api/events hint (§21.4)");
+}
+
+/// One `exec_cursors` row for the attempt's stream: (committed, floor).
+fn cursor_row(v: &Value, attempt: AttemptRef) -> (u64, u64) {
+    let rows = v.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    worker_principal(&rows[0]["principal"]);
+    assert_eq!(rows[0]["stream"], format!("attempt:{attempt}"));
+    (rows[0]["committed"].as_u64().unwrap(), rows[0]["floor"].as_u64().unwrap())
+}
+
+/// A resent event, `{stream, seq, digest, bytes}`: on the stream, its digest
+/// its bytes'. Returns its seq.
+fn resent(e: &Value, stream: &Stream) -> u64 {
+    assert_eq!(&round::<Stream>(&e["stream"], "Stream"), stream);
+    let bytes = s(&e["bytes"], "bytes");
+    assert_eq!(digest(&e["digest"], "digest"), Digest::of(bytes.as_bytes()));
+    let body: EventBody = round_bytes(bytes, "EventBody");
+    assert!(same_bytes(&body, bytes));
+    e["seq"].as_u64().unwrap()
+}
+
+#[test]
+fn m3_compaction_keeps_tombstones_then_a_floor() {
+    let f = load("m3/compaction.json");
+    let a = &f["given"]["attempt"];
+    let attempt = AttemptRef { run: id(&a["run"], "run", RunId::parse), n: u32::try_from(a["n"].as_u64().unwrap()).unwrap() };
+    assert_eq!(round::<AttemptPhase>(&a["phase"], "phase"), AttemptPhase::Ended, "only an ended attempt's events are compacted");
+    let stream = Stream::Attempt { attempt };
+
+    // Before: each row's digest is its bytes', and the bytes are the type's.
+    // Seq 3's Ended carries a placeholder for its receipt, not an envelope, so
+    // there's no signature to check; its digest is over those exact bytes.
+    let before = f["before"]["exec_events"].as_array().unwrap();
+    for (i, e) in before.iter().enumerate() {
+        worker_principal(&e["principal"]);
+        assert_eq!(e["stream"], format!("attempt:{attempt}"));
+        assert_eq!(e["seq"].as_u64(), Some(i as u64 + 1));
+        id(&e["event_id"], "event_id", EventId::parse);
+        let bytes = s(&e["bytes"], "bytes");
+        assert_eq!(digest(&e["digest"], "digest"), Digest::of(bytes.as_bytes()), "seq {}", i + 1);
+        let body: EventBody = round_bytes(bytes, "EventBody");
+        assert!(same_bytes(&body, bytes));
+        assert!(e["reason"].is_null());
+    }
+    let (committed, floor) = cursor_row(&f["before"]["exec_cursors"], attempt);
+    assert_eq!((committed, floor), (before.len() as u64, 0));
+
+    // After events_keep: tombstones. Only the bytes go.
+    let kept = f["after_keep"]["exec_events"].as_array().unwrap();
+    assert_eq!(kept.len(), before.len());
+    for (k, b) in kept.iter().zip(before) {
+        assert_eq!(k["bytes"], "", "a tombstone has no bytes");
+        let (mut k, mut b) = (k.clone(), b.clone());
+        k.as_object_mut().unwrap().remove("bytes");
+        b.as_object_mut().unwrap().remove("bytes");
+        assert_eq!(k, b, "a tombstone keeps its digest, event id, disposition and reason");
+    }
+    assert_eq!(f["after_keep"]["exec_cursors"], f["before"]["exec_cursors"]);
+
+    // A resend of a tombstone with the same digest: the stored disposition, as a duplicate.
+    let same = &f["resend_same_digest"];
+    let seq = resent(&same["event"], &stream);
+    let tomb = &kept[usize::try_from(seq - 1).unwrap()];
+    assert_eq!((&same["event"]["digest"], &same["disposition"]), (&tomb["digest"], &tomb["disposition"]));
+    assert_eq!(round::<StreamCursor>(&same["ack"], "ack"), StreamCursor { stream: stream.clone(), seq: committed });
+
+    // After events_drop: no rows, and the stream's floor is its committed cursor.
+    let dropped = &f["after_drop"];
+    assert_eq!(dropped["exec_events"], serde_json::json!([]));
+    let (still, floor) = cursor_row(&dropped["exec_cursors"], attempt);
+    assert_eq!((still, floor), (committed, committed));
+
+    // A resend at or below the floor: acked, admitted nowhere, `below_floor`.
+    let below = &f["resend_below_floor"];
+    assert!(resent(&below["event"], &stream) <= floor);
+    assert_eq!((below["disposition"].as_str(), reason(&below["reason"])), (Some("stale"), ReasonCode::BelowFloor));
+    assert_eq!(below["stored"], "nothing");
+    assert_eq!(round::<StreamCursor>(&below["ack"], "ack"), StreamCursor { stream, seq: committed });
+}
+
+#[test]
+fn m3_admission_answers_429_with_its_wait() {
+    let f = load("m3/admission.json");
+    let cases = f["cases"].as_array().unwrap();
+    let names: Vec<&str> = cases.iter().map(|c| s(&c["name"], "name")).collect();
+    assert_eq!(names, ["bucket", "queue", "project", "register", "replay"]);
+    let num = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{v} isn't a number"));
+    for c in cases {
+        let (name, given, resp) = (s(&c["name"], "name"), &c["given"], &c["response"]);
+        if let Some(r) = c["request"].get("body_request_id") {
+            id(r, "body_request_id", RequestId::parse);
+        }
+        if name == "replay" {
+            // Checked before any limit: the stored body, whatever the queue (§20.2).
+            assert_eq!(resp["status"], 202, "a replay is never limited");
+            assert_eq!(resp["headers"]["x-wh-replayed"], "true");
+            let rid = &c["request"]["body_request_id"];
+            assert!(given["exec_requests"].as_array().unwrap().iter().any(|r| &r["request_id"] == rid));
+            assert_eq!(rid, &load("api/replayed.json")["first"]["request"]["request_id"], "api/replayed.json's request");
+            assert!(num(&given["queued"]) >= num(&cases[1]["given"]["max_queued"]), "a full queue");
+            continue;
+        }
+        let (code, ms) = if let Some(message) = resp["body"]["error"].as_str() {
+            // The legacy start route's own shape (r2-N7): `error` is the message.
+            assert_eq!(c["request"]["path"], "/api/agents/start");
+            assert_eq!(resp["body"].as_object().unwrap().len(), 3, "{}", resp["body"]);
+            assert!(!message.is_empty());
+            let code = code(&resp["body"]["code"]);
+            assert_eq!(u64::from(code.status()), num(&resp["status"]));
+            (code, num(&resp["body"]["retry_after_ms"]))
+        } else {
+            let e = api_error(&resp["body"], &resp["status"]);
+            (e.code, e.retry_after_ms.expect("retry_after_ms set"))
+        };
+        assert_eq!(code, ErrorCode::AdmissionPressure, "{name}");
+        assert_eq!(resp["headers"]["retry-after"], ms.div_ceil(1000).to_string(), "{name}: whole seconds, rounded up (§20.3)");
+        // §20.1's waits: a base, plus jitter under its bound.
+        let jitter = num(&given["jitter_ms"]);
+        let (base, most) = match name {
+            "bucket" => (num(&given["next_token_ms"]), 250),
+            "queue" => {
+                assert!(num(&given["queued"]) >= num(&given["max_queued"]));
+                (5000, 1000)
+            }
+            "project" => {
+                assert!(num(&given["queued_in_project"]) >= num(&given["max_queued_per_project"]));
+                (5000, 1000)
+            }
+            "register" => {
+                // Its x-wh-control-sig is a placeholder (V14e's lines need the request's x-wh-sig): not checked.
+                assert_eq!(num(&given["registers_running"]), 8, "MAX_REGISTERS (§20.1)");
+                (500 + 250 * num(&given["refused_last_second"]).min(6), 500)
+            }
+            other => panic!("no case {other}"),
+        };
+        assert!(jitter <= most, "{name}: jitter {jitter} past {most}");
+        assert_eq!(ms, base + jitter, "{name}: retry_after_ms");
+    }
+}
+
+#[test]
+fn m3_rotate_moves_a_worker_to_its_new_key() {
+    let f = load("m3/rotate.json");
+    let (old, new) = (laptop_key(), keyid(std::array::from_fn(|i| 96 + i as u8)));
+    assert_eq!((s(&f["keys"]["old"], "old"), s(&f["keys"]["new"], "new"), s(&f["keys"]["control"], "control")), (old.as_str(), new.as_str(), control_key().as_str()));
+
+    // The invite: an expired one cleared first (M3r1-S11), then a code whose
+    // fingerprint is the control key's and whose secret's hash is kept.
+    let inv = &f["invite"];
+    assert_eq!((inv["request"]["path"].as_str(), &inv["request"]["body"]["rotate"]), (Some("/api/v1/workers/invites"), &Value::Bool(true)));
+    let stale = &inv["before"]["exec_invites"][0];
+    let worker = id(&stale["rotates"], "rotates", WorkerId::parse);
+    let cleared = &inv["expired_cleared"];
+    assert_eq!((&cleared["invite_id"], &cleared["used_at"], cleared["used_by"].as_str()), (&stale["invite_id"], &stale["expires_at"], Some("expired")));
+    assert_eq!(inv["response"]["status"], 201);
+    let body = &inv["response"]["body"];
+    let invite = id(&body["invite"], "invite", InviteId::parse);
+    assert_ne!(invite, id(&stale["invite_id"], "invite_id", InviteId::parse));
+    let control = id(&body["control"]["id"], "control", ControlId::parse);
+    let code = s(&body["code"], "code");
+    let (secret, fp) = code.split_once('.').expect("<secret>.<fingerprint>");
+    let b64 = secret.strip_prefix("whinv1_").expect("an invite code");
+    assert!(b64.len() == 43 && b64.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "43 base64url characters");
+    let pk = decode_hex(control_key().strip_prefix("ed25519:").unwrap());
+    assert_eq!(fp, &Digest::of(&pk).hex()[..32], "the first 16 bytes of SHA-256 of the control key");
+    assert_eq!(body["control"]["fingerprint"], fp);
+    assert_eq!(id(&body["rotates"], "rotates", WorkerId::parse), worker);
+    let row = &inv["exec_invites"];
+    assert_eq!(id(&row["invite_id"], "invite_id", InviteId::parse), invite);
+    assert_eq!(row["code_hash"], Digest::of(secret.as_bytes()).hex(), "only the secret's hash is kept");
+    assert_eq!((&row["label"], &row["kind"]), (&inv["request"]["body"]["label"], &inv["request"]["body"]["kind"]));
+    assert_eq!((id(&row["rotates"], "rotates", WorkerId::parse), &row["used_at"]), (worker, &Value::Null));
+
+    // The Enroll's prior: the wh-rotate/v1 lines, signed by the old key (§19.4).
+    let en = &f["enroll"];
+    let req = &en["request"]["body"];
+    assert_eq!((req["code"].as_str(), req["key"].as_str()), (Some(code), Some(new.as_str())));
+    let prior = &req["prior"];
+    let before = &f["exec_workers"]["before"];
+    assert_eq!(id(&prior["worker"], "prior.worker", WorkerId::parse), worker);
+    assert_eq!((&prior["enrollment"], before["key"].as_str()), (&before["enrollment"], Some(old.as_str())));
+    let was = num_u32(&prior["enrollment"]);
+    let code_sha = Digest::of(code.as_bytes()).hex().to_string();
+    let lines = format!("wh-rotate/v1\n{control}\n{worker}\n{was}\n{new}\n{code_sha}");
+    assert_eq!(en["prior_signed_lines"], lines);
+    assert!(verify(&old, lines.as_bytes(), s(&prior["sig"], "sig")), "the prior verifies under the old key");
+    assert!(!verify(&new, lines.as_bytes(), s(&prior["sig"], "sig")), "not the new one");
+
+    // The Enrolled: the next enrollment, signed by the control key over V14h's lines.
+    assert_eq!(en["response"]["status"], 200);
+    let enrolled = &en["response"]["body"];
+    assert_eq!((id(&enrolled["control"], "control", ControlId::parse), id(&enrolled["worker"], "worker", WorkerId::parse)), (control, worker));
+    let now = num_u32(&enrolled["enrollment"]);
+    assert_eq!(now, was + 1);
+    round::<Grant>(&enrolled["grant"], "Grant");
+    assert_eq!(enrolled["control_key"], control_key());
+    let lines = format!("wh-enrolled/v1\n{control}\n{}\n{worker}\n{now}\n{new}\n{code_sha}", num_u32(&enrolled["authority"]));
+    assert_eq!(en["enrolled_signed_lines"], lines);
+    assert!(verify(&control_key(), lines.as_bytes(), s(&enrolled["signature"], "signature")), "the Enrolled verifies under the control key");
+    // A replay of the same Enroll gets the same Enrolled (M3r1-S10a).
+    assert_eq!(f["replay"]["response"], en["response"]);
+
+    // The rows: the key and enrollment swapped, both keys kept by enrollment (M3r1-B2).
+    let after = &f["exec_workers"]["after"];
+    assert_eq!((after["key"].as_str(), after["enrollment"].as_u64(), after["connection"].as_u64()), (Some(new.as_str()), Some(u64::from(now)), Some(0)));
+    assert_eq!((&after["session_id"], &after["state"]), (&Value::Null, &before["state"]));
+    let keys = f["exec_worker_keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    for (k, (n, key, retired)) in keys.iter().zip([(was, &old, true), (now, &new, false)]) {
+        assert_eq!(id(&k["worker_id"], "worker_id", WorkerId::parse), worker);
+        assert_eq!((num_u32(&k["enrollment"]), s(&k["key"], "key"), k["retired_at"].is_string()), (n, key.as_str(), retired));
+    }
+    // The pending Activate moved, not copied: the same command, the new enrollment's first cmd_seq.
+    let moved = &f["exec_outbox_moved"];
+    let (from, to) = (&moved["before"], &moved["after"]);
+    assert_eq!(id(&from["command_id"], "command_id", CommandId::parse), id(&to["command_id"], "command_id", CommandId::parse));
+    assert_eq!((worker_principal(&from["principal"]), worker_principal(&to["principal"])), (worker, worker));
+    assert_eq!((to["cmd_seq"].as_u64(), to["state"].as_str()), (Some(1), Some("pending")));
+    assert_eq!((&from["type"], &from["run_id"], &from["n"]), (&to["type"], &to["run_id"], &to["n"]));
+    // Every live attempt moved, its phase kept, its observation unknown until Register (r2-N1).
+    let attempts = f["exec_attempts"].as_array().unwrap();
+    let mut moved_attempts = vec![];
+    for a in attempts {
+        let at = AttemptRef { run: id(&a["run_id"], "run_id", RunId::parse), n: num_u32(&a["n"]) };
+        let phase: AttemptPhase = round(&a["phase_before"], "phase_before");
+        assert_eq!(round::<AttemptPhase>(&a["phase_after"], "phase_after"), phase, "{at}: its phase kept");
+        assert!(!phase.is_terminal());
+        assert_eq!((num_u32(&a["enrollment_before"]), num_u32(&a["enrollment_after"]), num_u32(&a["first_enrollment"])), (was, now, was));
+        assert_eq!(round::<Observation>(&a["observation_after"], "Observation"), Observation::Unknown { reason: ReasonCode::Unreconciled });
+        moved_attempts.push((at, phase));
+    }
+    assert_eq!((&from["run_id"], &from["n"]), (&attempts[0]["run_id"], &attempts[0]["n"]), "the Activate is the first attempt's");
+    for a in f["exec_audit"].as_array().unwrap() {
+        assert_eq!(a["subject"], format!("worker:{worker}"));
+    }
+
+    // Receipts by enrollment: the old key's, signed before and resent after, and
+    // the new key's; each in first_enrollment ≤ receipt.enrollment ≤ enrollment (§18.12).
+    for (name, key, (at, phase)) in [("old_key_receipt", &old, moved_attempts[0]), ("new_key_receipt", &new, moved_attempts[1])] {
+        let r = &f[name];
+        let receipt = receipt_of(&r["envelope"], key);
+        assert!(same_bytes(&receipt, s(&r["payload"], "payload")), "{name}: the payload shown is the envelope's");
+        assert_eq!((receipt.control, receipt.worker, receipt.attempt, receipt.class), (control, worker, at, ReceiptClass::Worker), "{name}");
+        let check = &r["check"];
+        assert_eq!(num_u32(&check["key_of_enrollment"]), receipt.enrollment, "{name}");
+        assert_eq!((num_u32(&check["first_enrollment"]), num_u32(&check["enrollment"])), (was, now), "{name}");
+        assert!((was..=now).contains(&receipt.enrollment), "{name}");
+        assert_eq!(receipt.enrollment, if key == &old { was } else { now }, "{name}: signed by its enrollment's key");
+        let x = step(&Attempt { phase, prior: None, kind: AttemptKind::Remote }, &Event::Ended, Actor::Worker).unwrap();
+        assert_eq!((x.edge, x.to), (round::<Edge>(&r["result"]["edge"], "edge"), AttemptPhase::Ended), "{name}");
+        assert_eq!((round::<Outcome>(&r["result"]["outcome"], "outcome"), reason(&r["result"]["reason"])), (receipt.outcome, receipt.reason), "{name}");
+        assert!(x.outcomes().contains(&receipt.outcome));
+    }
+
+    // The embedded worker's rekey: its enrollment moves too (r2-N1). Gap: §29.1
+    // names neither of these seeds, and bytes 64 to 95 are §14.1's `exec-control`
+    // seed (api/basic.json), while api/pen-away.json signs for this worker ID
+    // with bytes 0 to 31. Only the fixture's own note is checked.
+    let ek = &f["embedded_rekey"];
+    let (eb, ea) = (&ek["exec_workers"]["before"], &ek["exec_workers"]["after"]);
+    let (old_e, new_e) = (keyid(std::array::from_fn(|i| 64 + i as u8)), keyid(std::array::from_fn(|i| 160 + i as u8)));
+    assert_eq!((s(&eb["key"], "key"), s(&ea["key"], "key")), (old_e.as_str(), new_e.as_str()), "bytes 64 to 95, then 160 to 191");
+    assert_eq!(eb["worker_id"], ea["worker_id"]);
+    assert_eq!(num_u32(&ea["enrollment"]), num_u32(&eb["enrollment"]) + 1);
+    let ekeys = ek["exec_worker_keys"].as_array().unwrap();
+    assert_eq!((&ekeys[0]["key"], &ekeys[1]["key"]), (&eb["key"], &ea["key"]));
+    assert_eq!((ekeys[0]["retired_at"].is_string(), ekeys[1]["retired_at"].is_null()), (true, true));
+    assert_eq!(ek["exec_audit"][0]["action"], "rotate");
+
+    // What's refused, and how.
+    let refused: Vec<ErrorCode> = f["refused"].as_array().unwrap().iter().map(|r| api_error(&r["body"], &r["status"]).code).collect();
+    assert_eq!(refused, [ErrorCode::Forbidden, ErrorCode::LabelTaken, ErrorCode::NotFound]);
+}
+
+fn num_u32(v: &Value) -> u32 {
+    u32::try_from(v.as_u64().unwrap_or_else(|| panic!("{v} isn't a number"))).unwrap()
 }
