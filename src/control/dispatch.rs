@@ -648,7 +648,7 @@ pub fn drive(core: &mut Core) -> Result<bool> {
 /// R2-7: a registered wrapper whose Activate A10 withheld, its docket held
 /// or closed then, gets it once that lifts: on the next pass after it.
 fn activate_withheld(core: &mut Core) -> Result<bool> {
-    core.store.write(|tx| {
+    let (any, _) = core.commit(&[Who::Hub], |tx, s| {
         let c = tx.conn();
         let mut st = c.prepare(
             "SELECT a.run_id, a.n, b.binding_id FROM exec_attempts a
@@ -669,13 +669,14 @@ fn activate_withheld(core: &mut Core) -> Result<bool> {
             }
             let (Some(r), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
             let Some(w) = a.worker_id else { continue };
-            if admit::activate(tx, &r, &a, w, &at)? {
+            if admit::activate(tx, s, &r, &a, w, &at)? {
                 say!("runs: {}.{}'s wrapper is activated: its docket is open again", r.alias(), a.n);
                 any = true;
             }
         }
         Ok(any)
-    })
+    })?;
+    Ok(any)
 }
 
 /// A reserved offer is prepared: Prepare, once.

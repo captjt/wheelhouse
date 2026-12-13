@@ -238,7 +238,17 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     }
     if ended {
         let end = fx.end.as_ref().expect("checked above");
-        if claimed && let Some(rel) = &fx.release {
+        // Once per pane on the record: not when the tracker wrote a plain
+        // release for it since (A19t refused from Quarantined, then the
+        // owner's resolve or mark-lost).
+        let on_docket = |tx: &Tx<'_>, rel: &Value| -> Result<bool> {
+            let Some(block) = rel["block"].as_str() else { return Ok(true) };
+            Ok(tx.state(&run.docket)?.is_none_or(|st| st.agents_on().any(|x| x.agent.block == block)))
+        };
+        if claimed
+            && let Some(rel) = &fx.release
+            && on_docket(tx, rel)?
+        {
             let mut d = rel.clone();
             d["run"] = Value::String(run.run_id.hex());
             d["attempt"] = json!(a.n);
@@ -917,7 +927,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         _ => {}
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
-    follow_up(tx, &run, &applied, step, &body)?;
+    follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
     // that its entries were dropped (V11d's backstop).
     let stored = applied.written.iter().find_map(|w| match w {
@@ -951,7 +961,7 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
 /// The commands an edge leads to (§4.2): Bind after Prepared (A5), a second
 /// Bind after a definite NotCreated (A8a), and the Activate once the
 /// wrapper registered (A10).
-fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body: &EventBody) -> Result<()> {
+fn follow_up(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, applied: &Applied, step: Step, body: &EventBody) -> Result<()> {
     let a = &applied.attempt;
     let Some(w) = a.worker_id else { return Ok(()) };
     let at = crate::time::now_ms();
@@ -977,12 +987,12 @@ fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body:
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(a.attempt_ref()), Some(a.revision), bind(n + 1), &at)?;
         }
         Edge::A7 if matches!(body, EventBody::Registered { .. }) => {
-            activate(tx, run, a, w, &at)?;
+            activate(tx, s, run, a, w, &at)?;
         }
         // A `Bound` after its wrapper's `Registered`: the Activate, if the
         // registration couldn't issue it.
         Edge::A7 if matches!(body, EventBody::Bound { binding } if registered(tx.conn(), a.attempt_ref(), binding.binding)?) => {
-            activate(tx, run, a, w, &at)?;
+            activate(tx, s, run, a, w, &at)?;
         }
         _ => {}
     }
@@ -995,7 +1005,7 @@ fn follow_up(tx: &mut Tx<'_>, run: &RunRow, applied: &Applied, step: Step, body:
 /// writable here, no activation issued for the binding before. One
 /// activation per binding, ever (`exec_activations.binding_id` is unique).
 /// Whether it issued one.
-pub(crate) fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<bool> {
+pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, w: WorkerId, at: &str) -> Result<bool> {
     if a.phase != AttemptPhase::Starting {
         return Ok(false);
     }
@@ -1007,11 +1017,16 @@ pub(crate) fn activate(tx: &mut Tx<'_>, run: &RunRow, a: &AttemptRow, w: WorkerI
     // Held or closed: withheld (A10), and issued once that lifts
     // (`dispatch::drive`, R2-7).
     let open = tx.state(&run.docket)?.is_some_and(|st| st.is_open() && st.hold.is_none());
-    if !open {
+    // And writable here (`Core::writable`, A10's pen trigger).
+    if !open || s.writable(tx, &run.docket).is_err() {
         return Ok(false);
     }
     let Some(launch) = run.policy().launch else {
-        say!("runs: {} has no launch in its policy: its wrapper isn't activated", run.alias());
+        // Said once per attempt, not on every pass.
+        static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<AttemptRef>>> = std::sync::OnceLock::new();
+        if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(a.attempt_ref()) {
+            say!("runs: {} has no launch in its policy: its wrapper isn't activated", run.alias());
+        }
         return Ok(false);
     };
     let id = ActivationId(cs::new_id());

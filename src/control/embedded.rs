@@ -64,6 +64,9 @@ pub fn install_booted(shared: &Shared) {
     if let Err(e) = install(shared, &w) {
         say!("runs: the embedded worker isn't enrolled, so starts take the legacy path: {e:#}");
     }
+    // V11c's boot step, here before anything is served: a run submitted in
+    // the boot window is never taken for one the last boot left.
+    crate::control::dispatch::settle_left(shared);
 }
 
 /// The worker's link to this control plane, pumped until the hub stops: a

@@ -1217,6 +1217,54 @@ fn probe_r3_a_share_after_the_owners_cancel_skips_v11d_and_the_run_never_ends() 
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "PROBE r3-S1: the run never ends, and no owner command applies");
 }
 
+/// PROBE r3-S2: V11b's A33 from Stopping, then what its attention item
+/// says to do: close its pane, then resolve it or mark it lost. A basic
+/// run Running on its pane, canceled with close_pane (Stopping; its close
+/// fails), quarantined by the sweep. The pane then closes: the tracker's
+/// release is refused for the attempt (no A19t from Quarantined) and goes
+/// on the record plain. Then mark-lost (A28). How many `release` entries
+/// for the pane?
+#[test]
+fn probe_r3_a_stopping_attempt_quarantined_then_resolved_has_one_release() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2", "rex:mini");
+    on_host(&mut core, "mini", "block:s2x", &acc.docket);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    let a = attempt(&core, me);
+    assert_eq!(a.phase, AttemptPhase::Stopping);
+    let d = crate::control::liveness::Due {
+        attempt: me,
+        kind: AttemptKind::Basic,
+        phase: AttemptPhase::Stopping,
+        revision: a.revision,
+        act: crate::control::liveness::Act::Quarantine,
+    };
+    assert!(crate::control::liveness::quarantine(&mut core, &d).unwrap(), "A33 from Stopping");
+    // The owner closes the pane, as the attention item says.
+    gone_for_good(&mut core, "block:s2x");
+    // Then marks it lost, as api::mark_lost does.
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        let fx = crate::control::admit::Effects {
+            end: Some(crate::control::admit::End::new(Outcome::Lost, ReasonCode::Lost)),
+            by: Some(s.owner().to_string()),
+            hold: true,
+            release: Some(json!({ "reason": "marked lost", "block": "block:s2x" })),
+            ..Default::default()
+        };
+        crate::control::admit::apply(tx, s, &r, &a, step, fx)
+    })
+    .unwrap();
+    let releases: Vec<Value> = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "release" && d["block"] == "block:s2x").map(|(_, d)| d).collect();
+    let ends = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "observed" && d["event"] == "ended").count();
+    eprintln!("PROBE r3-S2: {} release entries for block:s2x: {releases:?}; {ends} run ended", releases.len());
+    assert_eq!(releases.len(), 1, "PROBE r3-S2: the pane's release is on the record twice");
+}
+
 /// V13c (review m1-d1 r3): two panes carrying a canceled Unknown basic
 /// run's name: the adoption by name finds doubt and takes neither.
 #[test]
@@ -1350,4 +1398,25 @@ async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
     mover.await.unwrap();
     assert!(e.contains("its pen went to studio meanwhile"), "{e}");
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "refused at the next look, not after the wait");
+}
+
+/// Review m1-d1 r3 (§4.2's A10): a wrapper that registers while its
+/// docket's pen is away gets no Activate: admission's A10 checks the
+/// docket is writable here, as `Core::writable` says.
+#[test]
+fn r5_a_wrapper_registered_with_its_pen_away_isnt_activated() {
+    use crate::execution::wire::EventBody;
+    let dir = std::env::temp_dir().join(format!("wh-test-r5-a10-pen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _keep = crate::hub::TestDir(dir.clone());
+    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    at::enroll(&mut core);
+    let (acc, me, bind) = at::reserved_and_prepared(&mut core, "fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd");
+    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
+    at::send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:pa1".into() }]);
+    let activates = at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count();
+    assert_eq!(activates, 0, "no Activate while its pen is away");
+    crate::control::dispatch::drive(&mut core).unwrap();
+    assert_eq!(at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count(), 0, "nor on the dispatcher's pass");
 }
