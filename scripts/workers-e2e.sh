@@ -8,7 +8,11 @@
 #
 #   B enrolls; a run pinned to B goes Running and ends; a cancel follows
 #   the same path; A restarts mid-run, then B does: no second create, and
-#   the Welcome says continue; B is drained, then revoked.
+#   the Welcome says continue, and B never makes a docket for A's panes
+#   (B6). The laptop (M2-B, §11): B's start on its own docket stays B's; a
+#   new docket started on B is A's S- docket and runs on B; B's wh run ls
+#   shows it, and wh run show and cancel reach A. B is drained, then
+#   revoked, and its starts are its own again.
 #
 #   scripts/workers-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/workers-e2e.sh    # keep the scratch directory to look at
@@ -34,7 +38,11 @@ stop() { # pid variable name
 cleanup() {
   stop pid_a
   stop pid_b
-  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t"; fi
+  # fake-rex's played wrappers poll a hub's socket in the background, and
+  # may still write into the world as it's removed: stopped first, by the
+  # socket only this run's hubs use.
+  for s in "${sock_a:-}" "${sock_b:-}"; do [ -z "$s" ] || pkill -f -- "--socket $s" 2>/dev/null || true; done
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t" 2>/dev/null || { sleep 1; rm -rf "$t"; }; fi
 }
 trap cleanup EXIT
 
@@ -65,14 +73,19 @@ export HOME="$t/home" USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_G
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
 jq -n '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: []}' >"$t/hc.json"
 
-# A hub's environment: its state, socket, port and Rex world.
+# Each hub its own settings: A is the Studio (node studio, dockets S-),
+# B the laptop (D-), as on the two Macs.
+echo '{"fleet": {"node": "studio", "prefix": "S"}}' >"$t/a/settings.json"
+echo '{}' >"$t/b/settings.json"
+
+# A hub's environment: its state, socket, port, settings and Rex world.
 on() { # a|b command...
   local h=$1
   shift
   if [ "$h" = a ]; then
-    WH_STATE="$t/a/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port" WH_WORLD="$t/rex-a.json" WH_BUILD_DATA="$t/a/build" WH_REVIEW_DATA="$t/a/review" "$@"
+    WH_STATE="$t/a/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port" WH_SETTINGS="$t/a/settings.json" WH_WORLD="$t/rex-a.json" WH_BUILD_DATA="$t/a/build" WH_REVIEW_DATA="$t/a/review" "$@"
   else
-    WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" WH_WORLD="$t/rex-b.json" WH_BUILD_DATA="$t/b/build" WH_REVIEW_DATA="$t/b/review" "$@"
+    WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" WH_SETTINGS="$t/b/settings.json" WH_WORLD="$t/rex-b.json" WH_BUILD_DATA="$t/b/build" WH_REVIEW_DATA="$t/b/review" "$@"
   fi
 }
 start() { # a|b
@@ -194,10 +207,33 @@ run_is "$RUN" running || fail "after B's restart: $(on a "$wh" run show "$RUN" -
 [ "$(on a "$wh" run show "$RUN" --json | jq '.attempts | length')" = 1 ] || fail "a second attempt"
 D=$(on a "$wh" run show "$RUN" --json | jq -r .docket)
 api a "/api/dockets/$D/record" | jq -e '[.entries[] | select(.kind == "release")] | length == 0' >/dev/null || fail "$D was released on A: $(api a "/api/dockets/$D/record" | jq -c '[.entries[] | {kind, data}]')"
-# B's own hub still adopts the remote panes as dockets of its own until
-# M2-B's partition check (B6, `agents::served_elsewhere`) lands: said, not failed.
-api b "/api/state" | jq -e '[.dockets[]?] | length == 0' >/dev/null || echo "   note (M2-B, B6): B's own hub adopted the remote panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
-ok "the run kept Running through both restarts, with one pane, one attempt, and no release on A"
+# B6 (M2-B): B's own hub never adopts A's panes, through both restarts.
+api b "/api/state" | jq -e '[.dockets[]?] | length == 0' >/dev/null || fail "B's own hub adopted A's panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
+ok "the run kept Running through both restarts, with one pane, one attempt, no release on A, and no docket of B's for it"
+
+# --- The laptop: B's own control plane beside A's (M2-B, §11, S9) ---------------------
+
+step "the laptop: B's starts go where their docket is; B shows and cancels A's runs"
+jq -e --arg u "$a_url" '.execution.control == $u' "$t/b/settings.json" >/dev/null || fail "B's execution.control: $(cat "$t/b/settings.json")"
+DB=$(on b "$wh" new "Laptop work" | grep -oE 'D-[0-9]+' | head -1)
+[ -n "$DB" ] || fail "B's own docket"
+out=$(on b "$wh" start --docket "$DB" -C "$t/work" "On the laptop's own docket") || fail "B's own start: $out"
+grep -q "started in $DB:" <<<"$out" || fail "B's own start said: $out"
+on b "$wh" run ls --json | jq -e --arg d "$DB" '[.runs[] | select(.docket == $d)] | length == 1' >/dev/null || fail "B's run: $(on b "$wh" run ls --json)"
+out=$(on b "$wh" start -C "$t/work" "From the laptop") || fail "B's start for A: $out"
+SD=$(grep -oE 'S-[0-9]+' <<<"$out" | head -1)
+[ -n "$SD" ] && grep -q "(on 127.0.0.1:$port)" <<<"$out" || fail "a new docket started on B isn't A's: $out"
+SRUN=$(on a "$wh" run show "$SD/r1" --json | jq -r .run)
+run_is "$SRUN" running || fail "A's $SD: $(on a "$wh" run show "$SRUN" --json | jq -c '{status, attempts}')"
+on a "$wh" run show "$SRUN" --json | jq -e '.attempts[-1].worker_label == "mbp"' >/dev/null || fail "not placed on B: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1]')"
+api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "B's dockets: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
+on b "$wh" run ls | grep -q "Placed on this Mac by another control plane" || fail "B's wh run ls: $(on b "$wh" run ls)"
+on b "$wh" run ls --json | jq -e --arg r "$SRUN" '[.elsewhere[]? | select(.run == $r and .state == "running")] | length == 1' >/dev/null || fail "B's runs placed here: $(on b "$wh" run ls --json)"
+on b "$wh" run show "$SD/r1" --json | jq -e --arg r "$SRUN" '.run == $r and .status == "running"' >/dev/null || fail "B's wh run show of A's run"
+on b "$wh" run cancel "$SD/r1" --json </dev/null >/dev/null || fail "B's wh run cancel of A's run"
+until_ "A's run, canceled from B, ends" 30 run_is "$SRUN" ended
+[ "$(on a "$wh" run show "$SRUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1].end')"
+ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A"
 
 # --- Drain, revoke -----------------------------------------------------------------
 
@@ -221,6 +257,11 @@ on a "$wh" workers show mbp --json | jq -e '.state == "revoked"' >/dev/null || f
 c=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' "$a_url/worker/v1/exchange")
 [ "$c" = 401 ] || fail "an unsigned exchange: $c"
 ok "uncertain (worker_revoked) on A; B's link stopped; A answers 401"
+
+step "B revoked: its starts are its own again"
+out=$(on b "$wh" start -C "$t/work" "After the revoke") || fail "B's start after the revoke: $out"
+grep -qE 'started in D-[0-9]+:' <<<"$out" || fail "it isn't B's own: $out"
+ok "a new docket started on B is B's while A has revoked it"
 
 echo
 echo "workers-e2e: all steps passed"

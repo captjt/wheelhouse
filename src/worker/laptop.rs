@@ -288,3 +288,5 @@ async fn an_enrolled_workers_rex_isnt_followed_as_a_basic_host() {
     }
     h.until("mini is followed again", || followed(&h)).await;
 }
+
+mod two_hubs;
