@@ -2172,6 +2172,8 @@ async fn capabilities_report_slots_repos_and_disk() {
         s.repos = Some(two);
     })
     .await;
+    // Read off the async threads, as the link does before it registers.
+    crate::worker::link::refresh_disk(crate::paths::state_dir()).await;
     let caps = h.w.capabilities();
     assert_eq!(caps.limits.slots, 6);
     assert_eq!(caps.workspace.repos, two());
@@ -2180,7 +2182,9 @@ async fn capabilities_report_slots_repos_and_disk() {
     assert!(caps.limits.disk_free_mb > 0, "this Mac's disk reads");
     let inv = h.w.inventory(h.control).unwrap();
     assert_eq!((inv.capacity.slots_total, inv.capacity.slots_free), (6, 6));
-    assert_eq!(inv.capacity.disk_free_mb, caps.limits.disk_free_mb);
+    // Whole GiB in Limits, 256 MiB steps in capacity (review r1, item 2).
+    let (gib, live) = (caps.limits.disk_free_mb, inv.capacity.disk_free_mb);
+    assert!(gib % 1024 == 0 && live % 256 == 0 && live >= gib && live - gib < 1024, "{gib} {live}");
 
     // The defaults: unlimited, no clones, as M1 and M2 sent.
     let plain = Harness::new("caps-plain", json!({}), |_| {}).await;

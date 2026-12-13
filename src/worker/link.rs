@@ -56,19 +56,32 @@ pub fn configured_repos() -> std::collections::BTreeSet<String> {
     repos.into_iter().filter(|(slug, checkout)| slug.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty()) && checkout.is_dir()).map(|(slug, _)| slug).collect()
 }
 
+/// What `refresh_disk` read last, by folder: when, and the free MiB.
+static DISK: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (std::time::Instant, u64)>>> = std::sync::Mutex::new(None);
+
 /// The free space, in MiB, of the volume that holds `dir` (§18.3 row 12,
-/// r2 notes): what `df` says, read at most once a minute. 0 when it can't
-/// be read, which the scheduler takes as unknown.
+/// r2 notes), as `refresh_disk` read it last. 0, unknown, before it has.
+/// Never runs anything: capabilities and inventories are built on the
+/// async threads.
 pub fn disk_free_mb(dir: &std::path::Path) -> u64 {
-    type Kept = Option<(std::time::Instant, std::path::PathBuf, u64)>;
-    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
-    if let Some((at, d, mb)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && d == dir
-        && at.elapsed() < std::time::Duration::from_secs(60)
-    {
-        return *mb;
+    DISK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(dir)).map_or(0, |(_, mb)| *mb)
+}
+
+/// Read `dir`'s free disk again with `df`, off the async threads
+/// (`spawn_blocking`), unless it was read in the last minute.
+pub async fn refresh_disk(dir: std::path::PathBuf) {
+    let fresh = DISK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&dir)).is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60));
+    if fresh {
+        return;
     }
-    // The nearest folder that exists: WH_STATE may not be made yet.
+    let from = dir.clone();
+    let mb = tokio::task::spawn_blocking(move || read_disk(&from)).await.unwrap_or(0);
+    DISK.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(dir, (std::time::Instant::now(), mb));
+}
+
+/// `df -Pk` on the nearest folder that exists (WH_STATE may not be made
+/// yet), in MiB; 0 when it can't be read.
+fn read_disk(dir: &std::path::Path) -> u64 {
     let mut at = dir;
     while !at.exists() {
         match at.parent() {
@@ -77,9 +90,21 @@ pub fn disk_free_mb(dir: &std::path::Path) -> u64 {
         }
     }
     let out = std::process::Command::new("df").arg("-Pk").arg(at).stderr(std::process::Stdio::null()).output();
-    let mb = out.ok().filter(|o| o.status.success()).and_then(|o| df_available_kib(&String::from_utf8_lossy(&o.stdout))).map_or(0, |kib| kib / 1024);
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), dir.to_path_buf(), mb));
-    mb
+    out.ok().filter(|o| o.status.success()).and_then(|o| df_available_kib(&String::from_utf8_lossy(&o.stdout))).map_or(0, |kib| kib / 1024)
+}
+
+/// Free disk as `Limits` says it: whole GiB, rounded down (0 is unknown), so
+/// the capabilities a Register stores change only when the disk does by a
+/// GiB, not with every write (review r1, item 2).
+pub fn limits_disk_mb(mb: u64) -> u64 {
+    mb / 1024 * 1024
+}
+
+/// Free disk as `CapacityNow` says it: 256 MiB steps, rounded down. The
+/// scheduler's row 12 reads it; the inventory's key leaves capacity out, so
+/// it travels with an inventory something else changed, or a Register.
+pub fn capacity_disk_mb(mb: u64) -> u64 {
+    mb / 256 * 256
 }
 
 /// `df -P`'s Available column for the one volume it lists, in KiB: the
@@ -144,7 +169,7 @@ impl Worker {
                 slots_free: u32::try_from(free).unwrap_or(u32::MAX),
                 slots_total: self.slots(),
                 unmanaged_agents: unmanaged,
-                disk_free_mb: disk_free_mb(&crate::paths::state_dir()),
+                disk_free_mb: capacity_disk_mb(disk_free_mb(&crate::paths::state_dir())),
                 draining: self.draining_for(control),
             },
         })
@@ -184,7 +209,7 @@ impl Worker {
                 let clones = !repos.is_empty();
                 WorkspaceCaps { folder: true, modes: if clones { [IsolationMode::Isolated].into() } else { Default::default() }, local_clone: clones, bundles: false, repos }
             },
-            limits: Limits { slots: self.slots(), disk_free_mb: disk_free_mb(&crate::paths::state_dir()), max_bundle_mb: 0 },
+            limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(&crate::paths::state_dir())), max_bundle_mb: 0 },
             ephemeral: false,
         }
     }
@@ -288,6 +313,7 @@ impl Worker {
         // §8.1: reconciliation, then offers. No Register, so no offers,
         // until the boot's pass has run (C5).
         self.until_booted().await;
+        refresh_disk(crate::paths::state_dir()).await;
         let welcome = link.register(self.register_message(link.as_ref())?).await?;
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
@@ -368,6 +394,7 @@ impl Worker {
         t: &crate::execution::wire::Tuning,
         o: &mut Outgoing,
     ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
+        refresh_disk(crate::paths::state_dir()).await;
         if o.revision == 0 {
             // Register sent revision 1, in full.
             o.revision = 1;
@@ -416,11 +443,15 @@ impl Worker {
         self.refused_stream(control, &name);
     }
 
-    /// What an inventory says, without its revision: whether it changed.
+    /// What an inventory says, without its revision or its capacity:
+    /// whether something real changed (review r1, item 2). Free disk and
+    /// slots move with every write and reservation; they travel with the
+    /// next inventory that changed otherwise, or the next Register.
     fn inventory_key(i: &Inventory) -> String {
         let mut v = serde_json::to_value(i).unwrap_or_default();
         v["revision"] = serde_json::Value::Null;
         v["base"] = serde_json::Value::Null;
+        v["capacity"] = serde_json::Value::Null;
         v.to_string()
     }
 }
@@ -498,6 +529,57 @@ mod tests {
 mod caps_tests {
     use super::*;
 
+    /// Review r1 item 2: free disk moving by 100 MB between two registers
+    /// a minute apart changes nothing the control plane keeps: no
+    /// `worker:` change row, no revision. `Limits` says whole GiB, the
+    /// capacity 256 MiB steps, and the inventory's key leaves capacity out.
+    #[tokio::test]
+    async fn disk_moving_a_little_writes_no_change() {
+        use crate::control::worker_api::tests::{Caller, hub, laptop_key};
+        let shared = hub();
+        let c = Caller::new(&shared, "mbp", laptop_key());
+        let (before_mb, after_mb) = (30_000, 29_900);
+        let register = |mb: u64| {
+            let mut body = c.register_body(crate::execution::ids::BootId(crate::control::store::new_id()), "host-mbp");
+            body.capabilities.as_mut().unwrap().limits.disk_free_mb = limits_disk_mb(mb);
+            body.inventory.capacity.disk_free_mb = capacity_disk_mb(mb);
+            body
+        };
+        let send = |r: crate::execution::wire::Register| {
+            let body = serde_json::to_vec(&r).unwrap();
+            let req = c.request("POST", "/worker/v1/register", &body);
+            let shared = shared.clone();
+            async move { crate::control::worker_api::tests::send(&shared, req).await }
+        };
+        let (st, _, _) = send(register(before_mb)).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        let read = || {
+            let core = shared.lock();
+            let c = core.store.conn();
+            let rev: i64 = c.query_row("SELECT revision FROM exec_workers WHERE label = 'mbp'", [], |r| r.get(0)).unwrap();
+            let rows: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes WHERE subject LIKE 'worker:%'", [], |r| r.get(0)).unwrap();
+            (rev, rows)
+        };
+        let first = read();
+        let (st, _, _) = send(register(after_mb)).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(read(), first, "100 MB less free writes no worker row and raises no revision");
+        // The rounding: whole GiB in Limits, 256 MiB steps in capacity, 0 unknown.
+        assert_eq!((limits_disk_mb(30_000), limits_disk_mb(29_900), limits_disk_mb(1000), limits_disk_mb(0)), (29_696, 29_696, 0, 0));
+        assert_eq!((capacity_disk_mb(30_000), capacity_disk_mb(29_900), capacity_disk_mb(200)), (29_952, 29_696, 0));
+    }
+
+    #[test]
+    fn the_inventory_key_leaves_capacity_out() {
+        let mut i = crate::control::worker_api::tests::inventory(1, None, "host-mbp");
+        let key = Worker::inventory_key(&i);
+        i.capacity.disk_free_mb -= 256;
+        i.capacity.slots_free -= 1;
+        assert_eq!(Worker::inventory_key(&i), key, "capacity alone isn't a change");
+        i.runtimes[0].unmanaged += 1;
+        assert_ne!(Worker::inventory_key(&i), key, "an unmanaged agent is");
+    }
+
     #[test]
     fn df_says_whats_available() {
         let mac = "Filesystem     1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s5    971350180 612345678 351234567    64%    /System/Volumes/Data\n";
@@ -537,13 +619,15 @@ mod caps_tests {
         assert_eq!(configured_repos(), ["acme/api".to_string()].into());
     }
 
-    #[test]
-    fn disk_free_reads_the_volume_of_the_nearest_folder() {
-        let tmp = std::env::temp_dir();
-        let mb = disk_free_mb(&tmp);
-        assert!(mb > 0, "{}", tmp.display());
+    #[tokio::test]
+    async fn disk_free_reads_the_volume_of_the_nearest_folder() {
+        let tmp = std::env::temp_dir().join(format!("wh-disk-{}", std::process::id()));
+        assert_eq!(disk_free_mb(&tmp), 0, "unknown until it's read");
+        refresh_disk(tmp.clone()).await;
+        assert!(disk_free_mb(&tmp) > 0, "{}", tmp.display());
         // A folder not made yet: its volume is its nearest existing parent's.
-        let unmade = tmp.join(format!("wh-unmade-{}", std::process::id())).join("state");
+        let unmade = tmp.join("state");
+        refresh_disk(unmade.clone()).await;
         assert!(disk_free_mb(&unmade) > 0);
     }
 }
