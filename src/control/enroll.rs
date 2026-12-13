@@ -335,6 +335,9 @@ pub struct GrantInput {
     pub trust: Option<TrustClass>,
     #[serde(default)]
     pub revision: Option<u64>,
+    /// (M3) Owner-set labels (§19.3).
+    #[serde(default)]
+    pub labels: BTreeSet<String>,
 }
 
 impl GrantInput {
@@ -346,9 +349,65 @@ impl GrantInput {
             pools: self.pools,
             max_slots: self.max_slots.unwrap_or(DEFAULT_SLOTS),
             trust: self.trust.unwrap_or(TrustClass::Owner),
-            labels: Default::default(),
+            labels: self.labels,
         }
     }
+}
+
+/// A grant's change (§19.2, `action: "grant"`): each field given replaces
+/// the worker's, each left out is kept. `revision` is the control plane's:
+/// the stored one + 1.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<BTreeSet<RoleKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pools: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeSet<String>>,
+}
+
+impl GrantChange {
+    /// `was` with this change, at the next revision.
+    pub fn apply(&self, was: &Grant) -> Grant {
+        Grant {
+            revision: was.revision + 1,
+            projects: self.projects.clone().unwrap_or_else(|| was.projects.clone()),
+            roles: self.roles.clone().unwrap_or_else(|| was.roles.clone()),
+            pools: self.pools.clone().unwrap_or_else(|| was.pools.clone()),
+            max_slots: self.max_slots.unwrap_or(was.max_slots),
+            trust: self.trust.unwrap_or(was.trust),
+            labels: self.labels.clone().unwrap_or_else(|| was.labels.clone()),
+        }
+    }
+}
+
+/// What a grant may name, checked before it's kept (§19.2–§19.4): project
+/// patterns `*`, `owner/*` or `owner/name`, label names by the pool rule,
+/// at least one role, and pools this control plane defined (422
+/// `invalid_spec` for any of them).
+pub fn check_grant(c: &Connection, g: &Grant) -> Result<()> {
+    if let Some(p) = super::pools::bad_pattern(&g.projects) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("{p:?} isn't a project pattern: use *, owner/* or owner/name.")));
+    }
+    if let Some(l) = g.labels.iter().find(|l| !super::pools::name_ok(l)) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("{l:?} isn't a label: 1 to 32 lowercase letters, digits and dashes.")));
+    }
+    if g.roles.is_empty() {
+        return Err(refused(ErrorCode::InvalidSpec, "A grant allows at least one role."));
+    }
+    let unknown = super::pools::unknown(c, &g.pools)?;
+    if !unknown.is_empty() {
+        return Err(refused(ErrorCode::InvalidSpec, format!("There's no pool {}: make it first (wh pools set {}).", unknown.join(", "), unknown[0])));
+    }
+    Ok(())
 }
 
 /// A label a person reads: 1 to 40 of letters, digits, `-`, `_` and `.`.
@@ -386,11 +445,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     if req.kind == EnrollKind::Provider {
         return Err(api_error(ErrorCode::UnsupportedFeature, "Providers enroll after M5: invite a host for now."));
     }
-    let grant = req.grant.unwrap_or_default();
-    if !grant.pools.is_empty() {
-        return Err(api_error(ErrorCode::UnsupportedFeature, "There are no pools yet: invite a host with no pool."));
-    }
-    let grant = grant.grant();
+    let grant = req.grant.unwrap_or_default().grant();
     let ttl = req.ttl_s.unwrap_or(INVITE_TTL_S);
     if !(60..=INVITE_TTL_MAX_S).contains(&ttl) {
         return Err(api_error(ErrorCode::Malformed, "An invite lasts from 1 minute to 24 hours."));
@@ -413,6 +468,9 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
             if taken.is_some() {
                 return Err(refused(ErrorCode::LabelTaken, format!("A worker is enrolled as {label} already: pick another name, or revoke it first (wh workers revoke {label}).")));
             }
+            // §19.4: an invite names pools that exist, and labels and
+            // patterns as a grant command does.
+            check_grant(c, &grant)?;
             c.execute(
                 "INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, created_at) VALUES (?1, ?2, 'host', ?3, ?4, ?5, ?6)",
                 params![invite.hex(), hash, label, serde_json::to_string(&grant)?, expires_at, at],
@@ -564,6 +622,9 @@ pub struct WorkerCommand {
     pub expected_enrollment: EnrollmentGen,
     #[serde(default)]
     pub reason: Option<String>,
+    /// `action: "grant"`'s change (§19.2).
+    #[serde(default)]
+    pub grant: Option<GrantChange>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +633,8 @@ pub enum WorkerAction {
     Drain,
     Undrain,
     Revoke,
+    /// (M3) Change its grant (§19.2).
+    Grant,
 }
 
 async fn command_route(State(shared): State<Shared>, Path(worker): Path<String>, body: Bytes) -> Response {
@@ -603,9 +666,11 @@ pub fn worker_named(c: &Connection, name: &str) -> Result<Option<WorkerId>> {
 /// moves the worker's attempts (A22, A3) in that transaction. The answer is
 /// the worker's view, as JSON.
 pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result::Result<String, ApiError> {
-    let digest = crate::record::hex::encode(&sha2::Sha256::digest(
-        serde_json::to_vec(&json!({ "action": cmd.action, "expected_enrollment": cmd.expected_enrollment, "reason": cmd.reason })).unwrap_or_default(),
-    ));
+    let mut body = json!({ "action": cmd.action, "expected_enrollment": cmd.expected_enrollment, "reason": cmd.reason });
+    if let Some(g) = &cmd.grant {
+        body["grant"] = json!(g);
+    }
+    let digest = crate::record::hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&body).unwrap_or_default()));
     let mut core = shared.lock();
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
@@ -624,7 +689,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
         }
         let Some(row) = cs::worker(c, worker)? else { return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim()))) };
         let (kind, enrollment): (String, i64) = c.query_row("SELECT kind, enrollment FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        if kind == "embedded" {
+        // The hub's own worker takes a grant (its pools, §19.1), never a drain or revoke here.
+        if kind == "embedded" && cmd.action != WorkerAction::Grant {
             return Err(refused(ErrorCode::InvalidState, format!("{} is this hub's own worker: it can't be drained or revoked here.", row.label)));
         }
         if enrollment != i64::from(cmd.expected_enrollment) {
@@ -651,6 +717,18 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Undrain, &at)?;
             }
             (WorkerAction::Undrain, _) => return Err(refused(ErrorCode::InvalidState, format!("{} isn't draining.", row.label))),
+            (WorkerAction::Grant, _) => {
+                // §19.2: under the lock, the pools named exist; the revision
+                // is the stored one + 1; §21.7's trigger raises the worker's
+                // revision and writes its change rows. Runs already placed
+                // keep going: a narrowed grant ends nothing.
+                let Some(change) = &cmd.grant else { return Err(refused(ErrorCode::InvalidSpec, "Say what the grant is (grant).")) };
+                let was: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
+                let was: Grant = serde_json::from_str(&was).map_err(|e| anyhow!("{}'s grant isn't one: {e}", row.label))?;
+                let now = change.apply(&was);
+                check_grant(c, &now)?;
+                c.execute("UPDATE exec_workers SET grant_json = ?2, updated_at = ?3 WHERE worker_id = ?1", params![worker.hex(), serde_json::to_string(&now)?, at])?;
+            }
             (WorkerAction::Revoke, _) => {
                 if reason.trim().is_empty() {
                     return Err(refused(ErrorCode::InvalidSpec, "Say why it's revoked (--reason)."));
@@ -668,6 +746,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             WorkerAction::Drain => "drain",
             WorkerAction::Undrain => "undrain",
             WorkerAction::Revoke => "revoke",
+            WorkerAction::Grant => "grant",
         };
         audit(c, "owner", action, &subject, cmd.reason.as_deref(), &at)?;
         let view = serde_json::to_string(&crate::control::api::worker_view(c, worker, crate::worker::installed().map(|w| w.worker))?)?;
@@ -790,5 +869,7 @@ pub fn check_code(code: &str) -> Result<(String, String)> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod m3;
 #[cfg(test)]
 mod tests;

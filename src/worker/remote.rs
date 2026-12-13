@@ -160,6 +160,9 @@ pub(super) fn remote_in(j: &super::journal::Journal, control: ControlId) -> bool
 #[derive(Default)]
 pub struct Remotes {
     links: Mutex<HashMap<ControlId, LinkState>>,
+    /// Each control plane's grant to this worker, as its last Welcome or
+    /// reply carried it (§19.2): what an Offer is judged by.
+    grants: Mutex<HashMap<ControlId, crate::execution::worker::Grant>>,
     /// Whether each control plane is remote, as the journal says.
     known: Mutex<HashMap<ControlId, bool>>,
     /// Pins changed (an enrollment, a leave): `run` looks again.
@@ -224,6 +227,39 @@ impl Worker {
         self.journal(|j| if j.meta(OWN)?.as_deref() == Some(control.hex().as_str()) { Ok(()) } else { j.set_meta(OWN, &control.hex()) })?;
         lock(&self.remote.known).clear();
         Ok(())
+    }
+
+    /// `control`'s grant to this worker, as it last said (§19.2).
+    pub fn grant(&self, control: ControlId) -> Option<crate::execution::worker::Grant> {
+        lock(&self.remote.grants).get(&control).cloned()
+    }
+
+    /// Keep `control`'s grant: a Welcome's, or a reply's before any of its
+    /// commands is applied (§19.2, M3r1-S12). An older revision than the
+    /// one kept is never taken back.
+    pub fn set_grant(&self, control: ControlId, grant: crate::execution::worker::Grant) {
+        let mut g = lock(&self.remote.grants);
+        if g.get(&control).is_none_or(|had| had.revision <= grant.revision) {
+            g.insert(control, grant);
+        }
+    }
+
+    /// Why `control`'s grant refuses an Offer, if it does (§10.6, §19.2):
+    /// its role isn't granted (`grant_role`), or its repo matches none of
+    /// the grant's patterns, or a folder for a worker without the owner's
+    /// trust (`grant_project`), as §18.3 rows 4 and 5 judge them. A grant
+    /// decline is never permanent: the next pass settles the race. An
+    /// Offer doesn't say its pool, so `not_in_pool` stays the scheduler's.
+    pub fn grant_refuses(&self, control: ControlId, o: &wire::Offer) -> Option<ReasonCode> {
+        let g = self.grant(control)?;
+        if !g.roles.contains(&o.role.kind) {
+            return Some(ReasonCode::GrantRole);
+        }
+        let allowed = match &o.workspace {
+            crate::execution::spec::WorkspaceSpec::Git { repo, .. } => crate::control::pools::repo_allowed(&g.projects, repo),
+            crate::execution::spec::WorkspaceSpec::Folder { .. } => g.trust == crate::execution::worker::TrustClass::Owner,
+        };
+        (!allowed).then_some(ReasonCode::GrantProject)
     }
 
     /// One link's state, as `wh worker status` shows it.
@@ -676,6 +712,9 @@ impl ControlLink for RemoteLink {
             anyhow::ensure!(w.header.authority >= self.pin.authority, "a Welcome from an older authority ({} < {}): refused", w.header.authority, self.pin.authority);
             anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
             *lock(&self.session) = Some(w.header.session);
+            if let Some(g) = &w.grant {
+                self.w.set_grant(self.pin.control, g.clone());
+            }
             self.w.link_state(self.pin.control, |l| {
                 l.state = "linked".into();
                 l.error = None;
@@ -702,6 +741,12 @@ impl ControlLink for RemoteLink {
             );
             let reply: ExchangeResponse = serde_json::from_slice(&body).context("the control plane's reply isn't an exchange")?;
             anyhow::ensure!(reply.header.session == session && reply.header.control == self.pin.control, "an exchange reply for another session: refused");
+            // The grant first: the pump applies the reply's commands only
+            // once this returns, so an Offer in it is judged by this grant
+            // (§19.2, M3r1-S12).
+            if let Some(g) = &reply.grant {
+                self.w.set_grant(self.pin.control, g.clone());
+            }
             self.w.link_state(self.pin.control, |l| l.last = Some(Instant::now()));
             Ok(reply)
         })
@@ -1161,6 +1206,8 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
     }
 }
 
+#[cfg(test)]
+mod m3;
 #[cfg(test)]
 mod r2;
 #[cfg(test)]

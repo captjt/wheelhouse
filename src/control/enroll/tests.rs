@@ -70,10 +70,10 @@ async fn an_invite_shows_its_code_once_and_keeps_only_its_hash() {
     // Taken by a live worker: 409.
     enroll(&shared, &enroll_req(&i.code, &laptop_key())).unwrap();
     assert_eq!(invite(&shared, invite_req("mbp")).unwrap_err().code, ErrorCode::LabelTaken);
-    // A bad label, a provider, a pool, a TTL out of range: refused.
+    // A bad label, a provider, a pool there isn't (M3: §19.4), a TTL out of range: refused.
     assert_eq!(invite(&shared, invite_req("no spaces")).unwrap_err().code, ErrorCode::Malformed);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "yard", "kind": "provider" })).unwrap()).unwrap_err().code, ErrorCode::UnsupportedFeature);
-    assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "grant": { "pools": ["yard:x"] } })).unwrap()).unwrap_err().code, ErrorCode::UnsupportedFeature);
+    assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "grant": { "pools": ["yard:x"] } })).unwrap()).unwrap_err().code, ErrorCode::InvalidSpec);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "ttl_s": 5 })).unwrap()).unwrap_err().code, ErrorCode::Malformed);
     let audit: i64 = shared.lock().store.conn().query_row("SELECT count(*) FROM exec_audit WHERE action IN ('invite', 'enroll')", [], |r| r.get(0)).unwrap();
     assert_eq!(audit, 2);

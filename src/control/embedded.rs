@@ -188,14 +188,24 @@ pub struct Embedded {
     control: ControlId,
     worker: WorkerId,
     outbox: Arc<tokio::sync::Notify>,
+    /// The worker itself: its grant is set before the commands of the reply
+    /// that carries it (§19.2), as a remote link's is. None in tests that
+    /// drive the link alone.
+    w: Option<Worker>,
 }
 
 impl Embedded {
     pub fn new(shared: &Shared, w: &Worker) -> Result<Embedded> {
         let mut core = shared.lock();
         let control = core.store.write(|tx| cs::control_id(tx.conn()))?;
-        Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone() })
+        Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone(), w: Some(w.clone()) })
     }
+}
+
+/// The embedded worker's grant as stored, if it reads as one.
+fn grant_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<crate::execution::worker::Grant>> {
+    let g: Option<String> = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(g.and_then(|g| serde_json::from_str(&g).ok()))
 }
 
 impl ControlLink for Embedded {
@@ -221,7 +231,7 @@ impl ControlLink for Embedded {
             let at = crate::time::now_ms();
             let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose()?;
             let mut core = self.shared.lock();
-            let (connection, authority, acks, resume) = core.store.write(|tx| {
+            let (connection, authority, acks, resume, grant) = core.store.write(|tx| {
                 let c = tx.conn();
                 c.execute(
                     "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5 WHERE worker_id = ?1",
@@ -259,13 +269,21 @@ impl ControlLink for Embedded {
                     };
                     resume.push(ResumeVerdict { attempt, verdict });
                 }
-                Ok((connection as u64, cs::authority(c)?, acks, resume))
+                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?))
             })?;
             // Its capacity and runtimes, for the views (§23.2): it has no
             // link of its own to show.
             core.workers.embedded_registered(worker, &r);
+            if let Some(g) = &grant {
+                core.workers.grant_went(worker, g.revision, true);
+            }
             core.runs.set_linked();
             core.runs.wake();
+            drop(core);
+            // Its grant, before anything the link brings next (§19.2).
+            if let (Some(g), Some(w)) = (&grant, &self.w) {
+                w.set_grant(self.control, g.clone());
+            }
             let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
             Ok(Welcome {
                 header: Header {
@@ -279,7 +297,7 @@ impl ControlLink for Embedded {
                     boot: r.boot,
                 },
                 features,
-                grant: None,
+                grant,
                 tuning: wire::Tuning::default(),
                 acks,
                 resume,
@@ -331,13 +349,24 @@ impl ControlLink for Embedded {
             };
             loop {
                 let notified = self.outbox.notified();
-                let commands = {
+                let (commands, grant, links) = {
                     let core = self.shared.lock();
-                    cs::outbox_pending(core.store.conn(), &principal)?
+                    (cs::outbox_pending(core.store.conn(), &principal)?, grant_of(core.store.conn(), worker)?, core.workers.clone())
                 };
-                let done = !commands.is_empty() || !req.events.is_empty() || tokio::time::Instant::now() >= deadline;
+                // §19.2: a changed grant answers a waiting exchange, and goes
+                // on every reply until the next Register.
+                let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(worker, g.revision));
+                let done = !commands.is_empty() || !req.events.is_empty() || granted || tokio::time::Instant::now() >= deadline;
                 if done {
-                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant: None });
+                    let grant = grant.filter(|g| links.grant_due(worker, g.revision));
+                    if let Some(g) = &grant {
+                        links.grant_went(worker, g.revision, false);
+                        // Applied before the reply's commands (§19.2, M3r1-S12).
+                        if let Some(w) = &self.w {
+                            w.set_grant(self.control, g.clone());
+                        }
+                    }
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant });
                 }
                 tokio::select! {
                     _ = notified => {}
@@ -348,5 +377,7 @@ impl ControlLink for Embedded {
     }
 }
 
+#[cfg(test)]
+mod m3;
 #[cfg(test)]
 pub(crate) mod tests;
