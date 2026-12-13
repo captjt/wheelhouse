@@ -1086,3 +1086,44 @@ fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
     assert_eq!(disposition, "admitted");
     assert!(entry.as_deref().is_some_and(|e| e.starts_with("dropped: ") && e.contains("was shared after it")), "{entry:?}");
 }
+
+// ==== Review m1-d1 r3a (round 4) ====
+
+/// V12 (the lead's; M2-E's scratch case): a docket with a running run and
+/// a quarantined one. The running one is canceled, and its pane goes: the
+/// tracker ends it, but the docket isn't closed (`done`), as the other run
+/// on it isn't Ended. The next start on it is accepted.
+#[test]
+fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
+    use crate::control::dispatch::{Cancel, Origin, Pane, PolicyInput, Submitter, cancel_locked, submit_in};
+    use crate::execution::wire::EventBody;
+    signing();
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5", "block:v12");
+    let d = acc.docket.clone();
+    // A second run on it, stalled and quarantined.
+    let mut spec = at::spec_a();
+    spec.target = crate::execution::spec::Target::Docket { docket: d.clone() };
+    let two = crate::control::accept::submit_in(&mut core, &at::submission(spec.clone(), "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6")).unwrap();
+    let a = at::offer(&mut core, two.run);
+    at::send(
+        &mut core,
+        a.attempt_ref(),
+        &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }],
+    );
+    crate::control::api::tests::to_phase(
+        &mut core,
+        a.attempt_ref(),
+        crate::execution::transition::Event::Stalled,
+        crate::execution::transition::Actor::Control,
+        ReasonCode::Stalled,
+    );
+    assert_eq!(attempt(&core, a.attempt_ref()).phase, AttemptPhase::Quarantined);
+    // The running one canceled; its pane goes, and the tracker ends it.
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    gone_for_good(&mut core, "block:v12");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended);
+    assert_ne!(core.store.state(&d).unwrap().unwrap().status, "done", "not closed while a run on it is live");
+    let next = submit_in(&mut core, &Submitter::Owner, crate::execution::ids::RequestId(cs::new_id()), spec, None, Origin::Start, PolicyInput::start(), &Default::default());
+    assert!(next.is_ok(), "a start on it is accepted: {:?}", next.err().map(|e| e.message));
+}

@@ -262,7 +262,12 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only while its pen is here: a status
         // isn't queued (§6.2).
-        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns) && run.made_docket && s.writable(tx, &run.docket).is_ok() {
+        // V12: not while another run on it hasn't ended.
+        if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns)
+            && run.made_docket
+            && s.writable(tx, &run.docket).is_ok()
+            && !cs::live_runs_on(tx.conn(), &run.docket, Some(run.run_id))?
+        {
             let note = s.sign(
                 tx,
                 &run.docket,
@@ -416,6 +421,7 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
         });
         if let Some(other) = &stray
             && s.writable(tx, other).is_ok()
+            && !cs::live_runs_on(tx.conn(), other, None)?
         {
             let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
             tx.append_staged(&set)?;

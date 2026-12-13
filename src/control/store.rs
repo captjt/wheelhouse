@@ -630,6 +630,14 @@ pub fn run(c: &Connection, run: RunId) -> Result<Option<RunRow>> {
 }
 
 /// A docket's runs, by ordinal.
+/// V12: whether a run on `docket` other than `except` hasn't ended
+/// (Unknown, Quarantined and Stopping count as live): the docket isn't
+/// closed by an automatic close then.
+pub fn live_runs_on(c: &Connection, docket: &str, except: Option<RunId>) -> Result<bool> {
+    let except = except.map(|r| r.hex()).unwrap_or_default();
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_runs WHERE docket = ?1 AND status <> 'ended' AND run_id <> ?2)", params![docket, except], |r| r.get(0))?)
+}
+
 pub fn runs_on(c: &Connection, docket: &str) -> Result<Vec<RunRow>> {
     let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM exec_runs WHERE docket = ?1 ORDER BY ordinal"))?;
     let raws = st.query_map([docket], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

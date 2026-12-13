@@ -1070,8 +1070,10 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                     return Ok(Settled::Close);
                 }
                 named(c, &a, Some(&created))?;
+                // V12: not while a run on it hasn't ended.
                 if let Some(other) = &stray
                     && s.writable(tx, other).is_ok()
+                    && !cs::live_runs_on(c, other, None)?
                 {
                     let set = s.sign(tx, other, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
                     tx.append_staged(&set)?;

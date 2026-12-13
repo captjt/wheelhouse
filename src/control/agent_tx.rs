@@ -156,7 +156,9 @@ pub fn release_as(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str
     let build: bool = tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM build_tasks WHERE docket = ?1)", [docket], |r| r.get(0))?;
     let ours = st.as_ref().is_none_or(|s| s.protocol != "review") && !build;
     let last = st.as_ref().is_none_or(|s| s.agents_on().next().is_none());
-    if ours && last {
+    // V12: not while a run on it hasn't ended (this release's own run, if
+    // it ended, doesn't count; one requeued does).
+    if ours && last && !cs::live_runs_on(tx.conn(), docket, None)? {
         let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "status": status }), Vec::new())?;
         tx.append_staged(&set)?;
     }

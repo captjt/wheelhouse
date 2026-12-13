@@ -2745,6 +2745,8 @@ A grep for `rt.open(`, `panes::open`, `open_in(` and `open_role(` on the M1 head
 
 A `/clear` on a fresh docket, which today re-claims without a release (`agents::hook`'s `fresh` branch), also ends the attempt with `new_session`. In M2 a remote attempt's `/clear` ends the same way, through the worker's `Ended` (B3 note).
 
+**No automatic close while a run is live (V12).** The tracker's `set {status: done}` on a release (M0's, when the last agent leaves), and every other automatic close of an agent docket (`wh leave`'s drop of a docket that was never work, a stray docket's drop, a docket made for a run that never started), doesn't fire while any other run on that docket isn't Ended: Unknown, Quarantined and Stopping count as live. When the last such run ends, the docket isn't closed then either: closing it is the owner's, or the next agent release's, as today. A docket with no runs keeps M0's behavior exactly.
+
 **Adopted before the agent runs (B2, N1).** On the embedded worker, the local endpoint's `/exec` handler commits A11 before it answers the wrapper: the `claim`, `set in_progress` and the prompt's `note` in one `Core::commit`. `agents::adopt` (memory only) runs after the commit succeeds, under the same lock, with `pending_prompt`. The journal says `exec: admitting` before and `exec: started` only after. The wrapper calls `execvp` only after that answer (§8.3 step 5). So the agent's first hook always finds its pane tracked on its run's docket. Also:
 
 - `agents::hook` looks for a binding on the block first (`control::bindings::by_block`). A block with a binding is never given a docket of its own.
@@ -3436,7 +3438,7 @@ The independent design review (`spec/review-m1-contracts-r1.md`) found six block
 | S4 | Exchange semantics: superseding waits, accepted on journaling, order per attempt, cancel fences, lanes order streams only. Replies signed with `exec-control`. | §5.3 (`wj_fences`), §10.1, §10.2, §10.5, §10.6 |
 | S5 | deckhand: the per-sandbox Secret channel for the `whsbx1` credential (refreshed on wake) and a per-sandbox receipt key registered with the control plane. Contract only. | §10.3, §10.9, `CapacityReserved.receipt_key` |
 | S6 | Nothing heavy under the hub lock: `canonicalize` before accept, `PATH` at the worker, `until_bound` on a watch channel, API reads through `readers()`, a `fleet_seen.at` index. | §3.2, §7.1, §8.3 step 4, §9.1, §10.2 |
-| S7 | Run milestones are on the record, rendered compactly; `never_work` ignores them; P01 measures start to HTTP 200; recovery never blocks new starts; no new prompt limit; M0's `Starting` ticket stays for Herdr; `blocks_pen()` on Unknown is acceptable. | §1, §3.2, §6.5, §7.4, §8.6, §14.2 |
+| S7 | Run milestones are on the record, rendered compactly; `never_work` ignores them, and a docket with a run that isn't Ended isn't dropped (V12); P01 measures start to HTTP 200; recovery never blocks new starts; no new prompt limit; M0's `Starting` ticket stays for Herdr; `blocks_pen()` on Unknown is acceptable. | §1, §3.2, §6.5, §7.4, §8.6, §14.2 |
 | S8 | A1 rechecks `writable`; a run whose pen left is held `pen_away`. | §4.2 A1, §7.5 |
 | S9 | The laptop's own control plane stays the authority for its `D-` dockets; its worker takes offers from both links, and its journal arbitrates; routing and what the laptop shows. | §5.3, §7.5, §8.1, §8.2, §11, §15.2 |
 | S10 | A basic `rex:` start on an enrolled worker's Rex is refused (`runtime_enrolled`). | §7.2, §7.5, `ErrorCode::RuntimeEnrolled` |

@@ -629,7 +629,9 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
         Some((r, _)) => adopt_basic(core, p, &r, &agent, claim)?,
         None => drop(core.append(&docket, "claim", &Who::Hub, None, claim)?),
     }
-    if let Some(o) = &from {
+    if let Some(o) = &from
+        && !cs::live_runs_on(core.store.conn(), o, None)?
+    {
         let gone = core.append(o, "set", &Who::Hub, None, json!({ "status": "dropped" }));
         let why = format!("it's {docket}'s agent, from a start whose outcome was unknown");
         if let Err(e) = gone.and_then(|_| core.append(o, "release", &Who::Hub, None, json!({ "reason": why, "block": p.block_id }))) {
@@ -1364,6 +1366,7 @@ pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value
         && st.agents_on().next().is_none()
         && st.is_open()
         && never_work(core, &st)?
+        && !cs::live_runs_on(core.store.conn(), &t.docket, None)?
     {
         core.append(&t.docket, "set", &Who::Hub, None, json!({ "status": "dropped" }))?;
     }
