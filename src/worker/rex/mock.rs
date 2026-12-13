@@ -5,9 +5,12 @@
 //! [{"session_id", "label", "windows": [{"window_id", "label", "blocks":
 //! [{"block_id", "label", "cwd", "process", "pid", "records", "screen"}]}]}]}`.
 //! Opening a session or a pane adds one, running an idle agent; closing a
-//! pane takes it out. What's pasted goes in "pasted", what's written in
-//! "written". Reads that fail alone, as fake-rex's: "fail_view" and
-//! "fail_status", each true or a list of the session or block ids.
+//! pane takes it out. What's pasted goes in "pasted", the key events sent
+//! in "keys", what's written in "written". A reply holds at most
+//! "reply_cap" bytes (Rex's 1 MiB unless the world says less), as Rex's
+//! `format` and `blob_read` do. Reads that fail alone, as fake-rex's:
+//! "fail_view" and "fail_status", each true or a list of the session or
+//! block ids.
 //! A test scripts anything else with `server.on`, which replaces a method.
 
 use ::rex::ErrorCode;
@@ -35,6 +38,15 @@ fn faulty(w: &Value, key: &str, id: &str) -> bool {
         Value::Array(a) => a.iter().any(|v| v.as_str() == Some(id)),
         _ => false,
     }
+}
+
+/// The longest prefix of `s` at most `n` bytes long that ends on a character.
+fn floor_char(s: &str, n: usize) -> usize {
+    let mut n = n.min(s.len());
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
 }
 
 /// Append `item` to the array at `v`, making it one first.
@@ -161,15 +173,47 @@ impl MockRex {
             Ok(json!({ "foreground": fg, "home": w["home"] }))
         });
         self.on_block("pwd", |b, _, _| Ok(json!({ "pwd": format!("file://localhost{}", b["cwd"].as_str().unwrap_or_default()) })));
-        self.on_block("format", |b, _, _| Ok(json!({ "content": b["screen"].as_str().unwrap_or("(a made-up pane)") })));
+        // As Rex: a reply holds at most "reply_cap" bytes (1 MiB, as Rex's
+        // control messages); `max_bytes` asks for a part, and `blob_read`
+        // reads the rest. Asked whole, a screen past the cap is `too_large`.
+        self.on(&format!("{TERMINAL}.format"), |w, p| {
+            let (sid, bid) = (p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default());
+            let cap = w["reply_cap"].as_u64().unwrap_or(1 << 20) as usize;
+            let content = block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?["screen"].as_str().unwrap_or("(a made-up pane)").to_string();
+            match p["args"]["max_bytes"].as_u64().filter(|n| *n > 0) {
+                None if content.len() > cap => Err(err(ErrorCode::TooLarge, 413, "the reply is larger than a control message")),
+                None => Ok(json!({ "content": content })),
+                Some(max) => {
+                    let n = floor_char(&content, (max as usize).min(cap));
+                    if n >= content.len() {
+                        return Ok(json!({ "content": content, "total": content.len(), "eof": true }));
+                    }
+                    let id = w["blobs"].as_array().map_or(0, Vec::len) as u64 + 1;
+                    push(&mut w["blobs"], json!(content));
+                    Ok(json!({ "content": content[..n], "id": id, "total": content.len(), "eof": false }))
+                }
+            }
+        });
+        self.on(&format!("{TERMINAL}.blob_read"), |w, p| {
+            let cap = w["reply_cap"].as_u64().unwrap_or(1 << 20) as usize;
+            let id = p["args"]["id"].as_u64().unwrap_or(0);
+            let blob = w["blobs"].get((id as usize).wrapping_sub(1)).and_then(Value::as_str).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such result"))?.to_string();
+            let off = (p["args"]["offset"].as_u64().unwrap_or(0) as usize).min(blob.len());
+            let max = p["args"]["max_bytes"].as_u64().map_or(cap, |m| (m as usize).min(cap));
+            let end = off + floor_char(&blob[off..], max);
+            Ok(json!({ "id": id, "data": blob[off..end], "total": blob.len(), "eof": end >= blob.len() }))
+        });
         // `write` and `block.event` are kept, by block, in the world.
         self.on(&format!("{TERMINAL}.write"), |w, p| {
             push(&mut w["written"], json!({ "block": p["block_id"], "data": p["args"]["data"] }));
             Ok(json!({}))
         });
         self.on("block.event", |w, p| {
-            let paste = json!({ "block": p["block_id"], "text": p["event"]["payload"]["text"] });
-            push(&mut w["pasted"], paste);
+            match p["event"]["type"].as_str() {
+                Some("paste") => push(&mut w["pasted"], json!({ "block": p["block_id"], "text": p["event"]["payload"]["text"] })),
+                Some("key") => push(&mut w["keys"], json!({ "block": p["block_id"], "key": p["event"]["payload"] })),
+                _ => return Err(err(ErrorCode::BadRequest, 400, "an event a client may not send")),
+            }
             Ok(json!({}))
         });
         self.on("session.set_block_label", |w, p| {

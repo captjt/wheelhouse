@@ -18,6 +18,7 @@ fn quick() -> Waits {
         call: Duration::from_secs(5),
         enter: [Duration::from_millis(5); 3],
         backoff: Duration::from_millis(20),
+        capture: Duration::from_secs(5),
     }
 }
 
@@ -114,7 +115,11 @@ async fn every_operation_goes_through_rex_rs() {
     assert_eq!(records[0].state, "idle");
     assert_eq!(a.foreground("session:wh", "block:ship").await.unwrap(), Some(Foreground { name: "claude".into(), pid: Some(4242) }));
     assert_eq!(a.capture("session:wh", "block:ship", 2).await.unwrap(), "line 2\n> ");
-    assert_eq!(m.calls(&format!("{}.format", crate::mirror::TERMINAL))[0]["args"], json!({ "format": "text", "trim": true }));
+    assert_eq!(
+        m.calls(&format!("{}.format", crate::mirror::TERMINAL))[0]["args"],
+        json!({ "format": "text", "trim": true, "max_bytes": 983040 }),
+        "in parts, through rex-rs's Terminal::format"
+    );
     let (ready, lines) = a.readiness("session:wh", "block:ship", AgentApp::Codex).await;
     assert_eq!(ready, InputReadiness::Ready, "{lines:?}");
 
@@ -567,5 +572,61 @@ async fn on_a_scratch_rex_server() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let left = api_call(&c, "session.list_blocks", json!({ "session_id": session })).await.unwrap();
     assert!(left["blocks"].as_array().is_some_and(|b| b.is_empty()), "{left}");
+    api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
+}
+
+// ---- Review round 1 (spec/review-m3-c-r1.md) ------------------------------------
+
+/// A Claude Code screen at its prompt, below `n` lines of output: what a
+/// long-lived agent's pane holds.
+fn long_screen(n: usize) -> String {
+    let mut s: String = (0..n).map(|i| format!("line {i} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n")).collect();
+    s.push_str("────────────────────\n❯ \n");
+    s
+}
+
+/// B1: a pane whose screen and scrollback are larger than one reply (Rex
+/// caps a control message at 1 MiB) is read in parts, through `max_bytes`
+/// and `blob_read`, and its readiness still classifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_screen_larger_than_one_reply_is_read_in_parts() {
+    let mut w = world();
+    w["reply_cap"] = json!(4096);
+    w["sessions"][0]["windows"][0]["blocks"][0]["screen"] = json!(long_screen(2000));
+    w["sessions"][0]["windows"][0]["blocks"][0]["records"] = json!([]);
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+    let tail = a.capture("session:wh", "block:ship", 2).await.expect("read in parts");
+    assert_eq!(tail.lines().map(str::trim_end).collect::<Vec<_>>(), ["────────────────────", "❯"]);
+    let (ready, _) = a.readiness("session:wh", "block:ship", AgentApp::ClaudeCode).await;
+    assert_eq!(ready, InputReadiness::Ready, "its readiness classifies");
+    assert!(m.calls(&format!("{}.blob_read", crate::mirror::TERMINAL)).len() > 1, "the rest read with blob_read");
+}
+
+/// B1 on a scratch Rex: a pane with about 2 MB of output reads its last
+/// lines, and its readiness classifies (run as `on_a_scratch_rex_server`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a scratch Rex server at REX_SCRATCH_SERVER"]
+async fn on_a_scratch_rex_a_long_pane_reads() {
+    let Ok(at) = std::env::var("REX_SCRATCH_SERVER") else { return };
+    let a = RexAdapter::with_endpoint(RexSetting::Api, ::rex::Endpoint::parse(&at).unwrap());
+    a.choose().await;
+    let script = "i=0; while [ $i -lt 30000 ]; do echo \"line $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"; i=$((i+1)); done; printf '%s\\n' '────────────────────' '❯ '; exec sleep 600";
+    let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+    let o = a.create(&req("wh-scratch-long", "L-1", &argv, &Place::Tab, None, None)).await;
+    let (session, _, block) = made(&o).map(|(s, w, b)| (s.to_string(), w.map(str::to_string), b.to_string())).unwrap_or_else(|| panic!("{o:?}"));
+    let mut last = Err(anyhow!("not read"));
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        last = a.capture(&session, &block, 2).await;
+        if last.as_ref().is_ok_and(|t| t.contains('❯')) {
+            break;
+        }
+    }
+    let tail = last.expect("a pane past 1 MB reads");
+    assert_eq!(tail.lines().map(str::trim_end).collect::<Vec<_>>(), ["────────────────────", "❯"], "{tail:?}");
+    let (ready, lines) = a.readiness(&session, &block, AgentApp::ClaudeCode).await;
+    assert_eq!(ready, InputReadiness::Ready, "{lines:?}");
+    let c = a.api_client().await.unwrap().unwrap();
     api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
 }

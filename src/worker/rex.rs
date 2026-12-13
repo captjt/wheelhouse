@@ -81,6 +81,8 @@ pub struct Waits {
     pub enter: [Duration; 3],
     /// After a connect that failed, before the next try: doubling to 30 s.
     pub backoff: Duration,
+    /// A whole screen's read, in parts.
+    pub capture: Duration,
 }
 
 impl Default for Waits {
@@ -91,6 +93,7 @@ impl Default for Waits {
             call: Duration::from_secs(30),
             enter: [Duration::from_millis(150), Duration::from_millis(300), Duration::from_millis(600)],
             backoff: Duration::from_secs(1),
+            capture: Duration::from_secs(60),
         }
     }
 }
@@ -433,9 +436,14 @@ impl RexAdapter {
     /// The last `lines` lines of the pane's screen and scrollback, as text.
     pub async fn capture(&self, session: &str, block: &str, lines: usize) -> Result<String> {
         match self.via().await? {
+            // Through rex-rs's `Terminal::format`: in replies of at most
+            // `max_bytes`, the rest by `blob_read`, since Rex refuses a
+            // reply past its 1 MiB message cap (`too_large`) and a
+            // long-lived pane's scrollback is larger (M3-C r1 B1).
             Some(c) => {
-                let v = api_block(&c, session, block, "format", json!({ "format": "text", "trim": true })).await?;
-                let text = v["content"].as_str().context("Rex's format: no content in its reply")?;
+                let term = ::rex::Terminal::new(c, ::rex::BlockRef::new(session, block));
+                let params = ::rex::api::terminal::Format { format: Some("text".into()), trim: Some(true), ..Default::default() };
+                let text = within(self.api.0.waits.capture, term.format(params)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.format")?;
                 let all: Vec<&str> = text.trim_end_matches('\n').lines().collect();
                 Ok(all[all.len().saturating_sub(lines)..].join("\n"))
             }
