@@ -181,9 +181,9 @@ pub const REGISTRY: &[Setting] = &[
         key: "execution.rex",
         store: Store::Settings,
         kind: Kind::Choice(REX_BACKENDS),
-        default: Some("\"auto\""),
+        default: Some("\"cli\""),
         label: "Worker drives Rex by",
-        help: "How this Mac's worker drives Rex: auto (the default), api (Rex's own API) or cli (the rex command). Until Rex's API is built in, all three use the command (docs/fleet-v2.md §22.3).",
+        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. cli (the default) runs the rex command for each. api uses Rex's own API, with no fallback. auto uses the API when Rex answers on it and the command otherwise, or when WH_REX is set (docs/fleet-v2.md §22.3).",
         section: "Agents",
         access: Access::Edit,
         restart: true,
@@ -3386,12 +3386,13 @@ mod tests {
         assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
-        // §18.13: `auto` is the default from M3 (M1's was `cli`).
-        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Auto));
+        // §18.13: `cli` stays the default until the Api backend is qualified
+        // on real hardware (the lead's decision, M3-C r1, amending X18).
+        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
         assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
         assert_eq!(
             worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })),
-            (Duration::from_secs(60), RexSetting::Auto),
+            (Duration::from_secs(60), RexSetting::Cli),
             "out of bounds: the defaults"
         );
         assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
@@ -3619,7 +3620,7 @@ mod tests {
         ] {
             assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
         }
-        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"auto\""), "§18.13: M1's cli default changes");
+        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"cli\""), "§22.3: cli until the hardware qualification (M3-C r1)");
     }
 
     #[test]
