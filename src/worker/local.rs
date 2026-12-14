@@ -172,13 +172,19 @@ impl Worker {
 /// consumed once (V6: never for a void launch).
 async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
     // Only the live registered wrapper, or a process under it, asks for its
-    // Launch (M2-C r2). A dead wrapper's is refused: the liveness sweep takes
-    // it as gone (`WrapperGone`). With no peer credentials (an older
-    // unit-test harness's socket) there's nothing to check; `serve` always
-    // has them.
+    // Launch (M2-C r2). When the kernel's peer pid already equals the
+    // registered wrapper's (`p == r.pid`), skip `ps`: a real wrapper connects
+    // directly, so spawning `ps` proves nothing more and stalls `/activate`
+    // past `launch.created` (leaving the activation unconsumed across a
+    // restart, `ActivationExpired`). Any other caller checks `ps` via
+    // `may_activate`; a dead wrapper's child is refused and the liveness
+    // sweep takes it as gone (`WrapperGone`). With no peer credentials (an
+    // older unit-test harness's socket) there's nothing to check; `serve`
+    // always has them.
     if let Some(p) = peer
         && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
         && let Some(r) = &l.registered
+        && p != r.pid as i32
         && !may_activate(&ancestry().await, p, r.pid as i32)
     {
         return error(ErrorCode::Forbidden, "This launch's Launch goes to its own live wrapper.");
