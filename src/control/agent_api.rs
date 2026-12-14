@@ -966,4 +966,6 @@ mod r3;
 #[cfg(test)]
 mod r5;
 #[cfg(test)]
+mod r6;
+#[cfg(test)]
 mod tests;

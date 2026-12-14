@@ -1060,7 +1060,7 @@ impl Worker {
     pub(super) async fn settle_remote(&self, l: &Launch, f: &super::recover::Facts, full: bool) -> Result<Option<Option<crate::execution::transition::Evidence>>> {
         use super::observe::Seen;
         use crate::execution::transition::Evidence;
-        if !self.is_remote(l.control) || !l.ran() {
+        if !self.is_remote(l.control) || !(l.ran() || l.exec_failed()) {
             return Ok(None);
         }
         // A cancel that asked to close its pane, not proven yet: again, each
@@ -1089,8 +1089,12 @@ impl Worker {
         if !full && since.elapsed() < self.settings.gone_grace {
             return Ok(Some(Some(Evidence::Doubt)));
         }
-        let closed = matches!(f.pane, Seen::Gone);
-        self.end_remote(l, closed)?;
+        if l.exec_failed() {
+            self.end_remote_with(l, Outcome::Failed, ReasonCode::ExecFailed)?;
+        } else {
+            let closed = matches!(f.pane, Seen::Gone);
+            self.end_remote(l, closed)?;
+        }
         Ok(Some(Some(Evidence::Gone)))
     }
 
@@ -1177,7 +1181,7 @@ impl Worker {
     /// end was said already (its process gone) says `Stopped` now. True
     /// when it handled the launch.
     pub(super) async fn stop_remote(&self, l: &Launch, close_pane: bool) -> Result<bool> {
-        if !self.is_remote(l.control) || !l.ran() {
+        if !self.is_remote(l.control) || !(l.ran() || l.exec_failed()) {
             return Ok(false);
         }
         let ended = self.read(|t| {

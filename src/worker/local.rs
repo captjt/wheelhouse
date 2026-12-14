@@ -323,15 +323,22 @@ impl Worker {
             let why = b.why.clone().unwrap_or_else(|| "the agent didn't start".into());
             if l.ran() {
                 // N10: after its admission, the embedded tracker ends it
-                // (A19t, failed). On a remote worker, emit `ExecFailed` and
-                // `Ended` with a failed receipt so the control plane ends it
-                // (§8.3 step 5, r5-S-B).
-                self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
+                // (A19t, failed). On a remote worker, journal `Failed` and
+                // `ExecFailed` in one transaction so a crash cannot split
+                // them (r6-2); `settle_remote` also settles any `Failed`
+                // launch once its process is gone.
                 if self.is_remote(l.control) {
-                    self.emit(l.control, l.attempt, Lane::Run, EventBody::ExecFailed { binding: l.binding, why })?;
+                    self.tx(|t| {
+                        t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() })?;
+                        t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Run, &EventBody::ExecFailed { binding: l.binding, why: why.clone() })
+                    })?;
+                    self.events.notify_waiters();
                     self.end_remote_with(&l, crate::execution::codes::Outcome::Failed, ReasonCode::ExecFailed)?;
-                } else if let Some(admit) = self.admit() {
-                    admit.exec_failed(&start, &why);
+                } else {
+                    self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
+                    if let Some(admit) = self.admit() {
+                        admit.exec_failed(&start, &why);
+                    }
                 }
             } else {
                 // C3: before its admission, nothing ran: the launch ends now,
