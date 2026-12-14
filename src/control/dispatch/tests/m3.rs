@@ -935,6 +935,7 @@ fn placement_json_facts_derive_its_snapshot() {
                 minor: l["minor"].as_u64().unwrap() as u16,
                 features: serde_json::from_value(l["features"].clone()).unwrap(),
                 capacity: serde_json::from_value(l["capacity"].clone()).unwrap(),
+                offer_silent: false,
             };
             (WorkerId::parse(id).unwrap(), lf)
         })
@@ -1381,4 +1382,50 @@ fn v18_pinned_unacked_offer_waits_for_its_worker() {
     clock.advance(20_000);
     assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
+}
+
+/// V18: after an unacked Offer is withdrawn from a silent worker, that worker
+/// stays ineligible (row 2) until it exchanges again, so the same pass places
+/// the run onto a healthy worker instead of looping back to the silent one.
+#[test]
+fn v18_silent_worker_is_skipped_until_it_exchanges_again() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w1 = host(&mut core, 0xb5, "mbp-1", 4, &["acme/api"]);
+    let w2 = host(&mut core, 0xb6, "mbp-2", 4, &["acme/api"]);
+    core.runs.since.remove(&w1);
+    core.runs.since.remove(&w2);
+    core.workers.seen_now(w1);
+    core.workers.seen_now(w2);
+
+    // Take w2 out of contention while placing the first offer onto w1.
+    core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w2.hex()]).unwrap();
+    let run = queued(&mut core, git("acme/api", auto()), "d5000000000000000000000000000005");
+    place(&mut core, run).unwrap();
+    assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().worker_id, Some(w1));
+
+    // Bring w2 back active, then advance 10 s while w2 exchanges and w1 stays silent.
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [w2.hex()]).unwrap();
+    clock.advance(10_000);
+    core.workers.seen_now(w2);
+
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let run2 = {
+        let mut core = shared.lock();
+        let a2 = cs::attempt(core.store.conn(), AttemptRef { run, n: 2 }).unwrap().expect("re-offered in same pass");
+        assert_eq!(a2.worker_id, Some(w2), "silent w1 is skipped in favor of healthy w2");
+        assert!(facts(&core).links.get(&w1).unwrap().offer_silent, "w1 stays silent until it exchanges");
+        queued(&mut core, git("acme/api", auto()), "d5000000000000000000000000000006")
+    };
+    let _ = pass(&shared);
+    {
+        let core = shared.lock();
+        let a = cs::attempt(core.store.conn(), AttemptRef { run: run2, n: 1 }).unwrap().expect("run2 placed");
+        assert_eq!(a.worker_id, Some(w2), "another queued run skips silent w1 too");
+        core.workers.seen_now(w1);
+        assert!(!facts(&core).links.get(&w1).unwrap().offer_silent, "new exchange clears offer_silent");
+    }
 }

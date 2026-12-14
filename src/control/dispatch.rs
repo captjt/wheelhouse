@@ -177,6 +177,10 @@ pub struct Runs {
     /// When each pending Offer was committed this boot: `(mono_ms, worker_exchange_seq)`
     /// on the hub's clock, for V18 early withdrawal of unanswered offers (§18.8).
     offer_queued: HashMap<AttemptRef, (u64, u64)>,
+    /// Workers that lost an unacked Offer to V18, keyed by their `exchange_seq`
+    /// at withdrawal: treated as unreachable by the scheduler until they exchange
+    /// again so withdrawn offers never bounce to another silent worker (V18).
+    silent_until_exchange: HashMap<WorkerId, u64>,
     /// For a test: how long since each worker's last exchange, in place of
     /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
     #[cfg(test)]
@@ -542,6 +546,8 @@ pub struct LinkFacts {
     pub features: BTreeSet<String>,
     /// Its last report; none before its first exchange after a restart (M3r1-S6).
     pub capacity: Option<CapacityNow>,
+    /// V18: an unacked Offer was withdrawn from this worker and it has not exchanged since.
+    pub offer_silent: bool,
 }
 
 /// How long a hold on a docket lasts with no `docket` event for it (§18.1).
@@ -590,11 +596,13 @@ fn link_facts(core: &Core, w: WorkerId) -> LinkFacts {
         return LinkFacts { since_last_exchange_ms: *ms, ..Default::default() };
     }
     let link = LinkSource::link(&core.workers, w);
+    let offer_silent = core.runs.silent_until_exchange.get(&w).is_some_and(|&seq| seq == core.workers.exchange_seq(w));
     LinkFacts {
         since_last_exchange_ms: u64::try_from(core.workers.since(w).as_millis()).unwrap_or(u64::MAX),
         minor: link.as_ref().map_or(0, |l| l.minor),
         features: link.map(|l| l.features).unwrap_or_default(),
         capacity: LinkSource::capacity(&core.workers, w),
+        offer_silent,
     }
 }
 
@@ -793,7 +801,7 @@ fn workers_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges:
         let link = f.links.get(&worker);
         let reachable = match kind {
             crate::execution::worker::WorkerKind::Embedded => f.embedded_linked,
-            _ => link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms),
+            _ => link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms && !l.offer_silent),
         };
         let capacity = link.and_then(|l| l.capacity.as_ref());
         let features = match link.filter(|l| !l.features.is_empty()) {
@@ -946,6 +954,15 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
     let mut out = Vec::new();
     for (n, worker, reason, ended) in rows {
         let Ok(w) = WorkerId::parse(&worker) else { continue };
+        let parsed_reason = reason.as_deref().and_then(|x| cs::parse(x).ok());
+        // V18: a worker whose unacked offer was just withdrawn (A3w) is still
+        // inside the 30 s staleness window; treat it as a transient row-0 skip
+        // so the same pass places the run onto another healthy worker instead
+        // of looping back to the silent worker.
+        if parsed_reason == Some(ReasonCode::Withdrawn) {
+            out.push(scheduler::Declined { worker: w, reason: ReasonCode::Withdrawn, permanent: false, ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)) });
+            continue;
+        }
         let stream = admit::stream_key(&wire::Stream::Attempt { attempt: AttemptRef { run: r.run_id, n } });
         let bytes: Option<String> = c
             .query_row(
@@ -960,12 +977,7 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
             Some(_) => false,
             None => continue,
         };
-        out.push(scheduler::Declined {
-            worker: w,
-            reason: reason.as_deref().and_then(|x| cs::parse(x).ok()).unwrap_or(ReasonCode::Declined),
-            permanent,
-            ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)),
-        });
+        out.push(scheduler::Declined { worker: w, reason: parsed_reason.unwrap_or(ReasonCode::Declined), permanent, ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)) });
     }
     Ok(out)
 }
@@ -1000,6 +1012,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut due = Vec::new();
+    let mut v18_workers = Vec::new();
     for (run, n, worker, kind, state, label, phase) in rows {
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
@@ -1035,6 +1048,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 };
                 if !exchanged_since && age_ms >= unacked_limit {
                     due.push((me, w, label, "which didn't answer the offer".to_string()));
+                    v18_workers.push((me, w, queued_seq));
                 }
             }
         }
@@ -1055,6 +1069,11 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
     for me in &moved {
         core.runs.offer_queued.remove(me);
         core.runs.changed(me.run);
+        for &(vme, w, seq) in &v18_workers {
+            if vme == *me {
+                core.runs.silent_until_exchange.insert(w, seq);
+            }
+        }
     }
     if !moved.is_empty() {
         core.runs.outbox.notify_waiters();
