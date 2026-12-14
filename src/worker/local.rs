@@ -769,6 +769,67 @@ pub fn hook_data(agent: &str, p: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Parse an `/agent/v1/*` path into clean path segments (r5-S-A). Refuses
+/// any `.` or `..` segment, any percent-encoded `.`, `/`, or `\`, any
+/// literal `\`, or any empty segment, so nothing can escape `/agent/v1/`.
+pub(crate) fn parse_agent_segments(path: &str) -> Option<Vec<&str>> {
+    let rest = path.strip_prefix("/agent/v1/")?;
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || rest.contains('\\') {
+        return None;
+    }
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return None;
+    }
+    Some(segs)
+}
+
+/// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait`)
+/// from parsed segments (r5-S-A). Unknown routes and bad parameters return
+/// `None` so the worker answers 404 before any forward.
+pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&str>) -> Option<String> {
+    match (method, segs) {
+        ("GET", ["brief"]) => Some("/agent/v1/brief".into()),
+        ("POST", ["recall"]) => Some("/agent/v1/recall".into()),
+        ("POST", ["memory"]) => Some("/agent/v1/memory".into()),
+        ("POST", ["note"]) => Some("/agent/v1/note".into()),
+        ("POST", ["messages"]) => Some("/agent/v1/messages".into()),
+        ("GET", ["messages", "wait"]) => {
+            let mut params = Vec::new();
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|s| !s.is_empty()) {
+                    if let Some(v) = kv.strip_prefix("thread=") {
+                        let t: i64 = v.parse().ok()?;
+                        params.push(format!("thread={t}"));
+                    } else if let Some(v) = kv.strip_prefix("timeout=") {
+                        let t: u64 = v.parse().ok()?;
+                        params.push(format!("timeout={t}"));
+                    }
+                }
+            }
+            if params.is_empty() { Some("/agent/v1/messages/wait".into()) } else { Some(format!("/agent/v1/messages/wait?{}", params.join("&"))) }
+        }
+        ("POST", ["messages", n, "reply"]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}/reply")),
+        ("POST", ["artifacts"]) => Some("/agent/v1/artifacts".into()),
+        ("GET", ["images"]) => Some("/agent/v1/images".into()),
+        ("GET", ["images", raw]) => {
+            let (prefixed, hex) = if let Some(h) = raw.strip_prefix("sha256:") {
+                (true, h)
+            } else if let Some(h) = raw.strip_prefix("sha256%3A").or_else(|| raw.strip_prefix("sha256%3a")) {
+                (true, h)
+            } else {
+                (false, *raw)
+            };
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(if prefixed { format!("/agent/v1/images/sha256%3A{hex}") } else { format!("/agent/v1/images/{hex}") })
+        }
+        _ => None,
+    }
+}
+
 impl Agents {
     async fn handle(&self, req: axum::extract::Request) -> Response {
         use axum::extract::ConnectInfo;
@@ -806,12 +867,19 @@ impl Agents {
         if bearer != own {
             return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
         }
+        // Validate the path and rebuild known routes from parsed segments
+        // before reading or forwarding anything (r5-S-A).
+        let Some(segs) = parse_agent_segments(&path) else {
+            return agent_error(
+                ErrorCode::NotFound,
+                "An agent's token reaches brief, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else.",
+            );
+        };
         let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
             return agent_error(ErrorCode::Malformed, "The request's body is too large for that route.");
         };
-        let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or(&path).to_string();
-        match (parts.method.as_str(), path.as_str()) {
-            ("POST", "/agent/v1/hook") => {
+        match (parts.method.as_str(), segs.as_slice()) {
+            ("POST", ["hook"]) => {
                 // Only the pane's own agent's hooks speak for the run: one
                 // from an agent it runs (a `claude -p` from a tool) is left.
                 let agent = l.registered.as_ref().map_or(0, |r| r.pid as i32);
@@ -823,18 +891,23 @@ impl Agents {
                 }
                 self.hook(&l, &bytes)
             }
-            ("POST", "/agent/v1/share") => self.share(&l, &own, &bytes).await,
-            ("POST", "/agent/v1/share/stop") => self.share_stop(&l, &own, &bytes).await,
-            ("POST", "/agent/v1/checks") => self.checks(&l, &own),
-            ("GET", p) if p.starts_with("/agent/v1/checks/") => {
+            ("POST", ["share"]) => self.share(&l, &own, &bytes).await,
+            ("POST", ["share", "stop"]) => self.share_stop(&l, &own, &bytes).await,
+            ("POST", ["checks"]) => self.checks(&l, &own),
+            ("GET", ["checks", run]) => {
                 // Only this run's own check runs.
-                let run = &p["/agent/v1/checks/".len()..];
                 if !run.starts_with(&format!("{}-", l.attempt)) {
                     return agent_error(ErrorCode::NotFound, "No check run of that name for this run.");
                 }
                 check_state(run)
             }
             _ => {
+                let Some(target) = forward_agent_target(parts.method.as_str(), &segs, parts.uri.query()) else {
+                    return agent_error(
+                        ErrorCode::NotFound,
+                        "An agent's token reaches brief, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else.",
+                    );
+                };
                 // The token is the control plane's while its binding lives:
                 // claimed again (renewed) by this worker when it's due.
                 if let Err(e) = self.w.claim_token(&l, false).await {
@@ -842,14 +915,14 @@ impl Agents {
                 }
                 // Recall and remember are the run's repo's, as this worker
                 // reads it from the run's folder (S4): never the caller's.
-                let body = if matches!(path.as_str(), "/agent/v1/recall" | "/agent/v1/memory") { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
+                let body = if matches!(segs.as_slice(), ["recall"] | ["memory"]) { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
                 // A wait holds as long as it asked, then some.
-                let secs = if path == "/agent/v1/messages/wait" {
+                let secs = if segs.as_slice() == ["messages", "wait"] {
                     parts.uri.query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("timeout=")).and_then(|t| t.parse::<u64>().ok())).unwrap_or(300).min(900) + 30
                 } else {
                     150
                 };
-                self.forward(&l, &own, parts.method.as_str(), &pq, body, std::time::Duration::from_secs(secs)).await
+                self.forward(&l, &own, parts.method.as_str(), &target, body, std::time::Duration::from_secs(secs)).await
             }
         }
     }

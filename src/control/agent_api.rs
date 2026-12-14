@@ -964,4 +964,6 @@ mod r2_api;
 #[cfg(test)]
 mod r3;
 #[cfg(test)]
+mod r5;
+#[cfg(test)]
 mod tests;
