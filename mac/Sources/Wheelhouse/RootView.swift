@@ -59,6 +59,7 @@ struct RootView: View {
         .modifier(PenAskAlert(nav: nav))
         .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
         .sheet(item: $nav.closing) { c in CloseOnWordSheet(closing: c) }
+        .sheet(item: $nav.inspectingRun) { target in RunDetailSheet(target: target) }
         .modifier(AddCallSheets(nav: nav))
         .background(WindowReader { Windows.register($0, nav) })
         // G, then a letter: go there, as in the web app.
