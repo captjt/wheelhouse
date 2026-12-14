@@ -358,7 +358,16 @@ function WorkerDetail({
   hostPools: string[];
   onChanged: () => void;
 }) {
-  const { data: liveW, error, reload } = useData<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`, followRuns, { every: DETAIL_EVERY });
+  // Refresh full WorkerView (live attempts, link stats) on the 10 s timer or when this worker changes in the feed.
+  const { data: liveW, error, reload } = useData<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`, "none", { every: DETAIL_EVERY });
+  const wSeq = runBook.workerSeq(id);
+  const seenSeq = useRef(wSeq);
+  useEffect(() => {
+    if (wSeq !== seenSeq.current) {
+      seenSeq.current = wSeq;
+      reload();
+    }
+  }, [wSeq, reload]);
   const [panel, setPanel] = useState<DetailPanel>(null);
   const w = liveW ?? fallback;
   if (!w) return <div className="worker-detail muted small">{error ?? "Reading…"}</div>;

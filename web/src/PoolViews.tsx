@@ -1,7 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fetchV1, runBook, usePools } from "./book";
 import { ROLES, type Role } from "./enroll";
-import type { Change } from "./follow";
 import { useData } from "./live";
 import {
   emptyPoolAsk,
@@ -20,12 +19,21 @@ import { useToast } from "./ui";
 // host pools with their members (add, edit, remove) and provider pools with
 // their offers. Sits in Settings › Pools right after Workers.
 
-const followPools = (c: Change) => c.changesSeq !== null || c.runs.size > 0;
 const EVERY = 30_000;
 
 export function PoolsSection() {
   const { pools: feedPools, resyncing, error: feedError, reload: reloadFeed } = usePools();
-  const { data: apiData, error: apiError, reload: reloadApi } = useData<{ pools: PoolView[] }>("/api/v1/pools", followPools, { every: EVERY });
+  // Provider pools come from `/api/v1/pools` until M5 adds them to the feed:
+  // refresh on the 30 s timer or when a pool feed subject changes, never on unrelated events.
+  const { data: apiData, error: apiError, reload: reloadApi } = useData<{ pools: PoolView[] }>("/api/v1/pools", "none", { every: EVERY });
+  const poolsSeq = runBook.poolsSeq();
+  const seenPoolsSeq = useRef(poolsSeq);
+  useEffect(() => {
+    if (poolsSeq !== seenPoolsSeq.current) {
+      seenPoolsSeq.current = poolsSeq;
+      reloadApi();
+    }
+  }, [poolsSeq, reloadApi]);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -152,6 +160,7 @@ export function PoolsSection() {
                       initial={poolAskFrom(p)}
                       editing
                       expectedRevision={p.revision}
+                      latestPool={p}
                       onCancel={() => setEditing(null)}
                       onDone={() => {
                         setEditing(null);
@@ -191,7 +200,7 @@ export function PoolsSection() {
                         <span className="spacer" />
                         <span className="muted small">rev {p.revision}</span>
                       </div>
-                      {(p.description || p.offer?.description) && <p className="pool-desc muted small">{p.description ?? p.offer?.description}</p>}
+                      {p.description && <p className="pool-desc muted small">{p.description}</p>}
                       <dl className="run-facts">
                         <dt>projects</dt>
                         <dd>{p.projects.length > 0 ? p.projects.join(", ") : <span className="muted">any project</span>}</dd>
@@ -216,22 +225,25 @@ export function PoolsSection() {
   );
 }
 
-/** Add or edit a host pool (`PUT /api/v1/pools/{name}`, §19.6). */
+/** Add or edit a host pool (`PUT /api/v1/pools/{name}`, §19.6). Pins expected_revision on open so live updates never silently overwrite another edit. */
 function PoolForm({
   initial,
   editing,
   expectedRevision,
+  latestPool,
   onCancel,
   onDone,
 }: {
   initial: PoolAsk;
   editing: boolean;
   expectedRevision?: number;
+  latestPool?: PoolView;
   onCancel: () => void;
   onDone: () => void;
 }) {
   const toast = useToast();
   const [ask, setAsk] = useState<PoolAsk>(initial);
+  const [pinnedRevision, setPinnedRevision] = useState<number | undefined>(expectedRevision);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
@@ -250,12 +262,20 @@ function PoolForm({
     set({ roles: on ? [...ask.roles, r] : ask.roles.filter((x) => x !== r) });
   };
 
+  const reloadLatest = () => {
+    if (!latestPool) return;
+    setAsk(poolAskFrom(latestPool));
+    setPinnedRevision(latestPool.revision);
+    setStale(false);
+    setError(null);
+  };
+
   const save = async () => {
     if (!ready) return;
-    const key = JSON.stringify([ask, expectedRevision ?? null]);
+    const key = JSON.stringify([ask, pinnedRevision ?? null]);
     if (id.current?.key !== key) id.current = { key, id: newCommandId() };
     setBusy(true);
-    const res = await sendPutPool(fetchV1, ask.name, ask, id.current.id, expectedRevision);
+    const res = await sendPutPool(fetchV1, ask.name, ask, id.current.id, pinnedRevision);
     setBusy(false);
     if (res.kind === "done") {
       void runBook.pullChanges().catch(() => {});
@@ -275,7 +295,15 @@ function PoolForm({
     <div className={editing ? "run-form" : "worker-invite"} role="group" aria-label={editing ? `Edit pool ${ask.name}` : "Add host pool"}>
       {error && (
         <div className={stale ? "callout callout-blocked run-said" : "set-err run-said"} role={stale ? "status" : "alert"}>
-          {error}
+          <span>{error}</span>
+          {stale && latestPool && (
+            <>
+              {" "}
+              <button type="button" className="btn btn-small" onClick={reloadLatest}>
+                Load rev {latestPool.revision}
+              </button>
+            </>
+          )}
         </div>
       )}
       {!editing && (
@@ -339,20 +367,23 @@ function PoolForm({
   );
 }
 
-/** Confirm and remove a host pool (`DELETE /api/v1/pools/{name}`, §19.6). */
+/** Confirm and remove a host pool (`DELETE /api/v1/pools/{name}`, §19.6). Pins expected_revision on open. */
 function PoolRemoveForm({ pool, onCancel, onDone }: { pool: PoolView; onCancel: () => void; onDone: () => void }) {
   const toast = useToast();
+  const [pinnedRevision, setPinnedRevision] = useState(pool.revision);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
   const id = useRef<{ key: string; id: string } | null>(null);
 
   const remove = async () => {
     if (busy) return;
-    const key = `${pool.name}:${pool.revision}`;
+    const key = `${pool.name}:${pinnedRevision}`;
     if (id.current?.key !== key) id.current = { key, id: newCommandId() };
     setBusy(true);
     setError(null);
-    const res = await sendDeletePool(fetchV1, pool.name, pool.revision, id.current.id);
+    setStale(false);
+    const res = await sendDeletePool(fetchV1, pool.name, pinnedRevision, id.current.id);
     setBusy(false);
     if (res.kind === "done") {
       void runBook.pullChanges().catch(() => {});
@@ -360,14 +391,31 @@ function PoolRemoveForm({ pool, onCancel, onDone }: { pool: PoolView; onCancel: 
       onDone();
       return;
     }
+    setStale(res.kind === "stale");
     setError(res.message);
   };
 
   return (
     <div className="run-form" role="group" aria-label={`Remove pool ${pool.name}`}>
       {error && (
-        <div className="set-err run-said" role="alert">
-          {error}
+        <div className={stale ? "callout callout-blocked run-said" : "set-err run-said"} role={stale ? "status" : "alert"}>
+          <span>{error}</span>
+          {stale && pool.revision !== pinnedRevision && (
+            <>
+              {" "}
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => {
+                  setPinnedRevision(pool.revision);
+                  setStale(false);
+                  setError(null);
+                }}
+              >
+                Use rev {pool.revision}
+              </button>
+            </>
+          )}
         </div>
       )}
       <p className="run-ask">

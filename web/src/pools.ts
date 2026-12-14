@@ -39,11 +39,11 @@ export function poolProblem(a: PoolAsk, editing = false): string | null {
   return null;
 }
 
-/** `PUT /api/v1/pools/{name}` body (§19.6). */
+/** `PUT /api/v1/pools/{name}` body (§19.6). Sends `""` when description is cleared so the server clears it. */
 export function putPoolBody(a: PoolAsk, commandId: string, expectedRevision?: number): Record<string, unknown> {
   const body: Record<string, unknown> = {
     command_id: commandId,
-    description: a.description.trim() || null,
+    description: a.description.trim(),
     projects: tokensOf(a.projects),
     roles: [...a.roles],
   };
@@ -135,14 +135,13 @@ export function mergePools(feedPools: PoolView[] | undefined, apiPools: PoolView
   });
 }
 
-/** Human summary of a provider pool's offer (§3.13, §24.2). */
+/** Human summary of a provider pool's offer (`src/execution/wire.rs`, §3.13, §24.2). */
 export function providerOfferWords(offer: PoolOffer | null | undefined): string {
   if (!offer) return "";
   const parts: string[] = [];
-  const max = offer.max ?? offer.capacity?.max;
-  if (max != null) parts.push(`max ${max}`);
-  const affinity = offer.affinity ?? offer.capacity?.affinity;
-  if (affinity && affinity !== "none") parts.push(`${affinity} affinity`);
+  if (offer.template) parts.push(offer.template);
+  if (offer.max != null) parts.push(`max ${offer.max}`);
+  if (offer.affinity && offer.affinity !== "none") parts.push(`${offer.affinity} affinity`);
   const slots = offer.capabilities?.limits?.slots;
   if (slots && slots < 4294967295) parts.push(`${slots} slot${slots === 1 ? "" : "s"} per sandbox`);
   const runsOn = workerRunsOn(offer.capabilities);

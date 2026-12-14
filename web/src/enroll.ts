@@ -186,9 +186,9 @@ export async function sendInvite(f: Fetcher, a: InviteAsk): Promise<{ ok: true; 
   return { ok: false, message: errorOf(g).message };
 }
 
-/** Whether a worker can rotate its key by invite (§19.4: live remote worker, not quarantined clone). */
+/** Whether a worker can rotate its key by invite (§19.4, `enroll.rs`: any non-embedded, non-revoked worker, including quarantined). */
 export function canRotateWorker(w: Pick<WorkerView, "kind" | "state">): boolean {
-  return w.kind !== "embedded" && (w.state === "active" || w.state === "draining");
+  return w.kind !== "embedded" && w.state !== "revoked";
 }
 
 /** `POST /api/v1/workers/invites` body for rotating a live worker's key (§19.4). Omits `grant` so the worker keeps its grant. */
@@ -370,12 +370,22 @@ export async function sendWorkerCommand(f: Fetcher, w: WorkerView, action: Worke
 
 // ---- full WorkerView formatting helpers (§23.2) ----
 
-/** Format one RuntimeView row: `api · complete coverage`, with `quarantined` when flagged. */
+/** Format one RuntimeView row: `api · complete coverage`, with `missing` or `why` and `quarantined` when flagged. */
 export function runtimeSummary(r: RuntimeView): string {
-  const cov = r.coverage?.coverage ? `${r.coverage.coverage} coverage` : null;
-  const reason = r.coverage?.reason ? ` (${r.coverage.reason.replace(/_/g, " ")})` : "";
+  let cov: string | null = null;
+  if (r.coverage) {
+    if (r.coverage.coverage === "complete") {
+      cov = "complete coverage";
+    } else if (r.coverage.coverage === "partial") {
+      const missing = r.coverage.missing?.length ? ` (missing: ${r.coverage.missing.join(", ")})` : "";
+      cov = `partial coverage${missing}`;
+    } else if (r.coverage.coverage === "failed") {
+      const why = r.coverage.why ? `: ${r.coverage.why}` : "";
+      cov = `failed coverage${why}`;
+    }
+  }
   const id = r.instance ? r.instance.slice(0, 8) : null;
-  return [r.backend, cov && `${cov}${reason}`, id, r.quarantined ? "quarantined" : null].filter(Boolean).join(" · ");
+  return [r.backend, cov, id, r.quarantined ? "quarantined" : null].filter(Boolean).join(" · ");
 }
 
 /** Format a remote worker's LinkView diagnostics (§23.2). */

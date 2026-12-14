@@ -495,7 +495,8 @@ test("invite with pools and labels, and rotation invite for a live worker (§19.
   // Rotation permissions & request body
   assert.equal(canRotateWorker(studioWorker), false, "embedded worker does not rotate by invite");
   assert.equal(canRotateWorker(mbpWorker), true);
-  assert.equal(canRotateWorker({ kind: "host", state: "quarantined" }), false, "quarantined clone must be revoked");
+  assert.equal(canRotateWorker({ kind: "host", state: "quarantined" }), true, "quarantined remote worker can rotate its key");
+  assert.equal(canRotateWorker({ kind: "host", state: "revoked" }), false, "revoked worker cannot rotate");
   assert.deepEqual(rotateInviteBody("mbp", 900), { label: "mbp", kind: "host", rotate: true, ttl_s: 900 });
   assert.equal(rotateCommand(), "wh worker rotate");
 
@@ -557,6 +558,7 @@ test("host pool validation, PUT/DELETE bodies, stale_revision and invalid_state,
     members: [],
     offer: {
       pool: "yard:rex-claude",
+      template: "claude-linux",
       max: 12,
       affinity: "docket",
       capabilities: {

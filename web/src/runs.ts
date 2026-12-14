@@ -219,12 +219,18 @@ export type CapacityNow = {
   draining?: boolean;
 };
 
+/** Runtime inventory coverage as served on RuntimeView (`src/execution/wire.rs`). */
+export type Coverage =
+  | { coverage: "complete" }
+  | { coverage: "partial"; missing: string[] }
+  | { coverage: "failed"; why: string };
+
 /** One runtime as served on WorkerView (§23.2). */
 export type RuntimeView = {
   instance: string;
   boot: string;
   backend: string;
-  coverage: { coverage: string; reason?: string };
+  coverage: Coverage;
   quarantined: boolean;
 };
 
@@ -283,14 +289,13 @@ export type PoolMember = {
   state: string;
 };
 
-/** A provider pool's offer (§3.13, §19.1). */
+/** A provider pool's offer as served (`src/execution/wire.rs`, §3.13, §19.1). */
 export type PoolOffer = {
   pool: string;
-  description?: string | null;
-  capacity?: { kind: string; max?: number | null; affinity?: string };
-  capabilities?: Capabilities;
+  template: string;
+  capabilities: Capabilities;
+  affinity: "docket" | "lineage" | "none";
   max?: number | null;
-  affinity?: string;
 };
 
 /** A host pool or provider pool (§19.6, §23.2). */

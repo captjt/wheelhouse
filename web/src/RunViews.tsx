@@ -205,12 +205,19 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
   const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
 
+  // Reset explanation when switching runs so a previous run's explanation never lingers.
+  useEffect(() => {
+    setExplanation(null);
+    setWhyOpen(false);
+  }, [id]);
+
   // Re-read GET /api/v1/runs/{run}/placement on open and whenever a change for the run arrives (§24.1).
   useEffect(() => {
     if (resyncing) return;
     let live = true;
     void fetchRunPlacement(fetchV1, id).then((res) => {
-      if (live && res.ok) setExplanation(res.explanation);
+      if (!live) return;
+      setExplanation(res.ok ? res.explanation : null);
     });
     return () => {
       live = false;
