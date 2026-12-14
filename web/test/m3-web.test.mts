@@ -28,6 +28,7 @@ import {
 import { attentionShown, fleetAttentionTarget } from "../src/evidence.ts";
 import { addEvent, affects, emptyChange, isEmpty, merge } from "../src/follow.ts";
 import {
+  applyTargetsDefault,
   buildRawRunSpec,
   choiceFromDefault,
   choiceFromTarget,
@@ -35,15 +36,18 @@ import {
   fetchPreview,
   fetchRunPlacement,
   fetchTargets,
+  parseAgentWhere,
   parseRequires,
   previewTone,
   queueLine,
   queueWords,
   reasonWord,
+  RequestIds,
   slotsRatio,
   stageTone,
   stageWord,
   submitRun,
+  targetNote,
   targetSelected,
   targetsForWorkspace,
   targetSummary,
@@ -664,4 +668,291 @@ test("Inbox fleet attention items open the run or worker and never collapse dist
 
   // Non-fleet attention returns null
   assert.equal(fleetAttentionTarget({ kind: "quarantined", text: "D-1/r1 stalled" }), null);
+});
+
+// ---- Round 2 regression tests (r1-B1, r1-S1..S10, nits) ----
+
+const deferred = <T,>() => {
+  let r!: (v: T) => void;
+  let j!: (e: unknown) => void;
+  const p = new Promise<T>((a, b) => {
+    r = a;
+    j = b;
+  });
+  return { p, r, j };
+};
+
+const probeRunId = "a".repeat(32);
+const probeRun = (quality: string, revision = 3) => ({
+  run: probeRunId,
+  alias: "D-1/r1",
+  docket: "D-1",
+  revision,
+  status: "running",
+  desired: "run",
+  role: { kind: "agent" },
+  created_at: "2026-12-13T18:00:00Z",
+  updated_at: "2026-12-13T18:00:00Z",
+  permitted: ["cancel"],
+  attempts: [{ attempt: { run: probeRunId, n: 1 }, alias: "D-1/r1.1", worker_label: "mbp", phase: "running", observation: { quality }, revision, created_at: "2026-12-13T18:00:00Z" }],
+});
+
+const probeSnap = (seq: number, quality = "current"): Got => ({
+  status: 200,
+  etag: null,
+  body: {
+    cursor: `c1.e.${seq}`,
+    items: [{ seq, subject: { kind: "run", run: probeRunId }, op: "upsert", revision: 3, object: probeRun(quality) }],
+  },
+});
+
+test("r1-B1 Probe A: 503 with retry_after_ms during a second hint retries after server backoff and reaches seq 12", async () => {
+  let n = 0;
+  const gate = deferred<Got>();
+  const sleeps: number[] = [];
+  const f: Fetcher = async (path) => {
+    if (path.startsWith("/api/v1/snapshot")) return probeSnap(10);
+    n++;
+    if (n === 1) return gate.p;
+    return {
+      status: 200,
+      etag: null,
+      body: {
+        changes: [{ seq: 12, subject: { kind: "run", run: probeRunId }, op: "upsert", revision: 3, object: probeRun("unreachable") }],
+        next: "c1.e.12",
+        more: false,
+      },
+    };
+  };
+  const b = new RunBook(f, {
+    gap: 0,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      await Promise.resolve();
+    },
+  });
+  await b.sync();
+  const p1 = b.follow(addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 11 }), 1));
+  await Promise.resolve();
+  // Second hint arrives while first pull is in flight.
+  const p2 = b.follow(addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 12 }), 2));
+  gate.r({ status: 503, etag: null, body: { error: { code: "unavailable", message: "busy", retry_after_ms: 1000 } } });
+  await Promise.all([...p1, ...p2]);
+  // Let scheduled retry settle.
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(sleeps, [1000], "honors retry_after_ms from 503 response");
+  assert.equal(n, 2, "retried /api/v1/changes automatically");
+  assert.equal(b.cursorSeq, 12);
+  assert.equal(b.run(probeRunId)?.attempts?.[0]?.observation.quality, "unreachable");
+  b.stop();
+});
+
+test("r1-B1 Probe C: 410 followed by failed snapshots retries with exponential backoff and clears resyncing", async () => {
+  let snaps = 0;
+  const sleeps: number[] = [];
+  const f: Fetcher = async (path) => {
+    if (path.startsWith("/api/v1/snapshot")) {
+      snaps++;
+      if (snaps === 1) return probeSnap(10);
+      if (snaps <= 3) throw new Error("offline");
+      return probeSnap(15, "current");
+    }
+    return { status: 410, etag: null, body: { error: { code: "cursor_expired", message: "gone" } } };
+  };
+  const b = new RunBook(f, {
+    gap: 0,
+    retryBaseMs: 500,
+    retryMaxMs: 4000,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      await new Promise((r) => setTimeout(r, 1));
+    },
+  });
+  await b.sync();
+  await Promise.all(b.follow(addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 11 }), 1)));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(sleeps, [500, 1000], "backs off exponentially while snapshot fails");
+  assert.equal(snaps, 4);
+  assert.equal(b.resyncing, false, "resyncing clears once snapshot recovers");
+  assert.equal(b.cursor, "c1.e.15");
+  assert.equal(b.list("D-1")?.length, 1, "list recovers after resnapshot");
+  b.stop();
+});
+
+test("r1-S10 Probe D: readRun resolving after a newer feed change at the same revision does not overwrite it", async () => {
+  const gate = deferred<Got>();
+  const f: Fetcher = async (path) => {
+    if (path.startsWith("/api/v1/snapshot")) return probeSnap(10, "current");
+    if (path.startsWith("/api/v1/changes")) {
+      return {
+        status: 200,
+        etag: null,
+        body: {
+          changes: [{ seq: 12, subject: { kind: "run", run: probeRunId }, op: "upsert", revision: 3, object: probeRun("unreachable") }],
+          next: "c1.e.12",
+          more: false,
+        },
+      };
+    }
+    return gate.p;
+  };
+  const b = new RunBook(f, { gap: 0 });
+  await b.sync();
+  const rr = b.readRun(probeRunId);
+  await b.pullChanges();
+  gate.r({ status: 200, etag: '"x"', body: probeRun("current") });
+  await rr;
+  assert.equal(b.run(probeRunId)?.attempts?.[0]?.observation.quality, "unreachable");
+  assert.equal(b.runSeq(probeRunId), 12);
+});
+
+test("r1-S2: readList merges older ended runs (>7d) and more flag without clobbering feed-owned runs", async () => {
+  const oldRunId = "b".repeat(32);
+  const oldRun = {
+    run: oldRunId,
+    alias: "D-1/r0",
+    docket: "D-1",
+    revision: 5,
+    status: "ended",
+    outcome: "completed",
+    desired: "run",
+    role: { kind: "agent" },
+    created_at: "2026-11-01T10:00:00Z",
+    updated_at: "2026-11-01T11:00:00Z",
+    attempts: [],
+  };
+  const f: Fetcher = async (path) => {
+    if (path.startsWith("/api/v1/snapshot")) return probeSnap(10, "unreachable");
+    if (path.startsWith("/api/v1/runs?docket=D-1")) {
+      return { status: 200, etag: null, body: { runs: [probeRun("current", 3), oldRun], next: "page-2" } };
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const b = new RunBook(f, { gap: 0 });
+  const hide = b.showList("D-1");
+  await b.sync();
+  await b.readList("D-1");
+  const list = b.list("D-1") ?? [];
+  assert.equal(list.length, 2, "both feed run and older ended run appear");
+  assert.equal(list[0].run, probeRunId, "live run stays first");
+  assert.equal(list[0].attempts?.[0]?.observation.quality, "unreachable", "feed-owned run is not overwritten by list read");
+  assert.equal(list[1].run, oldRunId, "older ended run merged from /api/v1/runs");
+  assert.equal(b.more("D-1"), true, "more flag preserved when >200 runs exist");
+  hide();
+});
+
+test("r1-nit: SSE reconnect (c.all) resets hasChangesHint so M1 run events wake pullChanges again", async () => {
+  let pulls = 0;
+  const f: Fetcher = async (path) => {
+    if (path.startsWith("/api/v1/snapshot")) return probeSnap(10);
+    pulls++;
+    return { status: 200, etag: null, body: { changes: [], next: `c1.e.${10 + pulls}`, more: false } };
+  };
+  const b = new RunBook(f, { gap: 0 });
+  await b.sync();
+  await Promise.all(b.follow(addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 11 }), 1)));
+  assert.equal(b.hasChangesHint, true);
+  assert.equal(pulls, 1);
+
+  // While hints are active, M1 run event is ignored.
+  await Promise.all(b.follow(addEvent(emptyChange(), JSON.stringify({ type: "run", run: probeRunId, docket: "D-1", revision: 4 }), 2)));
+  assert.equal(pulls, 1);
+
+  // Reconnect resets hasChangesHint and pulls once.
+  const reconnect = emptyChange(3);
+  reconnect.all = true;
+  await Promise.all(b.follow(reconnect));
+  assert.equal(b.hasChangesHint, false);
+  assert.equal(pulls, 2);
+
+  // Now an M1 run event wakes pullChanges again.
+  await Promise.all(b.follow(addEvent(emptyChange(), JSON.stringify({ type: "run", run: probeRunId, docket: "D-1", revision: 5 }), 4)));
+  assert.equal(pulls, 3);
+});
+
+test("r1-S1: applyTargetsDefault preserves user-entered cwd and fields when targets resolve late", () => {
+  const edited = { ...emptyWhere("~/git/my-app"), requires: "rust", priority: "normal" as const };
+  const merged = applyTargetsDefault(edited, targetsFixture);
+  assert.equal(merged.cwd, "~/git/my-app");
+  assert.equal(merged.requires, "rust");
+  assert.equal(merged.priority, "normal");
+  assert.equal(merged.target.mode, "pin");
+
+  const gitEdited = { ...emptyWhere(), workspace: "git" as const, repo: "acme/api", head: "4".repeat(40), requires: "label:gpu" };
+  const gitMerged = applyTargetsDefault(gitEdited, targetsFixture);
+  assert.equal(gitMerged.repo, "acme/api");
+  assert.equal(gitMerged.head, "4".repeat(40));
+  assert.deepEqual(gitMerged.target, { mode: "auto" });
+});
+
+test("r1-S3: parseAgentWhere strips remote host prefixes and buildRawRunSpec supports Rex basic hosts and defers Herdr", () => {
+  assert.deepEqual(parseAgentWhere("rex:mini:/p"), { host: "rex:mini", cwd: "/p" });
+  assert.deepEqual(parseAgentWhere("herdr:dgx:~/work"), { host: "herdr:dgx", cwd: "~/work" });
+  assert.deepEqual(parseAgentWhere("mini:/p", "rex:mini"), { host: "rex:mini", cwd: "/p" });
+  assert.deepEqual(parseAgentWhere("/Users/j/proj", "local"), { host: "local", cwd: "/Users/j/proj" });
+  assert.deepEqual(parseAgentWhere("~/proj"), { host: "local", cwd: "~/proj" });
+
+  const rexSpec = buildRawRunSpec({
+    docket: "D-62",
+    app: "claude-code",
+    where: emptyWhere("/p", "rex:mini"),
+  });
+  assert.deepEqual(rexSpec?.placement, { mode: "basic", host: "rex:mini" });
+  assert.deepEqual(rexSpec?.workspace, { kind: "folder", path: "/p" });
+
+  // Herdr hosts route through /api/agents/start, not /api/v1/runs.
+  const herdrSpec = buildRawRunSpec({
+    docket: "D-62",
+    app: "claude-code",
+    where: emptyWhere("/p", "herdr:dgx"),
+  });
+  assert.equal(herdrSpec, null);
+});
+
+test("r1-S4: RequestIds reuses one request_id across retries of the same spec and mints a fresh one on edit", () => {
+  let seq = 0;
+  const ids = new RequestIds(() => String(++seq).padStart(32, "0"));
+  const specA = buildRawRunSpec({ docket: "D-1", app: "claude-code", prompt: "Fix it", where: emptyWhere("~/proj") })!;
+  const specB = buildRawRunSpec({ docket: "D-1", app: "claude-code", prompt: "Fix it now", where: emptyWhere("~/proj") })!;
+  const id1 = ids.for(specA);
+  const id2 = ids.for({ ...specA });
+  const id3 = ids.for(specB);
+  assert.equal(id1, id2, "retry of identical spec replays the same request_id");
+  assert.notEqual(id1, id3, "edited spec gets a fresh request_id");
+});
+
+test("r1-S7: putPoolBody sends empty string description on edit so the server clears it", () => {
+  const macPool: PoolView = feed.changes[0].response.body.changes[2].object;
+  const cleared = { ...poolAskFrom(macPool), description: "   " };
+  const body = putPoolBody(cleared, "ee".repeat(16), macPool.revision);
+  assert.equal(body.description, "", "empty string clears description on PUT (null would keep existing)");
+  assert.equal(body.expected_revision, macPool.revision);
+});
+
+test("r1-S9: runtimeSummary formats complete, partial (missing), and failed (why) Coverage accurately", () => {
+  assert.equal(
+    runtimeSummary({ instance: "1234567890abcdef", boot: "b1", backend: "api", coverage: { coverage: "complete" }, quarantined: false }),
+    "api · complete coverage · 12345678",
+  );
+  assert.equal(
+    runtimeSummary({ instance: "1234567890abcdef", boot: "b1", backend: "cli", coverage: { coverage: "partial", missing: ["pane-1", "pane-2"] }, quarantined: false }),
+    "cli · partial coverage (missing: pane-1, pane-2) · 12345678",
+  );
+  assert.equal(
+    runtimeSummary({ instance: "1234567890abcdef", boot: "b1", backend: "api", coverage: { coverage: "failed", why: "rex unreachable" }, quarantined: true }),
+    "api · failed coverage: rex unreachable · 12345678 · quarantined",
+  );
+});
+
+test("r1-nits: targetNote avoids duplicating slot counts, and workerSeq/poolsSeq track per-subject changes", async () => {
+  assert.equal(targetNote({ kind: "worker", label: "mbp", reachable: true, slots: [0, 4], note: "4 of 4 free" }), "4 of 4 free");
+  assert.equal(targetNote({ kind: "worker", label: "mbp", reachable: true, slots: [4, 4], note: "full" }), "4/4 · full");
+  assert.equal(targetNote({ kind: "pool", pool: "mac", label: "mac", reachable: true, members: ["studio", "mbp"], note: "2 workers" }), "2 workers (studio, mbp)");
+
+  const b = new RunBook(async () => probeSnap(1), { gap: 0 });
+  b.applyChange({ seq: 5, subject: { kind: "worker", worker: "w1" }, op: "upsert", revision: 1, object: studioWorker });
+  b.applyChange({ seq: 8, subject: { kind: "pool", pool: "mac" }, op: "upsert", revision: 1, object: feed.changes[0].response.body.changes[2].object });
+  assert.equal(b.workerSeq("w1"), 5);
+  assert.equal(b.workerSeq("w2"), 0);
+  assert.equal(b.poolsSeq(), 8);
 });
