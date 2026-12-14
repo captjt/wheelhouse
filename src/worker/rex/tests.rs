@@ -1045,3 +1045,124 @@ async fn a_resent_create_with_the_same_key_makes_one_pane_on_the_api_backend() {
     let _ = a.create(&replay_req).await;
     assert_eq!(m.blocks().len(), before_bind + 1, "resent create with Bind's key made no second pane");
 }
+
+/// Nit 6 (r1): `worker::commands::bind` automatically resends on a dropped
+/// reply with the same create key, and after a worker restart on the same
+/// journal directory, the restarted worker reads that persisted key from
+/// `wj_launches` and resends the exact same key so Rex deduplicates to one pane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_restarts_and_resends_with_journaled_create_key() {
+    let m = MockRex::start(world()).await;
+    let dir = crate::worker::journal::temp_dir("api-key-restart");
+    let state_dir = dir.0.join("state");
+    let cwd = dir.0.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut cfg = crate::worker::Settings::new(std::path::PathBuf::from("/bin/true"), dir.0.join("wh.sock"));
+    cfg.tick = Duration::from_secs(60);
+    let control = crate::execution::ids::ControlId(crate::worker::journal::random_id());
+    let adapter1 = api(&m).await;
+    let binding = BindingId(crate::worker::journal::random_id());
+    let expected_key = adapter1.create_key(binding, 1).expect("Api backend produces a create key");
+
+    // Drop the first `session.new_window` reply so the worker's own `after_loss`
+    // path must resend the create using the same key.
+    let (server, dropped) = (m.server.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let world_arc = m.world.clone();
+    let d2 = dropped.clone();
+    m.server.on("session.new_window", move |p| {
+        if !d2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            server.drop_controls();
+            return Ok(json!({}));
+        }
+        // Check if already created for this idempotency_key (MockRex dedupe behavior).
+        let mut w = world_arc.lock().unwrap();
+        let wins = w["sessions"][0]["windows"].as_array_mut().unwrap();
+        if let Some(existing) = wins.iter().find(|win| win["label"] == p["window_label"]) {
+            let wid = existing["window_id"].as_str().unwrap().to_string();
+            let bid = existing["blocks"][0]["block_id"].as_str().unwrap().to_string();
+            return Ok(json!({ "window_id": wid, "block_ids": [bid], "revision": 1 }));
+        }
+        let b = json!({ "block_id": "block:restart-1", "label": p["window_label"], "cwd": "/w", "process": "claude", "records": [] });
+        wins.push(json!({ "window_id": "window:restart-1", "label": p["window_label"], "blocks": [b] }));
+        Ok(json!({ "window_id": "window:restart-1", "block_ids": ["block:restart-1"], "revision": 1 }))
+    });
+
+    let w1 = crate::worker::Worker::open(&state_dir, cfg.clone(), Arc::new(crate::worker::observe::Later::default()), adapter1).unwrap();
+    let offer = crate::execution::ids::OfferId(crate::worker::journal::random_id());
+    let attempt = crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId(crate::worker::journal::random_id()), n: 1 };
+    let ws = crate::execution::spec::WorkspaceSpec::Folder { path: cwd.display().to_string() };
+    let mut seq = 1u64;
+    let mut next_cmd = |body: crate::execution::wire::Command| {
+        let c = crate::execution::wire::WireCommand {
+            cmd_seq: seq,
+            command: crate::execution::ids::CommandId(crate::worker::journal::random_id()),
+            lane: crate::execution::wire::Lane::Run,
+            attempt: Some(attempt),
+            expected_revision: None,
+            body,
+        };
+        seq += 1;
+        c
+    };
+    let o_cmd = next_cmd(crate::execution::wire::Command::Offer(crate::execution::wire::Offer {
+        offer,
+        attempt,
+        spec_digest: crate::execution::ids::Digest::parse("sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+        docket: "D-32".into(),
+        role: crate::execution::spec::RoleSpec { kind: crate::execution::spec::RoleKind::Agent, label: None, instance: None, round: None },
+        agent: crate::execution::spec::AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: ws,
+        workspace_key: crate::execution::workspace::WorkspaceKey(format!("folder:local:{}", cwd.display())),
+        resources: crate::execution::spec::Resources { slots: 1 },
+        ttl_ms: 60_000,
+    }));
+    w1.apply(control, &o_cmd).await.unwrap();
+    let p_cmd = next_cmd(crate::execution::wire::Command::Prepare(crate::execution::wire::Prepare { offer, attempt, source: None, inputs: vec![], lease_ms: 60_000 }));
+    w1.apply(control, &p_cmd).await.unwrap();
+    let b_cmd = next_cmd(crate::execution::wire::Command::Bind(crate::execution::wire::Bind {
+        attempt,
+        binding,
+        generation: 1,
+        spawn: 1,
+        session_label: "wheelhouse".into(),
+        label: "D-32".into(),
+        place: Place::Tab,
+        correlation: crate::execution::ids::CorrelationId(crate::worker::journal::random_id()),
+    }));
+    let before = m.blocks().len();
+    w1.apply(control, &b_cmd).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first_block = loop {
+        if let Ok(Some(l)) = w1.read(|t| t.launch(binding, 1))
+            && let CreateOutcome::Created { block, .. } = l.create
+        {
+            assert_eq!(l.idempotency_key.as_deref(), Some(expected_key.as_str()));
+            break block;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "w1 bind create did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(m.blocks().len(), before + 1, "worker resend after dropped reply made one pane");
+    let calls_before_restart = m.calls("session.new_window");
+    assert_eq!(calls_before_restart.len(), 2, "worker automatically resent after dropped reply");
+    assert_eq!(calls_before_restart[0]["idempotency_key"], expected_key);
+    assert_eq!(calls_before_restart[1]["idempotency_key"], expected_key);
+    drop(w1);
+
+    // Restart the worker on the same journal directory and resend with the journaled key.
+    let adapter2 = api(&m).await;
+    let w2 = crate::worker::Worker::open(&state_dir, cfg, Arc::new(crate::worker::observe::Later::default()), adapter2).unwrap();
+    let persisted = w2.read(|t| t.launch(binding, 1)).unwrap().expect("launch survives worker restart");
+    let journaled_key = persisted.idempotency_key.as_deref().expect("idempotency_key survives restart");
+    assert_eq!(journaled_key, expected_key);
+    assert_eq!(w2.rex.create_key(binding, 1).as_deref(), Some(journaled_key));
+
+    let argv = argv();
+    let resend = w2.rex.create(&req("wheelhouse", "D-32", &argv, &Place::Tab, None, Some(journaled_key))).await;
+    let (_, _, block_after_restart) = made(&resend).expect("restarted worker resend succeeded");
+    assert_eq!(block_after_restart, first_block, "restarted worker resend returned the original pane");
+    assert_eq!(m.blocks().len(), before + 1, "still only one pane after restart resend");
+    let calls_after_restart = m.calls("session.new_window");
+    assert_eq!(calls_after_restart.len(), 3);
+    assert_eq!(calls_after_restart[2]["idempotency_key"], journaled_key, "restarted worker sent the journaled key");
+}

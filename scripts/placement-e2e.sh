@@ -219,8 +219,9 @@ w1=$(worker_of "$A1")
 w2=$(worker_of "$A2")
 w3=$(worker_of "$A3")
 w4=$(worker_of "$A4")
+[ "$w1" = studio ] && [ "$w2" = studio ] || fail "expected auto to fill origin (studio) first, got: $w1, $w2, $w3, $w4"
 distinct=$(printf '%s\n%s\n%s\n%s\n' "$w1" "$w2" "$w3" "$w4" | sort -u | wc -l | tr -d ' ')
-[ "$distinct" = 3 ] || fail "expected 4 auto runs to reach all 3 workers, got: $w1, $w2, $w3, $w4"
+[ "$distinct" = 3 ] || fail "expected 4 auto runs to spill across all 3 workers, got: $w1, $w2, $w3, $w4"
 why_auto=$(on a "$wh" run why "$A3" --json) || fail "wh run why auto"
 jq -e --arg w "$w3" '.stage == "placed" and (.text | contains($w))' <<<"$why_auto" >/dev/null || fail "why auto json: $why_auto"
 for r in "$A1" "$A2" "$A3" "$A4"; do
@@ -240,10 +241,10 @@ run_is "$RUN_IMP" queued || fail "impossible run left queued: $(on a "$wh" run s
 [ "$(panes_of a)" = 0 ] && [ "$(panes_of b)" = 0 ] && [ "$(panes_of c)" = 0 ] || fail "impossible run created a pane"
 
 why_imp_json=$(on a "$wh" run why "$RUN_IMP" --json) || fail "wh run why impossible json"
-jq -e '.stage == "eligibility" and (.candidates | length == 3) and (.candidates | all(.eligible == false))' <<<"$why_imp_json" >/dev/null ||
+jq -e '.stage == "eligibility" and .code == "missing_tool" and (.text | contains("cuda-99")) and (.candidates | length == 3) and (.candidates | all(.eligible == false))' <<<"$why_imp_json" >/dev/null ||
   fail "why impossible json: $why_imp_json"
 why_imp_text=$(on a "$wh" run why "$RUN_IMP") || fail "wh run why impossible text"
-grep -qi "cuda-99\|label\|eligible\|waiting" <<<"$why_imp_text" || fail "why impossible text: $why_imp_text"
+grep -q "no worker has cuda-99" <<<"$why_imp_text" || fail "why impossible text missing 'no worker has cuda-99': $why_imp_text"
 on a "$wh" run cancel "$RUN_IMP" --json </dev/null >/dev/null || fail "cancel impossible run"
 until_ "impossible run ends" 20 run_is "$RUN_IMP" ended
 ok "impossible requirement stayed queued with stage=eligibility across all 3 workers"
@@ -259,6 +260,8 @@ WAIT_ALIAS=$(grep -oE 'S-[0-9]+/r[0-9]+' <<<"$wait_out" | head -1)
 [ -n "$WAIT_ALIAS" ] || fail "wait output missing alias: $wait_out"
 RUN_FEED=$(on a "$wh" run show "$WAIT_ALIAS" --json | jq -r .run)
 run_is "$RUN_FEED" running || fail "--wait returned before running"
+ls_running=$(on a "$wh" run ls --json) || fail "wh run ls --json (running)"
+jq -e --arg r "$RUN_FEED" '.runs | any(.run == $r and .status == "running")' <<<"$ls_running" >/dev/null || fail "wh run ls --json missed running $RUN_FEED: $ls_running"
 
 follow_log="$t/follow.jsonl"
 on a "$wh" run follow "$RUN_FEED" --json >"$follow_log" 2>&1 &
@@ -270,9 +273,11 @@ follow_rc=0
 wait "$follow_pid" || follow_rc=$?
 [ "$follow_rc" = 4 ] || fail "wh run follow expected exit 4 (canceled), got $follow_rc: $(cat "$follow_log")"
 jq -s -e 'any(.status == "running") and any(.status == "ended" and .outcome == "canceled")' "$follow_log" >/dev/null || fail "wh run follow missed lifecycle transitions: $(cat "$follow_log")"
+ls_ended=$(on a "$wh" run ls --all --json) || fail "wh run ls --all --json"
+jq -e --arg r "$RUN_FEED" '.runs | any(.run == $r and .status == "ended" and .outcome == "canceled")' <<<"$ls_ended" >/dev/null || fail "wh run ls --all --json missed ended $RUN_FEED: $ls_ended"
 
 chg=$(api "/api/v1/changes?cursor=$cursor") || fail "changes after cursor $cursor"
 jq -e --arg r "$RUN_FEED" '.changes | any(.subject.kind == "run" and .subject.run == $r)' <<<"$chg" >/dev/null || fail "changes missed $RUN_FEED: $chg"
-ok "wh run start --wait, wh run follow, and /api/v1/snapshot -> /api/v1/changes verified"
+ok "wh run start --wait, wh run ls --json, wh run follow, and /api/v1/snapshot -> /api/v1/changes verified"
 
 printf '\nplacement e2e: PASS\n'
