@@ -526,3 +526,16 @@ async fn r5_n4_launch_of_checks_process_name_when_mirror_pid_is_none() {
     let st = app.oneshot(req).await.unwrap().status().as_u16();
     assert_eq!(st, 403, "mismatched mirror process name with pid: None must be refused 403");
 }
+
+/// r5-N5: `may_register` accepts the caller's own pid or its direct parent,
+/// never a grandparent or higher ancestor.
+#[test]
+fn r5_n5_may_register_allows_direct_parent_only() {
+    use crate::worker::local::{Ancestry, may_register};
+    // 1 <- 10 (shell) <- 20 (subshell) <- 25 (curl)
+    let t: Ancestry = [(1, (0, "launchd")), (10, (1, "bash")), (20, (10, "bash")), (25, (20, "curl"))].into_iter().map(|(p, (pp, n))| (p, (pp, n.to_string()))).collect();
+    assert!(may_register(&t, 25, 25), "its own");
+    assert!(may_register(&t, 25, 20), "direct parent");
+    assert!(!may_register(&t, 25, 10), "grandparent must be refused");
+    assert!(!may_register(&t, 25, 1), "init must be refused");
+}

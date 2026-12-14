@@ -330,19 +330,24 @@ play_wrapper() { # session block pid argv...
 }
 
 play_wrapper_loop() { # session block pid argv...
-  local sid=$1 b=$2 pid=$3 corr="" sock="" stage=register out code body launch="" deadline
+  local sid=$1 b=$2 pid=$3 corr="" sock="" stage=register out code body launch="" deadline resp payload
   shift 3
   # This shell's own pid (bash 3.2 has no BASHPID: an exec'd sh's parent is
   # this subshell), which it registers and the pane shows.
   pid=$(exec sh -c 'echo $PPID')
+  resp="$world.$pid.resp"
+  trap 'rm -f "$resp"' EXIT
   edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
     (.pid = $p | .records |= map(if .id == "wh" then .owner.pid = $p else . end))' --arg s "$sid" --arg b "$b" --argjson p "$pid" || true
   while [ $# -gt 0 ]; do
     case $1 in --correlation) corr=$2; shift ;; --socket) sock=$2; shift ;; esac
     shift
   done
-  call() { # route body: the reply's body, then its status on a line of its own
-    curl -sS -m 30 --unix-socket "$sock" -H 'content-type: application/json' -X POST -d "$2" -w '\n%{http_code}' "http://localhost/worker/local/v1/$1" 2>/dev/null || printf '\n000'
+  # Run curl directly (no command-substitution subshell) so its direct parent
+  # pid is $pid, matching /register's direct-parent rule (r5-N5).
+  call() { # route body: sets $out to the reply's body plus status on the last line
+    curl -sS -m 30 --unix-socket "$sock" -H 'content-type: application/json' -X POST -d "$2" -w '\n%{http_code}' "http://localhost/worker/local/v1/$1" >"$resp" 2>/dev/null || printf '\n000' >"$resp"
+    out=$(cat "$resp")
   }
   close() {
     edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]
@@ -351,11 +356,20 @@ play_wrapper_loop() { # session block pid argv...
   }
   deadline=$(($(date +%s) + 120))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    [ -e "$world" ] || return 0
+    [ -e "$world" ] || { rm -f "$resp"; return 0; }
     case $stage in
-      register) out=$(call register "$(jq -nc --arg c "$corr" --arg b "$b" --argjson p "$pid" '{correlation: $c, block: $b, pid: $p}')") ;;
-      activate) out=$(call activate "$(jq -nc --arg c "$corr" '{correlation: $c}')") ;;
-      exec) out=$(call exec "$(jq -nc --arg c "$corr" '{correlation: $c, ok: true}')") ;;
+      register)
+        payload=$(jq -nc --arg c "$corr" --arg b "$b" --argjson p "$pid" '{correlation: $c, block: $b, pid: $p}')
+        call register "$payload"
+        ;;
+      activate)
+        payload=$(jq -nc --arg c "$corr" '{correlation: $c}')
+        call activate "$payload"
+        ;;
+      exec)
+        payload=$(jq -nc --arg c "$corr" '{correlation: $c, ok: true}')
+        call exec "$payload"
+        ;;
     esac
     code=${out##*$'\n'}
     body=${out%$'\n'*}
@@ -369,17 +383,19 @@ play_wrapper_loop() { # session block pid argv...
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
           (.process = $n | .argv = ($l.argv // .argv) | .cwd = ($l.cwd // .cwd) | .records = [{state: "idle", app: (if $n == "claude" then "claude-code" else $n end), updated_at: $at}])' \
           --arg s "$sid" --arg b "$b" --arg n "$app" --argjson l "$launch" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+        rm -f "$resp"
         # The agent: alive while its pane is, so the pane's pid stays this
         # shell's, never another process's.
         while [ -e "$world" ] && grep -q "\"$b\"" "$world" 2>/dev/null; do sleep 1; done
         return 0
         ;;
-      *:404 | *:409 | *:410) close; return 0 ;;
+      *:404 | *:409 | *:410) close; rm -f "$resp"; return 0 ;;
       exec:*) stage=activate; sleep 0.3 ;;
       *) sleep 0.3 ;;
     esac
   done
   close
+  rm -f "$resp"
 }
 
 # Whether a new pane's argv is Fleet v2's wrapper (`<wh> __activate …`) to

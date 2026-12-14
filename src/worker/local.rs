@@ -665,11 +665,11 @@ async fn ancestry() -> Ancestry {
         .collect()
 }
 
-/// `/register`'s rule (M2-C r2): the pid a wrapper registers is the
-/// caller's own, or one of its ancestors' (fake-rex's played wrapper is a
-/// shell whose `curl` child calls). Live or not, nothing else.
+/// `/register`'s rule (M2-C r2, r5-N5): the pid a wrapper registers is the
+/// caller's own, or its direct parent's (fake-rex's played wrapper is a
+/// shell whose direct `curl` child calls). Live or not, nothing else.
 pub fn may_register(anc: &Ancestry, caller: i32, pid: i32) -> bool {
-    caller == pid || (anc.contains_key(&pid) && descends(anc, caller, pid))
+    caller == pid || (anc.contains_key(&pid) && anc.get(&caller).is_some_and(|&(pp, _)| pp == pid))
 }
 
 /// `/activate`'s rule (M2-C r2): the registered wrapper is live, and the
