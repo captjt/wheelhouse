@@ -225,7 +225,7 @@ pub async fn serve(shared: Shared) -> Result<()> {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("Wheelhouse on http://{addr}");
-        axum::serve(tcp, app.clone()).await.context("http")
+        crate::peer::serve_http(tcp, app.clone()).await.context("http")
     };
     let on_tailnet = async {
         let Some(addr) = crate::tailnet::listen_addr() else { return std::future::pending::<Result<()>>().await };

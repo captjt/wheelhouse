@@ -1,9 +1,12 @@
-//! An agent never answers its own permission prompt (S-30's security
-//! follow-up): on the socket, a caller descended from an agent pane's
-//! process is refused, and the owner's call from a plain terminal goes
-//! through; the loopback and tailnet listeners can't tell, and pass.
+//! An agent never answers a permission prompt or changes Settings (S-30's
+//! security follow-up): on both the Unix socket and loopback HTTP, a caller
+//! descended from an agent pane's process is refused, while the owner's call
+//! from a plain terminal or app goes through. On the socket, a dead or
+//! missing peer fails closed; on loopback, a mapping failure is allowed and
+//! logged once.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -12,45 +15,90 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 
 #[test]
-fn only_a_prompts_answer_is_checked() {
+fn only_a_prompts_answer_or_settings_write_is_checked() {
     for (m, p, want) in [
-        (Method::POST, "/api/dockets/D-12/approve", true),
-        (Method::POST, "/api/dockets/D-12/deny", true),
-        (Method::POST, "/api/dockets/D-12/pick", true),
-        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/answer", true),
-        (Method::GET, "/api/dockets/D-12/picker", false),
-        (Method::POST, "/api/dockets/D-12/note", false),
-        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", false),
-        (Method::GET, "/api/dockets/D-12/approve", false),
+        (Method::POST, "/api/dockets/D-12/approve", Some(Guarded::Prompt)),
+        (Method::POST, "/api/dockets/D-12/deny", Some(Guarded::Prompt)),
+        (Method::POST, "/api/dockets/D-12/pick", Some(Guarded::Prompt)),
+        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/answer", Some(Guarded::Prompt)),
+        (Method::POST, "/api/settings", Some(Guarded::Settings)),
+        (Method::POST, "/api/settings/doc", Some(Guarded::Settings)),
+        (Method::POST, "/api/settings/doc/reset", Some(Guarded::Settings)),
+        (Method::POST, "/api/settings/migrate", Some(Guarded::Settings)),
+        (Method::POST, "/api/settings/history/restore", Some(Guarded::Settings)),
+        (Method::POST, "/api/build/settings", Some(Guarded::Settings)),
+        (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
+        (Method::GET, "/api/settings", None),
+        (Method::GET, "/api/settings/schema", None),
+        (Method::POST, "/api/settings/lua", None),
+        (Method::GET, "/api/dockets/D-12/picker", None),
+        (Method::POST, "/api/dockets/D-12/note", None),
+        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", None),
+        (Method::GET, "/api/dockets/D-12/approve", None),
     ] {
-        assert_eq!(answers_a_prompt(&m, p), want, "{m} {p}");
+        assert_eq!(guarded(&m, p), want, "{m} {p}");
     }
 }
 
 #[test]
 fn a_process_descends_from_its_parents_up_to_launchd() {
-    let t = table("  1     0\n 400     1\n 500   400\n 600   500\n 700     1\nnot a line\n");
+    let t = table(
+        "  1     0 /sbin/launchd\n 400     1 /bin/zsh\n 500   400 /usr/local/bin/claude\n 600   500 /usr/bin/curl\n 700     1 /Applications/Safari.app/Contents/MacOS/Safari\nnot a line\n",
+    );
     assert_eq!(t.len(), 5);
-    let agents: BTreeMap<u32, String> = [(500, "D-12".to_string())].into();
-    assert_eq!(descends(600, &t, &agents).as_deref(), Some("D-12"), "a child of the agent");
-    assert_eq!(descends(500, &t, &agents).as_deref(), Some("D-12"), "the agent itself");
-    assert_eq!(descends(400, &t, &agents), None, "its parent");
-    assert_eq!(descends(700, &t, &agents), None, "another tree");
-    assert_eq!(descends(9999, &t, &agents), None, "not in the table");
+    let agents: BTreeMap<u32, AgentProc> = [(500, AgentProc { pane: "D-12".to_string(), name: None })].into();
+    assert_eq!(descends(600, &t, &agents), PeerCheck::Agent("D-12".into()), "a child of the agent");
+    assert_eq!(descends(500, &t, &agents), PeerCheck::Agent("D-12".into()), "the agent itself");
+    assert_eq!(descends(400, &t, &agents), PeerCheck::Other, "its parent");
+    assert_eq!(descends(700, &t, &agents), PeerCheck::Other, "another tree");
+    assert_eq!(descends(9999, &t, &agents), PeerCheck::NotFound, "not in the table: fails closed");
 }
 
-/// A hub with one agent pane on this Mac whose process is `pid`, its
-/// router served on a socket that knows each caller.
+/// Nit (mirror.rs:85): a status record's reporter carries its process name,
+/// so if that pid exits and is reused by another program, the unrelated
+/// tree isn't refused.
+#[test]
+fn a_reused_owner_pid_with_another_name_is_not_refused() {
+    let t = table(
+        "  1     0 /sbin/launchd\n 500     1 /Applications/Safari.app/Contents/MacOS/Safari\n 600   500 /usr/bin/curl\n 700     1 /usr/local/bin/claude\n 800   700 /usr/bin/curl\n",
+    );
+    let agents: BTreeMap<u32, AgentProc> =
+        [(500, AgentProc { pane: "D-12".into(), name: Some("claude".into()) }), (700, AgentProc { pane: "D-13".into(), name: Some("claude".into()) })].into();
+    assert_eq!(descends(600, &t, &agents), PeerCheck::Other, "pid 500 is Safari now, not claude");
+    assert_eq!(descends(800, &t, &agents), PeerCheck::Agent("D-13".into()), "pid 700 is still claude");
+}
+
+#[test]
+fn lsof_and_proc_net_tcp_parsers_find_the_client_pid() {
+    let peer: SocketAddr = "127.0.0.1:62195".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:62194".parse().unwrap();
+    let lsof = "p95891\nf4\nn127.0.0.1:62195->127.0.0.1:62194\nf5\nn127.0.0.1:62194->127.0.0.1:62195\np99000\nf3\nn127.0.0.1:62194->127.0.0.1:62195\n";
+    assert_eq!(parse_lsof_pids(lsof, peer, local), vec![95891]);
+
+    let proc_line = format!(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {} {} 01 00000000:00000000 00:00000000 00000000   501        0 424242 1 0000\n",
+        proc_net_addr(peer),
+        proc_net_addr(local)
+    );
+    assert_eq!(parse_proc_net_inode(&proc_line, peer, local), Some(424242));
+    assert_eq!(parse_proc_net_inode(&proc_line, local, peer), None);
+}
+
+/// A hub with one agent pane on this Mac whose process is `pid`, served on
+/// both a Unix socket and a loopback TCP listener.
 struct Hub {
     _dir: crate::hub::TestDir,
     sock: PathBuf,
+    http_addr: SocketAddr,
     shared: Shared,
-    task: tokio::task::JoinHandle<()>,
+    unix_task: tokio::task::JoinHandle<()>,
+    http_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Hub {
     fn drop(&mut self) {
-        self.task.abort();
+        self.unix_task.abort();
+        self.http_task.abort();
     }
 }
 
@@ -73,12 +121,18 @@ impl Hub {
             core.mirror.panes.insert("block:92".into(), shell);
         }
         let sock = dir.0.join("h.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let unix = tokio::net::UnixListener::bind(&sock).unwrap();
         let app = crate::server::router(shared.clone());
-        let task = tokio::spawn(async move {
-            let _ = serve(listener, app).await;
+        let unix_app = app.clone().layer(axum::Extension(OnSocket));
+        let unix_task = tokio::spawn(async move {
+            let _ = serve(unix, unix_app).await;
         });
-        Hub { _dir: dir, sock, shared, task }
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = tcp.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            let _ = serve_http(tcp, app).await;
+        });
+        Hub { _dir: dir, sock, http_addr, shared, unix_task, http_task }
     }
 }
 
@@ -100,9 +154,24 @@ async fn post(sock: &std::path::Path, path: &str, body: &str) -> (u16, String) {
     (status, out)
 }
 
+/// One request over loopback HTTP from this process: its status and body.
+async fn post_http(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        addr.port(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
 /// The agent's process calling, or one under it: 403 on approve, deny,
-/// pick and an answer by binding, each in its route's shape, and nothing
-/// answered.
+/// pick, an answer by binding, and Settings writes, each in its route's
+/// shape, and nothing answered or changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_descended_caller_is_refused() {
     let hub = Hub::new(std::process::id()).await;
@@ -116,6 +185,9 @@ async fn an_agent_descended_caller_is_refused() {
     let (status, body) = post(&hub.sock, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/answer", "{}").await;
     assert_eq!(status, 403, "{body}");
     assert!(body.contains(r#""code":"forbidden""#) && body.contains(AGENT_ANSWER), "the owner API's shape: {body}");
+    let (status, body) = post(&hub.sock, "/api/settings", &json!({ "review": { "max_rounds": 4 } }).to_string()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(r#""error":"An agent can't change Settings; you do""#), "{body}");
 
     // A process under it (a tool the agent ran) is refused as well.
     let sock = hub.sock.clone();
@@ -131,15 +203,123 @@ async fn an_agent_descended_caller_is_refused() {
     if let Ok(out) = out {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "403", "curl, a child of the agent's process");
     }
-    // A route that answers no prompt isn't checked.
+    // A route that answers no prompt and writes no Settings isn't checked.
     let (status, _) = post(&hub.sock, "/api/dockets/D-12/note", &json!({ "text": "hi" }).to_string()).await;
     assert_ne!(status, 403);
     drop(hub.shared.lock());
 }
 
+/// Review r1 SF1: a process under an agent connects to the Unix socket,
+/// forks a child, and exits; the child sends an approve on the inherited
+/// socket once the connecting pid is gone from `ps`. The hub fails closed
+/// with 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_peer_pid_is_refused() {
+    let hub = Hub::new(std::process::id()).await;
+    let out = hub._dir.0.join("detach.out");
+    let script = hub._dir.0.join("detach.py");
+    std::fs::write(
+        &script,
+        r#"import os, socket, sys, time
+sock_path, out_path, body = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+if os.fork() > 0:
+    os._exit(0)
+time.sleep(0.5)
+req = ("POST /api/dockets/D-12/approve HTTP/1.1\r\nhost: 127.0.0.1:7500\r\nx-wheelhouse: 1\r\n"
+       "content-type: application/json\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s") % (len(body), body)
+s.sendall(req.encode())
+data = b""
+while True:
+    b = s.recv(65536)
+    if not b: break
+    data += b
+open(out_path, "w").write(data.decode(errors="replace"))
+"#,
+    )
+    .unwrap();
+    let (sock, o, sc) = (hub.sock.clone(), out.clone(), script.clone());
+    let st = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/python3")
+            .args(["-I"])
+            .arg(&sc)
+            .arg(&sock)
+            .arg(&o)
+            .arg(seen())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(st.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !out.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let got = std::fs::read_to_string(&out).unwrap_or_default();
+    let status: u16 = got.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    assert_eq!(status, 403, "dead peer pid must fail closed: {got}");
+}
+
+/// Review r1 SF2: loopback HTTP gets the same check for prompt answers and
+/// Settings writes: an agent-descended caller gets 403, while a plain
+/// caller goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_agent_is_refused_and_a_plain_caller_passes() {
+    let hub = Hub::new(std::process::id()).await;
+    let (status, body) = post_http(hub.http_addr, "/api/dockets/D-12/approve", &seen()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(r#""error":"An agent can't answer a permission prompt; you do""#), "{body}");
+    let (status, body) = post_http(hub.http_addr, "/api/settings", &json!({ "review": { "max_rounds": 4 } }).to_string()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(r#""error":"An agent can't change Settings; you do""#), "{body}");
+
+    // A plain process (not descended from the agent pane) passes over loopback.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain = Hub::new(other.id()).await;
+    let (status, body) = post_http(plain.http_addr, "/api/dockets/D-12/approve", &seen()).await;
+    assert_ne!(status, 403, "{body}");
+    assert!(!body.contains("An agent can't answer"), "{body}");
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// Review r1 SF2: if loopback port-to-pid mapping fails, the request is
+/// allowed and the failure is logged (never locking out browsers or the Mac app).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_mapping_failure_is_allowed_and_logged() {
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:2".parse().unwrap();
+    let agents: BTreeMap<u32, AgentProc> = [(std::process::id(), AgentProc { pane: "D-12".into(), name: None })].into();
+    let mut logged = Vec::new();
+    let res = check_loopback_with(peer, local, &agents, |_, _| Err(anyhow::anyhow!("lsof unavailable")), || Ok(BTreeMap::new()), |why| logged.push(why.to_string()));
+    assert_eq!(res, None, "mapping failure allows the request");
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("lsof unavailable"), "{logged:?}");
+
+    // End-to-end through the middleware with a TcpPeer whose socket does not exist.
+    use tower::ServiceExt;
+    let hub = Hub::new(std::process::id()).await;
+    let app = crate::server::router(hub.shared.clone()).layer(axum::Extension(ConnectInfo(TcpPeer { peer, local })));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/dockets/D-12/approve")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(seen()))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_ne!(res.status().as_u16(), 403, "loopback mapping failure must not lock out the owner");
+    assert!(LOOPBACK_LOGGED.load(Ordering::Relaxed), "mapping failure was logged");
+}
+
 /// The owner's call from a plain terminal (no agent pane above it) reaches
-/// the route, which answers as it always did; and the loopback and tailnet
-/// listeners, which can't tell who's calling, are as they were.
+/// the route, which answers as it always did; and the tailnet listener
+/// (no local peer to read) is as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owners_call_from_a_terminal_goes_through() {
     let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
@@ -150,7 +330,7 @@ async fn the_owners_call_from_a_terminal_goes_through() {
     let _ = other.kill();
     let _ = other.wait();
 
-    // Loopback: the same request with no socket peer passes the check.
+    // Tailnet / router without ConnectInfo: passes the local-process check.
     let hub = Hub::new(std::process::id()).await;
     use tower::ServiceExt;
     let req = axum::http::Request::builder()
@@ -187,7 +367,7 @@ async fn the_socket_without_a_peer_fails_closed() {
 }
 
 /// The agent pids: a tracked or agent pane's foreground process and its
-/// records' reporters, on this Mac only.
+/// records' reporters (with their names), on this Mac only.
 #[test]
 fn agent_pids_are_this_macs_agent_panes() {
     let mut core = crate::hub::test_core();
@@ -206,4 +386,6 @@ fn agent_pids_are_this_macs_agent_panes() {
     core.mirror.panes.insert("block:93".into(), far);
     let pids = agent_pids(&core);
     assert_eq!(pids.keys().copied().collect::<Vec<_>>(), [4100, 4101]);
+    assert_eq!(pids[&4100].name, None);
+    assert_eq!(pids[&4101].name.as_deref(), Some("wh"));
 }

@@ -37,13 +37,20 @@ Inbox row), Approve is offered only for one short line; anything longer
 opens where it's shown whole. The Mac's banner buttons work only on an
 unlocked Mac.
 
-**An agent can't answer its own prompt.** On the hub's socket, the kernel
-says which process is calling. An approve, deny or pick (or an answer by
-binding) from a process that runs under one of this Mac's agent panes is
-refused: "An agent can't answer a permission prompt; you do." That covers
-an agent's own `wh`, `curl` and the tools it starts. The app's listeners
-on 127.0.0.1 and the tailnet can't tell which process is calling, so they
-answer as before.
+**An agent can't answer a permission prompt or change Settings.** On the
+hub's Unix socket, the kernel says which process is calling. On the loopback
+HTTP listener (`127.0.0.1`), the hub maps the connection's TCP port to its
+owning process (`lsof` on macOS, `/proc/net/tcp` on Linux). Any approve,
+deny or pick (or answer by binding) for any permission prompt, and any
+Settings write (`/api/settings*`, `/api/build/settings`, `/api/review/settings`),
+from a process running under one of this Mac's agent panes is refused with
+403: "An agent can't answer a permission prompt; you do." or "An agent can't
+change Settings; you do." That covers an agent's own `wh`, `curl` and the
+tools it starts. On the Unix socket, an unknown or already-exited peer
+process fails closed. On loopback, if the port-to-process lookup fails, the
+request is allowed and logged once so browsers and the Mac app are never
+locked out. The tailnet listener can't tell which remote process is calling,
+so it answers as before.
 
 **What agents and PRs write can't run in the app.** Agent turns, messages,
 PR descriptions, review drafts and Linear text are Markdown. Wheelhouse
@@ -169,11 +176,15 @@ reviews. Running as you, an agent can:
 - undo the environment the wall sets up, and push with your credentials;
 - call the hub's API on 127.0.0.1 or its socket, the way the app and `wh`
   do. A caller that doesn't say which pane it's in counts as you, so it
-  can post reviews or start agents, and can approve prompts over
-  127.0.0.1, or from a process it detached from its own (a daemon, a
-  launchd job), which the socket's check doesn't see. It can change
-  Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
-  guide or brief. Settings refuses what reaches outside the wall: agents'
+  can post reviews or start agents. The process-tree check stops an agent's
+  direct tools from answering prompts or writing Settings over the socket
+  or 127.0.0.1, but gaps remain:
+  - a process an agent detached from its tree (a daemon, a launchd job);
+  - an agent running a command in a fresh pane through `rex` or `hc`;
+  - a worker Mac calling the Studio's tailnet listener as the owner;
+  - Herdr terminals (Herdr records carry no pid; Herdr is being dropped).
+  When a Settings write does get through (docs/settings.md), Settings
+  still refuses what reaches outside the wall: agents'
   programs and args, any extra argument to an agent but a model (`--model
   X` or `-m X`), `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
   functions, and writing or restoring `review.lua` or `build.lua` over the
