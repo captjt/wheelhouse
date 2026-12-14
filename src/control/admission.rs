@@ -97,10 +97,10 @@ impl Admission {
 }
 
 /// The project key the per-project cap counts by (§18.2): `repo:<owner/name>`
-/// for a Git workspace, `folder:<path>` for a folder. Normalization maps a
-/// folder inside a configured checkout to its repo (M3-B).
+/// for a Git workspace or a folder inside a configured checkout, and
+/// `folder:<path>` for any other folder.
 pub fn project_key(spec: &RunSpec) -> String {
-    crate::control::store::project_of(spec)
+    crate::control::normalize::project(spec, &crate::control::normalize::checkouts())
 }
 
 /// What a 429 says the project is: `acme/api`, or a folder's path.

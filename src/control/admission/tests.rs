@@ -270,3 +270,41 @@ fn v_run(h: &crate::control::dispatch::tests::Scratch, request: &str) -> Value {
     let run: String = h.shared.lock().store.conn().query_row("SELECT run_id FROM exec_requests WHERE request_id = ?1", [request], |r| r.get(0)).unwrap();
     Value::String(run)
 }
+
+/// §20.1 (M3r1-S18): `project_key` runs through `normalize::project`, so a
+/// Git run keys as `repo:<owner/name>` and hits that repo's per-project cap.
+#[tokio::test]
+async fn a_git_run_hits_its_repos_per_project_cap() {
+    let shared = Shared::new(core());
+    let mut git_spec = spec_a();
+    git_spec.workspace = crate::execution::spec::WorkspaceSpec::Git {
+        repo: "acme/api".into(),
+        base: None,
+        head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+        mode: crate::execution::spec::IsolationMode::Isolated,
+        lineage: None,
+    };
+    git_spec.placement = crate::execution::spec::Placement::Auto { requires: Default::default() };
+    assert_eq!(project_key(&git_spec), "repo:acme/api");
+    let placing = accept::Placing { project: Some("repo:acme/api".into()), origin_worker: None };
+    accept::submit_with(&mut shared.lock(), &submission(git_spec.clone(), "b1000000000000000000000000000001"), &placing).unwrap();
+    accept::submit_with(&mut shared.lock(), &submission(git_spec, "b1000000000000000000000000000002"), &placing).unwrap();
+
+    shared.admission().pin(AdmissionSetting { queued_per_project: 2, ..OFF });
+    let body = json!({
+        "v": 1,
+        "request_id": "b1000000000000000000000000000003",
+        "spec": {
+            "v": 1,
+            "target": { "kind": "new_docket" },
+            "role": { "kind": "agent" },
+            "agent": { "app": "claude-code" },
+            "workspace": { "kind": "git", "repo": "acme/api", "head": "2".repeat(40), "mode": "isolated" },
+            "placement": { "mode": "auto" }
+        }
+    });
+    let (status, after, v) = post_run(&shared, &body).await;
+    assert_eq!(status, 429, "{v}");
+    assert_eq!(v["error"]["message"], "acme/api has 2 runs waiting: try again in a few seconds.");
+    assert!(after.is_some());
+}
