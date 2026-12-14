@@ -35,11 +35,16 @@ pub struct End {
     /// R4 may queue the run again: it ended `not_started` for a reason a
     /// new attempt may not meet (a decline, an expired offer, a new boot).
     pub retryable: bool,
+    /// R4 counts the requeue against `MAX_REQUEUES` (§27.2). Uncounted:
+    /// `contended`, `withdrawn` (A3w), a grant decline, a decline from a
+    /// worker now draining, and a per-worker permanent failure while
+    /// another candidate exists (M3r1-S3, S4).
+    pub counted: bool,
 }
 
 impl End {
     pub fn new(outcome: Outcome, reason: ReasonCode) -> Self {
-        End { outcome, reason, exit: None, receipt: None, retryable: false }
+        End { outcome, reason, exit: None, receipt: None, retryable: false, counted: true }
     }
 }
 
@@ -64,6 +69,12 @@ pub struct Effects {
     pub hold: bool,
     /// What ended it, said on its `run ended`: `share` (V11d).
     pub via: Option<&'static str>,
+    /// The queue reason R4 writes when it requeues the run (A3w's
+    /// `withdrawn`, M3r1 notes: the edge that requeues writes the reason).
+    pub queue: Option<(ReasonCode, String)>,
+    /// The edge's time, the hub's clock's (§18.14): its `ended_at`, which
+    /// row 0 reads, and its rows' `updated_at`. None: the system clock.
+    pub at: Option<String>,
 }
 
 /// What `apply` committed.
@@ -83,7 +94,7 @@ pub struct Applied {
 /// here, so the caller's transaction refuses (`/exec`'s 409, N1). Any other
 /// edge's entries wait in `exec_record_outbox` while the pen is away (V2).
 pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, step: Step, fx: Effects) -> Result<Applied> {
-    let at = crate::time::now_ms();
+    let at = fx.at.clone().unwrap_or_else(crate::time::now_ms);
     let c = tx.conn();
     let me = a.attempt_ref();
     let binding = cs::binding_of(c, me)?;
@@ -144,24 +155,40 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if step.edge == Edge::A2 {
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
+    // §18.7, §18.9: a suspended agent is no load, so A16 releases its slot
+    // and keeps its permits and workspace. Any edge out of Suspended to a
+    // phase that charges a slot (woken: A17, A17w; Unknown: A22;
+    // Quarantined: A26; Stopping: A20) charges it again, whatever else its
+    // worker took meanwhile: Unknown and Quarantined are never a free slot.
+    if let Some(w) = a.worker_id {
+        if step.edge == Edge::A16 {
+            cs::release_class(c, me, &cs::slot_class(w), &at)?;
+        } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended && step.to.charges_slot() {
+            let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
+            cs::allocate(c, me, &cs::slot_class(w), slots, "claimed", &at)?;
+        }
+    }
 
     // Its run, while it's the run's current attempt (a late one never moves it).
     let mut r = run.clone();
     if run.current_n == Some(a.n) {
         if ended {
             let end = fx.end.as_ref().expect("checked above");
-            // Every requeue here counts until M3-B tells them apart (§27.2).
-            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues, counted: true };
+            // §27.2: an uncounted requeue passes whatever the count, and
+            // keeps `requeues`; every R4 keeps `queue_seq` and `queued_at`
+            // (M3r1-S5): the row's are carried as they are.
+            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues, counted: end.counted };
             let rs = tr::run_step(&tr::Run { status: run.status, desired: run.desired, outcome: run.outcome }, &ev, Actor::Control).map_err(|e| anyhow!("{}: {e}", run.alias()))?;
             if rs.edge == tr::RunEdge::R4 {
                 r.status = RunStatus::Queued;
-                r.requeues += 1;
-                r.queue = Some(Queue {
-                    code: end.reason,
-                    text: format!("attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason)),
-                    since: at.clone(),
-                    stage: None,
-                });
+                if end.counted {
+                    r.requeues += 1;
+                }
+                let (code, text) = fx
+                    .queue
+                    .clone()
+                    .unwrap_or_else(|| (end.reason, format!("Waiting · attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason).replace('_', " "))));
+                r.queue = Some(Queue { code, text, since: at.clone(), stage: Some(crate::scheduler::stage_of(code)) });
                 r.outcome = None;
             } else {
                 r.status = RunStatus::Ended;
@@ -260,6 +287,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             d["attempt"] = json!(a.n);
             put(tx, s, entry("release", d, Vec::new()), true)?;
         }
+        // A3w's withdrawal of an offer that never started puts nothing on
+        // the record (`m3/withdraw.json`): the run goes on, queued again.
+        let quiet = step.edge == Edge::A3w && end.outcome == Outcome::NotStarted;
         let mut d = observed("ended");
         d["outcome"] = Value::String(cs::word(&end.outcome));
         d["reason"] = Value::String(cs::word(&end.reason));
@@ -274,7 +304,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
+        if !quiet {
+            put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
+        }
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only while its pen is here: a status
         // isn't queued (§6.2).
@@ -304,7 +336,15 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             && a.kind.dispatched()
             && let Some(w) = a.worker_id
         {
-            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace: None });
+            // A pane that outlives its attempt (a new session in it, `wh leave`,
+            // `wh join` elsewhere, a cancel that keeps it) still has the person's
+            // terminal in the workspace: the worker keeps it `retained`, then
+            // sweeps it after 7 days (§18.11, M3-I's line). A cancel that closes
+            // the pane ends from Stopping, and releases it.
+            let keeps_pane = matches!(end.reason, ReasonCode::NewSession | ReasonCode::Left | ReasonCode::JoinedElsewhere)
+                || (matches!(end.reason, ReasonCode::CanceledByOwner | ReasonCode::CanceledByController) && a.phase != AttemptPhase::Stopping);
+            let workspace = keeps_pane.then_some(wire::WorkspaceDisposition::Retained);
+            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace });
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(me), Some(next.revision), body, &at)?;
         }
     }
@@ -504,6 +544,9 @@ pub enum Disposition {
     Conflict,
     /// The same event again (a lost acknowledgment): its first disposition stands.
     Duplicate,
+    /// At or below its stream's floor, its row compacted away (§21.6):
+    /// acknowledged, admitted nowhere, nothing stored.
+    Stale,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -551,6 +594,7 @@ pub fn conflict_key(s: &Stream) -> String {
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
     let Principal::Worker { worker, .. } = *principal else { bail!("providers come with M2") };
+    let at = core.clock.wall();
     let (out, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let mut out = Batch::default();
         let mut stopped: Vec<String> = Vec::new();
@@ -592,6 +636,13 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 out.taken.push(conflict(tx, s, ev, worker, &tag)?);
                 continue;
             }
+            // §21.6 (M3-D's line): a resend at or below the stream's floor,
+            // its row compacted away, is acknowledged and admits nothing.
+            if crate::control::compact::below_floor(tx.conn(), &tag, &key, ev.seq)? {
+                say!("runs: {tag} {key} #{}: at or below the stream's floor, acknowledged (below_floor)", ev.seq);
+                out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Stale, reason: Some(ReasonCode::BelowFloor) });
+                continue;
+            }
             if ev.seq != committed + 1 {
                 stopped.push(key.clone());
                 out.need.push(wire::Need { stream: ev.stream.clone(), from_seq: committed + 1 });
@@ -629,7 +680,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             // Nothing in a worker's event fails the batch, only the
             // database: what fails on it is refused, and its part of the
             // transaction undone (B-2).
-            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev)) {
+            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev, &at)) {
                 Ok(x) => x,
                 Err(e) if from_the_database(&e) => return Err(e),
                 Err(e) => {
@@ -720,7 +771,7 @@ fn refused(r: ReasonCode) -> Result<One> {
 }
 
 /// One event in its place: its checks, its edge, and what follows it.
-fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent) -> Result<One> {
+fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
     }
@@ -768,18 +819,20 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
     let binding = cs::binding_of(c, me)?;
     let binds = cs::binds_of(c, me)?;
     // The facts a guard reads, and the checks the guards don't make (§4.2's Guard column).
-    let mut fx = Effects::default();
+    let mut fx = Effects { at: Some(at.to_string()), ..Default::default() };
     let event = match &body {
         EventBody::Reserved { offer, .. } | EventBody::Declined { offer, .. } if a.offer_id != Some(*offer) => return refused(ReasonCode::IdentityConflict),
         EventBody::Reserved { .. } => Event::Reserved,
         EventBody::Declined { reason, permanent, .. } => {
-            fx.end = Some(End { retryable: !*permanent, ..End::new(Outcome::NotStarted, *reason) });
+            let (retryable, counted) = declined_fate(c, &run, worker, *reason, *permanent)?;
+            fx.end = Some(End { retryable, counted, ..End::new(Outcome::NotStarted, *reason) });
             Event::Declined
         }
         EventBody::Preparing { .. } => Event::Preparing,
         EventBody::Prepared { .. } => Event::Prepared,
         EventBody::PrepareFailed { reason, permanent, .. } => {
-            fx.end = Some(End { retryable: !*permanent, ..End::new(Outcome::NotStarted, *reason) });
+            let (retryable, counted) = declined_fate(c, &run, worker, *reason, *permanent)?;
+            fx.end = Some(End { retryable, counted, ..End::new(Outcome::NotStarted, *reason) });
             Event::PrepareFailed
         }
         EventBody::Bound { binding: b } => {
@@ -1100,19 +1153,85 @@ fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&
     Ok(())
 }
 
-/// A remote worker's receipt, checked (§4.2 A19): it verifies under the
-/// worker's enrolled key and names this attempt.
+/// A decline or a failed preparation: whether R4 may queue the run again,
+/// and whether that requeue counts (§27.2, M3r1-S3, S12). A grant's reason,
+/// or `contended`, is never permanent and never counted; nor is a decline from a worker
+/// that's draining now. A per-worker permanent failure leaves the worker
+/// out for the run's life (row 0) and requeues it, uncounted, while another
+/// candidate could take it; pinned, or with none, the run ends (R6).
+fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reason: ReasonCode, permanent: bool) -> Result<(bool, bool)> {
+    // A contention between two control planes for one workspace (S9 note)
+    // waits for it, uncounted too.
+    if matches!(reason, ReasonCode::GrantProject | ReasonCode::GrantRole | ReasonCode::NotInPool | ReasonCode::Contended) {
+        return Ok((true, false));
+    }
+    let draining = cs::worker(c, worker)?.is_some_and(|w| w.state == "draining");
+    if !permanent {
+        return Ok((true, !draining));
+    }
+    let spec = run.spec()?;
+    let now = crate::time::now_ms(); // only for `declined`'s ages, which this doesn't read
+    let mut excluded: std::collections::BTreeSet<WorkerId> = super::dispatch::declined(c, run, &now)?.into_iter().filter(|d| d.permanent).map(|d| d.worker).collect();
+    excluded.insert(worker);
+    let (workers, pools) = super::dispatch::candidates(c)?;
+    Ok(if crate::scheduler::any_other(&workers, &pools, &spec, &excluded) { (true, false) } else { (false, true) })
+}
+
+/// A remote worker's receipt, checked (§4.2 A19): it names this attempt and
+/// this worker, and verifies under the key of its own enrollment, retired
+/// or not (`exec_worker_keys`, M3r1-B2), with `first_enrollment ≤
+/// receipt.enrollment ≤ enrollment` for the attempt: an `Ended` signed by
+/// the old key and resent after a rotation is admitted, and a retired key
+/// can't sign for an attempt reserved after it was retired.
 fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, envelope: &str) -> Result<Option<Receipt>> {
-    let Some(key) = cs::worker(c, worker)?.and_then(|w| w.key) else { return Ok(None) };
     let Ok(env) = serde_json::from_str::<Envelope>(envelope) else { return Ok(None) };
+    // Its enrollment says which key to check it with; nothing is taken from
+    // it until it verifies.
+    let Ok(bytes) = env.payload_bytes() else { return Ok(None) };
+    let Ok(r) = serde_json::from_slice::<Receipt>(&bytes) else { return Ok(None) };
+    if r.attempt != me || r.worker != worker {
+        return Ok(None);
+    }
+    let Some(key) = receipt_key(c, worker, me, r.enrollment)? else { return Ok(None) };
     if env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == key).is_err() {
         return Ok(None);
     }
-    // Signed, and still the worker's own words: what doesn't read as a
-    // receipt is refused, never an error (B-2).
-    let Ok(bytes) = env.payload_bytes() else { return Ok(None) };
-    let Ok(r) = serde_json::from_slice::<Receipt>(&bytes) else { return Ok(None) };
-    Ok((r.attempt == me && r.worker == worker).then_some(r))
+    Ok(Some(r))
+}
+
+/// §18.12's receipt check (M3r1-B2): the key a receipt naming `enrollment`
+/// verifies by, for `attempt` on `worker`, when `first_enrollment ≤
+/// enrollment ≤ enrollment` of that attempt holds; none otherwise. A
+/// rotation moves an attempt's enrollment forward (§19.4), so an `Ended`
+/// the old key signed, resent after it, still verifies, and a retired key
+/// can't sign for an attempt reserved after it was retired. The one copy
+/// of the rule: `control::enroll`'s tests call it too.
+pub(crate) fn receipt_key(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
+    let Some(a) = cs::attempt(c, attempt)? else { return Ok(None) };
+    if a.worker_id != Some(worker) {
+        return Ok(None);
+    }
+    let now = match a.enrollment {
+        Some(n) => n,
+        None => cs::worker(c, worker)?.map_or(1, |w| w.enrollment),
+    };
+    let first = a.first_enrollment.unwrap_or(now);
+    if !(first..=now).contains(&enrollment) {
+        return Ok(None);
+    }
+    key_of(c, worker, enrollment)
+}
+
+/// The key a worker held at `enrollment`: its `exec_worker_keys` row, or,
+/// for its current enrollment with no row (an enrollment made before its
+/// rows were written), its key now.
+pub(crate) fn key_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
+    let kept: Option<String> =
+        c.query_row("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), enrollment], |r| r.get(0)).optional()?;
+    if kept.is_some() {
+        return Ok(kept);
+    }
+    Ok(cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key))
 }
 
 /// The commands an edge leads to (§4.2): Bind after Prepared (A5), a second

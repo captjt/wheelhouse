@@ -66,3 +66,16 @@ compares every object whole, observations' ages aside.
   attempt's `obs_at` and stays the attempt's `since`.
 - A pool's `members` are in worker-ID order, as `feed.json` already lists
   them: `control::views` orders them so now (it ordered them by label).
+
+## Changes in M3-B's review round 1
+
+The lead's decision V16 (`spec/review-m3-b-r1.md`, B1): a principal's
+`cmd_seq` stays contiguous.
+
+- `withdraw.json`: A3w no longer voids the pending Offer (cmd_seq 17). It's
+  rewritten in place as its `ReleaseOffer`, same `cmd_seq` and
+  `command_id`, still pending, so the step's outbox has that one row and no
+  second one at 18, and the laptop's commands on its return are 17. M3-A's
+  `execution::fixtures::m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop`
+  checks the one row; M3-B's `withdraw_json_replays_a3w` and
+  `a3w_keeps_the_command_stream_contiguous` replay it.

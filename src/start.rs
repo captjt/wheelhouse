@@ -700,7 +700,12 @@ pub(crate) async fn request_within(
         }
     };
     let body = crate::control::normalize::Legacy { cwd, docket: docket.map(str::to_string), ..b.clone() };
-    let worker = shared.lock().runs.embedded();
+    let (worker, now) = {
+        let core = shared.lock();
+        (core.runs.embedded(), core.clock.mono_ms())
+    };
+    // The project key's checkouts, read off the hub lock (M3-B r1 nit).
+    crate::control::normalize::refresh_checkouts(now);
     let spec = crate::control::normalize::legacy(&body, &crate::control::normalize::Ctx::here(worker)).map_err(Answer::refused)?;
     let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
     // §20.1, §20.3: run admission's limits, off the hub lock, after
