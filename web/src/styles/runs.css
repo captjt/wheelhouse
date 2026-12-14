@@ -582,7 +582,99 @@
   overflow-wrap: anywhere;
 }
 
+/* Placement explanation in RunDetail (RunViews.tsx, §24.2). */
+.run-explain {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+.run-explain-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.run-explain-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.run-why-btn {
+  flex-shrink: 0;
+}
+.run-explain-queue {
+  margin-top: 6px;
+}
+.run-explain-body {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.run-explain-sub {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+.run-cand-list,
+.run-permit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--recessed);
+}
+.run-cand-row {
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+.run-cand-row + .run-cand-row {
+  border-top: 1px solid var(--line);
+}
+.run-cand-row.chosen {
+  background: var(--success-tint);
+}
+.run-cand-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-cand-label {
+  font-weight: 500;
+}
+.run-cand-slots {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.run-cand-reasons {
+  margin-top: 3px;
+}
+.run-permit-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+}
+.run-permit-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
 @media (max-width: 760px) {
+  .run-why-btn {
+    min-height: 44px;
+    padding: 0 12px;
+  }
   .where-preview {
     margin-left: 0;
   }
