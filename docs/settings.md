@@ -223,6 +223,9 @@ its trust boundary (docs/security.md).
 | `execution.events_drop` | seconds (3600..31536000) | `2592000` | none | How long a worker's events are kept at all once their run's attempt ended, in seconds. Never less than the time they keep their bytes (docs/fleet-v2.md §21.6). |
 | `execution.changes_keep` | seconds (3600..31536000) | `604800` | none | How long the apps' change feed keeps each change, in seconds; the newest 100,000 always stay. An app away longer reads everything again (docs/fleet-v2.md §21.5). |
 | `execution.control` | text | none | none | The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11). |
+| `execution.publisher` | `on` \| `hold` | `"on"` | none | Whether the control plane's publisher sends authorized GitHub effects (on) or holds them while lookups keep running (hold) (docs/fleet-v2.md §25.6). |
+| `execution.blob_grace` | seconds (60..86400) | `600` | none | How long a worker may still upload an ended attempt's outputs and checkpoint blobs, in seconds (docs/fleet-v2.md §26.5). |
+| `execution.lineage_auto_move` | seconds (60..86400) | `1800` | none | How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds (docs/fleet-v2.md §26.5). |
 | `build.builder` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Plans the work, builds it, and addresses review comments. |
 | `build.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Judges the branch against the intent and the plan in a fresh session. |
 | `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |
@@ -269,6 +272,8 @@ its trust boundary (docs/security.md).
 | `build.repos.*.base` | text | none | none | Branch Builds fork from and target, instead of the repo default. |
 | `build.repos.*.plan` | `full` \| `summary` \| `off` | none | none | How much of the plan goes into the pull request description. |
 | `build.repos.*.checks` | witnessed check map | `{}` | none | Commands the hub runs itself at each commit before opening a PR or pushing a round. |
+| `build.repos.*.placement` | text | `"auto"` | none | Where Build places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2). |
+| `build.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos (docs/fleet-v2.md §26.2). |
 
 ### Guides
 
@@ -312,6 +317,8 @@ its trust boundary (docs/security.md).
 | `review.repos.*.on_push` | `by_size` \| `checker` \| `reviewers` | none | none | Per-repo policy for who follows a mid-round push. |
 | `review.repos.*.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for blind reviewers. |
 | `review.repos.*.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for the Review checker. |
+| `review.repos.*.placement` | text | `"auto"` | none | Where Review places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2). |
+| `review.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos (docs/fleet-v2.md §26.2). |
 
 ### Lua
 
