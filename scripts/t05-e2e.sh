@@ -43,7 +43,7 @@ fi
 # Each point dies the first time it's reached (NAME@N: the N-th time).
 # admit.commit's first batch is the worker's Reserved; @3 is a later one
 # (Bound, Registered), WH-FLEET §6's lost acknowledgment proper.
-points=(accept.commit dispatch.commit reserve.journal launch.intent launch.created wrapper.registered
+points=(accept.commit dispatch.planned dispatch.commit dispatch.committed reserve.journal launch.intent launch.created wrapper.registered
   activate.issued activate.consumed exec.admitting exec.admitted tracker.release tracker.released admit.commit admit.commit@3)
 [ $# -eq 0 ] || points=("$@")
 
@@ -148,7 +148,13 @@ row() { # point index
       check "nothing placed" eq "$(db "$d" "SELECT count(*) FROM exec_attempts")" 0 || return 1
       check "no runtime call yet" eq "$at_kill" 0 || return 1
       ;;
-    dispatch.commit)
+    dispatch.planned)
+      check "nothing placed yet" eq "$(db "$d" "SELECT count(*) FROM exec_attempts")" 0 || return 1
+      check "nothing in outbox yet" eq "$(db "$d" "SELECT count(*) FROM exec_outbox")" 0 || return 1
+      check "nothing reserved" eq "$(jdb "$d" "SELECT count(*) FROM wj_reservations")" 0 || return 1
+      check "no runtime call yet" eq "$at_kill" 0 || return 1
+      ;;
+    dispatch.commit | dispatch.committed)
       check "the Offer waits in the outbox" eq "$(db "$d" "SELECT count(*) FROM exec_outbox WHERE state = 'pending' AND json_extract(body, '$.body.type') = 'offer'")" 1 || return 1
       check "nothing reserved" eq "$(jdb "$d" "SELECT count(*) FROM wj_reservations")" 0 || return 1
       check "no runtime call yet" eq "$at_kill" 0 || return 1

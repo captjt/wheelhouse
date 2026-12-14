@@ -21,7 +21,9 @@ preflight() { # hub origin → "status allow-origin"
   printf ' %s' "$(grep -i '^access-control-allow-origin:' "$p8/headers" | cut -d' ' -f2 | tr -d '\r')"
 }
 block_on() { # hub block state [msg]
-  host_world "$1" --arg b "$2" --arg s "$3" --arg m "${4:-}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+  local at_ms
+  at_ms=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  host_world "$1" --arg b "$2" --arg s "$3" --arg m "${4:-}" --arg at "$at_ms" \
     '(.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) = [{state: $s, kind: (if $s == "blocked" then "permission" else null end), app: "claude-code", msg: (if $m == "" then null else $m end), updated_at: $at}]'
 }
 docket_of() { api "$(base "$1")/api/state" | jq -r --arg b "$2" '.agents[] | select(.block == $b) | .docket // empty'; }

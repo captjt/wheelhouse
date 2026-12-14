@@ -94,12 +94,19 @@ new_uid() {
   uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' || printf '%08x-%04x-%04x-%04x-%04x%08x' "$RANDOM$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM$RANDOM"
 }
 
+# Millisecond-precision UTC RFC 3339 timestamp, matching real Rex and
+# scripts/runtimes-e2e.sh's now_iso() so same-second status transitions never
+# move updated_at backwards and get dropped by the Rex follower.
+now_iso() {
+  perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
 # A new pane runs an agent that's ready for its prompt: idle, as Claude Code
 # reports itself once it's up.
 pane_json() { # block label cwd [argv...]: what it runs, word for word, for a test to read
   local b=$1 l=$2 c=$3
   shift 3
-  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg at "$(now_iso)" \
     --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
     '{block_id: $b, label: $l, cwd: $c, process: "claude", argv: $argv, records: [{state: "idle", app: "claude-code", updated_at: $at}]}'
 }
@@ -252,7 +259,7 @@ monitor() { # session block pid tty [correlation]
                 + (if $p.title then {title: ($p.title | @base64d)} else {} end)
                 + (if $p.msg then {msg: ($p.msg | @base64d)} else {} end)]
            end)' --arg s "$sid" --arg b "$b" --argjson r "$reports" --argjson from "$applied" \
-        --argjson pid "$pid" --arg n "${name:-$last}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        --argjson pid "$pid" --arg n "${name:-$last}" --arg at "$(now_iso)"
       applied=$n
     fi
     if [ -z "$name" ]; then
@@ -315,7 +322,7 @@ wrapper_pane_json() { # block label cwd pid argv...
   shift 4
   local name=${1##*/} i
   for ((i = 1; i <= $#; i++)); do [ "${!i}" = --correlation ] && { i=$((i + 1)); corr=${!i}; }; done
-  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg n "$name" --argjson pid "$pid" --arg corr "$corr" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  jq -nc --arg b "$b" --arg l "$l" --arg c "$c" --arg n "$name" --argjson pid "$pid" --arg corr "$corr" --arg at "$(now_iso)" \
     --argjson argv "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" \
     '{block_id: $b, label: $l, cwd: $c, process: $n, pid: $pid, argv: $argv,
       records: [{id: "wh", app: "wh", effective_app: "wh", state: "working", title: $corr, msg: "Waiting for Wheelhouse to start this agent", updated_at: $at, owner: {pid: $pid, name: $n}}]}'
@@ -360,7 +367,7 @@ play_wrapper_loop() { # session block pid argv...
         app=${app##*/}
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
           (.process = $n | .argv = ($l.argv // .argv) | .cwd = ($l.cwd // .cwd) | .records = [{state: "idle", app: (if $n == "claude" then "claude-code" else $n end), updated_at: $at}])' \
-          --arg s "$sid" --arg b "$b" --arg n "$app" --argjson l "$launch" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+          --arg s "$sid" --arg b "$b" --arg n "$app" --argjson l "$launch" --arg at "$(now_iso)" || true
         return 0
         ;;
       *:404 | *:409 | *:410) close; return 0 ;;
@@ -698,8 +705,8 @@ case "${1:-}" in
       | if ($k == ["1"] or $k == ["escape"]) then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if .state == "blocked" then ({id, state: "idle", app, updated_at: $at} | with_entries(select(.value != null))) else . end)
         elif $k == ["enter"] then
-          (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(.updated_at = $at)
-        else . end' --arg b "$b" --argjson k "$keys" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if ((.id // "") == "" and .state != "blocked") then .updated_at = $at else . end)
+        else . end' --arg b "$b" --argjson k "$keys" --arg at "$(now_iso)"
     if [ "$(q '$w.drop_keys_reply // false')" = true ]; then
       echo 'Error: stream response "control-1" failed: connection lost' >&2
       exit 1

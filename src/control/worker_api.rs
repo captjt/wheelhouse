@@ -409,6 +409,8 @@ pub struct Inner {
     held: Mutex<HashMap<(String, String), BTreeMap<u64, WireEvent>>>,
     /// When each worker last exchanged (`mono_ms`).
     last: Mutex<HashMap<WorkerId, u64>>,
+    /// Monotonic count of exchanges (and registers) per worker this boot (V18).
+    exchange_seq: Mutex<HashMap<WorkerId, u64>>,
     /// Workers whose attempts are marked unreachable now.
     unreachable: Mutex<BTreeSet<WorkerId>>,
     /// When each worker's last complete inventory came (P03), `mono_ms`.
@@ -487,7 +489,9 @@ struct Waiter {
     notify: Arc<tokio::sync::Notify>,
 }
 
-/// T08's fault injection on the control plane's side of an exchange.
+/// T08's fault injection on the control plane's side of an exchange,
+/// plus P03's slow-inventory delay inside `register_route` while the register
+/// permit is held.
 #[cfg(test)]
 #[derive(Default)]
 pub struct Faults {
@@ -495,6 +499,8 @@ pub struct Faults {
     pub drop_replies: usize,
     /// Hold each reply this long before it's sent (a slow client's read).
     pub delay: Option<Duration>,
+    /// Per-worker slow inventory delay held while a register permit is acquired (P03).
+    pub register_delays: HashMap<WorkerId, Duration>,
 }
 
 impl Default for Links {
@@ -526,6 +532,7 @@ impl Links {
             sessions: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
             last: Mutex::new(HashMap::new()),
+            exchange_seq: Mutex::new(HashMap::new()),
             unreachable: Mutex::new(BTreeSet::new()),
             healthy: Mutex::new(HashMap::new()),
             inventories: Mutex::new(HashMap::new()),
@@ -700,9 +707,30 @@ impl Links {
         lock(&self.0.held).retain(|(p, _), _| p != principal);
     }
 
-    fn seen_now(&self, w: WorkerId) {
+    /// Record a request arrival (Register or Exchange) from `w`: updates
+    /// row 2's staleness clock and bumps `exchange_seq` for V18.
+    pub(crate) fn seen_now(&self, w: WorkerId) {
         let now = self.now();
         lock(&self.0.last).insert(w, now);
+        *lock(&self.0.exchange_seq).entry(w).or_insert(0) += 1;
+    }
+
+    /// Record an exchange reply leaving the hub for `w`: refreshes row 2's
+    /// staleness clock without bumping V18's request-arrival `exchange_seq`,
+    /// so waking a held poll on a dark connection never hides an unacked Offer.
+    fn reply_sent(&self, w: WorkerId) {
+        let now = self.now();
+        lock(&self.0.last).insert(w, now);
+    }
+
+    /// This control plane's boot timestamp (`mono_ms` on the hub's clock, M3r1-S9 / V18).
+    pub fn boot_ms(&self) -> u64 {
+        self.0.boot
+    }
+
+    /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
+    pub fn exchange_seq(&self, w: WorkerId) -> u64 {
+        lock(&self.0.exchange_seq).get(&w).copied().unwrap_or(0)
     }
 
     /// How long since `w` last exchanged, on this control plane's clock
@@ -1027,6 +1055,13 @@ async fn register_route(State(shared): State<Shared>, Extension(who): Extension<
         }
         return res;
     };
+    #[cfg(test)]
+    {
+        let delay = links.faults().register_delays.get(&who.worker).copied();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+    }
     let r: Register = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a Register: {e}."))),
@@ -1573,7 +1608,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             _ = tokio::time::sleep_until(deadline) => {}
         }
     };
-    links.seen_now(who.worker);
+    links.reply_sent(who.worker);
     // §19.2: from the first reply after the grant changed until the next
     // Register, every reply carries it; the worker applies it before the
     // reply's commands.

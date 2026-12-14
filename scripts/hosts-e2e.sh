@@ -86,8 +86,10 @@ has() { state | jq -e "$@"; }
 hosts() { api "$base/api/hosts"; }
 browse() { api "$base/api/hosts/browse?host=$1&path=$(jq -rn --arg p "$2" '$p | @uri')"; }
 set_studio() { # block jq-update-of-its-records
+  local at_ms
+  at_ms=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
   until mkdir "$t/rex.json.lock" 2>/dev/null; do sleep 0.05; done
-  jq --arg b "$1" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "(.hosts.studio.sessions[].windows[].blocks[] | select(.block_id == \$b) | .records) |= $2" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
+  jq --arg b "$1" --arg at "$at_ms" "(.hosts.studio.sessions[].windows[].blocks[] | select(.block_id == \$b) | .records) |= $2" "$t/rex.json" >"$t/rex.tmp" && mv "$t/rex.tmp" "$t/rex.json"
   rmdir "$t/rex.json.lock"
 }
 

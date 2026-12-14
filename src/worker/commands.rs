@@ -297,6 +297,8 @@ impl Worker {
             self.read(|t| t.reservation_of(control, b.attempt))?.and_then(|r| self.mem(|m| m.spaces.get(&r.offer).and_then(|s| s.1.clone())).or_else(|| self.launched_folder(&r)));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
+        // §8.4 rule 1, §22.5 step 1: the create's key, journaled with its intent.
+        let key = self.rex.create_key(b.binding, b.spawn);
         let wrong = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(old) = t.latest_launch(b.binding)?.filter(|l| l.spawn < b.spawn) {
@@ -309,7 +311,7 @@ impl Worker {
             if cwd.is_none() {
                 return Ok(Some("this worker has no prepared workspace for the attempt (it restarted since)".to_string()));
             }
-            t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, None)?;
+            t.put_launch(control, b.attempt, b.binding, b.generation, b.spawn, b.correlation, key.as_deref())?;
             t.set_launch_label(b.binding, b.spawn, &format!("{}/{label}", b.session_label))?;
             if let Some(r) = t.reservation_of(control, b.attempt)? {
                 t.set_reservation(r.offer, ReservationState::Launched)?;
@@ -356,7 +358,7 @@ impl Worker {
                 argv: &argv,
                 place: &b.place,
                 anchor: anchor.as_deref(),
-                idempotency_key: None,
+                idempotency_key: key.as_deref(),
             };
             let outcome = w.rex.create(&req).await;
             if matches!(outcome, CreateOutcome::Created { .. }) {

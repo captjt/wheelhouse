@@ -56,6 +56,8 @@ pub mod normalize;
 pub mod placement;
 pub mod pools;
 pub mod record_outbox;
+#[cfg(any(test, feature = "faults"))]
+pub mod sim;
 pub mod store;
 pub mod views;
 pub mod worker_api;

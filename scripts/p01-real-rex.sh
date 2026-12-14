@@ -9,15 +9,26 @@
 # agents are stand-ins (/bin/sleep run as claude). Both servers, their panes
 # and their folders are gone at the end. Run by hand; never in `just e2e`.
 #
-#   WH_OLD=<3cea05b's wh> scripts/p01-real-rex.sh [N]   # N starts per build (10)
-#   WH_NEW=<a wh> ...                                    # default target/release/wh
+#   WH_OLD=<3cea05b's wh> scripts/p01-real-rex.sh [N]        # N starts per build (10)
+#   WH_NEW=<a wh> ...                                         # default target/release/wh
+#   scripts/p01-real-rex.sh --api-vs-cli [N]                  # Api vs Cli at same head (50)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-old=${WH_OLD:?set WH_OLD to the wh to compare with, such as the 3cea05b build}
+mode="builds"
+if [ "${1:-}" = "--api-vs-cli" ]; then
+  mode="api-vs-cli"
+  shift
+fi
 new=${WH_NEW:-$root/target/release/wh}
-n=${1:-10}
+if [ "$mode" = "api-vs-cli" ]; then
+  old=$new
+  n=${1:-50}
+else
+  old=${WH_OLD:?set WH_OLD to the wh to compare with, such as the 3cea05b build}
+  n=${1:-10}
+fi
 rexbin=$(command -v rex) || { echo "no rex on PATH: nothing measured" >&2; exit 1; }
 base=$(mktemp -d /tmp/wh-p01-rex.XXXXXX)
 pids=()
@@ -57,8 +68,18 @@ EOF
 done
 echo "p01: scratch Rex servers at $base/a and $base/b; your server (pid ${live_before:-none}) isn't used"
 
-WHEELHOUSE_BENCH_WH_A="$old" WHEELHOUSE_BENCH_WH_B="$new" WHEELHOUSE_BENCH_REX_A="$base/a/rex" WHEELHOUSE_BENCH_REX_B="$base/b/rex" \
+extra_env=()
+if [ "$mode" = "api-vs-cli" ]; then
+  extra_env=(
+    WHEELHOUSE_BENCH_REX_MODE_A=cli
+    WHEELHOUSE_BENCH_REX_MODE_B=api
+    WHEELHOUSE_BENCH_REX_SERVER_A="unix://$base/a/rex.sock"
+    WHEELHOUSE_BENCH_REX_SERVER_B="unix://$base/b/rex.sock"
+  )
+fi
+env WHEELHOUSE_BENCH_WH_A="$old" WHEELHOUSE_BENCH_WH_B="$new" WHEELHOUSE_BENCH_REX_A="$base/a/rex" WHEELHOUSE_BENCH_REX_B="$base/b/rex" \
   WHEELHOUSE_BENCH_N="$n" WHEELHOUSE_BENCH_PORT="${WHEELHOUSE_BENCH_PORT:-17960}" \
+  "${extra_env[@]}" \
   cargo test --release --quiet --manifest-path "$root/Cargo.toml" --bin wh bench_start_p95 -- --ignored --nocapture
 
 live_after=$(launchctl list 2>/dev/null | awk '/superlogical\.rex\.server/ {print $1}')

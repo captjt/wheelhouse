@@ -181,7 +181,8 @@ step "the studio's agents from mbp: shown, refused until the studio takes answer
 SD=$(api "$(base studio)/api/state" | jq -r '.agents[] | select(.block == "block:agent-1") | .docket')
 case $SD in S-*) ;; *) fail "the studio's agent has no docket: $(api "$(base studio)/api/state" | jq -c .agents)" ;; esac
 until_ "mbp doesn't hold $SD" sh -c "curl -fsS $(base mbp)/api/dockets/$SD >/dev/null"
-host_world studio --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: "Run cargo test?", updated_at: $at}]'
+at_ms=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%S.000Z)
+host_world studio --arg at "$at_ms" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: "Run cargo test?", updated_at: $at}]'
 live_on_mbp() { api "$(base mbp)/api/state" | jq -c --arg d "$SD" '.dockets[] | select(.id == $d) | .live'; }
 shows() { live_on_mbp | jq -e "$1" >/dev/null; }
 # Served as by default (memory only), the studio's agents aren't the MacBook
