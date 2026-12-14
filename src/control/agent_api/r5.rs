@@ -334,3 +334,73 @@ fn r5_n1_constant_time_bearer_eq() {
     assert!(!ct_eq(b"whrun1_abcdef", b"whrun1_abcde"));
     assert!(ct_eq(b"", b""));
 }
+
+/// r5-N2 (probe P5, with populated mirror and partition): production socket
+/// composition `with_agents(server::router ⊕ local::router)` + `OnSocket`
+/// served by `peer::serve`. From a remote run's pane with its pid in the
+/// mirror and its block held in the worker's partition, `/agent/v1/brief`
+/// works (200), while prompt answers and Settings writes are refused (403)
+/// by M3-F; from outside the pane, `/agent/v1/brief` is refused (403) by
+/// the worker.
+#[tokio::test]
+async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r5n2").await;
+    // Install the worker on mbp's hub as `serve` / `worker::boot_into` does,
+    // so `peer::agent_pids` sees the worker's partition.
+    {
+        let mut core = b.hub.lock();
+        core.runs.worker = Some(b.w.clone());
+        crate::worker::expose(&mut core, &b.w);
+    }
+    driver(&b);
+    let run = a.submit(pin.worker, &b.work, "First");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let block = b.w.read(crate::worker::open_launches).unwrap().into_iter().find(|l| l.attempt.run == run).unwrap().block().unwrap().to_string();
+    // Wait until mbp's mirror has the pane with its foreground pid and the
+    // worker's partition holds it.
+    b.until("mirror and partition populated for remote pane", || {
+        let core = b.hub.lock();
+        core.mirror.panes.get(&block).and_then(|p| p.pid).is_some() && core.runs.worker.as_ref().is_some_and(|w| w.partition.blocks().contains(&block))
+    })
+    .await;
+
+    let sock = b.dir.0.join("hub.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let app = crate::server::router(b.hub.clone());
+    let unix_app =
+        crate::worker::local::with_agents(app.merge(crate::worker::local::router(b.w.clone())), b.w.clone(), Some(b.hub.clone())).layer(axum::Extension(crate::peer::OnSocket));
+    let t = tokio::spawn(crate::peer::serve(listener, unix_app));
+
+    let mut p = Pane::of(&b, run);
+    let s = sock.display();
+    let curl = |m: &str, path: &str| {
+        format!(
+            "curl -s -w '\\n%{{http_code}}' -X {m} --unix-socket '{s}' -H \"Authorization: Bearer $(cat \"$WH_RUN_TOKEN_FILE\")\" -H 'Content-Type: application/json' -H 'X-Wheelhouse: cli' -d '{{}}' http://localhost{path}"
+        )
+    };
+
+    // Agent's own `/agent/v1/brief` works through the worker proxy.
+    let (_, out, err) = p.sh(&curl("GET", "/agent/v1/brief")).await;
+    let code = out.lines().last().unwrap_or_default().trim();
+    assert_eq!(code, "200", "agent brief works: {out} {err}");
+    assert!(out.contains("First"), "brief is the run's: {out}");
+
+    // Prompt answers and Settings writes from the remote pane are refused 403 by M3-F.
+    for (path, want_msg) in [
+        ("/api/dockets/D-1/approve", crate::peer::AGENT_ANSWER),
+        ("/api/settings", crate::peer::AGENT_SETTINGS),
+        ("/api/v1/bindings/00000000000000000000000000000000/answer", crate::peer::AGENT_ANSWER),
+    ] {
+        let (_, out, err) = p.sh(&curl("POST", path)).await;
+        let code = out.lines().last().unwrap_or_default().trim();
+        assert_eq!(code, "403", "{path} from remote agent pane must be 403: {out} {err}");
+        assert!(out.contains(want_msg.trim_end_matches('.')), "{path} must name M3-F reason: {out}");
+    }
+
+    // Outside the pane, `/agent/v1/brief` with the run's token is refused 403 by the worker.
+    let token = super::tests::token_of(&b, run);
+    let (st, resp) = raw(&sock, "GET", "/agent/v1/brief", token.trim(), "").await;
+    assert_eq!(st, 403, "outside caller on /agent/v1/brief must be 403: {resp}");
+    t.abort();
+}
