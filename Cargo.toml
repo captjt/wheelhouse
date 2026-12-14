@@ -17,7 +17,7 @@ path = "src/main.rs"
 [features]
 # Fault points for the T05 kill matrix (src/fault.rs, scripts/t05-e2e.sh):
 # WH_FAULT=<name> aborts the hub there. Never in a build anyone runs.
-faults = []
+faults = ["dep:tower"]
 
 [dev-dependencies]
 # MockServer, for the Rex adapter's tests (docs/fleet-v2.md §22.1).
@@ -47,4 +47,5 @@ sha2 = "0.10.9"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
+tower = { version = "0.5", features = ["util"], optional = true }
 web-push-native = "0.5.0"

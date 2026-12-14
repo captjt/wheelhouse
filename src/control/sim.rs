@@ -22,7 +22,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
 use tower::ServiceExt;
 
 use crate::clock::{Clock, FakeClock};
@@ -194,14 +193,12 @@ impl SimLink {
         let enrollment = self.enrollment.load(Ordering::SeqCst);
         let key = self.signer.key();
         let now = self.sign_time_ms();
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+        let mut builder = axum::http::Request::builder().method("POST").uri(path).header("host", "127.0.0.1:7500").header("content-type", "application/json");
         for (k, v) in sign_request(&key, self.control, self.worker, enrollment, "POST", path, &body, now) {
-            let name = axum::http::header::HeaderName::from_bytes(k.as_bytes())?;
-            let val = axum::http::HeaderValue::from_str(&v)?;
-            headers.insert(name, val);
+            builder = builder.header(k, v);
         }
-        let res = worker_api::call_signed(shared, path, headers, axum::body::Bytes::from(body)).await;
+        let req = builder.body(axum::body::Body::from(body))?;
+        let res = crate::server::router(shared).oneshot(req).await.map_err(|e| anyhow!("in-memory router error: {e}"))?;
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 16 << 20).await.context("reading in-memory reply")?;
         Ok((status, bytes.to_vec()))
@@ -1126,7 +1123,6 @@ impl SimWorld {
     }
 
     /// Call the control plane's HTTP router in memory (no TCP socket).
-    #[cfg(test)]
     pub async fn api(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value, axum::http::HeaderMap) {
         let mut req =
             axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7500").header("x-wheelhouse", "1").header("content-type", "application/json");
