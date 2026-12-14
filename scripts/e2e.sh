@@ -43,6 +43,8 @@ suites=(
   "runs|7770|0 1 2|scripts/runs-e2e.sh"
   # Fleet v2's worker transport: a second hub's worker enrolls with the first (M2-A).
   "workers|7790|0 1|scripts/workers-e2e.sh"
+  # Fleet v2's placement, pools, wh run why and change feed (M3-Q, §29.3).
+  "placement|7800|0 1 2|scripts/placement-e2e.sh"
 )
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
