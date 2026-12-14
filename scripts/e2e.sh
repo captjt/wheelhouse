@@ -37,8 +37,8 @@ suites=(
   "shared|7654|0|scripts/shared-e2e.sh"
   "hosts|7644|0|scripts/hosts-e2e.sh"
   "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
-  # T05's kill matrix: a scratch hub per fault point, a few at a time.
-  "t05|7750|0 1 2 3 4 5 6 7 8 9 10 11 12 13|scripts/t05-e2e.sh"
+  # T05's kill matrix (M1 + M3): a scratch hub per fault point, a few at a time.
+  "t05|7750|0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15|scripts/t05-e2e.sh"
   # Fleet v2's runs through the owner API and the CLI (T04 first).
   "runs|7770|0 1 2|scripts/runs-e2e.sh"
   # Fleet v2's worker transport: a second hub's worker enrolls with the first (M2-A).

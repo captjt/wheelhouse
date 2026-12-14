@@ -1156,6 +1156,9 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
     // Each offer's fairness clock, as the plan counted it from `Fair`'s.
     let base = facts.fair.clock;
     debug_assert_eq!(base + plan.offers.len() as u64, plan.fair.clock, "one tick per offer");
+    if !plan.offers.is_empty() {
+        crate::fault::point("dispatch.planned");
+    }
     let (done, _) = core.commit(&[Who::Hub], |tx, s| {
         let mut out = Committed::default();
         for (j, o) in plan.offers.iter().enumerate() {
@@ -1196,6 +1199,7 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
     })?;
     if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
         crate::fault::point("dispatch.commit");
+        crate::fault::point("dispatch.committed");
     }
     Ok(done)
 }
