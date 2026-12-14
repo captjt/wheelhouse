@@ -167,7 +167,9 @@ start() { # suite
   # set -m gives the suite its own process group, so stop_all can end all of it.
   set -m
   # shellcheck disable=SC2046 # the table's command, split into its words
-  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) >"$logs/$name.log" 2>&1 &
+  # No suite reads the terminal: a stray read stops its whole process group
+  # (SIGTTIN) and the run never ends.
+  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) <"/dev/null" >"$logs/$name.log" 2>&1 &
   set +m
   pids+=("$!")
   names+=("$name")
