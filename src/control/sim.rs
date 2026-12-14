@@ -495,15 +495,28 @@ impl SimWorker {
         Ok(())
     }
 
-    /// One exchange round through `SimLink` (zero wait: non-blocking step).
-    pub async fn exchange(&mut self) -> Result<ExchangeResponse> {
+    /// Build an `ExchangeRequest` with the worker's current header, ack cursor,
+    /// unacked events, and requested long-poll hold duration (`wait_ms`).
+    pub fn build_exchange(&self, wait_ms: u32) -> Result<ExchangeRequest> {
         let Some(header) = self.header.clone() else {
             return Err(anyhow!("worker {} is not registered", self.label));
         };
         let events = self.journal.unacked(self.control)?;
         let ack_commands = self.journal.commands_acked(self.control)?;
-        let req = ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms: 0 };
-        let resp = self.link.exchange(req).await?;
+        Ok(ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms })
+    }
+
+    /// Spawn an in-flight long-poll exchange (`wait_ms > 0`) against the real
+    /// router so the worker sits parked in a held exchange until woken.
+    pub fn spawn_held_exchange(&self, wait_ms: u32) -> Result<tokio::task::JoinHandle<Result<ExchangeResponse>>> {
+        let req = self.build_exchange(wait_ms)?;
+        let link = self.link.clone();
+        Ok(tokio::spawn(async move { link.exchange(req).await }))
+    }
+
+    /// Apply an `ExchangeResponse` returned by the control plane: update grant,
+    /// ack delivered events, and apply returned commands.
+    pub fn apply_exchange_response(&mut self, resp: &ExchangeResponse) -> Result<()> {
         if let Some(g) = &resp.grant {
             self.grant = g.clone();
         }
@@ -511,6 +524,15 @@ impl SimWorker {
         for cmd in &resp.commands {
             self.apply_command(cmd)?;
         }
+        Ok(())
+    }
+
+    /// Send an immediate (`wait_ms: 0`) exchange to the control plane,
+    /// delivering unacked events and applying returned commands.
+    pub async fn exchange(&mut self) -> Result<ExchangeResponse> {
+        let req = self.build_exchange(0)?;
+        let resp = self.link.exchange(req).await?;
+        self.apply_exchange_response(&resp)?;
         Ok(resp)
     }
 
@@ -2314,12 +2336,229 @@ mod tests {
         }
     }
 
-    /// P03 (§29.3, simulated): 50 workers register at once, then 10 become
-    /// unreachable. Reports p95 healthy inventory within 5 s of a register slot
-    /// opening, and 40 healthy workers placing within 1 s (no 30 s stall).
-    /// Repeats with slow inventory and clock offsets of ±4 min (accepted) and
-    /// ±6 min (refused with skew, then fixed).
-    #[tokio::test]
+    /// Per-trial stats for P03's pre-sweep mid-hold `auto` placement (B1 + S3).
+    struct MidHoldStats {
+        dead_hits: usize,
+        healthy_hits: usize,
+        p95_healthy_ms: u64,
+        min_dead_ms: u64,
+        p50_dead_ms: u64,
+        max_dead_ms: u64,
+        max_hop_ms: u64,
+        mid_hold_dark_wakes: usize,
+    }
+
+    /// Model real sleeping laptops in P03 (r2-B1, r2-S3): all 50 workers enter
+    /// a real `wait_ms = 10_000` held exchange on `server::router`; the first
+    /// 10 workers go dark *mid-hold* (their open exchange wakes when an Offer
+    /// arrives and writes into the dead connection; the worker drops the reply
+    /// and never sends another request). Submits 40 `auto` runs in order and
+    /// verifies V18 recovers every dark-worker offer within `offer_unacked_after`
+    /// plus 2 passes (10.5 s per dark hop) with zero repeat offers to any
+    /// V18-withdrawn worker.
+    async fn run_p03_midhold_pre_sweep(w: &mut SimWorld, label: &str) -> MidHoldStats {
+        let n_workers = w.workers.len();
+        assert_eq!(n_workers, 50);
+        let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
+        let links = w.shared.lock().workers.clone();
+
+        // Park all 50 workers inside real held exchanges (`wait_ms = 10_000`).
+        let seq_before: Vec<u64> = w.workers.iter().map(|wk| links.exchange_seq(wk.worker_id)).collect();
+        let mut held: Vec<Option<tokio::task::JoinHandle<Result<ExchangeResponse>>>> = Vec::with_capacity(n_workers);
+        for wk in &w.workers {
+            held.push(Some(wk.spawn_held_exchange(10_000).unwrap()));
+        }
+        let wait_t0 = std::time::Instant::now();
+        while w.workers.iter().enumerate().any(|(i, wk)| links.exchange_seq(wk.worker_id) <= seq_before[i]) {
+            assert!(wait_t0.elapsed() < std::time::Duration::from_secs(5), "P03 ({label}): held exchanges did not arrive");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        // Advance 1 s into the hold (well below stale_after = 30 s) and submit 40 `auto` runs.
+        w.clock.advance(1_000);
+        let d_pre = w.open_docket(&format!("P03 {label} auto pre-sweep"));
+        let pre_t0_sim = w.clock.mono_ms();
+        let mut pre_auto = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let rid = w.rng.req_id();
+            pre_auto.push(w.submit(&d_pre, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
+        }
+
+        let mut first_dead: BTreeSet<RunId> = BTreeSet::new();
+        let mut reserved_sim: BTreeMap<RunId, u64> = BTreeMap::new();
+        let mut attempt_offered_sim: BTreeMap<AttemptRef, u64> = BTreeMap::new();
+        let mut attempt_hop_ms: Vec<u64> = Vec::new();
+        let mut withdrawn_workers: BTreeSet<WorkerId> = BTreeSet::new();
+        let mut seen_attempts: BTreeSet<AttemptRef> = BTreeSet::new();
+        let mut mid_hold_dark_wakes = 0usize;
+        let mut total_dead_attempts = 0usize;
+        let mut repeat_silent_offers = 0usize;
+        let mut sim_elapsed = 0u64;
+
+        while reserved_sim.len() < 40 && sim_elapsed < 60_000 {
+            let step = if sim_elapsed < 100 { 10 } else { 250 };
+            let _ = dispatch::pass(&w.shared);
+            let now_after_pass = w.clock.mono_ms();
+
+            // Record newly created attempts and newly withdrawn dark-worker attempts.
+            for &r in &pre_auto {
+                for a in w.attempts(r) {
+                    let me = a.attempt_ref();
+                    if seen_attempts.insert(me) {
+                        attempt_offered_sim.insert(me, now_after_pass);
+                        if let Some(wid) = a.worker_id
+                            && dead.contains(&wid)
+                        {
+                            total_dead_attempts += 1;
+                            if withdrawn_workers.contains(&wid) {
+                                repeat_silent_offers += 1;
+                            }
+                            if a.n == 1 {
+                                first_dead.insert(r);
+                            }
+                        }
+                    }
+                    if a.phase == AttemptPhase::Ended
+                        && a.end_reason == Some(ReasonCode::Withdrawn)
+                        && let Some(wid) = a.worker_id
+                        && dead.contains(&wid)
+                        && let Some(off_t) = attempt_offered_sim.remove(&me)
+                    {
+                        attempt_hop_ms.push(now_after_pass.saturating_sub(off_t));
+                        withdrawn_workers.insert(wid);
+                    }
+                }
+            }
+
+            // Find every worker with a pending Offer row whose open held exchange was just woken.
+            let pending_offer_workers: BTreeSet<WorkerId> = {
+                let core = w.shared.lock();
+                let mut st = core
+                    .store
+                    .conn()
+                    .prepare("SELECT DISTINCT principal FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"type\":\"offer\"%'")
+                    .unwrap();
+                st.query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter_map(|p| p.strip_prefix("worker:").and_then(|hex| WorkerId::parse(hex).ok()))
+                    .collect()
+            };
+
+            for i in 0..n_workers {
+                let wid = w.workers[i].worker_id;
+                let woken = pending_offer_workers.contains(&wid) && held[i].is_some();
+                let ready = woken || held[i].as_ref().is_some_and(tokio::task::JoinHandle::is_finished);
+                if !ready {
+                    continue;
+                }
+                let handle = held[i].take().unwrap();
+                let resp = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                    .await
+                    .unwrap_or_else(|_| panic!("P03 ({label}): held exchange for worker {i} did not wake"))
+                    .unwrap()
+                    .unwrap();
+                if i < 10 {
+                    // Dark laptop mid-hold: hub wrote the reply into the dead connection,
+                    // worker never reads/acks it and never sends another request.
+                    if !resp.commands.is_empty() {
+                        mid_hold_dark_wakes += 1;
+                    }
+                } else {
+                    // Healthy worker: applies Offer, journals Reserved, and immediately sends
+                    // its next exchange to ack the Offer and deliver Reserved, then parks again.
+                    w.workers[i].apply_exchange_response(&resp).unwrap();
+                    w.workers[i].exchange().await.unwrap();
+                    let sb = links.exchange_seq(wid);
+                    held[i] = Some(w.workers[i].spawn_held_exchange(10_000).unwrap());
+                    let wt = std::time::Instant::now();
+                    while links.exchange_seq(wid) <= sb {
+                        assert!(wt.elapsed() < std::time::Duration::from_secs(5));
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            }
+
+            // Advance simulated time and tick healthy workers.
+            w.clock.advance(step);
+            sim_elapsed += step;
+            for wk in &mut w.workers[10..n_workers] {
+                let _ = wk.tick();
+            }
+            let now_sim = w.clock.mono_ms();
+            for &r in &pre_auto {
+                if !reserved_sim.contains_key(&r)
+                    && let Some(a) = w.current_attempt(r)
+                    && matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running)
+                {
+                    reserved_sim.insert(r, now_sim.saturating_sub(pre_t0_sim));
+                }
+            }
+        }
+
+        // Clean up any remaining open held exchanges.
+        for h in held.into_iter().flatten() {
+            h.abort();
+        }
+        // Mark the 10 dark workers unreachable for subsequent P03 phases.
+        for wk in &w.workers[0..10] {
+            wk.link.set_unreachable(true);
+        }
+
+        assert_eq!(reserved_sim.len(), 40, "P03 ({label}): all 40 pre-sweep auto runs must reserve (got {})", reserved_sim.len());
+        assert_eq!(repeat_silent_offers, 0, "P03 ({label}): V18-withdrawn dark worker must never receive another offer");
+        assert!(mid_hold_dark_wakes > 0, "P03 ({label}): expected at least 1 mid-hold dark worker wake");
+        assert_eq!(
+            mid_hold_dark_wakes, total_dead_attempts,
+            "P03 ({label}): every dark-worker offer ({total_dead_attempts}) must have woken a held exchange ({mid_hold_dark_wakes})"
+        );
+
+        let mut healthy_pre_ms = Vec::new();
+        let mut dead_pre_ms = Vec::new();
+        for &r in &pre_auto {
+            let dt = reserved_sim[&r];
+            if first_dead.contains(&r) {
+                dead_pre_ms.push(dt);
+                let dark_hops = w.attempts(r).iter().filter(|a| a.worker_id.is_some_and(|wid| dead.contains(&wid))).count() as u64;
+                let hop_bound = dark_hops * 10_500 + 250;
+                assert!(
+                    dt <= hop_bound,
+                    "P03 ({label}): run {} took {dt} ms across {dark_hops} dark hop(s), exceeding bound {hop_bound} ms (offer_unacked_after + 2 passes per hop)",
+                    r.hex()
+                );
+            } else {
+                healthy_pre_ms.push(dt);
+            }
+        }
+
+        let p95_healthy_ms = percentile_ms(&healthy_pre_ms, 0.95);
+        let min_dead_ms = dead_pre_ms.iter().copied().min().unwrap_or(0);
+        let p50_dead_ms = percentile_ms(&dead_pre_ms, 0.50);
+        let max_dead_ms = dead_pre_ms.iter().copied().max().unwrap_or(0);
+        let max_hop_ms = attempt_hop_ms.iter().copied().max().unwrap_or(0);
+        assert!(p95_healthy_ms < 1_000, "P03 ({label}): pre-sweep healthy auto p95 {p95_healthy_ms} ms >= 1000 ms");
+        assert!(max_hop_ms <= 10_500, "P03 ({label}): every dark-worker V18 withdrawal must stay within offer_unacked_after + 2 passes (10500 ms), got {max_hop_ms} ms");
+        assert!(min_dead_ms <= 10_500, "P03 ({label}): single-hop dead-worker recovery {min_dead_ms} ms > offer_unacked_after + 2 passes (10500 ms)");
+
+        MidHoldStats {
+            dead_hits: dead_pre_ms.len(),
+            healthy_hits: healthy_pre_ms.len(),
+            p95_healthy_ms,
+            min_dead_ms,
+            p50_dead_ms,
+            max_dead_ms,
+            max_hop_ms,
+            mid_hold_dark_wakes,
+        }
+    }
+
+    /// P03 (§29.3, simulated): 50 workers register at once, then 10 go dark
+    /// mid-hold during real `wait_ms = 10_000` long polls (r2-B1). Reports p95
+    /// healthy inventory within 5 s of a register slot opening, V18 mid-hold
+    /// recovery across 5 seeded runs (r2-S3), pinned and post-sweep auto
+    /// placements within 1 s, slow inventory inside the register gate (r1-B2),
+    /// and clock offsets of ±4 min (accepted) and ±6 min (refused, then fixed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p03_simulated_fifty_workers_reconnect_and_skew() {
         let seed = 0x9030_0001u64;
 
@@ -2396,64 +2635,10 @@ mod tests {
                 assert!(p95_slot_ms >= 1_000, "P03 ({label}) slow inventory p95 slot->healthy should reflect 100-1500 ms hold, got {p95_slot_ms} ms");
             }
 
-            // Make 10 workers unreachable immediately (before stale_after = 30 s).
             let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
-            for wk in &w.workers[0..10] {
-                wk.link.set_unreachable(true);
-            }
-            w.clock.advance(1_000);
 
-            // B1 / V18: 40 `auto` runs submitted after the 10 go dark and BEFORE 30 s staleness.
-            let d_pre = w.open_docket(&format!("P03 {label} auto pre-sweep"));
-            let pre_t0_sim = w.clock.mono_ms();
-            let mut pre_auto = Vec::with_capacity(40);
-            for _ in 0..40 {
-                let rid = w.rng.req_id();
-                pre_auto.push(w.submit(&d_pre, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
-            }
-            let mut first_dead: BTreeSet<RunId> = BTreeSet::new();
-            let mut reserved_sim: BTreeMap<RunId, u64> = BTreeMap::new();
-            let mut sim_elapsed = 0u64;
-            while reserved_sim.len() < 40 && sim_elapsed < 60_000 {
-                let step = if sim_elapsed < 100 { 10 } else { 250 };
-                w.step(step).await.unwrap();
-                sim_elapsed += step;
-                let now_sim = w.clock.mono_ms();
-                for &r in &pre_auto {
-                    if let Some(a1) = w.attempts(r).first()
-                        && a1.worker_id.is_some_and(|wid| dead.contains(&wid))
-                    {
-                        first_dead.insert(r);
-                    }
-                    if !reserved_sim.contains_key(&r)
-                        && let Some(a) = w.current_attempt(r)
-                        && matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running)
-                    {
-                        reserved_sim.insert(r, now_sim.saturating_sub(pre_t0_sim));
-                    }
-                }
-            }
-            assert_eq!(reserved_sim.len(), 40, "all 40 pre-sweep auto runs reserved");
-            let mut healthy_pre_ms = Vec::new();
-            let mut dead_pre_ms = Vec::new();
-            for &r in &pre_auto {
-                let dt = reserved_sim[&r];
-                if first_dead.contains(&r) {
-                    dead_pre_ms.push(dt);
-                } else {
-                    healthy_pre_ms.push(dt);
-                }
-            }
-            let p95_pre_healthy = percentile_ms(&healthy_pre_ms, 0.95);
-            let min_pre_dead = dead_pre_ms.iter().copied().min().unwrap_or(0);
-            let p50_pre_dead = percentile_ms(&dead_pre_ms, 0.50);
-            let max_pre_dead = dead_pre_ms.iter().copied().max().unwrap_or(0);
-            assert!(p95_pre_healthy < 1_000, "P03 ({label}) pre-sweep healthy auto p95 {p95_pre_healthy} ms >= 1000 ms");
-            assert!(min_pre_dead < 12_000, "P03 ({label}) V18 early withdrawal first recovery should be ~10 s + pass, got {min_pre_dead} ms");
-            assert!(
-                max_pre_dead < 32_000,
-                "P03 ({label}) V18 recovery (even if a re-offer hits previously untouched silent workers) must stay <= stale_after (~30 s, never 150 s), got {max_pre_dead} ms"
-            );
+            // B1 / V18: 40 `auto` runs submitted while 10 workers go dark mid long-poll (before 30 s staleness).
+            let st = run_p03_midhold_pre_sweep(&mut w, label).await;
 
             // Pinned case: 40 runs pinned to the 40 healthy workers while the 10 are gone (< 1 s).
             let d = w.open_docket(&format!("P03 {label} healthy 40"));
@@ -2499,11 +2684,45 @@ mod tests {
             eprintln!(
                 "P03 {label} (simulated, seed=0x{run_seed:08x}): 50 registers ({total_429s} 429s) \
                  p95_slot_to_healthy={p95_slot_ms}ms p95_total_to_healthy={p95_total_ms}ms | \
-                 pre-sweep auto: {}/40 hit dead workers (healthy {} p95={p95_pre_healthy}ms sim, dead {} min={min_pre_dead}ms p50={p50_pre_dead}ms max={max_pre_dead}ms sim via V18) | \
+                 pre-sweep auto (mid-hold): {}/40 hit dead workers ({} mid-hold wakes, healthy {} p95={}ms sim, dead {} min={}ms p50={}ms max={}ms max_hop={}ms sim via V18) | \
                  40 healthy pinned in {healthy_place_wall_ms}ms wall, 40 post-sweep auto in {auto_place_wall_ms}ms wall",
-                first_dead.len(),
-                healthy_pre_ms.len(),
-                dead_pre_ms.len(),
+                st.dead_hits,
+                st.mid_hold_dark_wakes,
+                st.healthy_hits,
+                st.p95_healthy_ms,
+                st.dead_hits,
+                st.min_dead_ms,
+                st.p50_dead_ms,
+                st.max_dead_ms,
+                st.max_hop_ms,
+            );
+        }
+
+        // Part 2b (r2-S3): 5-run reproducibility sweep of mid-hold pre-sweep auto
+        // (because WorkerId/RunId use production OS randomness for tie-breaking).
+        {
+            let mut sweep_stats = Vec::with_capacity(5);
+            for k in 0..5u64 {
+                let s = 0x9030_0101u64 + k;
+                let mut w = SimWorld::new(&format!("p03-midhold-{k}"), s);
+                for i in 0..50usize {
+                    w.add_worker(&format!("p03-{i:02}"), 4, &["acme/api"], &[], &[]).await.unwrap();
+                }
+                let st = run_p03_midhold_pre_sweep(&mut w, &format!("sweep-{k}")).await;
+                sweep_stats.push(st);
+            }
+            let min_hits = sweep_stats.iter().map(|s| s.dead_hits).min().unwrap();
+            let max_hits = sweep_stats.iter().map(|s| s.dead_hits).max().unwrap();
+            let max_healthy_p95 = sweep_stats.iter().map(|s| s.p95_healthy_ms).max().unwrap();
+            let min_p50 = sweep_stats.iter().map(|s| s.p50_dead_ms).min().unwrap();
+            let max_p50 = sweep_stats.iter().map(|s| s.p50_dead_ms).max().unwrap();
+            let min_max = sweep_stats.iter().map(|s| s.max_dead_ms).min().unwrap();
+            let max_max = sweep_stats.iter().map(|s| s.max_dead_ms).max().unwrap();
+            let max_hop = sweep_stats.iter().map(|s| s.max_hop_ms).max().unwrap();
+            eprintln!(
+                "P03 mid-hold 5-run range (simulated, seeds=0x90300101..0x90300105): \
+                 dead_hits={min_hits}..{max_hits}/40 | healthy_p95<={max_healthy_p95}ms sim | \
+                 per_hop_max={max_hop}ms (bound 10500ms) | dead_p50={min_p50}..{max_p50}ms sim | dead_max={min_max}..{max_max}ms sim"
             );
         }
 
