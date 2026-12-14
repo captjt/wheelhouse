@@ -12,22 +12,37 @@
 
 /// Every point, in the order of §14.2's table, and where its one-line call is.
 #[cfg(any(test, feature = "faults"))]
+#[rustfmt::skip]
 pub const POINTS: &[&str] = &[
     // control/accept.rs `submit_in`: the run's accept committed, its reply not sent.
-    "accept.commit",      // control/dispatch.rs `commit_plan_with`: the scheduler planned offers, nothing committed yet (M3, T06).
-    "dispatch.planned",   // control/dispatch.rs `commit_plan_with`: A1 committed, the Offer in the outbox (M1 T05).
-    "dispatch.commit",    // control/dispatch.rs `commit_plan_with`: planned offers committed to the outbox, before waking links (M3, T06).
-    "dispatch.committed", // worker/commands.rs `offer`: the reservation journaled, `Reserved` not sent.
-    "reserve.journal", "launch.intent",      // worker/commands.rs `bind`'s create: Rex made the pane, its receipt not journaled.
-    "launch.created",     // worker/local.rs `register`: the registration journaled, the wrapper not answered.
-    "wrapper.registered", // control/embedded.rs `exchange`: A10's Activate committed, the worker not told.
-    "activate.issued",    // worker/local.rs `try_activate`: the activation consumed, the wrapper not answered.
-    "activate.consumed",  // worker/local.rs `exec`: the journal says `admitting`, A11 not committed.
-    "exec.admitting",     // worker/local.rs `exec`: A11 committed, `exec: started` and the 200 not yet.
-    "exec.admitted",      // agents.rs `let_go`: a pane's release, before its commit.
-    "tracker.release",    // agents.rs `let_go`: the release committed, its Settle not handed on (the
-    // table's "after the commit").
-    "tracker.released", // control/embedded.rs `exchange`: a worker's events admitted, the ack not sent.
+    "accept.commit",
+    // control/dispatch.rs `commit_plan_with`: the scheduler planned offers, nothing committed yet (M3, T06).
+    "dispatch.planned",
+    // control/dispatch.rs `commit_plan_with`: A1 committed, the Offer in the outbox (M1 T05).
+    "dispatch.commit",
+    // control/dispatch.rs `after_commit`: offers committed and booked, before waking links (M3, T06).
+    "dispatch.committed",
+    // worker/commands.rs `offer`: the reservation journaled, `Reserved` not sent.
+    "reserve.journal",
+    // worker/commands.rs `bind`: the launch intent journaled, create not called.
+    "launch.intent",
+    // worker/commands.rs `bind`'s create: Rex made the pane, its receipt not journaled.
+    "launch.created",
+    // worker/local.rs `register`: the registration journaled, the wrapper not answered.
+    "wrapper.registered",
+    // control/embedded.rs `exchange`: A10's Activate committed, the worker not told.
+    "activate.issued",
+    // worker/local.rs `try_activate`: the activation consumed, the wrapper not answered.
+    "activate.consumed",
+    // worker/local.rs `exec`: the journal says `admitting`, A11 not committed.
+    "exec.admitting",
+    // worker/local.rs `exec`: A11 committed, `exec: started` and the 200 not yet.
+    "exec.admitted",
+    // agents.rs `let_go`: a pane's release, before its commit.
+    "tracker.release",
+    // agents.rs `let_go`: the release committed, its Settle not handed on (the table's "after the commit").
+    "tracker.released",
+    // control/embedded.rs `exchange`: a worker's events admitted, the ack not sent.
     "admit.commit",
 ];
 

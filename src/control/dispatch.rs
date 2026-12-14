@@ -1274,7 +1274,6 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
     }
     if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
         crate::fault::point("dispatch.commit");
-        crate::fault::point("dispatch.committed");
     }
     Ok(done)
 }
@@ -1535,6 +1534,7 @@ fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
         core.runs.fair.served.insert(flow, at);
     }
     if offered {
+        crate::fault::point("dispatch.committed");
         core.runs.outbox.notify_waiters();
     }
     if done.skipped > 0 {
