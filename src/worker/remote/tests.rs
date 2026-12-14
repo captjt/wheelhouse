@@ -219,8 +219,8 @@ impl Drop for Mac {
             t.abort();
         }
         for b in self.world.blocks(None) {
-            if let Some(pid) = b["pid"].as_u64().filter(|p| *p <= 99_999) {
-                let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            if let Some(pid) = b["pid"].as_u64() {
+                crate::control::dispatch::tests::kill_pane_pid(pid);
             }
         }
     }
@@ -308,7 +308,7 @@ impl Mac {
     pub(crate) fn quit(&self, block: &str) {
         let pid = self.world.blocks(None).into_iter().find(|b| b["block_id"] == block).and_then(|b| b["pid"].as_u64()).expect("the pane runs a process");
         assert!(pid <= 99_999, "a real process");
-        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        crate::control::dispatch::tests::kill_pane_pid(pid);
     }
 }
 

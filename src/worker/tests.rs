@@ -114,13 +114,9 @@ impl Drop for Harness {
     }
 }
 
-/// End a program a fake-rex pane runs. Never a pid above 99,999: no real
-/// process has one on macOS, and fake-rex gives its left-behind shells such pids.
+/// End a program a fake-rex pane runs (R3-2).
 fn kill9(pid: u32) {
-    if pid > 99_999 {
-        return;
-    }
-    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    crate::control::dispatch::tests::kill_pane_pid(u64::from(pid));
 }
 
 impl Harness {

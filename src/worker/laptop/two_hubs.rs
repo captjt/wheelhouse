@@ -142,7 +142,7 @@ impl Laptop {
     pub(crate) fn quit(&self, block: &str) {
         let pid = self.panes().into_iter().find(|b| b["block_id"] == block).and_then(|b| b["pid"].as_u64()).expect("the pane runs a process");
         assert!(pid <= 99_999, "a real process");
-        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        crate::control::dispatch::tests::kill_pane_pid(pid);
     }
 }
 
@@ -440,7 +440,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert_eq!(a_dockets, [h.a_run(run).docket], "A's run's docket only");
     // B's capacity, as each link sees it, counts the unmanaged agent.
     assert!(b.s.w.inventory(h.pin.control).unwrap().capacity.unmanaged_agents >= 1);
-    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    crate::control::dispatch::tests::kill_pane_pid(u64::from(pid));
 }
 
 /// T02 (remote), §15.2's M2-B row: a failed read on the laptop never

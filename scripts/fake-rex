@@ -158,6 +158,24 @@ spawn_argv() { # session block cwd tty argv... ; prints the pid
   echo $!
 }
 
+# Kill a pane's stand-in program only if the pid still names one (R3-2):
+# under load, an exited program's pid can be reused by an unrelated process
+# (such as another fake-rex holding a world lock).
+kill_pane_pid() { # signal pid
+  local sig=$1 pid=$2 comm args
+  case $pid in '' | *[!0-9]*) return 0 ;; esac
+  [ "$pid" -le 99999 ] || return 0
+  comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##' || true)
+  args=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
+  case $comm in
+    sleep | claude) ;;
+    wh) case " $args " in *" __activate "*) ;; *) return 0 ;; esac ;;
+    sh) case "$args" in *sleep* | */bin/claude*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
+  kill "$sig" "$pid" 2>/dev/null || true
+}
+
 # Follow a pane's program as Rex does, until it exits: the OSC 7501 reports
 # it writes become the pane's records (owned by it), and its name is read
 # again as it runs (an exec changes it). Then the pane closes, or with
@@ -167,7 +185,7 @@ monitor() { # session block pid tty
   while :; do
     # The world went with its test: so does the pane's program.
     if [ ! -e "$world" ]; then
-      kill -9 "$pid" 2>/dev/null || true
+      kill_pane_pid -9 "$pid"
       return
     fi
     if kill -0 "$pid" 2>/dev/null; then
@@ -536,7 +554,7 @@ case "${1:-}" in
           exit 1
         fi
         pid=$(block "$4" "$5" '.pid // empty')
-        [ -z "$pid" ] || kill -HUP "$pid" 2>/dev/null || true
+        [ -z "$pid" ] || kill_pane_pid -HUP "$pid"
         edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' \
           --arg s "$4" --arg b "$5"
         echo '{}'

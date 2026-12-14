@@ -1005,7 +1005,7 @@ impl StartHub {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let pid = pid.unwrap_or_else(|| panic!("{}'s stand-in agent never ran: {:?}", self.name, self.panes()));
-        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        crate::control::dispatch::tests::kill_pane_pid(pid);
         for _ in 0..200 {
             if self.panes().is_empty() {
                 break;

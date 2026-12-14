@@ -123,7 +123,11 @@ row() { # point index
       check "the start answered 200: $(cat "$d/status") $(cat "$d/start.body")" eq "$(cat "$d/status")" 200 || return 1
       check "the run is running" until_s "running" 30 run_is "$d" running running || return 1
       check "the stand-in runs" until_s "claude" 30 sh -c "jq -e '[.sessions[].windows[].blocks[] | select(.process == \"claude\")] | length == 1' '$d/rex.json'" || return 1
-      kill -9 "$(jq '[.sessions[].windows[].blocks[].pid] | first' "$d/rex.json")"
+      local apid
+      apid=$(jq '[.sessions[].windows[].blocks[].pid] | first' "$d/rex.json")
+      case $(ps -ww -o comm= -p "$apid" 2>/dev/null | sed 's#.*/##' || true) in
+        claude | sleep) kill -9 "$apid" 2>/dev/null || true ;;
+      esac
       ;;
     *) (start_req "$d" "$rid" "$cwd" "T05" >/dev/null) & ;;
   esac

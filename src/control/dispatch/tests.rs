@@ -75,12 +75,44 @@ impl World {
     }
 }
 
-/// End a program a fake-rex pane runs; never a pid above 99,999 (fake-rex's shells).
-fn kill9(pid: u64) {
-    if pid > 99_999 {
+/// Whether `ps` says a process is a stand-in pane program (`wh __activate`,
+/// `sleep`, `claude`, or a test `/bin/sh` running one) and never an
+/// unrelated process that reused the pid (R3-2).
+fn is_pane_program(comm: &str, args: &str) -> bool {
+    let base = comm.trim().rsplit('/').next().unwrap_or("");
+    match base {
+        "sleep" | "claude" => true,
+        "wh" => args.split_whitespace().any(|a| a == "__activate"),
+        "sh" => args.contains("sleep") || args.contains("/bin/claude"),
+        _ => false,
+    }
+}
+
+/// End a program a fake-rex pane runs (R3-2). Never a pid above 99,999
+/// (fake-rex's synthetic shell pids), and only when `ps` shows it still
+/// runs a stand-in pane program, never an unrelated process that reused
+/// the pid.
+pub(crate) fn kill_pane_pid(pid: u64) {
+    if pid == 0 || pid > 99_999 {
         return;
     }
-    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    let id = pid.to_string();
+    let Ok(comm) = std::process::Command::new("ps").args(["-ww", "-o", "comm=", "-p", &id]).output() else {
+        return;
+    };
+    if !comm.status.success() {
+        return;
+    }
+    let Ok(args) = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &id]).output() else {
+        return;
+    };
+    if !args.status.success() {
+        return;
+    }
+    if !is_pane_program(&String::from_utf8_lossy(&comm.stdout), &String::from_utf8_lossy(&args.stdout)) {
+        return;
+    }
+    let _ = std::process::Command::new("kill").arg("-9").arg(id).status();
 }
 
 /// A scratch hub with its embedded worker, as `wh serve` runs them: its own
@@ -105,7 +137,7 @@ impl Drop for Scratch {
         }
         for b in self.world.blocks(None) {
             if let Some(pid) = b["pid"].as_u64() {
-                kill9(pid);
+                kill_pane_pid(pid);
             }
         }
         // What opened on a Rex host is remembered process-wide as that
@@ -1378,4 +1410,33 @@ fn t12_a_cancel_at_every_phase_ends_once() {
             assert_eq!(again.code, ErrorCode::AlreadyEnded, "{what}: ended once");
         }
     }
+}
+
+/// R3-2 (M1-F): `kill_pane_pid` checks the pid's command before signaling it,
+/// so a reused pid never kills an unrelated process (like `bash`, `jq` or `wh serve`).
+#[test]
+fn r3_2_kill_pane_pid_checks_the_command_before_killing() {
+    assert!(is_pane_program("/bin/sleep", "/bin/sleep 600"));
+    assert!(is_pane_program("/tmp/real/claude", "/tmp/real/claude 3600"));
+    assert!(is_pane_program("/tmp/wh", "/tmp/wh __activate --correlation c1 --socket /tmp/w.sock"));
+    assert!(is_pane_program("/bin/sh", "/bin/sh -c exec sleep 30"));
+    assert!(is_pane_program("/bin/sh", "/bin/sh /tmp/bin/claude --arg"));
+    assert!(!is_pane_program("/bin/bash", "/bin/bash scripts/fake-rex run"));
+    assert!(!is_pane_program("/usr/bin/jq", "jq -c . world.json"));
+    assert!(!is_pane_program("/tmp/wh", "/tmp/wh serve"));
+    assert!(!is_pane_program("/bin/cat", "/bin/cat"));
+
+    // An unrelated live process isn't killed.
+    let mut unrelated = std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    kill_pane_pid(u64::from(unrelated.id()));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(unrelated.try_wait().unwrap().is_none(), "unrelated process must not be killed");
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    // A stand-in pane program (`sleep`) is killed.
+    let mut standin = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    kill_pane_pid(u64::from(standin.id()));
+    let status = standin.wait().unwrap();
+    assert!(!status.success(), "stand-in sleep should be killed");
 }
