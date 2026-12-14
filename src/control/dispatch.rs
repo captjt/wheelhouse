@@ -1178,7 +1178,7 @@ fn cancel_tx(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, by: &S
                 n: None,
             },
         )?;
-        let end = TrackerEnd { why: ReasonCode::CanceledByOwner, receipts };
+        let end = TrackerEnd { why: ReasonCode::CanceledByOwner, receipts, no_receipt: false };
         let released = agent_tx::release_only(tx, s, &r.docket, block, "canceled", end)?;
         anyhow::ensure!(released.ended == Some(a.attempt_ref()), "{}.{}'s release didn't end it", r.alias(), a.n);
         after.forget.push(block.clone());

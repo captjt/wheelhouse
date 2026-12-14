@@ -236,7 +236,11 @@ impl Mac {
         let sleep_bin = bin.join("sleep");
         std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
         let agent = bin.join("claude");
-        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec '{}' 600\n", dir.0.join("ran").display(), sleep_bin.display())).unwrap();
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec '{}' 600\n", dir.0.join("ran").display(), sleep_bin.display()),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let world_path = dir.0.join("world.json");

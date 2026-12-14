@@ -39,11 +39,14 @@ pub struct TrackerEnd<'a> {
     pub why: ReasonCode,
     /// The embedded worker's receipt signer, when there is one.
     pub receipts: Option<&'a dyn SignReceipt>,
+    /// True for a deliberate let-go (e.g. dropping a Rex host) that must not
+    /// sign an `observed_exit` or `control_observed` receipt (N1).
+    pub no_receipt: bool,
 }
 
 impl<'a> TrackerEnd<'a> {
     pub fn new(why: ReasonCode) -> Self {
-        TrackerEnd { why, receipts: None }
+        TrackerEnd { why, receipts: None, no_receipt: false }
     }
 
     /// The `ReasonCode` a release's words stand for (`agents.rs`'s reasons).
@@ -126,7 +129,7 @@ pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
                     (_, Desired::Cancel) => (Outcome::Canceled, ReasonCode::CanceledByOwner),
                     (why, Desired::Run) => (Outcome::Exited, why),
                 };
-                let receipt = receipt(tx, s, &run, &a, &b, outcome, why, end.receipts)?;
+                let receipt = if end.no_receipt { None } else { receipt(tx, s, &run, &a, &b, outcome, why, end.receipts)? };
                 let fx = Effects { end: Some(End { receipt, ..End::new(outcome, why) }), release: Some(release), ..Default::default() };
                 let applied = admit::apply(tx, s, &run, &a, step, fx)?;
                 out.ended = Some(a.attempt_ref());

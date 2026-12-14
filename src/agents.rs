@@ -246,7 +246,7 @@ pub fn load(core: &mut Core) -> Result<()> {
         }
         let name = elsewhere_name(core, &h);
         let reason = format!("its pane runs {name}'s run {}", h.attempt);
-        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None).and_then(|_| {
+        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None, false).and_then(|_| {
             let body = format!("{block} runs {name}'s run {} ({}). It's {name}'s, not this docket's: it left here.", h.attempt, h.attempt.run.short());
             core.append(&docket, "note", &Who::Hub, Some(body), json!({ "block": block, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n })).map(|_| ())
         });
@@ -355,7 +355,7 @@ pub fn settle(core: &mut Core, docket: &str) {
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
         // A run's pane ends its attempt here too (§7.3's table, B1).
-        if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None) {
+        if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None, false) {
             say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
         }
     }
@@ -1229,17 +1229,28 @@ fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, stat
     let Some(t) = core.agents.by_block.remove(block) else { return Ok(None) };
     core.mirror.gone.remove(block);
     core.agents.gone_seen.remove(block);
-    let_go(core, &t.docket, block, reason, why, status)?;
+    let_go(core, &t.docket, block, reason, why, status, false)?;
     Ok(Some(t.docket))
+}
+
+/// The hub stopped following this pane's Rex host on purpose: release it with
+/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt (N1).
+pub fn release_forgotten_host(core: &mut Core, block: &str, reason: &str) -> Result<()> {
+    flush_turn(core, block)?;
+    let Some(t) = core.agents.by_block.remove(block) else { return Ok(()) };
+    core.mirror.gone.remove(block);
+    core.agents.gone_seen.remove(block);
+    let_go(core, &t.docket, block, reason, ReasonCode::Left, Some("done"), true)
 }
 
 /// The record of a pane leaving `docket`: its `release` and, with
 /// `status`, `release_as`'s status rule (the last agent on a docket whose
 /// status is its own to set). When the pane is a run's (embedded, basic or
 /// attached), its attempt ends in the same commit (A19t, B1), `why` its
-/// reason, with the receipt §4.2 gives it. A shared docket's is M0's,
-/// written through its workspace, with no run (§6.4, N9).
-fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<()> {
+/// reason, with the receipt §4.2 gives it (unless `no_receipt` is set for a
+/// deliberate let-go). A shared docket's is M0's, written through its
+/// workspace, with no run (§6.4, N9).
+fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>, no_receipt: bool) -> Result<()> {
     if shared(core, docket) {
         core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": block }))?;
         if let Some(status) = status {
@@ -1255,8 +1266,8 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
         }
         return Ok(());
     }
-    let signer = receipts();
-    let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let signer = (!no_receipt).then(receipts).flatten();
+    let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt };
     crate::fault::point("tracker.release");
     let (out, _) = core.commit(&[Who::Hub], |tx, s| match status {
         Some(status) => agent_tx::release_as(tx, s, docket, block, reason, status, end),
@@ -1355,7 +1366,7 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
             say!("agents: turn {block}: {e:#}");
         }
         let signer = receipts();
-        let end = TrackerEnd { why: ReasonCode::Left, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let end = TrackerEnd { why: ReasonCode::Left, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
         let release = json!({ "reason": format!("shared as {to}"), "block": block, "via": "share" });
         match core.commit(&[Who::Hub], |tx, s| agent_tx::release_with(tx, s, local, &block, release, end)) {
             Ok((r, _)) => out.extend(r.ended),
@@ -1390,7 +1401,7 @@ pub fn exec_failed(core: &mut Core, block: &str) -> Result<()> {
         Some(_) => Ok(()),
         // Not tracked (a restart since): the attempt still ends.
         None => match binding_of(core, block) {
-            Some((_, run, _)) => let_go(core, &run.docket, block, "agent exited", ReasonCode::ExecFailed, Some("done")),
+            Some((_, run, _)) => let_go(core, &run.docket, block, "agent exited", ReasonCode::ExecFailed, Some("done"), false),
             None => Ok(()),
         },
     }
@@ -1533,7 +1544,7 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     }
     let was = core.agents.by_block.remove(block);
     let signer = receipts();
-    let end = TrackerEnd { why: ReasonCode::JoinedElsewhere, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let end = TrackerEnd { why: ReasonCode::JoinedElsewhere, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
     let joined = core.commit(&[Who::Hub], |tx, s| {
         if let Some((old, fresh)) = &leave_old {
             agent_tx::release_as(tx, s, old, block, &leaving, if *fresh { "dropped" } else { "done" }, end)?;
@@ -1807,7 +1818,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
             flush_turn(core, block)?;
         }
         let signer = receipts();
-        let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
         let docket = t.docket.clone();
         let ends = |tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>| -> Result<()> {
             if let RunClaim::Ends(reason) = run {

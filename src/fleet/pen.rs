@@ -821,7 +821,14 @@ mod tests {
         let (acc, _me, _) = at::running(&mut core, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", "block:run");
         let d = acc.docket.clone();
         // A second, plain (non-run) agent claimed on the same docket.
-        let plain = crate::record::fold::AgentRef { app: "claude-code".into(), host: "mbp".into(), block: "block:plain".into(), rex_session: "session:1".into(), pane: "plain".into(), cwd: Some("/tmp".into()) };
+        let plain = crate::record::fold::AgentRef {
+            app: "claude-code".into(),
+            host: "mbp".into(),
+            block: "block:plain".into(),
+            rex_session: "session:1".into(),
+            pane: "plain".into(),
+            cwd: Some("/tmp".into()),
+        };
         core.append(&d, "claim", &Who::Hub, None, json!({ "agent": plain, "session": "s-plain" })).unwrap();
         assert_eq!(core.store.state(&d).unwrap().unwrap().agents_on().count(), 2);
         // Hand the pen to studio.

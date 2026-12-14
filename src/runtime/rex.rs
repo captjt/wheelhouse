@@ -1460,25 +1460,18 @@ pub async fn follow_hosts(shared: Shared) {
                     // Done before its part goes, so it can't put it back.
                     let _ = t.await;
                 }
-                HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(&l);
+                let why = if workers.contains(&l) {
+                    "it's an enrolled worker's, and its worker drives it"
+                } else if theirs.contains(&l) {
+                    "it's another Mac's in the fleet, with its own hub"
+                } else {
+                    "it's no longer in rex hosts"
+                };
                 {
                     let mut core = shared.lock();
-                    let changed = core.mirror.replace_on(Kind::Rex, Some(&l), Mirror::default());
-                    // Let go on purpose, not lost: its panes are this hub's no
-                    // longer, and their agents leave their dockets as before.
-                    core.mirror.gone.extend(changed.iter().cloned());
-                    core.mirror.drop_host_link(&l);
-                    agents::reconcile(&mut core, changed);
-                    core.live_changed();
+                    drop_host(&mut core, &l, why);
                 }
-                forget_host(&l);
-                if workers.contains(&l) {
-                    say!("stopped following Rex on {l}: it's an enrolled worker's, and its worker drives it");
-                } else if theirs.contains(&l) {
-                    say!("stopped following Rex on {l}: it's another Mac's in the fleet, with its own hub");
-                } else {
-                    say!("stopped following Rex on {l}: it's no longer in rex hosts");
-                }
+                say!("stopped following Rex on {l}: {why}");
             }
         }
         // Panes that closed on a host, now the agents have seen them go.
@@ -1495,6 +1488,23 @@ pub async fn follow_hosts(shared: Shared) {
             _ = changed.notified() => {}
         }
     }
+}
+
+pub(crate) fn drop_host(core: &mut crate::hub::Core, host: &str, why: &str) {
+    HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(host);
+    let _ = core.mirror.replace_on(Kind::Rex, Some(host), Mirror::default());
+    let reason = format!("stopped following Rex on {host}: {why}");
+    // Let go on purpose, not lost: release every tracked pane on this host
+    // (including panes never yet shown in the mirror) with the deliberate
+    // let-go reason and no receipt before `forget_host` clears its host map (N1).
+    for b in mine_tracked(core, Some(host)) {
+        if let Err(e) = agents::release_forgotten_host(core, &b, &reason) {
+            say!("agents: {b}: {e:#}");
+        }
+    }
+    core.mirror.drop_host_link(host);
+    core.live_changed();
+    forget_host(host);
 }
 
 /// How many `rex hosts` listings in a row a host must be missing from before it's let go.

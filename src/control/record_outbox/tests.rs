@@ -44,8 +44,11 @@ async fn a_run_that_ends_while_its_pen_is_away_goes_on_the_record_when_it_comes_
     let signer = KeySigner(worker_key());
     // The tracker let the pane go: its memory first (agents.rs), then the record's core.
     core.agents.by_block.remove("block:140");
-    let (out, _) =
-        core.commit(&[Who::Hub], |tx, s| release_as(tx, s, &d, "block:140", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer) })).unwrap();
+    let (out, _) = core
+        .commit(&[Who::Hub], |tx, s| {
+            release_as(tx, s, &d, "block:140", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer), no_receipt: false })
+        })
+        .unwrap();
     assert_eq!(out.ended, Some(me));
     assert!(out.written.iter().all(|w| matches!(w, Written::Queued(_))), "{:?}", out.written);
     let c = core.store.conn();
@@ -122,7 +125,9 @@ async fn a_mark_lost_while_the_pen_is_away_and_its_return_release_the_pane_once(
         // pen refuses (a plain release can't be queued; settle says it).
         let closes = |core: &mut Core| {
             core.agents.by_block.remove(block);
-            let r = core.commit(&[Who::Hub], |tx, s| release_as(tx, s, &d, block, "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer) }));
+            let r = core.commit(&[Who::Hub], |tx, s| {
+                release_as(tx, s, &d, block, "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer), no_receipt: false })
+            });
             assert!(r.is_err(), "refused while the pen is away");
         };
         if lost_first {

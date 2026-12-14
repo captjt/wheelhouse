@@ -370,3 +370,51 @@ fn r5_s1_missed_events_with_no_session_in_mirror_makes_layout_unread() {
     core.mirror.settle_coverage(Kind::Rex, None, true);
     assert!(core.mirror.layout_read_on(Kind::Rex, None));
 }
+
+/// N1 (review m1-f r4): dropping a Rex host releases tracked panes on that host
+/// (including panes never yet shown in the mirror) with the deliberate let-go
+/// reason and no receipt, rather than forgetting their host first and letting
+/// the local follower release them as "pane closed" with a receipt.
+#[test]
+fn r5_n1_dropping_a_host_releases_unseen_tracked_pane_with_no_receipt() {
+    use crate::control::admit::tests as at;
+    use crate::control::store as cs;
+    use crate::execution::codes::ReasonCode;
+    use crate::execution::state::AttemptPhase;
+    let mut core = crate::hub::test_core();
+    at::enroll(&mut core);
+    let (acc, me, _) = at::running(&mut core, "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "block:n1-unseen");
+    let d = acc.docket.clone();
+    // Mark the attempt basic (as a Rex host run is) so `control_observed` would
+    // be signed if receipt signing were not suppressed.
+    core.store
+        .conn()
+        .execute("UPDATE exec_attempts SET kind = 'basic', activation = 'not_required', offer_id = NULL, workspace_key = NULL WHERE run_id = ?1", [acc.run.hex()])
+        .unwrap();
+    remember("block:n1-unseen", Some("mini-n1"));
+    core.mirror.set_host_link("mini-n1", true, None);
+    // Adopt into the tracker while the pane has never appeared in `core.mirror.panes`.
+    let aref = crate::record::fold::AgentRef {
+        app: "claude-code".into(),
+        host: "mini-n1".into(),
+        block: "block:n1-unseen".into(),
+        rex_session: "session:1".into(),
+        pane: "n1".into(),
+        cwd: None,
+    };
+    crate::agents::adopt(&mut core, &d, &aref, None);
+    assert!(!core.mirror.panes.contains_key("block:n1-unseen"));
+    assert_eq!(crate::agents::docket_of(&core, "block:n1-unseen").as_deref(), Some(d.as_str()));
+
+    drop_host(&mut core, "mini-n1", "it's no longer in rex hosts");
+
+    assert_eq!(crate::agents::docket_of(&core, "block:n1-unseen"), None, "tracked pane on dropped host is released before forget_host");
+    assert_eq!(host_of("block:n1-unseen"), None);
+    let entries: Vec<_> = core.store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).collect();
+    let rel = entries.iter().find(|e| e.kind == "release" && e.data["block"] == "block:n1-unseen").expect("release entry written");
+    assert_eq!(rel.data["reason"], "stopped following Rex on mini-n1: it's no longer in rex hosts");
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!(a.phase, AttemptPhase::Ended);
+    assert_eq!(a.end_reason, Some(ReasonCode::Left));
+    assert!(a.receipt.is_none(), "deliberate host let-go must not sign a receipt: {:?}", a.receipt);
+}
