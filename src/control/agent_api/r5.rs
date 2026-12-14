@@ -539,3 +539,33 @@ fn r5_n5_may_register_allows_direct_parent_only() {
     assert!(!may_register(&t, 25, 10), "grandparent must be refused");
     assert!(!may_register(&t, 25, 1), "init must be refused");
 }
+
+/// r5-N6: the stand-in `driver` script must exit promptly once its fake-rex
+/// world file is removed, never leaking `sh` loops polling deleted temp dirs.
+#[tokio::test]
+async fn r5_n6_driver_loop_exits_when_world_is_removed() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, _a, b, _pin) = pair("r5n6").await;
+    driver(&b);
+    let script = b.dir.0.join("bin").join("claude");
+    let world = b.dir.0.join("world.json");
+    assert!(world.exists());
+    let mut child = std::process::Command::new(&script).env("WH_RUN", "n6test").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(child.try_wait().unwrap().is_none(), "driver runs while world exists");
+    drop(b);
+    assert!(!world.exists(), "dropping Mac removes its temp dir and world.json");
+    let mut exited = false;
+    for _ in 0..40 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "driver loop must exit once its world file is gone");
+}

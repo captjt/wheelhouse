@@ -26,7 +26,7 @@ pub(crate) fn driver(b: &Mac) {
 Q='{q}'/$WH_RUN
 mkdir -p "$Q"
 n=0
-while :; do
+while [ -e '{world}' ]; do
   if [ -f "$Q/$n.sh" ]; then
     sh "$Q/$n.sh" > "$Q/$n.out" 2> "$Q/$n.err" < /dev/null
     echo $? > "$Q/$n.tmp" && mv "$Q/$n.tmp" "$Q/$n.rc"
@@ -37,7 +37,8 @@ while :; do
 done
 "#,
         ran = b.dir.0.join("ran").display(),
-        q = q.display()
+        q = q.display(),
+        world = b.dir.0.join("world.json").display()
     );
     let agent = b.dir.0.join("bin").join("claude");
     std::fs::write(&agent, script).unwrap();
