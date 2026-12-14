@@ -2688,3 +2688,71 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     assert!(!wt.exists());
     assert_eq!(scratch.worktrees().len(), 1, "{:?}", scratch.worktrees());
 }
+
+/// Regression for the runtimes-2 approve flake: `scripts/fake-rex`'s
+/// `send-key` must stamp millisecond-precision UTC times so clearing a
+/// prompt within the same second never moves `updated_at` backwards (which
+/// caused `runtime::rex::apply_block_event` to drop the `idle` transition),
+/// and `send-key enter` from a message delivery must never re-stamp a
+/// blocked subagent prompt.
+#[test]
+fn fake_rex_send_key_preserves_subagent_prompts_and_monotonic_timestamps() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-fakerex-key-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = dir.0.join("rex.json");
+    let now = crate::time::now_ms();
+    // Pick a millisecond timestamp in the current second whose fractional
+    // part is non-zero (950 ms) or the live ms, so whole-second truncation
+    // moves backwards relative to it.
+    let prompt_at = format!("{}.950Z", &now[..19]);
+    let initial = json!({
+        "home": dir.0.display().to_string(),
+        "pasted": [],
+        "keys": [],
+        "focused": [],
+        "sessions": [{
+            "session_id": "session:api",
+            "label": "api",
+            "windows": [{
+                "window_id": "window:1",
+                "label": "builder",
+                "blocks": [{
+                    "block_id": "block:builder-2",
+                    "label": "builder",
+                    "cwd": dir.0.display().to_string(),
+                    "process": "claude",
+                    "records": [
+                        { "state": "working", "app": "claude-code", "updated_at": &prompt_at },
+                        { "id": "sub1", "state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run subagent ls?", "updated_at": &prompt_at }
+                    ]
+                }]
+            }]
+        }]
+    });
+    std::fs::write(&world, serde_json::to_string(&initial).unwrap()).unwrap();
+    let fake_rex = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+
+    // 1. A delayed `send-key enter` must not re-stamp the blocked subagent prompt.
+    let out = std::process::Command::new(&fake_rex).args(["send-key", "-s", "session:api", "-b", "block:builder-2", "enter"]).env("WH_WORLD", &world).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let after_enter: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+    let recs = after_enter["sessions"][0]["windows"][0]["blocks"][0]["records"].as_array().unwrap();
+    let sub1 = recs.iter().find(|r| r["id"] == "sub1").unwrap();
+    assert_eq!(sub1["updated_at"].as_str(), Some(prompt_at.as_str()), "send-key enter must not re-stamp a blocked subagent prompt");
+
+    // 2. Answering with `1` must stamp an `updated_at` with millisecond precision
+    //    not earlier than a prompt created earlier in the same second.
+    let exact_now = crate::time::now_ms();
+    let mut w2 = initial.clone();
+    w2["sessions"][0]["windows"][0]["blocks"][0]["records"][1]["updated_at"] = json!(exact_now);
+    std::fs::write(&world, serde_json::to_string(&w2).unwrap()).unwrap();
+    let out = std::process::Command::new(&fake_rex).args(["send-key", "-s", "session:api", "-b", "block:builder-2", "1"]).env("WH_WORLD", &world).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let after_one: Value = serde_json::from_str(&std::fs::read_to_string(&world).unwrap()).unwrap();
+    let sub1_after = after_one["sessions"][0]["windows"][0]["blocks"][0]["records"].as_array().unwrap().iter().find(|r| r["id"] == "sub1").unwrap();
+    assert_eq!(sub1_after["state"], "idle");
+    let stamped = sub1_after["updated_at"].as_str().unwrap();
+    let t_before = crate::time::parse(&exact_now).unwrap();
+    let t_after = crate::time::parse(stamped).unwrap();
+    assert!(t_after >= t_before, "send-key 1 stamped {stamped} earlier than {exact_now} (causes Rex follower to drop idle event)");
+}

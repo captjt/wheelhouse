@@ -788,7 +788,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
     if !same_asking(r, act.since.as_deref()) {
         bail!("The agent asked again since you saw it. Nothing was sent: look at the question again.");
     }
-    if mirrored > 1 {
+    if runtime::of(&block) == runtime::Kind::Herdr && mirrored > 1 {
         bail!("{mirrored} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
     }
     let Some(before) = read(&app, &session, &block).await? else {
