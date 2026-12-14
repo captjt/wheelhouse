@@ -174,6 +174,9 @@ pub struct Runs {
     fair_at: BTreeMap<scheduler::FlowKey, u64>,
     /// Passes run this boot.
     pub pass: u64,
+    /// When each pending Offer was committed this boot: `(mono_ms, worker_exchange_seq)`
+    /// on the hub's clock, for V18 early withdrawal of unanswered offers (§18.8).
+    offer_queued: HashMap<AttemptRef, (u64, u64)>,
     /// For a test: how long since each worker's last exchange, in place of
     /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
     #[cfg(test)]
@@ -304,6 +307,7 @@ impl Runs {
                 self.uncertain.remove(&run);
             }
         }
+        self.offer_queued.retain(|me, _| cs::attempt(c, *me).ok().flatten().is_some_and(|a| a.phase == AttemptPhase::Offered));
     }
 
     /// Whether the basic create of `run` had an unknown outcome, said once.
@@ -982,24 +986,57 @@ pub fn withdraw(core: &mut Core, clock: &dyn Clock) -> Result<Vec<RunId>> {
 /// `withdraw`, with the settings the pass read before its lock.
 pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) -> Result<Vec<RunId>> {
     let limit = settings.stale_after_ms.saturating_add(settings.exec.withdraw_after_ms);
-    let rows: Vec<(String, u32, String, String, String, String)> = core
+    let unacked_limit = settings.exec.offer_unacked_after_ms;
+    let now_mono = clock.mono_ms();
+    let boot_mono = core.workers.boot_ms();
+    let rows: Vec<(String, u32, String, String, String, String, String)> = core
         .store
         .conn()
         .prepare(
-            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
+            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label, a.phase FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
              WHERE a.phase IN ('offered', 'reserved', 'preparing', 'stopping') AND a.kind IN ('remote', 'embedded')
                AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n)",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut due = Vec::new();
-    for (run, n, worker, kind, state, label) in rows {
+    for (run, n, worker, kind, state, label, phase) in rows {
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
+        let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         let gone = matches!(state.as_str(), "draining" | "quarantined" | "revoked");
-        let quiet = kind != "embedded" && link_facts(core, w).since_last_exchange_ms >= limit;
+        let lf = link_facts(core, w);
+        let quiet = kind != "embedded" && lf.since_last_exchange_ms >= limit;
         if gone || quiet {
             let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
-            due.push((AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n }, w, label, why));
+            due.push((me, w, label, why));
+            continue;
+        }
+        // V18: an attempt still Offered whose Offer row in exec_outbox is still
+        // pending, on a remote worker that has not exchanged since it was queued
+        // for at least execution.offer_unacked_after (hub monotonic clock, M3r1-S9).
+        if phase == "offered" && kind != "embedded" {
+            let pending_offer: bool = core.store.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending' AND body LIKE '%\"type\":\"offer\"%')",
+                params![run, n],
+                |r| r.get(0),
+            )?;
+            if pending_offer {
+                let (queued_mono, queued_seq) = core.runs.offer_queued.get(&me).copied().unwrap_or((boot_mono, 0));
+                let age_ms = now_mono.saturating_sub(queued_mono);
+                let exchanged_since = core.workers.exchange_seq(w) > queued_seq || {
+                    #[cfg(test)]
+                    {
+                        core.runs.since.get(&w).is_some_and(|&since_ms| since_ms < age_ms)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if !exchanged_since && age_ms >= unacked_limit {
+                    due.push((me, w, label, "which didn't answer the offer".to_string()));
+                }
+            }
         }
     }
     if due.is_empty() {
@@ -1010,18 +1047,19 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let mut moved = Vec::new();
         for (me, w, label, why) in &due {
             if withdraw_one(tx, s, *me, *w, label, why, &at)? {
-                moved.push(me.run);
+                moved.push(*me);
             }
         }
         Ok(moved)
     })?;
-    for run in &moved {
-        core.runs.changed(*run);
+    for me in &moved {
+        core.runs.offer_queued.remove(me);
+        core.runs.changed(me.run);
     }
     if !moved.is_empty() {
         core.runs.outbox.notify_waiters();
     }
-    Ok(moved)
+    Ok(moved.into_iter().map(|me| me.run).collect())
 }
 
 /// A3w for one attempt, its guards checked again in the transaction.
@@ -1113,6 +1151,8 @@ pub struct Committed {
     pub skipped: usize,
     /// Each committed placement's flow and its fairness clock.
     served: Vec<(scheduler::FlowKey, u64)>,
+    /// Offered attempts and their target worker, for V18 monotonic tracking.
+    offered_workers: Vec<(AttemptRef, WorkerId)>,
 }
 
 /// Why a planned offer isn't committed.
@@ -1167,6 +1207,9 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
                     if !matches!(p, Placed::Nothing) {
                         out.served.push((o.flow.clone(), base + j as u64 + 1));
                     }
+                    if let (Placed::Offered(me), Destination::Worker { worker, .. }) = (&p, &o.to) {
+                        out.offered_workers.push((*me, *worker));
+                    }
                     out.placed.push((o.run, p));
                 }
                 Err(e) => match e.downcast::<Recheck>() {
@@ -1197,6 +1240,11 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
         }
         Ok(out)
     })?;
+    let offer_now = core.clock.mono_ms();
+    for &(me, w) in &done.offered_workers {
+        let seq = core.workers.exchange_seq(w);
+        core.runs.offer_queued.insert(me, (offer_now, seq));
+    }
     if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
         crate::fault::point("dispatch.commit");
         crate::fault::point("dispatch.committed");

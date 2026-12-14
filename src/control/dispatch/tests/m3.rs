@@ -1272,3 +1272,113 @@ fn a_constraint_inside_one_offer_is_skipped_not_the_pass() {
     assert_eq!((run_of(&core, a).status, run_of(&core, b).status), (RunStatus::Queued, RunStatus::Placing));
     assert!(cs::attempts(core.store.conn(), a).unwrap().is_empty(), "nothing written for the refused one");
 }
+
+/// V18: an attempt still Offered whose Offer row in exec_outbox is still
+/// pending is withdrawn at `execution.offer_unacked_after` (default 10 s)
+/// when the worker has not exchanged since it was queued, rewriting the Offer
+/// in place as ReleaseOffer (V16) and requeuing the run uncounted.
+#[test]
+fn v18_unacked_offer_is_withdrawn_at_10_s_on_a_silent_worker() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w = host(&mut core, 0xb1, "mbp", 4, &["acme/api"]);
+    core.runs.since.remove(&w);
+    core.workers.seen_now(w);
+
+    let run = queued(&mut core, git("acme/api", auto()), "d1000000000000000000000000000001");
+    core.store.conn().execute("UPDATE exec_runs SET requeues = 2, queue_seq = 42 WHERE run_id = ?1", [run.hex()]).unwrap();
+    place(&mut core, run).unwrap();
+    let me = AttemptRef { run, n: 1 };
+    let offer_row = cs::outbox_of(core.store.conn(), me).unwrap().remove(0);
+
+    // At 9.999 s: still Offered, not withdrawn yet.
+    clock.advance(9_999);
+    assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
+
+    // At 10 s: withdrawn early (A3w), Offer rewritten in place as ReleaseOffer, run requeued uncounted.
+    clock.advance(1);
+    let moved = withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap();
+    assert_eq!(moved, vec![run]);
+    let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+    assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+    let r = run_of(&core, run);
+    assert_eq!((r.status, r.requeues, r.queue_seq), (RunStatus::Queued, 2, Some(42)), "uncounted requeue keeps queue_seq");
+    let rows = cs::outbox_of(core.store.conn(), me).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].cmd_seq, rows[0].command), (offer_row.cmd_seq, offer_row.command), "V16 rewritten in place");
+    assert!(matches!(rows[0].body, wire::Command::ReleaseOffer(_)));
+}
+
+/// V18: an unacked Offer is NOT withdrawn early when the worker exchanged
+/// after the Offer was queued (even if it has not acked the Offer yet).
+#[test]
+fn v18_unacked_offer_stays_when_worker_exchanged_after_queue() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w = host(&mut core, 0xb2, "mbp", 4, &["acme/api"]);
+    core.runs.since.remove(&w);
+    core.workers.seen_now(w);
+
+    let run = queued(&mut core, git("acme/api", auto()), "d2000000000000000000000000000002");
+    place(&mut core, run).unwrap();
+    let me = AttemptRef { run, n: 1 };
+
+    // Worker exchanges 2 s later without acking the Offer yet.
+    clock.advance(2_000);
+    core.workers.seen_now(w);
+
+    // At 15 s (past offer_unacked_after = 10 s, well below stale_after + withdraw_after = 150 s): stays Offered.
+    clock.advance(13_000);
+    assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
+}
+
+/// V18: once the Offer row in exec_outbox is acked, V18 does not withdraw it
+/// early even if the worker goes silent before sending Reserved.
+#[test]
+fn v18_acked_offer_is_not_withdrawn_early() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w = host(&mut core, 0xb3, "mbp", 4, &["acme/api"]);
+    core.runs.since.remove(&w);
+    core.workers.seen_now(w);
+
+    let run = queued(&mut core, git("acme/api", auto()), "d3000000000000000000000000000003");
+    place(&mut core, run).unwrap();
+    let me = AttemptRef { run, n: 1 };
+
+    // Mark the Offer row acked without bumping exchange_seq to isolate the pending-row guard.
+    core.store.conn().execute("UPDATE exec_outbox SET state = 'acked' WHERE run_id = ?1 AND n = ?2", params![run.hex(), me.n]).unwrap();
+
+    clock.advance(20_000);
+    assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
+}
+
+/// V18: a pinned run waits for its worker even when its Offer stays unacked
+/// past `execution.offer_unacked_after`.
+#[test]
+fn v18_pinned_unacked_offer_waits_for_its_worker() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w = host(&mut core, 0xb4, "mbp", 4, &["acme/api"]);
+    core.runs.since.remove(&w);
+    core.workers.seen_now(w);
+
+    let run = queued(&mut core, git("acme/api", Placement::Pin { worker: w, requires: Default::default() }), "d4000000000000000000000000000004");
+    place(&mut core, run).unwrap();
+    let me = AttemptRef { run, n: 1 };
+
+    clock.advance(20_000);
+    assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
+    assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
+}
