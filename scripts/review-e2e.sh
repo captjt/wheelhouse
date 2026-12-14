@@ -185,8 +185,10 @@ set_pane() { # label state: the agent in that pane goes working, blocked or idle
       "$t/hc.json" >"$t/hc.tmp" && mv "$t/hc.tmp" "$t/hc.json"
     rmdir "$t/hc.json.lock"
   else
+    local at
+    at=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
     until mkdir "$t/world.json.lock" 2>/dev/null; do sleep 0.05; done
-    jq --arg b "$b" --arg s "$2" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    jq --arg b "$b" --arg s "$2" --arg at "$at" \
       '(.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= [{state: $s, app: "claude-code", updated_at: $at}]' \
       "$t/world.json" >"$t/world.tmp" && mv "$t/world.tmp" "$t/world.json"
     rmdir "$t/world.json.lock"
