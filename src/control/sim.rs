@@ -1258,10 +1258,20 @@ mod tests {
             assert_eq!(w.run_row(win).status, RunStatus::Running);
             let wr = w.run_row(wait);
             assert_eq!(wr.status, RunStatus::Queued);
-            assert!(matches!(wr.queue.as_ref().map(|q| q.code), Some(ReasonCode::NoCapacity | ReasonCode::FairShare)), "slot wait: {:?}", wr.queue);
+            // Both runs contended in the same pass for 1 slot: the loser stores
+            // `fair_share` ("other runs took the free slots first this pass"), and
+            // V17 keeps that stored capacity-class code without churning on later
+            // passes while live `/placement` computes `no_capacity`.
+            assert_eq!(wr.queue.as_ref().map(|q| q.code), Some(ReasonCode::FairShare), "slot loser stores fair_share (V17): {:?}", wr.queue);
             let (st, why, _) = w.api("GET", &format!("/api/v1/runs/{}/placement", wait.hex()), None).await;
             assert_eq!(st, StatusCode::OK);
             assert_eq!(why["code"], "no_capacity", "live explanation names no_capacity: {why}");
+            // A third run submitted after the slot is already held stores `no_capacity` directly.
+            let d3 = w.open_docket("Slot C");
+            let id3 = w.rng.req_id();
+            let r3 = w.submit(&d3, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &id3).unwrap();
+            w.step(50).await.unwrap();
+            assert_eq!(w.run_row(r3).queue.as_ref().map(|q| q.code), Some(ReasonCode::NoCapacity), "submitting onto full worker stores no_capacity");
         }
 
         // 2. Contention for one last permit (2 workers × 4 slots, claude max 1).
@@ -1370,18 +1380,131 @@ mod tests {
             assert_eq!(why["code"], "no_capacity");
         }
 
-        // 6. Offer expires at the worker (A3, requeued, then placed on attempt 2).
+        // 6. Offer expires at a real `worker::Worker` (S3: `worker/commands.rs:offer`
+        //    + `worker/commands.rs:638` `release_offer` -> `Declined { offer_expired }`,
+        //    admitted as A3, requeued, then placed on attempt 2).
         {
             let _g = with_settings(|s| s.interactive_reserve = 0);
             let mut w = SimWorld::new("t06-expire", seed + 5);
-            w.add_worker("w1", 2, &["acme/api"], &[], &[]).await.unwrap();
-            w.workers[0].expire_next_offer = true;
+            w.add_worker("w2", 2, &["acme/api"], &[], &[]).await.unwrap();
+            let w2_id = w.workers[0].worker_id;
+            // Temporarily drain w2 so attempt 1 lands on the real Worker.
+            w.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w2_id.hex()]).unwrap();
+
+            let real_dir = w.dir.0.join("t06-real-worker");
+            let mut settings = crate::worker::Settings::new(std::path::PathBuf::from("/bin/wh"), w.dir.0.join("t06-real.sock"));
+            settings.slots = 2;
+            let real_w =
+                crate::worker::Worker::open(&real_dir, settings, Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default()))
+                    .unwrap();
+            let inv_req: InviteRequest = serde_json::from_value(json!({
+                "label": "real-w1",
+                "grant": {
+                    "roles": ["agent", "reviewer", "checker", "builder", "helper"],
+                    "projects": ["*"],
+                    "max_slots": 2,
+                    "trust": "owner",
+                }
+            }))
+            .unwrap();
+            let inv = enroll::invite(&w.shared, inv_req).unwrap();
+            let enrolled = enroll::enroll(
+                &w.shared,
+                &Enroll { v: 1, code: inv.code, kind: EnrollKind::Host, key: real_w.signer.keyid(), label: "real-w1".into(), capabilities: None, prior: None },
+            )
+            .unwrap();
+            let real_link = SimLink::new(w.shared.clone(), w.control, enrolled.worker, enrolled.enrollment, real_w.signer.clone(), w.clock.clone());
+            let real_caps = Capabilities {
+                protocol: ProtocolRange { major: wire::PROTOCOL_MAJOR, minor_min: 0, minor_max: wire::PROTOCOL_MINOR },
+                features: BTreeSet::new(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                agents: vec![AgentCap { app: AgentApp::ClaudeCode, version: Some("1.0".into()), hooks: true, models: vec![] }],
+                tools: ["git".into(), "rust".into()].into(),
+                runtimes: vec![RuntimeCap {
+                    kind: RuntimeKind::Rex,
+                    version: "1.0".into(),
+                    instance: "rex-real-w1".into(),
+                    boot: real_w.boot.hex(),
+                    create_idempotency: CreateIdempotency::ServerLifetime,
+                    coverage: true,
+                    input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode] },
+                }],
+                workspace: WorkspaceCaps { folder: true, modes: [IsolationMode::Isolated].into(), bundles: false, local_clone: true, repos: ["acme/api".to_string()].into() },
+                limits: Limits { slots: 2, disk_free_mb: 32 * 1024, max_bundle_mb: 256 },
+                ephemeral: false,
+            };
+            let welcome = real_link
+                .register(Register {
+                    v: wire::PROTOCOL_MAJOR,
+                    minor_min: 0,
+                    minor_max: wire::PROTOCOL_MINOR,
+                    control: w.control,
+                    principal: Principal::Worker { worker: enrolled.worker, enrollment: enrolled.enrollment },
+                    boot: real_w.boot,
+                    capabilities: Some(real_caps),
+                    pools: vec![],
+                    inventory: Inventory {
+                        revision: 1,
+                        base: None,
+                        runtimes: vec![RuntimeInventory { instance: "rex-real-w1".into(), boot: real_w.boot.hex(), coverage: Coverage::Complete, panes: vec![], unmanaged: 0 }],
+                        reservations: vec![],
+                        launches: vec![],
+                        capacity: CapacityNow { slots_total: 2, slots_free: 2, unmanaged_agents: 0, disk_free_mb: 32 * 1024, draining: false },
+                    },
+                    cursors: Cursors { commands_acked: 0, written: vec![] },
+                })
+                .await
+                .unwrap();
+            let header = welcome.header.clone();
+
             let d = w.open_docket("Expire");
             let rid = w.rng.req_id();
             let run = w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap();
-            w.run_until(120_000, 1_000, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+            let _ = dispatch::pass(&w.shared);
+
+            // Real worker receives Offer, applies it through worker/commands.rs:offer, and reports Reserved.
+            let resp = real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).await.unwrap();
+            assert_eq!(resp.commands.len(), 1, "real worker got Offer: {:?}", resp.commands);
+            let offer_cmd = resp.commands[0].clone();
+            let (offer_id, attempt_ref) = match &offer_cmd.body {
+                Command::Offer(o) => (o.offer, o.attempt),
+                other => panic!("expected Offer, got {other:?}"),
+            };
+            real_w.apply(w.control, &offer_cmd).await.unwrap();
+            assert_eq!(real_w.read(|t| t.reservation(offer_id)).unwrap().unwrap().state, ReservationState::Held);
+            let ev1 = real_w.journal(|j| j.unacked(w.control)).unwrap();
+            let ack1 = real_w.journal(|j| j.commands_acked(w.control)).unwrap();
+            let resp1 = real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: ack1, events: ev1, inventory: None, wait_ms: 0 }).await.unwrap();
+            real_w.journal(|j| j.ack(w.control, &resp1.acks)).unwrap();
+            assert_eq!(w.phase(run), Some(AttemptPhase::Reserved), "control plane admitted A2 Reserved from real worker");
+
+            // Route ReleaseOffer through real worker's `commands.rs:638` -> releases reservation
+            // and journals signed `Declined { reason: OfferExpired }`.
+            let rel_cmd = WireCommand {
+                cmd_seq: offer_cmd.cmd_seq + 100,
+                command: crate::execution::ids::CommandId(cs::new_id()),
+                lane: Lane::Run,
+                attempt: Some(attempt_ref),
+                expected_revision: None,
+                body: Command::ReleaseOffer(wire::ReleaseOffer { offer: offer_id, attempt: attempt_ref }),
+            };
+            real_w.apply(w.control, &rel_cmd).await.unwrap();
+            assert_eq!(real_w.read(|t| t.reservation(offer_id)).unwrap().unwrap().state, ReservationState::Released);
+            let ev2 = real_w.journal(|j| j.unacked(w.control)).unwrap();
+            let ack2 = real_w.journal(|j| j.commands_acked(w.control)).unwrap();
+            let resp2 = real_link.exchange(ExchangeRequest { header, ack_commands: ack2, events: ev2, inventory: None, wait_ms: 0 }).await.unwrap();
+            real_w.journal(|j| j.ack(w.control, &resp2.acks)).unwrap();
+
+            // Undrain w2 and drain real-w1 so requeued attempt 2 lands on w2 and runs.
+            {
+                let core = w.shared.lock();
+                core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [enrolled.worker.hex()]).unwrap();
+                core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [w2_id.hex()]).unwrap();
+            }
+            w.run_until(5_000, 50, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
             let atts = w.attempts(run);
-            assert_eq!(atts.len(), 2, "attempt 1 expired and requeued to attempt 2: {atts:?}");
+            assert_eq!(atts.len(), 2, "attempt 1 expired via real worker commands.rs:638 and requeued to attempt 2: {atts:?}");
             assert_eq!((atts[0].phase, atts[0].outcome, atts[0].end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::OfferExpired)));
             assert_eq!(atts[1].phase, AttemptPhase::Running);
         }
@@ -1975,6 +2098,24 @@ mod tests {
                 per_client[i % 3].push((i, req_id, dockets[proj].clone(), repos[proj].clone()));
             }
 
+            // S2: run dispatcher passes concurrently while the 3 HTTP clients
+            // submit all 100 runs so POST /api/v1/runs acceptance is measured
+            // under real hub-lock contention.
+            let submitting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let bg_passes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let pass_task = {
+                let bg_shared = w.shared.clone();
+                let bg_sub = submitting.clone();
+                let bg_cnt = bg_passes.clone();
+                tokio::spawn(async move {
+                    while bg_sub.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = dispatch::pass(&bg_shared);
+                        bg_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                })
+            };
+
             let clock_for_clients = w.clock.clone();
             let mut client_tasks = Vec::with_capacity(3);
             for jobs in per_client {
@@ -2019,30 +2160,41 @@ mod tests {
                     accepted.insert(run_id, (wall_ms, sim_ms));
                 }
             }
+            submitting.store(false, std::sync::atomic::Ordering::Relaxed);
+            let _ = pass_task.await;
+            let concurrent_passes = bg_passes.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(concurrent_passes > 0, "P02 ({n_workers} workers): dispatcher must contend with submit");
             server.abort();
             assert_eq!(accepted.len(), 100);
 
-            // Track eligible time (first tick where a free slot exists while queued)
-            // and wall-clock dispatch-to-reserve latency across all 100 runs.
-            let total_slots = (n_workers * 4) as u32;
+            // S1: mark a run eligible at the first pass where scheduler::explain,
+            // computed from control-plane facts, says it could place (stage past
+            // Eligibility, with capacity and permits: code == None and a chosen
+            // eligible candidate). Also count fast-path vs pass placements.
+            let fast_path_count = {
+                let core = w.shared.lock();
+                accepted.keys().filter(|r| core.runs.fast_path_runs.contains(r)).count()
+            };
+            let pass_placed_count = accepted.len() - fast_path_count;
+
             let mut eligible_sim: BTreeMap<RunId, u64> = BTreeMap::new();
             let mut eligible_wall: BTreeMap<RunId, std::time::Instant> = BTreeMap::new();
             let mut reserve_wall_ms: BTreeMap<RunId, u64> = BTreeMap::new();
-            let mut last_offered: BTreeSet<RunId> = BTreeSet::new();
+            let mut explain_missed = 0usize;
 
-            // Capture any run already offered on the fast path during submit.
+            // Runs already offered during submit (fast path or concurrent pass)
+            // were eligible at submit time.
             let start_wall = std::time::Instant::now();
             for &run_id in accepted.keys() {
                 if !w.attempts(run_id).is_empty() {
                     eligible_sim.insert(run_id, accepted[&run_id].1);
                     eligible_wall.insert(run_id, start_wall);
-                    last_offered.insert(run_id);
                 }
             }
 
             // Step the simulated world in 10 ms simulated ticks until all 100 runs finish.
             let mut elapsed_sim = 0u64;
-            let max_sim = 60_000u64;
+            let max_sim = 90_000u64;
             loop {
                 let done = accepted.keys().filter(|r| w.run_row(**r).status == RunStatus::Ended).count();
                 if done == 100 {
@@ -2052,32 +2204,26 @@ mod tests {
 
                 let now_sim = w.clock.mono_ms();
                 let now_wall = std::time::Instant::now();
-                let active_slots: u32 = w
-                    .workers
-                    .iter_mut()
-                    .map(|wk| {
-                        wk.journal
-                            .read(|t| {
-                                Ok(t.reservations()?
-                                    .into_iter()
-                                    .filter(|r| matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched))
-                                    .map(|r| r.slots)
-                                    .sum::<u32>())
-                            })
-                            .unwrap()
-                    })
-                    .sum();
-                let free_slots = total_slots.saturating_sub(active_slots);
 
-                // Before running the pass, note runs about to become eligible when free slots exist.
-                if free_slots > 0 {
-                    for &run_id in accepted.keys() {
-                        if !eligible_sim.contains_key(&run_id) && w.run_row(run_id).status == RunStatus::Queued {
-                            // Only mark runs that actually get offered on this pass, or all queued when
-                            // enough free slots exist for everyone queued (50-worker case).
-                            if free_slots as usize >= accepted.len() - last_offered.len() {
-                                eligible_sim.insert(run_id, now_sim);
-                                eligible_wall.insert(run_id, now_wall);
+                // S1: evaluate the planner + scheduler::explain from control-plane
+                // facts before the pass runs, marking newly placeable runs at `now_sim`.
+                let (f, snap, demand) = {
+                    let core = w.shared.lock();
+                    let f = dispatch::facts(&core);
+                    let (snap, demand) = dispatch::snapshot_on(core.store.conn(), &f, &dispatch::Settings::now()).unwrap();
+                    (f, snap, demand)
+                };
+                if !demand.is_empty() {
+                    let plan = crate::scheduler::plan(&snap, &demand, &f.fair);
+                    for o in &plan.offers {
+                        if accepted.contains_key(&o.run) && !eligible_sim.contains_key(&o.run) {
+                            let ex = crate::scheduler::explain(&snap, &demand, &f.fair, o.run);
+                            let could_place = !matches!(ex.stage, crate::execution::placement::Stage::Eligibility | crate::execution::placement::Stage::Held)
+                                && ex.code.is_none()
+                                && ex.candidates.iter().any(|c| c.eligible && c.chosen);
+                            if could_place {
+                                eligible_sim.insert(o.run, now_sim);
+                                eligible_wall.insert(o.run, now_wall);
                             }
                         }
                     }
@@ -2088,10 +2234,10 @@ mod tests {
                 elapsed_sim += 10;
 
                 for &run_id in accepted.keys() {
-                    if !last_offered.contains(&run_id) && !w.attempts(run_id).is_empty() {
-                        last_offered.insert(run_id);
-                        eligible_sim.entry(run_id).or_insert(now_sim);
-                        eligible_wall.entry(run_id).or_insert(pass_t0);
+                    if !w.attempts(run_id).is_empty() && !eligible_sim.contains_key(&run_id) {
+                        explain_missed += 1;
+                        eligible_sim.insert(run_id, now_sim);
+                        eligible_wall.insert(run_id, pass_t0);
                     }
                     if !reserve_wall_ms.contains_key(&run_id)
                         && let Some(a) = w.current_attempt(run_id)
@@ -2102,6 +2248,7 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(explain_missed, 0, "P02 ({n_workers} workers): every pass-placed run must be flagged by scheduler::explain");
 
             // Aggregate per-run traces from all workers.
             let mut traces: BTreeMap<RunId, AttemptTrace> = BTreeMap::new();
@@ -2115,7 +2262,7 @@ mod tests {
             let mut accept_samples = Vec::with_capacity(100);
             let mut elig_to_res_sim = Vec::with_capacity(100);
             let mut elig_to_res_wall = Vec::with_capacity(100);
-            let mut queue_wait = Vec::with_capacity(100);
+            let mut submit_to_res_sim = Vec::with_capacity(100);
             let mut prepare = Vec::with_capacity(100);
             let mut spawn = Vec::with_capacity(100);
             let mut first_output = Vec::with_capacity(100);
@@ -2123,7 +2270,6 @@ mod tests {
             for (run_id, (accept_wall_ms, acc_sim)) in &accepted {
                 let tr = &traces[run_id];
                 let elig = eligible_sim[run_id];
-                let off = tr.offered_ms.expect("offered_ms");
                 let res = tr.reserved_ms.expect("reserved_ms");
                 let prep = tr.prepared_ms.expect("prepared_ms");
                 let start = tr.started_ms.expect("started_ms");
@@ -2131,7 +2277,7 @@ mod tests {
                 accept_samples.push(*accept_wall_ms);
                 elig_to_res_sim.push(res.saturating_sub(elig));
                 elig_to_res_wall.push(*reserve_wall_ms.get(run_id).unwrap_or(&0));
-                queue_wait.push(off.saturating_sub(*acc_sim));
+                submit_to_res_sim.push(res.saturating_sub(*acc_sim));
                 prepare.push(prep.saturating_sub(res));
                 spawn.push(start.saturating_sub(prep));
                 first_output.push(out.saturating_sub(start));
@@ -2140,10 +2286,12 @@ mod tests {
             let p95_accept = percentile_ms(&accept_samples, 0.95);
             let p50_accept = percentile_ms(&accept_samples, 0.50);
             let max_accept = *accept_samples.iter().max().unwrap();
+            let p50_elig_sim = percentile_ms(&elig_to_res_sim, 0.50);
             let p95_elig_sim = percentile_ms(&elig_to_res_sim, 0.95);
+            let max_elig_sim = *elig_to_res_sim.iter().max().unwrap();
             let p95_elig_wall = percentile_ms(&elig_to_res_wall, 0.95);
-            let p50_queue = percentile_ms(&queue_wait, 0.50);
-            let p95_queue = percentile_ms(&queue_wait, 0.95);
+            let p50_sub_res = percentile_ms(&submit_to_res_sim, 0.50);
+            let p95_sub_res = percentile_ms(&submit_to_res_sim, 0.95);
             let p50_prep = percentile_ms(&prepare, 0.50);
             let p95_prep = percentile_ms(&prepare, 0.95);
             let p50_spawn = percentile_ms(&spawn, 0.50);
@@ -2152,13 +2300,11 @@ mod tests {
             let p95_out = percentile_ms(&first_output, 0.95);
 
             eprintln!(
-                "P02 (simulated, workers={n_workers}, slots={}, seed=0x{seed:08x}): \
-                 accept p50={p50_accept}ms p95={p95_accept}ms max={max_accept}ms | \
-                 elig->reserved p95_sim={p95_elig_sim}ms p95_wall={p95_elig_wall}ms | \
-                 queue_wait p50={p50_queue}ms p95={p95_queue}ms | \
-                 prepare p50={p50_prep}ms p95={p95_prep}ms | \
-                 spawn p50={p50_spawn}ms p95={p95_spawn}ms | \
-                 first_output p50={p50_out}ms p95={p95_out}ms",
+                "P02 (simulated, workers={n_workers}, slots={}, seed=0x{seed:08x}, fast_path={fast_path_count}, pass={pass_placed_count}, submit_passes={concurrent_passes}): \
+                 accept(contended) p50={p50_accept}ms p95={p95_accept}ms max={max_accept}ms | \
+                 elig->reserved p50_sim={p50_elig_sim}ms p95_sim={p95_elig_sim}ms max_sim={max_elig_sim}ms p95_wall={p95_elig_wall}ms | \
+                 submit->reserved p50_sim={p50_sub_res}ms p95_sim={p95_sub_res}ms | \
+                 scripted-world(prepare p50={p50_prep}ms p95={p95_prep}ms, spawn p50={p50_spawn}ms p95={p95_spawn}ms, first_output p50={p50_out}ms p95={p95_out}ms)",
                 n_workers * 4,
             );
 

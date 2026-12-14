@@ -185,6 +185,9 @@ pub struct Runs {
     /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
     #[cfg(test)]
     pub(crate) since: BTreeMap<WorkerId, u64>,
+    /// For a test: runs placed synchronously via `requeued`'s fast path (§18.1).
+    #[cfg(test)]
+    pub(crate) fast_path_runs: BTreeSet<RunId>,
     /// The embedded worker's link registered on this boot: until it has,
     /// starts take the legacy path (D1-3).
     linked: bool,
@@ -461,6 +464,11 @@ pub fn requeued(core: &mut Core, run: RunId) {
             if let Err(e) = place(core, run) {
                 // The run is durable: the loop places it again.
                 say!("runs: placing {} failed, and it's tried again: {e:#}", run.short());
+            } else {
+                #[cfg(test)]
+                if cs::run(core.store.conn(), run).ok().flatten().is_some_and(|r| r.status == RunStatus::Placing) {
+                    core.runs.fast_path_runs.insert(run);
+                }
             }
         }
         Ok(false) => {}
