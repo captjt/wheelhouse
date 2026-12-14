@@ -46,8 +46,8 @@ pub enum RunCmd {
         /// goes wherever it fits.
         #[arg(long, conflicts_with = "pool")]
         auto: bool,
-        /// A host pool to place it in (wh pools ls): a Git workspace only.
-        #[arg(long, add = complete::pools())]
+        /// A pool to place it in (wh pools ls): a Git workspace only.
+        #[arg(long, add = complete::all_pools())]
         pool: Option<String>,
         /// A label the worker must have, or a feature it must offer (repeat it).
         #[arg(long)]
@@ -282,7 +282,7 @@ pub enum PoolsCmd {
     },
     /// One pool: what it allows and who's in it.
     Show {
-        #[arg(add = complete::pools())]
+        #[arg(add = complete::all_pools())]
         name: String,
         #[arg(long)]
         json: bool,
@@ -519,6 +519,7 @@ pub fn run(cmd: RunCmd) -> Result<()> {
             let a = busy_retry(
                 || ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs")),
                 &id,
+                true,
                 json_out,
                 |ms| std::thread::sleep(Duration::from_millis(ms)),
             )?;
@@ -588,9 +589,11 @@ fn retry_ms(body: &Value) -> Option<u64> {
 
 /// §20.3: on a 429, wait what it asks and send the same request again (the
 /// same request ID), for up to [`BUSY_FOR`] in all, saying `Wheelhouse is
-/// busy: trying again in 6 s`. Still busy: exit 2 with the request ID. Any
-/// other answer is the caller's. `wait` sleeps (a test's doesn't).
-fn busy_retry(mut send: impl FnMut() -> Result<Answer>, request: &str, json_out: bool, mut wait: impl FnMut(u64)) -> Result<Answer> {
+/// busy: trying again in 6 s`. Still busy: exit 2 with the request ID.
+/// `has_request_id` is true for `wh run start` (which accepts `--request-id`)
+/// and false for `wh start` (which does not). Any other answer is the
+/// caller's. `wait` sleeps (a test's doesn't).
+fn busy_retry(mut send: impl FnMut() -> Result<Answer>, request: &str, has_request_id: bool, json_out: bool, mut wait: impl FnMut(u64)) -> Result<Answer> {
     let mut waited = 0u64;
     loop {
         let a = send()?;
@@ -603,12 +606,8 @@ fn busy_retry(mut send: impl FnMut() -> Result<Answer>, request: &str, json_out:
                 println!("{}", a.body);
             }
             let short: String = request.chars().take(8).collect();
-            return Err(exit(
-                2,
-                (!json_out).then(|| {
-                    format!("{}\nWheelhouse was busy for {} s: request {short} wasn't taken. Try again later with --request-id {request}", a.message(), BUSY_FOR.as_secs())
-                }),
-            ));
+            let next = if has_request_id { format!("Try again later with --request-id {request}") } else { "Run the same wh start command again later.".into() };
+            return Err(exit(2, (!json_out).then(|| format!("{}\nWheelhouse was busy for {} s: request {short} wasn't taken. {next}", a.message(), BUSY_FOR.as_secs()))));
         }
         if !json_out {
             eprintln!("Wheelhouse is busy: trying again in {} s", ms.div_ceil(1000));
@@ -1604,7 +1603,7 @@ pub fn start(body: &Value, label: &str) -> Result<()> {
             Err(e) => Err(e),
         }
     };
-    let a = busy_retry(send, &id, false, |ms| std::thread::sleep(Duration::from_millis(ms)))?;
+    let a = busy_retry(send, &id, false, false, |ms| std::thread::sleep(Duration::from_millis(ms)))?;
     let (status, v) = (a.status, a.body);
     if (200..300).contains(&status) {
         println!("{}", started_line(&v, label));
@@ -1690,7 +1689,7 @@ mod tests {
         };
         let mut answers = vec![busy(5412), legacy(5088), busy(162), Answer { status: 202, body: json!({ "run": {} }) }].into_iter();
         let mut waits = Vec::new();
-        let a = busy_retry(|| Ok(answers.next().unwrap()), "6029fe570537de3c5d8c36888c560915", true, |ms| waits.push(ms)).unwrap();
+        let a = busy_retry(|| Ok(answers.next().unwrap()), "6029fe570537de3c5d8c36888c560915", true, true, |ms| waits.push(ms)).unwrap();
         assert_eq!((a.status, waits), (202, vec![5412, 5088, 162]));
 
         let mut sent = 0;
@@ -1701,6 +1700,7 @@ mod tests {
                 Ok(busy(6000))
             },
             "6029fe570537de3c5d8c36888c560915",
+            true,
             false,
             |ms| waits.push(ms),
         )
@@ -1708,6 +1708,14 @@ mod tests {
         let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
         assert_eq!((*code, waits.iter().sum::<u64>(), sent), (2, 30_000, 6));
         assert!(msg.as_deref().unwrap().ends_with("request 6029fe57 wasn't taken. Try again later with --request-id 6029fe570537de3c5d8c36888c560915"), "{msg:?}");
+
+        // Review r1 SF5: `wh start` has no `--request-id` flag.
+        let e = busy_retry(|| Ok(legacy(31_000)), "6029fe570537de3c5d8c36888c560915", false, false, |_| {}).unwrap_err();
+        let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
+        let msg = msg.as_deref().unwrap();
+        assert_eq!(*code, 2);
+        assert!(msg.contains("request 6029fe57 wasn't taken. Run the same wh start command again later."), "{msg}");
+        assert!(!msg.contains("--request-id"), "{msg}");
     }
 
     fn m3(name: &str) -> Value {

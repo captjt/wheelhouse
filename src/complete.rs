@@ -167,9 +167,15 @@ pub fn workers() -> ArgValueCandidates {
     ArgValueCandidates::new(|| get("/api/v1/workers").map(|v| worker_candidates(&v)).unwrap_or_default())
 }
 
-/// A host pool, by its name: `wh pools show <Tab>`, `wh run start --pool <Tab>`.
+/// A host pool, by its name: `wh pools set <Tab>`, `wh workers grant --pools <Tab>`.
 pub fn pools() -> ArgValueCandidates {
-    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v)).unwrap_or_default())
+    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v, false)).unwrap_or_default())
+}
+
+/// Any pool (host or provider), by its name: `wh run start --pool <Tab>`,
+/// `wh pools show <Tab>`.
+pub fn all_pools() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v, true)).unwrap_or_default())
 }
 
 /// A message to you, or to this pane: `wh reply <Tab>`.
@@ -358,17 +364,23 @@ fn worker_candidates(list: &Value) -> Vec<CompletionCandidate> {
         .collect()
 }
 
-/// Host pools only: a provider's pool is placed onto by name, but isn't
-/// one an owner edits (§19.6).
-fn pool_candidates(list: &Value) -> Vec<CompletionCandidate> {
+/// Pool candidates: host pools only when `include_providers` is false (for
+/// commands that edit host pools or worker grants), or both host and provider
+/// pools when true (for `wh run start --pool` and `wh pools show`).
+fn pool_candidates(list: &Value, include_providers: bool) -> Vec<CompletionCandidate> {
     list["pools"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p["kind"] == "host")
+        .filter(|p| include_providers || p["kind"] == "host")
         .filter_map(|p| {
-            let n = p["members"].as_array().map_or(0, Vec::len);
-            Some(cand(p["name"].as_str()?, format!("{n} worker{}", if n == 1 { "" } else { "s" })))
+            let help = if p["kind"] == "host" {
+                let n = p["members"].as_array().map_or(0, Vec::len);
+                format!("{n} worker{}", if n == 1 { "" } else { "s" })
+            } else {
+                "provider pool".to_string()
+            };
+            Some(cand(p["name"].as_str()?, help))
         })
         .collect()
 }
@@ -532,14 +544,19 @@ mod tests {
         assert_eq!(tab(&["wh", "store", ""]), ["restore", "rotate", "help"]);
         assert_eq!(tab(&["wh", "run", "start", "--priority", ""]), ["interactive", "normal", "background"]);
         assert_eq!(tab(&["wh", "run", "ls", "--status", ""]), ["queued"]);
-        // Pools by name, host pools only (a provider's isn't an owner's to edit).
+        // Host pools only for edits; host and provider pools for `wh run start --pool`.
         let pools = json!({ "pools": [
             { "name": "mac", "kind": "host", "members": [{ "label": "mbp" }, { "label": "studio" }] },
             { "name": "gpu", "kind": "host", "members": [] },
             { "name": "yard:rex-claude", "kind": "provider", "members": [] },
         ] });
-        let c = pool_candidates(&pools);
+        let c = pool_candidates(&pools, false);
         assert_eq!((values(&c), helps(&c)), (vec!["mac".to_string(), "gpu".to_string()], vec!["2 workers".to_string(), "0 workers".to_string()]));
+        let c = pool_candidates(&pools, true);
+        assert_eq!(
+            (values(&c), helps(&c)),
+            (vec!["mac".to_string(), "gpu".to_string(), "yard:rex-claude".to_string()], vec!["2 workers".to_string(), "0 workers".to_string(), "provider pool".to_string()])
+        );
         assert_eq!(tab(&["wh", "run", "resolve", "D-1/r1", "--as", ""]), ["lost", "canceled"]);
     }
 

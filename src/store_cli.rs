@@ -55,12 +55,30 @@ fn hub_running() -> Option<String> {
     None
 }
 
-/// An exit 2 with its words, or `{"error": …}` on stdout for `--json`.
-fn refuse(code: &str, msg: String, json_out: bool) -> anyhow::Error {
+/// An exit with its words, or `{"error": …}` on stdout for `--json`.
+fn fail(exit_code: i32, code: &str, retry: &str, msg: String, json_out: bool) -> anyhow::Error {
     if json_out {
-        println!("{}", json!({ "error": { "code": code, "message": msg, "retry": "never", "correlation": "local" } }));
+        println!("{}", json!({ "error": { "code": code, "message": msg, "retry": retry, "correlation": "local" } }));
     }
-    Exit(2, (!json_out).then_some(msg)).into()
+    Exit(exit_code, (!json_out).then_some(msg)).into()
+}
+
+fn refuse(code: &str, msg: String, json_out: bool) -> anyhow::Error {
+    fail(2, code, "never", msg, json_out)
+}
+
+/// Classify a `Store::restore_from` error: bad backup arguments are
+/// `invalid_spec` (exit 2), while I/O or storage failures are `unavailable`
+/// (exit 1), never `invalid_spec`.
+fn restore_error(e: &anyhow::Error) -> (i32, &'static str, &'static str) {
+    if e.chain().any(|c| c.is::<std::io::Error>()) {
+        return (1, "unavailable", "later");
+    }
+    let msg = format!("{e:#}");
+    if msg.contains("isn't a file") || msg.contains("is the store itself") || msg.contains("isn't a Wheelhouse store") {
+        return (2, "invalid_spec", "never");
+    }
+    (1, "unavailable", "later")
 }
 
 pub fn run(cmd: StoreCmd) -> Result<()> {
@@ -78,7 +96,10 @@ pub fn run(cmd: StoreCmd) -> Result<()> {
     match cmd {
         StoreCmd::Restore { backup, .. } => {
             let path = crate::paths::expand(&backup);
-            let r = crate::store::Store::restore_from(&path, &db).map_err(|e| refuse("invalid_spec", format!("{e:#}"), json_out))?;
+            let r = crate::store::Store::restore_from(&path, &db).map_err(|e| {
+                let (code_num, code, retry) = restore_error(&e);
+                fail(code_num, code, retry, format!("{e:#}"), json_out)
+            })?;
             if json_out {
                 let control = r.control.as_ref().map(|(was, now)| json!({ "replaced": was, "restored": now }));
                 println!(
@@ -153,5 +174,19 @@ mod tests {
         assert!(text.contains("The backup is control plane 45c48cce2e2d7fbdea1afc51c7c6ad26; the store it replaced was c9f0f895fb98ab9159f51fd0297e236d"));
         let same = crate::store::Restored { control: None, ..r };
         assert!(!restored_text(std::path::Path::new("/tmp/backup.db"), &same).contains("The backup is control plane"));
+    }
+
+    /// Review r1 Nit 8: I/O errors during restore are `unavailable` (exit 1),
+    /// not `invalid_spec`; missing or invalid backup files stay `invalid_spec`.
+    #[test]
+    fn io_errors_are_unavailable_not_invalid_spec() {
+        let io_err: anyhow::Error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied").into();
+        assert_eq!(restore_error(&io_err), (1, "unavailable", "later"));
+        let wrapped = io_err.context("renaming store");
+        assert_eq!(restore_error(&wrapped), (1, "unavailable", "later"));
+        let missing = anyhow::anyhow!("/tmp/missing.db isn't a file");
+        assert_eq!(restore_error(&missing), (2, "invalid_spec", "never"));
+        let bad_db = anyhow::anyhow!("/tmp/junk.db isn't a Wheelhouse store: it has no meta table");
+        assert_eq!(restore_error(&bad_db), (2, "invalid_spec", "never"));
     }
 }

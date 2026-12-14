@@ -629,31 +629,34 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
         let r = match r {
-            Checked::Replay(body) => return Ok((body, true, None)),
+            Checked::Replay(body) => return Ok((body, true, None, false)),
             Checked::Run(r) => *r,
         };
         let current = r.current_n.map(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n })).transpose()?.flatten();
-        let wake = match cmd.action {
-            Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
-            Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
-            Action::Retry => Some(retry(tx, s, &r, current, cmd, &now)?),
+        let (wake, released) = match cmd.action {
+            Action::MarkLost => (None, mark_lost(tx, s, &r, current, cmd, &now)?),
+            Action::Resolve => (None, resolve(tx, s, &r, current, cmd, gone).map(|_| false)?),
+            Action::Retry => (Some(retry(tx, s, &r, current, cmd, &now)?), false),
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
         remember(tx.conn(), &r, cmd, &body)?;
-        Ok((body, false, wake))
+        Ok((body, false, wake, released))
     });
+    if matches!(&res, Ok(((_, false, _, true), _))) {
+        core.runs.wake();
+    }
     // A canceled run marked lost: its pane, if the mirror shows it already,
     // closes (the cancel stands, V13a).
     if cmd.action == Action::MarkLost
-        && matches!(&res, Ok(((_, false, _), _)))
+        && matches!(&res, Ok(((_, false, _, _), _)))
         && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
     {
         crate::agents::take_unknown_on(&mut core, &r.docket);
     }
     drop(core);
     match res {
-        Ok(((body, again, wake), _)) => {
+        Ok(((body, again, wake, _), _)) => {
             if let Some(run) = wake {
                 d.wake(shared, run);
             }
@@ -789,7 +792,7 @@ fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
 /// one commit with the command. On a revoked worker, the revoke was
 /// isolation proof: the hold lets go of its slot, permits and lock at
 /// once, in that commit (M3r1-S7, §18.7, §23.5).
-fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<()> {
+fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<bool> {
     let a = live(r, current.as_ref(), "mark lost")?;
     let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|_| {
         refused_on(
@@ -805,15 +808,19 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
         by: Some(s.owner().to_string()),
         hold: true,
         release: Some(json!({ "reason": "marked lost", "block": block })),
+        at: Some(now.to_string()),
         ..Default::default()
     };
     admit::apply(tx, s, r, a, step, fx)?;
-    if let Some(w) = a.worker_id
+    let released = if let Some(w) = a.worker_id
         && cs::worker(tx.conn(), w)?.is_some_and(|w| w.state == "revoked")
     {
-        cs::release_held(tx.conn(), a.attempt_ref(), &crate::time::now_ms())?;
-    }
-    audit(tx.conn(), "mark_lost", r, cmd.reason().as_deref())
+        cs::release_held(tx.conn(), a.attempt_ref(), now)?
+    } else {
+        false
+    };
+    audit(tx.conn(), "mark_lost", r, cmd.reason().as_deref())?;
+    Ok(released)
 }
 
 /// A27 (§4.2): a quarantined attempt ends `lost` or `canceled`, your word,

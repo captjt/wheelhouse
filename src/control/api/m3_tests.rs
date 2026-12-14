@@ -274,6 +274,15 @@ async fn a_mark_lost_on_a_revoked_worker_releases_at_once() {
     let charged = |class: &str| cs::charged(shared.lock().store.conn(), class).unwrap();
     assert_eq!((charged(&cs::slot_class(mbp.worker)), charged(&cs::permit_class("claude"))), (1, 2), "Unknown stays charged (I07)");
 
+    let at = "2026-12-14T08:00:00.000Z";
+    shared.lock().clock = std::sync::Arc::new(crate::clock::FakeClock::at(at));
+    let wake = shared.lock().runs.wake.clone();
+    // Drain any stored permit from the revoke command above so we observe mark_lost's own wake.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), wake.notified()).await;
+    let notified = wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
     let mark = |a: AttemptRef| {
         let rev = cs::run(shared.lock().store.conn(), a.run).unwrap().unwrap().revision;
         json!({ "command_id": cs::new_id(), "action": "mark_lost", "expected_revision": rev, "reason": "the laptop was stolen" })
@@ -283,6 +292,10 @@ async fn a_mark_lost_on_a_revoked_worker_releases_at_once() {
     assert_eq!((v["run"]["status"].as_str(), v["run"]["outcome"].as_str()), (Some("ended"), Some("lost")));
     let a = phase(gone);
     assert!(!a.held, "released at once: its worker is revoked");
+    assert_eq!(a.updated_at, at, "release stamps Core.clock (review r1 Nit 6)");
+    let rel_at: String = shared.lock().store.conn().query_row("SELECT updated_at FROM exec_allocations WHERE run_id = ?1 LIMIT 1", [gone.run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(rel_at, at, "released allocation stamps Core.clock");
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), notified).await.is_ok(), "dispatcher woken when revoked mark_lost frees allocations");
     assert_eq!((charged(&cs::slot_class(mbp.worker)), charged(&cs::permit_class("claude"))), (0, 1), "its slot and its permit");
 
     let (st, v) = call(&shared, "POST", &format!("/api/v1/runs/{}/commands", kept.run.hex()), mark(kept)).await;
