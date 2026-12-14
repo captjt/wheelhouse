@@ -45,9 +45,9 @@ import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
 import { Kbd, Modal, useToast } from "./ui";
-import { WherePicker, rememberFolder } from "./Where";
-import { fetchV1, runBook } from "./book";
-import { buildRawRunSpec, emptyWhere, submitRun, whereProblem, type WhereValue } from "./placement";
+import { WherePicker, lastHost, rememberFolder } from "./Where";
+import { fetchV1, runBook, useWorkers } from "./book";
+import { buildRawRunSpec, emptyWhere, parseAgentWhere, RequestIds, submitRun, whereProblem, type WhereValue } from "./placement";
 import { statusWord } from "./runs";
 import { focusHere, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
@@ -662,8 +662,8 @@ export function StartAgent({
   const toast = useToast();
   const d = hub.byId.get(id);
   const [folders, setFolders] = useState<string[]>([]);
-  const initialCwd = d?.agent?.cwd ? d.agent.cwd.replace(/^[^:/~]+:/, "") : "";
-  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere(initialCwd));
+  const initialWhere = parseAgentWhere(d?.agent?.cwd, d?.agent?.host);
+  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere(initialWhere.cwd, initialWhere.host));
   const [app, setApp] = useState<StartApp>(startAppFor(d?.agent?.app));
   // From the composer's /task: what to do, after reading the docket's brief.
   const [note, setNote] = useState(
@@ -672,21 +672,23 @@ export function StartAgent({
       : `Read wh brief ${id}, then work on its intent.`,
   );
   const [busy, setBusy] = useState(false);
+  const reqIds = useRef(new RequestIds());
   const others = liveAgents(d);
+  const { workers } = useWorkers();
   const repos = useMemo(() => {
     const out = new Set<string>();
-    for (const w of runBook.workers() ?? []) {
+    for (const w of workers ?? []) {
       for (const r of w.capabilities?.workspace?.repos ?? []) out.add(r);
     }
     return [...out].sort();
-  }, []);
+  }, [workers]);
   useEffect(() => {
     get<{ folders: string[]; suggested: string | null }>(
       `/api/folders?docket=${encodeURIComponent(id)}`,
     ).then(
       (r) => {
         setFolders(r.folders);
-        if (r.suggested) setWhereVal((w) => (w.cwd ? w : { ...w, cwd: r.suggested! }));
+        if (r.suggested) setWhereVal((w) => (w.cwd || w.host !== "local" ? w : { ...w, cwd: r.suggested! }));
       },
       () => {},
     );
@@ -695,8 +697,12 @@ export function StartAgent({
   const startIt = () => {
     if (busy || problem) return;
     setBusy(true);
-    const useLegacy = Boolean(d?.shared_from || d?.shared_as) || spawnRuntime(hub.state) === "Herdr";
-    if (useLegacy && whereVal.workspace === "folder") {
+    const useLegacy =
+      whereVal.workspace === "folder" &&
+      (Boolean(d?.shared_from || d?.shared_as) ||
+        whereVal.host.startsWith("herdr:") ||
+        (whereVal.host === "local" && spawnRuntime(hub.state) === "Herdr"));
+    if (useLegacy) {
       post<{ docket: string; pane?: string; others?: number }>(
         "/api/agents/start",
         {
@@ -704,11 +710,11 @@ export function StartAgent({
           cwd: whereVal.cwd.trim(),
           prompt: note.trim() || undefined,
           docket: id,
-          host: "local",
+          host: whereVal.host,
         },
       ).then(
         (r) => {
-          rememberFolder("local", whereVal.cwd.trim());
+          rememberFolder(whereVal.host, whereVal.cwd.trim());
           const n = r.others ?? 0;
           toast(
             `${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`,
@@ -726,13 +732,13 @@ export function StartAgent({
       setBusy(false);
       return;
     }
-    void submitRun(fetchV1, spec).then((res) => {
+    void submitRun(fetchV1, spec, reqIds.current.for(spec)).then((res) => {
       if (!res.ok) {
         setBusy(false);
         toast(res.message, "error");
         return;
       }
-      if (whereVal.workspace === "folder") rememberFolder("local", whereVal.cwd.trim());
+      if (whereVal.workspace === "folder") rememberFolder(whereVal.host, whereVal.cwd.trim());
       runBook.put(res.run);
       toast(`${res.run.alias}: ${appName(app)} ${statusWord(res.run)}`);
       if (prompt) window.dispatchEvent(new CustomEvent("wh-task-started", { detail: id }));
@@ -793,7 +799,7 @@ export function StartAgent({
         <span className="muted small nd-hint">
           {whereVal.workspace === "git"
             ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-            : `${where(hub.state, "local")}, named ${id}. The agent works on this docket and reads its intent.`}
+            : `${where(hub.state, whereVal.host)}, named ${id}. The agent works on this docket and reads its intent.`}
         </span>
         <span className="spacer" />
         <button
@@ -861,15 +867,17 @@ export function NewDocket({
   const [mode, setMode] = useState<"blank" | "linear" | "agent" | "call">(
     call ? "call" : agent ? "agent" : linear ? "linear" : "blank",
   );
-  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere(""));
+  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere("", lastHost()));
   const [app, setApp] = useState<StartApp>("claude-code");
+  const reqIds = useRef(new RequestIds());
+  const { workers } = useWorkers();
   const repos = useMemo(() => {
     const out = new Set<string>();
-    for (const w of runBook.workers() ?? []) {
+    for (const w of workers ?? []) {
       for (const r of w.capabilities?.workspace?.repos ?? []) out.add(r);
     }
     return [...out].sort();
-  }, []);
+  }, [workers]);
   // Where agents have worked on this Mac, newest first.
   const folders = Array.from(
     new Set(
@@ -944,16 +952,20 @@ export function NewDocket({
     const startIt = () => {
       if (busy || problem) return;
       setBusy(true);
-      if (spawnRuntime(hub.state) === "Herdr" && whereVal.workspace === "folder") {
+      const useLegacy =
+        whereVal.workspace === "folder" &&
+        (whereVal.host.startsWith("herdr:") ||
+          (whereVal.host === "local" && spawnRuntime(hub.state) === "Herdr"));
+      if (useLegacy) {
         post<{ docket: string }>("/api/agents/start", {
           app,
           cwd: whereVal.cwd.trim(),
           prompt: note,
           title: title || undefined,
-          host: "local",
+          host: whereVal.host,
         }).then(
           (r) => {
-            rememberFolder("local", whereVal.cwd.trim());
+            rememberFolder(whereVal.host, whereVal.cwd.trim());
             toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}`);
             hub.reload();
             onClose();
@@ -968,13 +980,13 @@ export function NewDocket({
         setBusy(false);
         return;
       }
-      void submitRun(fetchV1, spec).then((res) => {
+      void submitRun(fetchV1, spec, reqIds.current.for(spec)).then((res) => {
         if (!res.ok) {
           setBusy(false);
           toast(res.message, "error");
           return;
         }
-        if (whereVal.workspace === "folder") rememberFolder("local", whereVal.cwd.trim());
+        if (whereVal.workspace === "folder") rememberFolder(whereVal.host, whereVal.cwd.trim());
         runBook.put(res.run);
         toast(`${res.run.alias}: ${appName(app)} ${statusWord(res.run)}`);
         hub.reload();
@@ -1017,7 +1029,7 @@ export function NewDocket({
           <span className="muted small nd-hint">
             {whereVal.workspace === "git"
               ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-              : `${where(hub.state, "local")}, named after the docket.`}
+              : `${where(hub.state, whereVal.host)}, named after the docket.`}
           </span>
           <span className="spacer" />
           <button

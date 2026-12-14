@@ -299,7 +299,7 @@ test("WherePicker targets from m3/targets.json: Git offers all rows, folder offe
   const poolChoice = choiceFromTarget(gitRows[4]);
   assert.deepEqual(poolChoice, { mode: "pool", pool: "mac" });
   assert.ok(targetSelected(gitRows[4], poolChoice));
-  assert.deepEqual(targetSummary(choiceFromTarget(gitRows[2]), gitRows), { label: "mbp", note: "2/4 · 2 of 4 free" });
+  assert.deepEqual(targetSummary(choiceFromTarget(gitRows[2]), gitRows), { label: "mbp", note: "2 of 4 free" });
 });
 
 test("buildRawRunSpec validates folder vs Git, always pins folder to this_device, and carries requires and priority", () => {
@@ -316,6 +316,7 @@ test("buildRawRunSpec validates folder vs Git, always pins folder to this_device
     prompt: "Fix it",
     where: {
       workspace: "folder",
+      host: "local",
       cwd: "~/git/acme",
       repo: "",
       head: "",
@@ -343,6 +344,7 @@ test("buildRawRunSpec validates folder vs Git, always pins folder to this_device
     title: "Add tests",
     where: {
       workspace: "git",
+      host: "local",
       cwd: "",
       repo: "acme/web",
       head: "3".repeat(40),

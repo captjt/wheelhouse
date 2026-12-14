@@ -733,8 +733,10 @@
     flex: 1 1 auto;
   }
   .pool-member-link {
-    min-height: 32px;
-    padding: 4px 10px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 12px;
   }
   .run-why-btn {
     min-height: 44px;
@@ -766,10 +768,18 @@
     max-height: 75dvh;
     border-radius: 16px 16px 0 0;
     margin: 0;
-    background: var(--bg);
+    background: var(--popover);
   }
-  .modal.where-sheet-modal .nd-head {
-    padding: 12px 16px;
+  .where-sheet-modal {
+    background: var(--popover);
+  }
+  .where-sheet-modal .nd-head {
+    padding: 4px 16px 10px;
+    margin-bottom: 0;
+  }
+  .where-sheet-modal .ask-pad {
+    padding: 0 12px 12px;
+    margin-bottom: 0;
   }
   /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
   .run-line,

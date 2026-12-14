@@ -107,6 +107,8 @@ export type TargetChoice =
 
 export type WhereValue = {
   workspace: WorkspaceChoice;
+  /** Host for a folder workspace: `local`, `rex:<name>`, or `herdr:<name>`. */
+  host: string;
   cwd: string;
   repo: string;
   head: string;
@@ -115,8 +117,9 @@ export type WhereValue = {
   priority: Priority;
 };
 
-export const emptyWhere = (cwd = ""): WhereValue => ({
+export const emptyWhere = (cwd = "", host = "local"): WhereValue => ({
   workspace: "folder",
+  host: host || "local",
   cwd,
   repo: "",
   head: "",
@@ -124,6 +127,64 @@ export const emptyWhere = (cwd = ""): WhereValue => ({
   requires: "",
   priority: "interactive",
 });
+
+/**
+ * Parse a docket agent's stored `cwd` and `host` into an absolute/home folder
+ * path and a host id (`local`, `rex:<name>`, or `herdr:<name>`).
+ * Handles prefixed paths such as `rex:mini:/p`, `herdr:dgx:~/w`, and `mini:/p`.
+ */
+export function parseAgentWhere(cwd?: string | null, host?: string | null): { host: string; cwd: string } {
+  const raw = (cwd ?? "").trim();
+  let h = (host ?? "").trim() || "local";
+  let path = raw;
+  const full = /^(rex|herdr):([^:/~]+):([/~].*)$/.exec(raw);
+  if (full) {
+    h = `${full[1]}:${full[2]}`;
+    path = full[3];
+  } else {
+    const short = /^([^:/~]+):([/~].*)$/.exec(raw);
+    if (short) {
+      path = short[2];
+      if (h === "local") h = `rex:${short[1]}`;
+    }
+  }
+  return { host: h, cwd: path };
+}
+
+/**
+ * Merge a late `/api/v1/placement/targets` default into the live picker value
+ * without discarding edits (`cwd`, `repo`, `head`, `host`, `requires`, `priority`).
+ */
+export function applyTargetsDefault(prev: WhereValue, res: PlacementTargets, fallbackTarget?: PlacementTarget): WhereValue {
+  const list = res.targets.length > 0 ? res.targets : fallbackTarget ? [fallbackTarget] : [];
+  if (prev.workspace === "folder") {
+    if (prev.host !== "local") return prev;
+    return { ...prev, target: choiceFromDefault(res.default, list, "folder") };
+  }
+  return { ...prev, target: choiceFromDefault(res.default, list, "git") };
+}
+
+/**
+ * One `request_id` per serialized run spec: retrying after a timeout or error
+ * replays the same ID instead of creating a second run (§9.1). Editing any
+ * field produces a fresh ID.
+ */
+export class RequestIds {
+  private key: string | null = null;
+  private id = "";
+  private make: () => string;
+  constructor(make: () => string = newCommandId) {
+    this.make = make;
+  }
+  for(spec: Record<string, unknown>): string {
+    const key = JSON.stringify(spec);
+    if (key !== this.key) {
+      this.key = key;
+      this.id = this.make();
+    }
+    return this.id;
+  }
+}
 
 /** Split comma- or space-separated `requires` entries, deduplicated in order. */
 export function parseRequires(s: string): string[] {
@@ -205,13 +266,25 @@ export function slotsRatio(slots: [number, number] | null | undefined): string |
   return `${slots[0]}/${slots[1]}`;
 }
 
+/**
+ * Single-copy slot and status note for a picker target row: avoids duplicating
+ * `0/8` beside `8 of 8 free` when `note` already gives the free/total count.
+ */
+export function targetNote(t: PlacementTarget): string {
+  if (t.kind === "pool") {
+    return t.members && t.members.length > 0 ? `${t.note} (${t.members.join(", ")})` : t.note;
+  }
+  const ratio = slotsRatio(t.slots);
+  if (!ratio) return t.note;
+  if (/\b\d+\s+of\s+\d+\s+free\b/i.test(t.note)) return t.note;
+  return t.note ? `${ratio} · ${t.note}` : ratio;
+}
+
 /** Human summary of the chosen target for the phone sheet trigger button. */
 export function targetSummary(choice: TargetChoice, targets: PlacementTarget[]): { label: string; note: string } {
   const row = targets.find((t) => targetSelected(t, choice));
   if (row) {
-    const ratio = slotsRatio(row.slots);
-    const note = [ratio, row.note].filter(Boolean).join(" · ");
-    return { label: row.label, note };
+    return { label: row.label, note: targetNote(row) };
   }
   if (choice.mode === "auto") return { label: "Auto", note: "the best worker for each run" };
   if (choice.mode === "this_device") return { label: "This Mac", note: "" };
@@ -222,7 +295,7 @@ export function targetSummary(choice: TargetChoice, targets: PlacementTarget[]):
 /** Why the picker cannot submit or preview yet, or null when ready. */
 export function whereProblem(w: WhereValue): string | null {
   if (w.workspace === "folder") {
-    if (!w.cwd.trim()) return "Pick a folder on this Mac.";
+    if (!w.cwd.trim()) return w.host === "local" ? "Pick a folder on this Mac." : "Pick a folder on that host.";
     return null;
   }
   if (!w.repo.trim()) return "Enter a repository as owner/name.";
@@ -232,11 +305,14 @@ export function whereProblem(w: WhereValue): string | null {
   return null;
 }
 
-/** Build the RawPlacement object for a RawRunSpec. Folder always pins to this device (§18.5). */
+/** Build the RawPlacement object for a RawRunSpec. Folder pins to this device or names a Rex basic host (§18.5). */
 export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
   const reqs = parseRequires(w.requires);
   const extra = reqs.length > 0 ? { requires: reqs } : {};
   if (w.workspace === "folder") {
+    if (w.host && w.host !== "local" && w.host.startsWith("rex:")) {
+      return { mode: "basic", host: w.host };
+    }
     return { mode: "this_device", ...extra };
   }
   switch (w.target.mode) {
@@ -251,7 +327,7 @@ export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
   }
 }
 
-/** Build a RawRunSpec for `/api/v1/placement/preview` or `/api/v1/runs`. Returns null when incomplete. */
+/** Build a RawRunSpec for `/api/v1/placement/preview` or `/api/v1/runs`. Returns null when incomplete or for a Herdr host. */
 export function buildRawRunSpec(opts: {
   docket?: string | null;
   app: string;
@@ -260,6 +336,7 @@ export function buildRawRunSpec(opts: {
   where: WhereValue;
 }): Record<string, unknown> | null {
   if (whereProblem(opts.where)) return null;
+  if (opts.where.workspace === "folder" && opts.where.host.startsWith("herdr:")) return null;
   const spec: Record<string, unknown> = {
     v: 1,
     target: opts.docket ? { kind: "docket", docket: opts.docket } : { kind: "new_docket" },

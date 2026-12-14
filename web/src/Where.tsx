@@ -7,10 +7,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { get } from "./api";
 import { fetchV1 } from "./book";
-import { browsePath, crumbs, filterDirs, folderOk, remember, type HostInfo, type Listing } from "./hosts";
+import { browsePath, crumbs, filterDirs, folderOk, hostKind, hostLabel, remember, type HostInfo, type Listing } from "./hosts";
 import { IconBranch, IconChevron, IconFolder, IconMonitor } from "./icons";
 import { store } from "./live";
 import {
+  applyTargetsDefault,
   buildRawRunSpec,
   choiceFromDefault,
   choiceFromTarget,
@@ -18,8 +19,8 @@ import {
   fetchTargets,
   previewTone,
   PRIORITIES,
-  slotsRatio,
   targetKey,
+  targetNote,
   targetSelected,
   targetsForWorkspace,
   targetSummary,
@@ -33,17 +34,27 @@ import { Modal } from "./ui";
 const LOCAL: HostInfo = { id: "local", kind: "local", name: "This Mac", title: "This Mac", state: "connected", ready: true };
 const FALLBACK_TARGET: PlacementTarget = { kind: "worker", label: "This Mac", reachable: true, slots: null, note: "this Mac" };
 
+/** A host the hub hasn't answered about yet: shown while checking, never silently swapped to This Mac. */
+function pendingHost(id: string): HostInfo {
+  const [kind, name] = id.split(/:(.*)/s);
+  return { id, kind: kind === "rex" ? "rex" : "herdr", name: name || id, title: name || id, state: "checking", ready: false, note: "checking" };
+}
+
 /** Preview debounce delay (§24.1). */
 export const PREVIEW_DEBOUNCE_MS = 300;
 
-/** The folders used last on this Mac, kept in this browser. */
+/** The folders used last on each host, kept in this browser. */
 const recentStore = () => store<Record<string, string[]>>("startFolders", {});
 
-/** Note that an agent started in `folder`, so it's offered first next time. */
+/** Note that an agent started in `folder` on `host`, so it's offered first next time. */
 export function rememberFolder(host: string, folder: string) {
   const [r, set] = recentStore();
   set(remember(r, host, folder));
+  store<string>("startHost", "local")[1](host);
 }
+
+/** The host an agent last started on, when it's still there. */
+export const lastHost = () => store<string>("startHost", "local")[0];
 
 /** Whether the viewport is at phone width (`<= 760px`), reactive to resize. */
 function usePhone(): boolean {
@@ -72,6 +83,7 @@ export function WherePicker(p: {
   onKeyDown?: (e: React.KeyboardEvent) => void;
 }) {
   const phone = usePhone();
+  const [hosts, setHosts] = useState<HostInfo[]>(() => (p.value.host === "local" ? [LOCAL] : [LOCAL, pendingHost(p.value.host)]));
   const [targets, setTargets] = useState<PlacementTarget[]>([FALLBACK_TARGET]);
   const [def, setDef] = useState<PlacementDefault>({ kind: "auto" });
   const [browsing, setBrowsing] = useState(false);
@@ -79,6 +91,39 @@ export function WherePicker(p: {
   const [preview, setPreview] = useState<{ state: "idle" | "loading" | "ok" | "error"; explanation?: Explanation; message?: string }>({ state: "idle" });
   const previewTicket = useRef(0);
   const loadedDefault = useRef(false);
+  const userPickedTarget = useRef(false);
+  // Keep latest value and onChange in refs so late async responses never overwrite user edits.
+  const valueRef = useRef(p.value);
+  valueRef.current = p.value;
+  const onChangeRef = useRef(p.onChange);
+  onChangeRef.current = p.onChange;
+
+  // Load folder hosts (This Mac, Rex hosts, Herdr machines) from GET /api/hosts.
+  useEffect(() => {
+    let live = true;
+    const fallBack = () => {
+      const cur = valueRef.current;
+      if (cur.host === "local") return;
+      onChangeRef.current({ ...cur, host: "local", cwd: "" });
+    };
+    get<HostInfo[]>("/api/hosts").then(
+      (hs) => {
+        if (!live) return;
+        const list = hs.length ? hs : [LOCAL];
+        setHosts(list);
+        const cur = valueRef.current;
+        if (!list.some((h) => h.id === cur.host && h.ready)) fallBack();
+      },
+      () => {
+        if (!live) return;
+        setHosts([LOCAL]);
+        fallBack();
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
 
   // Load placement targets from GET /api/v1/placement/targets (§24.1).
   useEffect(() => {
@@ -89,13 +134,9 @@ export function WherePicker(p: {
       const list = res.targets.length > 0 ? res.targets : [FALLBACK_TARGET];
       setTargets(list);
       setDef(res.default);
-      if (!loadedDefault.current) {
+      if (!loadedDefault.current && !userPickedTarget.current) {
         loadedDefault.current = true;
-        if (p.value.workspace === "git") {
-          p.onChange({ ...p.value, target: choiceFromDefault(res.default, list, "git") });
-        } else {
-          p.onChange({ ...p.value, target: choiceFromDefault(res.default, list, "folder") });
-        }
+        onChangeRef.current(applyTargetsDefault(valueRef.current, res, FALLBACK_TARGET));
       }
     });
     return () => {
@@ -116,7 +157,7 @@ export function WherePicker(p: {
       setPreview({ state: "idle" });
       return;
     }
-    setPreview((prev) => (prev.state === "ok" ? prev : { state: "loading" }));
+    setPreview({ state: "loading" });
     const timer = window.setTimeout(() => {
       void fetchPreview(fetchV1, spec).then((res) => {
         if (ticket !== previewTicket.current) return;
@@ -133,21 +174,33 @@ export function WherePicker(p: {
     if (ws === p.value.workspace) return;
     setBrowsing(false);
     setSheetOpen(false);
+    userPickedTarget.current = false;
     set({
       workspace: ws,
       target: choiceFromDefault(def, targets, ws),
     });
   };
 
+  const selectedHost = hosts.find((h) => h.id === p.value.host) ?? LOCAL;
+  const pickHost = (h: HostInfo) => {
+    if (!h.ready || h.id === p.value.host) return;
+    set({ host: h.id, cwd: recentStore()[0][h.id]?.[0] ?? "" });
+    setBrowsing(h.kind !== "local");
+  };
+
   const rows = targetsForWorkspace(targets, p.value.workspace);
-  const recent = recentStore()[0]["local"] ?? [];
-  const offered = Array.from(new Set([...recent, ...(p.suggested ?? [])])).slice(0, 6);
+  const recent = recentStore()[0][selectedHost.id] ?? [];
+  const offered = Array.from(new Set([...recent, ...(selectedHost.kind === "local" ? (p.suggested ?? []) : [])])).slice(0, 6);
   const summary = targetSummary(p.value.target, rows);
 
   const pickTarget = (t: PlacementTarget) => {
+    userPickedTarget.current = true;
     set({ target: choiceFromTarget(t) });
     setSheetOpen(false);
   };
+
+  const showRequires = p.value.workspace === "git" || p.value.host === "local";
+  const showPriority = p.value.workspace === "git" || !p.value.host.startsWith("herdr:");
 
   return (
     <div className="where">
@@ -173,7 +226,7 @@ export function WherePicker(p: {
               <input
                 id="where-folder"
                 className="nd-input"
-                placeholder="~/git/project"
+                placeholder={selectedHost.kind === "local" ? "~/git/project" : `a folder on ${selectedHost.name}`}
                 value={p.value.cwd}
                 onChange={(e) => set({ cwd: e.target.value })}
                 onKeyDown={p.onKeyDown}
@@ -186,7 +239,7 @@ export function WherePicker(p: {
                 className={`btn btn-small where-browse${browsing ? " on" : ""}`}
                 onClick={() => setBrowsing(!browsing)}
                 aria-expanded={browsing}
-                title="Browse This Mac's folders"
+                title={`Browse ${hostLabel(selectedHost)}'s folders`}
               >
                 <IconFolder size={13} /> Browse
               </button>
@@ -194,7 +247,8 @@ export function WherePicker(p: {
           </div>
           {browsing ? (
             <Browser
-              host={LOCAL}
+              key={selectedHost.id}
+              host={selectedHost}
               start={folderOk(p.value.cwd) ? p.value.cwd : "~"}
               onUse={(f) => {
                 set({ cwd: f });
@@ -260,17 +314,37 @@ export function WherePicker(p: {
       )}
 
       <div className="nd-row where-row where-targets-row">
-        <label className="nd-label">Where</label>
+        <label className="nd-label">{p.value.workspace === "folder" && hosts.length > 1 ? "Host" : "Where"}</label>
         {p.value.workspace === "folder" ? (
-          <div className="where-folder-only">
-            <span className="where-target-pill on">
-              <IconMonitor size={13} />
-              <span>This Mac</span>
-              {rows[0] && slotsRatio(rows[0].slots) && <span className="where-slots">{slotsRatio(rows[0].slots)}</span>}
-              {rows[0]?.note && <span className="where-target-note">{rows[0].note}</span>}
-            </span>
-            <span className="muted small">A folder runs on this Mac only.</span>
-          </div>
+          hosts.length > 1 ? (
+            <div className="where-hosts" role="radiogroup" aria-label="Host">
+              {hosts.map((h) => (
+                <button
+                  type="button"
+                  key={h.id}
+                  role="radio"
+                  aria-checked={h.id === selectedHost.id}
+                  className={`where-host${h.id === selectedHost.id ? " on" : ""}`}
+                  disabled={!h.ready}
+                  title={h.note ? `${h.title}: ${h.note}` : `${h.title}, a ${hostKind(h)}`}
+                  onClick={() => pickHost(h)}
+                >
+                  {h.kind === "local" ? <IconMonitor size={13} /> : <span className={`where-dot k-${h.kind}`} aria-hidden />}
+                  <span className="where-host-name">{hostLabel(h)}</span>
+                  {!h.ready && <span className="where-host-note">{h.note ?? "away"}</span>}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="where-folder-only">
+              <span className="where-target-pill on">
+                <IconMonitor size={13} />
+                <span>This Mac</span>
+                {rows[0] && targetNote(rows[0]) && <span className="where-target-note">{targetNote(rows[0])}</span>}
+              </span>
+              <span className="muted small">A folder runs on this Mac only.</span>
+            </div>
+          )
         ) : phone ? (
           <button
             type="button"
@@ -290,40 +364,44 @@ export function WherePicker(p: {
         )}
       </div>
 
-      <div className="nd-row where-row">
-        <label className="nd-label" htmlFor="where-requires">
-          Requires
-        </label>
-        <input
-          id="where-requires"
-          className="nd-input"
-          placeholder="rust, label:gpu, os:macos (optional)"
-          value={p.value.requires}
-          onChange={(e) => set({ requires: e.target.value })}
-          onKeyDown={p.onKeyDown}
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-        />
-      </div>
-
-      <div className="nd-row where-row">
-        <label className="nd-label">Priority</label>
-        <div className="seg where-priority-seg" role="radiogroup" aria-label="Priority">
-          {PRIORITIES.map((pr) => (
-            <button
-              type="button"
-              key={pr.value}
-              role="radio"
-              aria-checked={p.value.priority === pr.value}
-              className={p.value.priority === pr.value ? "on" : ""}
-              onClick={() => set({ priority: pr.value })}
-            >
-              {pr.label}
-            </button>
-          ))}
+      {showRequires && (
+        <div className="nd-row where-row">
+          <label className="nd-label" htmlFor="where-requires">
+            Requires
+          </label>
+          <input
+            id="where-requires"
+            className="nd-input"
+            placeholder="rust, label:gpu, os:macos (optional)"
+            value={p.value.requires}
+            onChange={(e) => set({ requires: e.target.value })}
+            onKeyDown={p.onKeyDown}
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+          />
         </div>
-      </div>
+      )}
+
+      {showPriority && (
+        <div className="nd-row where-row">
+          <label className="nd-label">Priority</label>
+          <div className="seg where-priority-seg" role="radiogroup" aria-label="Priority">
+            {PRIORITIES.map((pr) => (
+              <button
+                type="button"
+                key={pr.value}
+                role="radio"
+                aria-checked={p.value.priority === pr.value}
+                className={p.value.priority === pr.value ? "on" : ""}
+                onClick={() => set({ priority: pr.value })}
+              >
+                {pr.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {preview.state !== "idle" && (
         <div
@@ -380,7 +458,7 @@ function TargetRows({
     <div className="where-target-list" role="radiogroup" aria-label="Placement target">
       {rows.map((t) => {
         const selected = targetSelected(t, choice);
-        const ratio = slotsRatio(t.slots);
+        const note = targetNote(t);
         return (
           <button
             type="button"
@@ -394,10 +472,7 @@ function TargetRows({
             <span className="where-target-name">{t.label}</span>
             {t.kind === "pool" && <span className="run-chip run-idle where-kind-chip">pool</span>}
             <span className="spacer" />
-            {ratio && <span className="where-slots mono-s">{ratio}</span>}
-            <span className="where-target-note">
-              {t.kind === "pool" && t.members && t.members.length > 0 ? `${t.note} (${t.members.join(", ")})` : t.note}
-            </span>
+            {note && <span className="where-target-note">{note}</span>}
           </button>
         );
       })}
