@@ -199,6 +199,7 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             OrdersSettings().tabItem { Label("Standing Orders", systemImage: "list.bullet.clipboard") }.tag("orders")
             AgentsSettings().tabItem { Label("Agents", systemImage: "person.2") }.tag("agents")
+            WorkersSettings().tabItem { Label("Workers", systemImage: "server.rack") }.tag("workers")
             ReposSettings().tabItem { Label("Repos", systemImage: "folder") }.tag("repos")
             GuidesSettings().tabItem { Label("Guides & Briefs", systemImage: "text.book.closed") }.tag("guides")
             MemorySettings().tabItem { Label("Memory", systemImage: "brain") }.tag("memory")

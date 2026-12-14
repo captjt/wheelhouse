@@ -246,6 +246,22 @@ enum Snapshot {
             }
         },
         Shot(name: "settings-broken", place: .inbox, target: .settings, tab: "orders", optIn: true),
+        // M3-H opt-in shots for runs, run detail (with explanation) and Settings › Workers.
+        Shot(name: "runs", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", optIn: true) { _ in docketTab("docket") },
+        Shot(name: "run-detail", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", target: .sheet, optIn: true) { nav in
+            docketTab("docket")
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let docket = ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1"
+                let runId = ProcessInfo.processInfo.environment["WH_SNAP_RUN_ID"]
+                    ?? Store.shared.runBook.runs(for: docket).first?.run
+                    ?? Store.shared.runBook.runs.values.first?.run
+                if let runId {
+                    nav.openRun(runId)
+                }
+            }
+        },
+        Shot(name: "settings-workers", place: .inbox, target: .settings, tab: "workers", optIn: true),
     ]
 
     /// Scroll the docket to a section, once it's there.
@@ -438,6 +454,7 @@ enum Snapshot {
         nav.closing = nil
         nav.addingCall = nil
         nav.callOn = nil
+        nav.inspectingRun = nil
         NotificationCenter.default.post(name: .snapshotTab, object: "docket")
         NotificationCenter.default.post(name: .snapshotDisplay, object: false)
         NotificationCenter.default.post(name: .snapshotOutput, object: nil)

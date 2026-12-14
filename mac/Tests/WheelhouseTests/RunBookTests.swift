@@ -389,6 +389,74 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     let f2 = Concern(j: JSON(any: ["title": "mbp", "kind": "fleet", "check": "stopped_streams", "subject": "worker:w111", "text": "mbp stopped stream"]))
     #expect(Set([w1.id, f1.id, f2.id]).count == 3)
     #expect(f1.targetWorkerId == "w111")
+
+    let stopping = Concern(j: JSON(any: [
+        "docket": "D-2", "title": "Fix", "kind": "quarantined", "run": "cccc", "alias": "D-2/r1",
+        "text": "D-2/r1.1 stalled while stopping",
+        "actions": ["wh run show D-2/r1", "wh run resolve D-2/r1 --as canceled --reason TEXT", "wh run mark-lost D-2/r1 --reason TEXT"],
+    ]))
+    #expect(stopping.prefersResolve)
+    #expect(stopping.remoteQuarantinedWords == nil)
+
+    let remote = Concern(j: JSON(any: [
+        "docket": "S-61", "title": "Fix", "kind": "quarantined", "run": "dddd", "alias": "S-61/r1", "node": "studio",
+        "text": "S-61/r1.1 stalled",
+        "actions": ["wh run show S-61/r1"],
+    ]))
+    #expect(remote.remoteQuarantinedWords?.contains("S-61/r1") == true)
+    #expect(remote.remoteQuarantinedWords?.contains("studio") == true)
+}
+
+@Test @MainActor func runBookFetchRunDetailDecodesPlacementAndAllocations() async throws {
+    let placementUrl = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../tests/fixtures/execution/v1/m3/placement.json")
+        .standardized
+    let placementDoc = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: placementUrl)) as? [String: Any])
+    let expObj = try #require(placementDoc["explanation"])
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: [
+        "run": "4051d2823e1702dd9c7ca6d0e8d1b08d",
+        "alias": "D-62/r1",
+        "docket": "D-62",
+        "role": ["kind": "agent"],
+        "desired": "run",
+        "status": "queued",
+        "revision": 1,
+        "queue": [
+            "code": "fair_share",
+            "text": "Waiting · other runs took the free slots first this pass",
+            "since": "2026-12-13T09:49:00.000Z",
+            "stage": "queue",
+        ],
+        "project": "repo:acme/api",
+        "priority": "normal",
+        "created_at": "2026-12-13T09:49:00.000Z",
+        "updated_at": "2026-12-13T10:00:00.000Z",
+        "attempts": [],
+        "permitted": ["cancel"],
+        "allocations": [
+            [
+                "attempt": ["run": "4051d2823e1702dd9c7ca6d0e8d1b08d", "n": 1],
+                "class": "slot:mbp",
+                "amount": 1,
+                "state": "held",
+            ],
+        ],
+        "placement": expObj,
+    ])
+
+    let book = RunBook(transport: mock)
+    let detail = try await book.fetchRunDetail("4051d2823e1702dd9c7ca6d0e8d1b08d")
+    #expect(detail.run.alias == "D-62/r1")
+    #expect(detail.run.permitted == [.cancel])
+    #expect(detail.allocations.count == 1)
+    #expect(detail.allocations[0].state == "held")
+    #expect(detail.placement?.stage == .queue)
+    #expect(detail.placement?.candidates.count == 3)
+    #expect(detail.placement?.permits.count == 2)
+    #expect(book.run("4051d2823e1702dd9c7ca6d0e8d1b08d")?.alias == "D-62/r1")
 }
 
 @Test @MainActor func runBookSendWorkerCommandHandlesDrainStaleAndRevoke() async throws {
