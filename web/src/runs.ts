@@ -121,6 +121,8 @@ export type AttemptState = {
 /** One of §9.2's commands, as `permitted` names them. */
 export type Action = "cancel" | "retry" | "resolve" | "mark_lost";
 
+export type RunAllocation = { attempt: number; class: string; amount: number; state: string };
+
 export type RunState = {
   run: string;
   alias: string;
@@ -133,10 +135,13 @@ export type RunState = {
   queue?: { code: string; text: string; since: string } | null;
   current?: number | null;
   outcome?: string | null;
+  project?: string | null;
+  priority?: "interactive" | "normal" | "background" | null;
   created_at: string;
   updated_at: string;
   attempts?: AttemptState[];
-  /** What a command may do now: only `GET /api/v1/runs/{run}` says. */
+  allocations?: RunAllocation[];
+  /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
 };
 
@@ -145,28 +150,206 @@ export type ApiErrorBody = {
   code: string;
   message: string;
   retry?: string;
+  retry_after_ms?: number;
   correlation?: string;
   revision?: number;
   run?: string;
   docket?: string;
 };
 
+/** One agent capability reported by a worker (§3.6, §23.2). */
+export type AgentCap = {
+  app: "claude-code" | "codex" | "agy" | "pi" | string;
+  version?: string | null;
+  hooks: boolean;
+  models?: string[];
+};
+
+/** One runtime capability reported by a worker (§3.6, §23.2). */
+export type RuntimeCap = {
+  kind: string;
+  version?: string;
+  instance?: string;
+  boot?: string;
+  create_idempotency?: "none" | "server_lifetime" | string;
+  coverage?: boolean;
+  input?: { readiness: boolean; paste: boolean; keys: boolean; answers?: string[] };
+};
+
+/** Workspace capabilities reported by a worker (§3.6). */
+export type WorkspaceCaps = {
+  folder: boolean;
+  modes: string[];
+  local_clone: boolean;
+  bundles: boolean;
+  repos?: string[];
+};
+
+/** A worker's reported capabilities in full (§3.6, §23.2). */
+export type Capabilities = {
+  protocol?: { major: number; minor_min: number; minor_max: number };
+  features?: string[];
+  os?: string;
+  arch?: string;
+  runtimes?: RuntimeCap[];
+  agents?: (AgentCap | string)[];
+  tools?: string[];
+  workspace?: WorkspaceCaps;
+  limits?: { slots: number; disk_free_mb: number; max_bundle_mb: number };
+  ephemeral?: boolean;
+};
+
+/** A worker's current grant (§3.6, §19.2). */
+export type Grant = {
+  revision?: number;
+  projects?: string[];
+  roles?: string[];
+  pools?: string[];
+  max_slots?: number;
+  trust?: string;
+  labels?: string[];
+};
+
+/** Live capacity report from a worker (§3.13, §23.2). */
+export type CapacityNow = {
+  slots_free: number;
+  slots_total: number;
+  unmanaged_agents?: number;
+  disk_free_mb?: number;
+  draining?: boolean;
+};
+
+/** Runtime inventory coverage as served on RuntimeView (`src/execution/wire.rs`). */
+export type Coverage =
+  | { coverage: "complete" }
+  | { coverage: "partial"; missing: string[] }
+  | { coverage: "failed"; why: string };
+
+/** One runtime as served on WorkerView (§23.2). */
+export type RuntimeView = {
+  instance: string;
+  boot: string;
+  backend: string;
+  coverage: Coverage;
+  quarantined: boolean;
+};
+
+/** A remote worker's link diagnostics (§23.2). */
+export type LinkView = {
+  connection: number;
+  session_age_ms: number;
+  minor: number;
+  features?: string[];
+  commands_pending: number;
+  events_held: number;
+  streams_stopped: number;
+  inventory_rev: number;
+  last_register_at?: string | null;
+};
+
+/** One live or held attempt brief on WorkerView (§23.2). */
+export type AttemptBrief = {
+  attempt: AttemptRef;
+  alias: string;
+  phase: AttemptPhase;
+  observation: Observation;
+  held: boolean;
+};
+
+/** A worker as served by the owner API and change feed (§23.2). */
 export type WorkerView = {
   worker: string;
   label: string;
   kind: string;
   state: string;
-  /** Its enrollment generation: a drain, undrain or revoke names the one seen (`expected_enrollment`). */
+  /** Its enrollment generation: a drain, undrain, grant or revoke names the one seen (`expected_enrollment`). */
   enrollment?: number;
+  revision?: number;
   observation: Observation;
-  capacity: { slots_free: number; slots_total: number; unmanaged_agents?: number; disk_free_mb?: number; draining?: boolean };
-  capabilities?: { os?: string; runtimes?: { kind: string; version?: string }[]; agents?: string[]; tools?: string[] } | null;
-  grant?: { trust?: string; max_slots?: number } | null;
-  attempts: AttemptRef[];
+  capacity: CapacityNow | null;
+  charged?: number;
+  /** Effective slot limit; null means unlimited. */
+  slots?: number | null;
+  capabilities?: Capabilities | null;
+  grant?: Grant | null;
+  pools?: string[];
+  runtimes?: RuntimeView[];
+  link?: LinkView | null;
+  attempts: (AttemptBrief | AttemptRef)[];
+  quarantine_reason?: string | null;
   last_seen_at?: string | null;
   /** `GET /api/v1/workers/{worker}` only: its live attempts in full. */
   live?: AttemptState[];
 };
+
+/** One pool member on PoolView (§19.6). */
+export type PoolMember = {
+  worker: string;
+  label: string;
+  state: string;
+};
+
+/** A provider pool's offer as served (`src/execution/wire.rs`, §3.13, §19.1). */
+export type PoolOffer = {
+  pool: string;
+  template: string;
+  capabilities: Capabilities;
+  affinity: "docket" | "lineage" | "none";
+  max?: number | null;
+};
+
+/** A host pool or provider pool (§19.6, §23.2). */
+export type PoolView = {
+  name: string;
+  kind: "host" | "provider";
+  generation: number;
+  provider?: string | null;
+  description?: string | null;
+  projects: string[];
+  roles: string[];
+  members: PoolMember[];
+  offer?: PoolOffer | null;
+  revision: number;
+};
+
+/** One subject in the change feed (§21.2). Unknown kinds are skipped safely. */
+export type FeedSubject =
+  | { kind: "run"; run: string }
+  | { kind: "worker"; worker: string }
+  | { kind: "pool"; pool: string }
+  | { kind: "provider"; provider: string }
+  | { kind: "docket"; docket: string }
+  | { kind: string; [key: string]: unknown };
+
+/** One item in a snapshot page or changes page (§21.2). */
+export type FeedChange = {
+  seq: number;
+  subject: FeedSubject;
+  op: "upsert" | "remove";
+  revision: number;
+  object?: unknown;
+};
+
+export type SnapshotPage = {
+  cursor: string;
+  items: FeedChange[];
+  page?: string | null;
+};
+
+export type ChangesPage = {
+  changes: FeedChange[];
+  next: string;
+  more: boolean;
+};
+
+/** Parse the numeric sequence from an opaque cursor `c1.<epoch>.<seq>`. */
+export function parseCursorSeq(cursor: string | null | undefined): number {
+  if (!cursor) return 0;
+  const parts = cursor.split(".");
+  if (parts.length !== 3) return 0;
+  const n = Number(parts[2]);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
 
 /** The `run` event on `/api/events` (§9.2). */
 export type RunEvent = { run: string; docket: string; revision: number };
@@ -383,7 +566,7 @@ export function newCommandId(): string {
 /** One HTTP answer: its status, ETag and body (JSON, or the text when it isn't). */
 export type Got = { status: number; etag: string | null; body: unknown };
 /** What reaches the hub. It throws only when nothing came back. */
-export type Fetcher = (path: string, init?: { method?: "GET" | "POST"; body?: unknown; etag?: string | null }) => Promise<Got>;
+export type Fetcher = (path: string, init?: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; etag?: string | null }) => Promise<Got>;
 
 /** The API's error in an answer, or a plain one made from what came back. */
 export function errorOf(g: Got): ApiErrorBody {
@@ -456,18 +639,43 @@ export const BURST_READS = 5;
 /** What a read holds of one run: it, and the ETag of the bytes it came as (only from its own GET). */
 type Held = { run: RunState; etag: string | null };
 
+/** Error from a change-feed HTTP read, carrying server backoff (`retry_after_ms`) if sent. */
+class FeedError extends Error {
+  retryAfterMs?: number;
+  status?: number;
+  constructor(message: string, opts: { retryAfterMs?: number; status?: number } = {}) {
+    super(message);
+    this.retryAfterMs = opts.retryAfterMs;
+    this.status = opts.status;
+  }
+}
+
 /**
- * The runs the app has read, shared by every view of them: a docket's list,
- * a run's detail, the Inbox's actions. It re-reads only what a `run` event
- * names (§9.2), and only while a view shows it: a run it holds, with
- * `If-None-Match`, unless it holds that revision already; and a docket's
- * list when the run is new to it. What no view shows is forgotten instead,
- * so the next view to show it reads it fresh. Reads of one thing never
- * overlap, and come at most once per gap.
+ * The runs, workers and pools the app holds, shared by every view of them
+ * (docs/fleet-v2.md §21.8).
+ *
+ * In M3 it follows the change feed: a snapshot page by page, then `changes`
+ * from its cursor. Every subject is ordered by its change row's `seq`
+ * (higher wins; repeated or older changes are no-ops; `remove` drops it).
+ * A 410 `cursor_expired` drops every cached object (`resyncing = true`, so
+ * nothing stale shows as actionable) and takes a fresh snapshot. Failed
+ * feed reads retry with exponential backoff, honoring `retry_after_ms`.
+ *
+ * Works both with `{"type": "changes", "seq": N}` hints on `/api/events`
+ * and before the server sends them (falling back to pulling on M1 `run`
+ * events). Also retains M2 readList/readRun compatibility when the feed
+ * hasn't been started or isn't served by an older hub.
  */
 export class RunBook {
   private runs = new Map<string, Held>();
   private lists = new Map<string, { ids: string[]; more: boolean }>();
+  private workersMap = new Map<string, WorkerView>();
+  private poolsMap = new Map<string, PoolView>();
+  /** Highest change-feed seq seen per subject (including removals), for §21.8 ordering. */
+  private runSeqs = new Map<string, number>();
+  private workerSeqs = new Map<string, number>();
+  private poolSeqs = new Map<string, number>();
+  private maxPoolSeq = 0;
   /** How many views show each docket's list, and each run on its own. */
   private shownLists = new Map<string, number>();
   private shownRuns = new Map<string, number>();
@@ -475,11 +683,26 @@ export class RunBook {
   private subs = new Set<() => void>();
   private started = new Map<string, number>();
   private seen = new WeakSet<object>();
+  /** Change-feed state (§21.8). */
+  cursor: string | null = null;
+  cursorSeq = 0;
+  feedActive = false;
+  resyncing = false;
+  hasChangesHint = false;
+  private feedUnsupported = false;
+  private wantedSeq = 0;
+  private retryFailures = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryToken = 0;
+  private stopped = false;
   /** Bumped on every change, so a view can tell it moved on. */
   version = 0;
   private gap: number;
+  private retryBaseMs: number;
+  private retryMaxMs: number;
   private now: () => number;
   private sleep: (ms: number) => Promise<void>;
+  private customSleep: boolean;
 
   private f: Fetcher;
 
@@ -487,11 +710,59 @@ export class RunBook {
    * `gap`: the least time between two reads of one thing (a second, as the
    * app's other reads), so a stream of revisions can't read faster.
    */
-  constructor(f: Fetcher, o: { gap?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {}) {
+  constructor(
+    f: Fetcher,
+    o: {
+      gap?: number;
+      now?: () => number;
+      sleep?: (ms: number) => Promise<void>;
+      retryBaseMs?: number;
+      retryMaxMs?: number;
+    } = {},
+  ) {
     this.f = f;
     this.gap = o.gap ?? 1000;
+    this.retryBaseMs = o.retryBaseMs ?? 500;
+    this.retryMaxMs = o.retryMaxMs ?? 15_000;
     this.now = o.now ?? (() => Date.now());
+    this.customSleep = !!o.sleep;
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  /** Stop any scheduled background feed retries. */
+  stop() {
+    this.stopped = true;
+    this.clearRetry();
+  }
+
+  private clearRetry() {
+    this.retryToken++;
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry(err: unknown) {
+    if (this.stopped || this.feedUnsupported) return;
+    this.retryFailures++;
+    const exp = Math.min(this.retryMaxMs, this.retryBaseMs * Math.pow(2, this.retryFailures - 1));
+    const serverWait = err instanceof FeedError && typeof err.retryAfterMs === "number" && err.retryAfterMs > 0 ? err.retryAfterMs : 0;
+    const delay = Math.max(exp, serverWait);
+    this.clearRetry();
+    const token = this.retryToken;
+    const trigger = () => {
+      if (this.stopped || token !== this.retryToken) return;
+      this.retryTimer = null;
+      void this.pullChanges().catch(() => {});
+    };
+    if (this.customSleep) {
+      void this.sleep(delay).then(trigger);
+    } else {
+      const t = setTimeout(trigger, delay);
+      (t as { unref?: () => void }).unref?.();
+      this.retryTimer = t;
+    }
   }
 
   private static count(m: Map<string, number>, k: string, by: number): number {
@@ -511,13 +782,13 @@ export class RunBook {
 
   /**
    * A view shows one run (its detail) until the function it gets back is
-   * called. Then, if no view shows it, it's forgotten: nothing follows its
-   * events, so the next view to show it reads it fresh.
+   * called. In M2 mode (without the feed), unshown runs are forgotten so the
+   * next view reads them fresh; on the feed, all runs stay current.
    */
   showRun(id: string): () => void {
     RunBook.count(this.shownRuns, id, 1);
     return () => {
-      if (RunBook.count(this.shownRuns, id, -1) === 0 && !this.shown(id) && this.runs.delete(id)) this.changed();
+      if (RunBook.count(this.shownRuns, id, -1) === 0 && !this.feedActive && !this.shown(id) && this.runs.delete(id)) this.changed();
     };
   }
 
@@ -539,12 +810,64 @@ export class RunBook {
   }
 
   run(id: string): RunState | undefined {
+    if (this.resyncing) return undefined;
     return this.runs.get(id)?.run;
+  }
+
+  /** Highest change-feed sequence applied for a run (used to trigger placement re-reads). */
+  runSeq(id: string): number {
+    return this.runSeqs.get(id) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for a worker. */
+  workerSeq(id: string): number {
+    return this.workerSeqs.get(id) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for any pool. */
+  poolsSeq(): number {
+    return this.maxPoolSeq;
+  }
+
+  /** All workers currently held from the feed, sorted by label (undefined while unsynced or resyncing). */
+  workers(): WorkerView[] | undefined {
+    if (!this.feedActive || this.resyncing) return undefined;
+    return [...this.workersMap.values()].sort((a, b) => a.label.localeCompare(b.label) || a.worker.localeCompare(b.worker));
+  }
+
+  /** One worker from the feed. */
+  worker(id: string): WorkerView | undefined {
+    if (this.resyncing) return undefined;
+    return this.workersMap.get(id);
+  }
+
+  /** All pools currently held from the feed, sorted by name (undefined while unsynced or resyncing). */
+  pools(): PoolView[] | undefined {
+    if (!this.feedActive || this.resyncing) return undefined;
+    return [...this.poolsMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** One pool from the feed. */
+  pool(name: string): PoolView | undefined {
+    if (this.resyncing) return undefined;
+    return this.poolsMap.get(name);
   }
 
   /** A docket's runs in the page's order, or undefined until read. */
   list(docket: string): RunState[] | undefined {
+    if (this.resyncing) return undefined;
     const l = this.lists.get(docket);
+    if (this.feedActive) {
+      const byId = new Map<string, RunState>();
+      for (const h of this.runs.values()) if (h.run.docket === docket) byId.set(h.run.run, h.run);
+      if (l) {
+        for (const id of l.ids) {
+          const r = this.runs.get(id)?.run;
+          if (r && r.docket === docket) byId.set(r.run, r);
+        }
+      }
+      return orderRuns([...byId.values()]);
+    }
     if (!l) return undefined;
     return orderRuns(l.ids.map((id) => this.runs.get(id)?.run).filter((r): r is RunState => !!r));
   }
@@ -554,16 +877,214 @@ export class RunBook {
     return !!this.lists.get(docket)?.more;
   }
 
-  /** Keep a run as some answer gave it, unless a newer revision is held. `etag`: only from its own GET. */
+  /** Keep a run as some answer gave it, unless a newer revision or feed seq is held. `etag`: only from its own GET. */
   put(run: RunState, etag: string | null = null) {
     const had = this.runs.get(run.run);
     if (had && had.run.revision > run.revision) return;
+    // Do not overwrite feed-authoritative state at the same revision.
+    if (this.feedActive && this.runSeqs.has(run.run) && had && had.run.revision === run.revision && had.run.permitted) return;
     // The same revision from a list keeps what its own read said (`permitted`).
     if (had && had.run.revision === run.revision && had.run.permitted && !run.permitted) return;
     this.runs.set(run.run, { run, etag });
     const l = this.lists.get(run.docket);
     if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
     this.changed();
+  }
+
+  /**
+   * Apply one change from a snapshot or changes page (§21.8).
+   * Higher `seq` wins; a repeated or older `seq` is a no-op; `remove` drops
+   * the subject. Unknown subject kinds are ignored safely.
+   */
+  applyChange(ch: FeedChange): boolean {
+    if (!ch || !ch.subject || typeof ch.subject.kind !== "string") return false;
+    switch (ch.subject.kind) {
+      case "run": {
+        const id = typeof ch.subject.run === "string" ? ch.subject.run : "";
+        if (!id) return false;
+        const prev = this.runSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.runSeqs.set(id, ch.seq);
+        if (ch.op === "remove") {
+          const had = this.runs.delete(id);
+          for (const l of this.lists.values()) {
+            const idx = l.ids.indexOf(id);
+            if (idx >= 0) l.ids.splice(idx, 1);
+          }
+          return had;
+        }
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          const r = ch.object as RunState;
+          this.runs.set(id, { run: r, etag: null });
+          const l = this.lists.get(r.docket);
+          if (l && !l.ids.includes(id)) l.ids.push(id);
+          return true;
+        }
+        return false;
+      }
+      case "worker": {
+        const id = typeof ch.subject.worker === "string" ? ch.subject.worker : "";
+        if (!id) return false;
+        const prev = this.workerSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.workerSeqs.set(id, ch.seq);
+        if (ch.op === "remove") return this.workersMap.delete(id);
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.workersMap.set(id, ch.object as WorkerView);
+          return true;
+        }
+        return false;
+      }
+      case "pool": {
+        const name = typeof ch.subject.pool === "string" ? ch.subject.pool : "";
+        if (!name) return false;
+        const prev = this.poolSeqs.get(name) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.poolSeqs.set(name, ch.seq);
+        if (ch.seq > this.maxPoolSeq) this.maxPoolSeq = ch.seq;
+        if (ch.op === "remove") return this.poolsMap.delete(name);
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.poolsMap.set(name, ch.object as PoolView);
+          return true;
+        }
+        return false;
+      }
+      default:
+        // docket hints, provider, effect, lineage, or future kinds: ignored safely (§21.2).
+        return false;
+    }
+  }
+
+  /**
+   * Drop every cached subject on a 410 `cursor_expired` (§21.8) and mark
+   * `resyncing = true` so views show nothing stale as actionable meanwhile.
+   */
+  private clearForResync() {
+    this.runs.clear();
+    this.lists.clear();
+    this.workersMap.clear();
+    this.poolsMap.clear();
+    this.runSeqs.clear();
+    this.workerSeqs.clear();
+    this.poolSeqs.clear();
+    this.maxPoolSeq = 0;
+    this.cursor = null;
+    this.cursorSeq = 0;
+    this.resyncing = true;
+    this.changed();
+  }
+
+  /**
+   * Take a full snapshot page by page (§21.3, §21.8). Restarts from page 1
+   * if a page token expires with 410 mid-snapshot.
+   */
+  async snapshot(kinds = "run,worker,pool", limit = 200): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const items: FeedChange[] = [];
+      let cursor: string | null = null;
+      let pageToken: string | null = null;
+      let expired = false;
+      while (true) {
+        const qs = new URLSearchParams({ kinds, limit: String(limit) });
+        if (pageToken) qs.set("page", pageToken);
+        const g = await this.f(`/api/v1/snapshot?${qs.toString()}`);
+        if (g.status === 404) {
+          this.feedUnsupported = true;
+          this.resyncing = false;
+          this.retryFailures = 0;
+          this.clearRetry();
+          return;
+        }
+        if (g.status === 410) {
+          expired = true;
+          break;
+        }
+        if (g.status !== 200) {
+          const err = errorOf(g);
+          throw new FeedError(err.message, { retryAfterMs: err.retry_after_ms, status: g.status });
+        }
+        const body = g.body as SnapshotPage;
+        if (!cursor) cursor = body.cursor;
+        if (Array.isArray(body.items)) items.push(...body.items);
+        if (!body.page) break;
+        pageToken = body.page;
+      }
+      if (expired) continue;
+      this.runs.clear();
+      this.workersMap.clear();
+      this.poolsMap.clear();
+      this.runSeqs.clear();
+      this.workerSeqs.clear();
+      this.poolSeqs.clear();
+      this.maxPoolSeq = 0;
+      for (const item of items) this.applyChange(item);
+      this.cursor = cursor;
+      this.cursorSeq = parseCursorSeq(cursor);
+      this.feedActive = true;
+      this.resyncing = false;
+      this.retryFailures = 0;
+      this.clearRetry();
+      this.changed();
+      return;
+    }
+    throw new FeedError("The snapshot cursor expired repeatedly.");
+  }
+
+  /**
+   * Poll `/api/v1/changes` from the held cursor (§21.4, §21.8).
+   * Follows `more: true` immediately; on 410 drops all cached state and takes
+   * a fresh snapshot; on transport or 5xx/429 failure leaves the cursor
+   * unchanged and schedules a retry with exponential backoff (honoring `retry_after_ms`).
+   */
+  pullChanges(o: { waitMs?: number; kinds?: string; limit?: number } = {}): Promise<void> {
+    const kinds = o.kinds ?? "run,worker,pool";
+    const limit = o.limit ?? 500;
+    return this.once("feed:sync", async () => {
+      this.clearRetry();
+      try {
+        if (this.feedUnsupported) return;
+        if (!this.cursor) {
+          await this.snapshot(kinds);
+          return;
+        }
+        let waitMs = o.waitMs ?? 0;
+        while (true) {
+          const qs = new URLSearchParams({ cursor: this.cursor, kinds, limit: String(limit) });
+          if (waitMs > 0) qs.set("wait_ms", String(waitMs));
+          const g = await this.f(`/api/v1/changes?${qs.toString()}`);
+          if (g.status === 410) {
+            this.clearForResync();
+            await this.snapshot(kinds);
+            return;
+          }
+          if (g.status !== 200) {
+            const err = errorOf(g);
+            throw new FeedError(err.message, { retryAfterMs: err.retry_after_ms, status: g.status });
+          }
+          const page = g.body as ChangesPage;
+          let dirty = false;
+          for (const ch of page.changes ?? []) {
+            if (this.applyChange(ch)) dirty = true;
+          }
+          if (page.next) {
+            this.cursor = page.next;
+            this.cursorSeq = parseCursorSeq(page.next);
+          }
+          this.retryFailures = 0;
+          if (dirty) this.changed();
+          if (!page.more) return;
+          waitMs = 0;
+        }
+      } catch (e) {
+        this.scheduleRetry(e);
+        throw e;
+      }
+    });
+  }
+
+  /** Ensure the feed is initialized (snapshot if needed, else pull changes). */
+  sync(): Promise<void> {
+    return this.pullChanges();
   }
 
   /**
@@ -597,13 +1118,14 @@ export class RunBook {
     return slot.done;
   }
 
-  /** A docket's runs, every status, newest first (its first page of 200). */
+  /** A docket's runs, every status, newest first (its first page of 200). Never clobbers feed-owned runs. */
   readList(docket: string): Promise<void> {
     return this.once(`list:${docket}`, async () => {
       const g = await this.f(`/api/v1/runs?docket=${encodeURIComponent(docket)}&status=all&limit=200`);
       if (g.status !== 200) throw new Error(errorOf(g).message);
       const page = g.body as { runs: RunState[]; next?: string | null };
       for (const r of page.runs) {
+        if (this.feedActive && this.runSeqs.has(r.run)) continue;
         const had = this.runs.get(r.run);
         if (!had || had.run.revision < r.revision) this.runs.set(r.run, { run: r, etag: null });
       }
@@ -612,16 +1134,22 @@ export class RunBook {
     });
   }
 
-  /** One run, with `If-None-Match` when its own bytes are held: a 304 keeps them. */
+  /** One run, with `If-None-Match` when its own bytes are held: a 304 keeps them. Never overwrites newer feed state. */
   readRun(id: string): Promise<void> {
     return this.once(`run:${id}`, async () => {
       const had = this.runs.get(id);
+      const seqBefore = this.runSeqs.get(id) ?? -1;
       const g = await this.f(runPath(id), { etag: had?.etag ?? null });
       if (g.status === 304) return;
       if (g.status !== 200) throw new Error(errorOf(g).message);
       const run = g.body as RunState;
+      const seqAfter = this.runSeqs.get(id) ?? -1;
+      // A newer change-feed row arrived while this GET was in flight (even at the same revision).
+      if (seqAfter > seqBefore) return;
       const now = this.runs.get(id);
       if (now && now.run.revision > run.revision) return;
+      // Feed-authoritative state with `permitted` at the same revision stands.
+      if (this.feedActive && seqAfter >= 0 && now && now.run.revision === run.revision && now.run.permitted) return;
       this.runs.set(run.run, { run, etag: g.etag });
       const l = this.lists.get(run.docket);
       if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
@@ -678,9 +1206,25 @@ export class RunBook {
    * One burst of the hub's events (follow.ts's `Change`), as every view of
    * runs gets it: acted on once however many views follow it.
    */
-  follow(c: { all: boolean; refresh: boolean; runs: Map<string, { docket: string; revision: number }> }): Promise<void>[] {
+  follow(c: { all: boolean; refresh: boolean; runs: Map<string, { docket: string; revision: number }>; changesSeq?: number | null }): Promise<void>[] {
     if (this.seen.has(c)) return [];
     this.seen.add(c);
+    // Stream reconnected: a restarted hub may not send `changes` hints yet, so re-enable the M1 fallback until a hint arrives.
+    if (c.all) this.hasChangesHint = false;
+    if (c.changesSeq != null) {
+      this.hasChangesHint = true;
+      if (c.changesSeq > this.wantedSeq) this.wantedSeq = c.changesSeq;
+      if (!this.feedActive || !this.cursor) return [this.sync().catch(() => {})];
+      if (c.changesSeq > this.cursorSeq || c.all || c.refresh) return [this.pullChanges().catch(() => {})];
+      return [];
+    }
+    if (this.feedActive || this.resyncing) {
+      if (c.all || c.refresh) return [this.pullChanges().catch(() => {})];
+      // Before the server wires `changes` hints, M1's `run` event wakes a changes pull.
+      // Once `changes` hints are arriving, M1's `run` event is ignored (§21.8).
+      if (c.runs.size > 0 && !this.hasChangesHint) return [this.pullChanges().catch(() => {})];
+      return [];
+    }
     if (c.all || c.refresh) return this.rereadAll();
     return this.onEvents([...c.runs].map(([run, r]) => ({ run, docket: r.docket, revision: r.revision })));
   }
@@ -688,11 +1232,38 @@ export class RunBook {
 
 // ---- workers (`wh workers`) ----
 
-/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker, §8.2). */
-export function slotsWords(w: Pick<WorkerView, "capacity">): string {
-  const total = w.capacity?.slots_total ?? 0;
-  if (total >= 4294967295) return "no slot limit";
-  return `${w.capacity?.slots_free ?? 0} of ${total} slot${total === 1 ? "" : "s"} free`;
+/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker, §8.2, §18.7). */
+export function slotsWords(w: Pick<WorkerView, "capacity" | "slots" | "charged">): string {
+  const UNLIMITED = 4294967295;
+  if (w.capacity != null) {
+    const total = w.capacity.slots_total;
+    if (total >= UNLIMITED || total === 0) return "no slot limit";
+    return `${w.capacity.slots_free} of ${total} slot${total === 1 ? "" : "s"} free`;
+  }
+  if (w.slots === null) return "no slot limit";
+  if (typeof w.slots === "number") {
+    if (w.slots === 0 || w.slots >= UNLIMITED) return "no slot limit";
+    const free = Math.max(0, w.slots - (w.charged ?? 0));
+    return `${free} of ${w.slots} slot${w.slots === 1 ? "" : "s"} free`;
+  }
+  return "slots unknown";
+}
+
+/** One agent capability in words: `claude-code 2.1.341`, `codex`. Accepts legacy strings too. */
+export function agentCapWords(a: AgentCap | string): string {
+  if (typeof a === "string") return a;
+  const base = [a.app, a.version].filter(Boolean).join(" ");
+  if (a.models && a.models.length > 0) return `${base} (${a.models.join(", ")})`;
+  return base || "agent";
+}
+
+/** Summary line of what a worker runs on: OS/arch, runtimes, agents. */
+export function workerRunsOn(caps: Capabilities | null | undefined): string {
+  if (!caps) return "";
+  const platform = [caps.os, caps.arch].filter(Boolean).join("/");
+  const runtimes = (caps.runtimes ?? []).map((r) => [r.kind, r.version].filter(Boolean).join(" ")).join(", ");
+  const agents = (caps.agents ?? []).map(agentCapWords).join(", ");
+  return [platform, runtimes, agents].filter(Boolean).join(" · ");
 }
 
 /** What a worker is, in words: `this Mac's own`, `a Mac`, `a sandbox`. */

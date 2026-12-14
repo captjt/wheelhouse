@@ -479,6 +479,10 @@ export type Attention = {
   generation?: number | null;
   worker?: string | null;
   prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string } | null;
+  /** Fleet attention item check name (`workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`; M3-F). */
+  check?: string | null;
+  /** Fleet attention item subject (`worker:<id>` or `run:<id>`; M3-F). */
+  subject?: string | null;
   /** The commands that settle it, as `wh attention` prints them. */
   actions?: string[] | null;
 };

@@ -258,6 +258,11 @@
 .worker-detail {
   padding: 2px 12px 10px;
 }
+.worker-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
 .worker-attempts {
   margin-top: 8px;
 }
@@ -276,8 +281,9 @@
   background: var(--hover);
 }
 
-/* The Inbox's quarantined run: its icon, and Inspect, Retry and Mark lost. */
-.att-quarantined {
+/* The Inbox's quarantined run and fleet attention items: icons and actions. */
+.att-quarantined,
+.att-fleet {
   color: var(--error);
   background: var(--danger-tint);
 }
@@ -425,7 +431,356 @@
   flex-shrink: 0;
 }
 
+/* Placement picker (Where.tsx) and preview (§24.2): rows, sheet, preview line. */
+.where .nd-label {
+  width: 74px;
+  flex-shrink: 0;
+}
+.where-targets-row {
+  align-items: flex-start;
+}
+.where-target-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.where-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.where-target-row + .where-target-row {
+  border-top: 1px solid var(--line);
+}
+.where-target-row:hover {
+  background: var(--hover);
+}
+.where-target-row.on {
+  background: var(--sel);
+}
+.where-target-row.away {
+  color: var(--text-2);
+}
+.where-dot.reachable {
+  background: var(--working);
+}
+.where-dot.unreachable {
+  background: var(--blocked);
+}
+.where-target-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.where-slots {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.where-target-note {
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.where-kind-chip {
+  font-size: 10.5px;
+  padding: 0 6px;
+  line-height: 16px;
+}
+.where-folder-only {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.where-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--sel);
+  font-size: 12.5px;
+  color: var(--text);
+}
+.where-sheet-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--elev);
+  color: var(--text);
+  text-align: left;
+  font-size: 13px;
+}
+.where-sheet-trigger-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.where-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 4px 82px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--recessed);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+.where-preview-working {
+  background: var(--success-tint);
+  border-color: color-mix(in oklch, var(--working) 30%, var(--line));
+  color: var(--text);
+}
+.where-preview-warn {
+  background: var(--warning-tint);
+  border-color: color-mix(in oklch, var(--blocked) 35%, var(--line));
+  color: var(--text);
+}
+.where-preview-error {
+  background: var(--danger-tint);
+  border-color: color-mix(in oklch, var(--error) 35%, var(--line));
+  color: var(--error);
+}
+.where-preview-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.where-preview-dot.run-working {
+  background: var(--working);
+}
+.where-preview-dot.run-warn {
+  background: var(--blocked);
+}
+.where-preview-dot.run-error {
+  background: var(--error);
+}
+.where-preview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Placement explanation in RunDetail (RunViews.tsx, §24.2). */
+.run-explain {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+.run-explain-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.run-explain-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.run-why-btn {
+  flex-shrink: 0;
+}
+.run-explain-queue {
+  margin-top: 6px;
+}
+.run-explain-body {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.run-explain-sub {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+.run-cand-list,
+.run-permit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--recessed);
+}
+.run-cand-row {
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+.run-cand-row + .run-cand-row {
+  border-top: 1px solid var(--line);
+}
+.run-cand-row.chosen {
+  background: var(--success-tint);
+}
+.run-cand-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-cand-label {
+  font-weight: 500;
+}
+.run-cand-slots {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.run-cand-reasons {
+  margin-top: 3px;
+}
+.run-permit-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+}
+.run-permit-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+/* Pools (Settings › Pools, §24.2). */
+.pool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.pool-row {
+  padding: 10px 12px;
+}
+.pool-row + .pool-row {
+  border-top: 1px solid var(--line);
+}
+.pool-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pool-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.pool-desc {
+  margin: 4px 0 0;
+}
+.pool-row-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+.pool-member-link {
+  text-decoration: none;
+}
+.pool-member-link:hover {
+  filter: brightness(0.95);
+}
+.pool-provider-group {
+  margin-top: 16px;
+}
+
 @media (max-width: 760px) {
+  .pool-row-actions {
+    width: 100%;
+    margin-top: 4px;
+  }
+  .pool-row-actions .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .pool-member-link {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 12px;
+  }
+  .run-why-btn {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+  .where .nd-label {
+    width: auto;
+  }
+  .where-preview {
+    margin-left: 0;
+  }
+  .where-target-row {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .where-ws-seg button,
+  .where-priority-seg button,
+  .where-browse {
+    min-height: 44px;
+  }
+  .modal.where-sheet-modal {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: 100%;
+    max-width: none;
+    max-height: 75dvh;
+    border-radius: 16px 16px 0 0;
+    margin: 0;
+    background: var(--popover);
+  }
+  .where-sheet-modal {
+    background: var(--popover);
+  }
+  .where-sheet-modal .nd-head {
+    padding: 4px 16px 10px;
+    margin-bottom: 0;
+  }
+  .where-sheet-modal .ask-pad {
+    padding: 0 12px 12px;
+    margin-bottom: 0;
+  }
   /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
   .run-line,
   .worker-line {

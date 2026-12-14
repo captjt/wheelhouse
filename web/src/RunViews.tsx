@@ -26,6 +26,18 @@ import {
 } from "./runs";
 import { Modal, useToast } from "./ui";
 import { promptOf, type PromptAsk } from "./bindings";
+import {
+  fetchRunPlacement,
+  queueLine,
+  queueWords,
+  reasonWord,
+  slotsRatio,
+  stageTone,
+  stageWord,
+  type CandidateView,
+  type Explanation,
+  type PermitView,
+} from "./placement";
 import { PromptCard } from "./Remote";
 
 // A docket's runs (docs/fleet-v2.md §3, §9): what `wh run ls --docket` and
@@ -55,12 +67,13 @@ export function RunsPanel({ d }: { d: Docket }) {
   useClock();
   const route = useRoute();
   // Another Mac's docket (fleet phase 8) has its runs on that Mac's hub, not this one.
-  const { runs, more } = useDocketRuns(docketFrom(d.id) ? null : d.id);
+  const { runs, more, resyncing } = useDocketRuns(docketFrom(d.id) ? null : d.id);
   const [open, setOpen] = useState<{ id: string; action?: Action } | null>(null);
   const [all, setAll] = useState(false);
   // `#/d/D-57/run/r1` opens r1's detail (the workers view and the Inbox link here).
   const routed = route[0] === "d" && route[1] === d.id && route[2] === "run" && route[3] ? runs?.find((r) => r.alias === `${d.id}/${route[3]}`) : undefined;
   // Quiet by default: a docket with no runs (or a hub that has none to say) shows nothing.
+  if (resyncing) return null;
   if (!runs || runs.length === 0) return null;
   const live = runs.filter((r) => r.status !== "ended");
   const ended = runs.filter((r) => r.status === "ended");
@@ -80,6 +93,7 @@ export function RunsPanel({ d }: { d: Docket }) {
         {shown.map((r) => {
           const a = currentAttempt(r);
           const why = attemptLine(a);
+          const qLine = queueLine(r);
           return (
             <li key={r.run} className={`run-row run-row-${runTone(r)}`}>
               <button className="run-line" onClick={() => setOpen({ id: r.run })} title={`${r.alias}: run ${r.run.slice(0, 8)}, revision ${r.revision}`}>
@@ -92,10 +106,10 @@ export function RunsPanel({ d }: { d: Docket }) {
                     {ago(r.created_at)}
                   </span>
                 </span>
-                {(why || r.queue?.text || (r.desired === "cancel" && r.status !== "ended")) && (
+                {(why || qLine || (r.desired === "cancel" && r.status !== "ended")) && (
                   <span className="run-why">
                     {r.desired === "cancel" && r.status !== "ended" ? "canceling · " : ""}
-                    {r.queue?.text ? `waiting: ${r.queue.text}` : why}
+                    {qLine ?? why}
                   </span>
                 )}
               </button>
@@ -176,38 +190,70 @@ function AttemptRow({ a, current }: { a: AttemptState; current: boolean }) {
 }
 
 /**
- * A run in full, as `wh run show` says it, with what it permits now. With
- * `action`, that command's form is open from the start (the Inbox's Retry
- * and Mark lost).
+ * A run in full, as `wh run show` and `wh run why` say it, with what it
+ * permits now. Re-reads `GET /api/v1/runs/{run}/placement` whenever a feed
+ * change for the run arrives (§24.1, §24.2). With `action`, that command's
+ * form is open from the start (the Inbox's Retry and Mark lost).
  */
 export function RunDetail({ id, action, onClose }: { id: string; action?: Action; onClose: () => void }) {
   useClock();
-  const { run: r, error } = useRun(id);
+  const { run: r, seq, resyncing, error } = useRun(id);
   const [asking, setAsking] = useState<Action | null>(action ?? null);
+  const [explanation, setExplanation] = useState<Explanation | null>(null);
+  const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
   // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
   const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
+
+  // Reset explanation when switching runs so a previous run's explanation never lingers.
+  useEffect(() => {
+    setExplanation(null);
+    setWhyOpen(false);
+  }, [id]);
+
+  // Re-read GET /api/v1/runs/{run}/placement on open and whenever a change for the run arrives (§24.1).
+  useEffect(() => {
+    if (resyncing) return;
+    let live = true;
+    void fetchRunPlacement(fetchV1, id).then((res) => {
+      if (!live) return;
+      setExplanation(res.ok ? res.explanation : null);
+    });
+    return () => {
+      live = false;
+    };
+  }, [id, seq, r?.revision, resyncing]);
+
+  const fallbackQueue = r ? queueLine(r) : null;
+
   return (
     <Modal onClose={onClose} className="ask-modal run-modal">
       <div className="nd-head run-head">
         <span className="run-alias">{r?.alias ?? "Run"}</span>
-        {r && <RunChip r={r} />}
+        {r && !resyncing && <RunChip r={r} />}
         <span className="spacer" />
         <button className="btn btn-small btn-ghost run-close" onClick={onClose} aria-label="Close">
           Close
         </button>
       </div>
       <div className="ask-pad run-body">
-        {!r ? (
+        {resyncing ? (
+          <p className="muted">Syncing changes from the hub…</p>
+        ) : !r ? (
           <p className="muted">{error ?? "Reading the run…"}</p>
         ) : (
           <>
             <p className="run-sub muted small">
-              {r.role.instance ? `${r.role.kind.replace(/_/g, " ")} ${r.role.instance}` : r.role.kind.replace(/_/g, " ")} on {r.docket} · requested {since(r.created_at)} · run{" "}
-              <span className="mono-s">{r.run.slice(0, 8)}</span>, revision {r.revision}
+              {r.role.instance ? `${r.role.kind.replace(/_/g, " ")} ${r.role.instance}` : r.role.kind.replace(/_/g, " ")} on {r.docket}
+              {r.project ? ` · ${r.project}` : ""}
+              {r.priority ? ` · ${r.priority}` : ""} · requested {since(r.created_at)} · run <span className="mono-s">{r.run.slice(0, 8)}</span>, revision {r.revision}
             </p>
             {r.desired === "cancel" && r.status !== "ended" && <p className="run-note">Canceling: it stops once its pane is shown closed.</p>}
-            {r.queue?.text && <p className="run-note">Waiting: {r.queue.text}</p>}
+            {explanation ? (
+              <ExplanationBlock x={explanation} open={whyOpen} onToggle={() => setWhyOpen((v) => !v)} />
+            ) : (
+              fallbackQueue && <p className="run-note">{fallbackQueue}</p>
+            )}
             {prompts.map((p) => (
               <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
             ))}
@@ -226,6 +272,82 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
         )}
       </div>
     </Modal>
+  );
+}
+
+/** Placement explanation (§18.10, §24.2): stage, one line, queue position, and "Why" folding candidates & permits. */
+function ExplanationBlock({ x, open, onToggle }: { x: Explanation; open: boolean; onToggle: () => void }) {
+  const candidates = x.candidates ?? [];
+  const permits = x.permits ?? [];
+  const hasWhy = candidates.length > 0 || permits.length > 0;
+  return (
+    <div className="run-explain" aria-label="Placement explanation">
+      <div className="run-explain-head">
+        <span className={`run-chip run-${stageTone(x.stage)}`}>{stageWord(x.stage)}</span>
+        <span className="run-explain-text">{x.text}</span>
+        {hasWhy && (
+          <button type="button" className="btn btn-small btn-ghost run-why-btn" aria-expanded={open} onClick={onToggle}>
+            {open ? "Hide why" : "Why"}
+          </button>
+        )}
+      </div>
+      {x.queue && <div className="run-explain-queue muted small">{queueWords(x.queue)}</div>}
+      {open && hasWhy && (
+        <div className="run-explain-body">
+          {candidates.length > 0 && (
+            <div className="run-cand-section">
+              <div className="muted small run-explain-sub">Candidates</div>
+              <ul className="run-cand-list">
+                {candidates.map((c) => (
+                  <CandidateRow key={`${c.kind}:${c.worker ?? c.label}`} c={c} />
+                ))}
+              </ul>
+            </div>
+          )}
+          {permits.length > 0 && (
+            <div className="run-permit-section">
+              <div className="muted small run-explain-sub">Account permits</div>
+              <ul className="run-permit-list">
+                {permits.map((pm) => (
+                  <PermitRow key={pm.account} pm={pm} />
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CandidateRow({ c }: { c: CandidateView }) {
+  const ratio = slotsRatio(c.slots);
+  const reasons = (c.reasons ?? []).map(reasonWord).join(", ");
+  return (
+    <li className={`run-cand-row${c.chosen ? " chosen" : ""}${c.eligible ? " eligible" : ""}`}>
+      <div className="run-cand-top">
+        <span className="run-cand-label">{c.label}</span>
+        {c.kind === "pool" && <span className="run-chip run-idle where-kind-chip">pool</span>}
+        {c.chosen && <span className="run-chip run-working">chosen</span>}
+        {c.eligible ? <span className="run-chip run-done">eligible</span> : <span className="run-chip run-warn">ineligible</span>}
+        <span className="spacer" />
+        <span className="run-cand-slots mono-s">{ratio ?? "no limit"}</span>
+        {c.eligible && <span className="run-cand-score muted small">score {c.score}</span>}
+      </div>
+      {!c.eligible && reasons && <div className="run-cand-reasons muted small">{reasons}</div>}
+    </li>
+  );
+}
+
+function PermitRow({ pm }: { pm: PermitView }) {
+  const full = pm.charged >= pm.max;
+  return (
+    <li className="run-permit-row">
+      <span className="run-permit-name">{pm.account}</span>
+      <span className={`run-chip run-${full ? "warn" : "working"}`}>
+        {pm.charged} of {pm.max}
+      </span>
+    </li>
   );
 }
 
