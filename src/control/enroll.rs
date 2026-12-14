@@ -750,7 +750,7 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
             && row.key.as_deref() == Some(req.key.as_str())
             && row.state != "revoked"
             && row.enrollment == prior.enrollment + 1
-            && key_of(c, worker, prior.enrollment)?.is_some_and(|k| verify_lines(&k, &lines, &prior.sig));
+            && crate::control::admit::key_of(c, worker, prior.enrollment)?.is_some_and(|k| verify_lines(&k, &lines, &prior.sig));
         if !replay {
             return code();
         }
@@ -786,43 +786,6 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     move_enrollment(c, worker, n, n + 1, true, at)?;
     audit(c, &cs::worker_principal(worker), "rotate", &cs::worker_principal(worker), None, at)?;
     Ok(Ok(Done { control, authority, worker, enrollment: n + 1, grant, rotated: true }))
-}
-
-/// The key `worker` held at `enrollment` (M3r1-B2), retired or not.
-pub fn key_of(c: &Connection, worker: WorkerId, enrollment: EnrollmentGen) -> Result<Option<String>> {
-    let k: Option<String> =
-        c.query_row("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), i64::from(enrollment)], |r| r.get(0)).optional()?;
-    if k.is_some() {
-        return Ok(k);
-    }
-    // A store whose row predates the table: the worker's own, at its enrollment.
-    Ok(cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key))
-}
-
-/// §18.12's receipt check (M3r1-B2), for `admit`'s `verified_receipt`
-/// (M3-B): the key a receipt naming `enrollment` verifies by, for
-/// `attempt` on `worker`, when `first_enrollment ≤ enrollment ≤
-/// enrollment` of that attempt holds; none otherwise. A rotation moves an
-/// attempt's enrollment forward (§19.4), so an `Ended` the old key signed
-/// before it, sent after it, still verifies, and a retired key can't sign
-/// for an attempt reserved after it was retired.
-pub fn receipt_key(c: &Connection, worker: WorkerId, attempt: AttemptRef, enrollment: EnrollmentGen) -> Result<Option<String>> {
-    let row: Option<(Option<i64>, Option<i64>, Option<String>)> = c
-        .query_row("SELECT first_enrollment, enrollment, worker_id FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![attempt.run.hex(), attempt.n], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()?;
-    let Some((first, now, on)) = row else { return Ok(None) };
-    if on.as_deref() != Some(worker.hex().as_str()) {
-        return Ok(None);
-    }
-    let current = cs::worker(c, worker)?.map_or(1, |w| w.enrollment);
-    let now = now.map_or(current, |n| n as EnrollmentGen);
-    let first = first.map_or(now, |n| n as EnrollmentGen);
-    if !(first..=now).contains(&enrollment) {
-        return Ok(None);
-    }
-    key_of(c, worker, enrollment)
 }
 
 /// `exec_worker_keys` (M3r1-B2): `key` at `enrollment`, and the one before
@@ -966,6 +929,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
     }
     let digest = crate::record::hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&body).unwrap_or_default()));
     let mut core = shared.lock();
+    // The answer is the worker's full view (§23.2, §28.4), as the owner routes give it.
+    let (links, now) = (core.workers.clone(), core.clock.wall());
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
         let Some(worker) = worker_named(c, name)? else { return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim()))) };
@@ -1051,7 +1016,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             WorkerAction::Grant => "grant",
         };
         audit(c, "owner", action, &subject, cmd.reason.as_deref(), &at)?;
-        let view = serde_json::to_string(&crate::control::api::worker_view(c, worker, crate::worker::installed().map(|w| w.worker))?)?;
+        let view = serde_json::to_string(&crate::control::views::worker_view(c, worker, &links, &now)?.ok_or_else(|| anyhow!("worker {worker} wasn't kept"))?)?;
         c.execute(
             "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
             params![cmd.command_id.hex(), subject, digest, view, at],

@@ -33,9 +33,8 @@ use super::store::{self as cs, AttemptRow, RunRow};
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, CommandId, Digest, Revision, RunId, WorkerId};
 use crate::execution::spec::{RawPlacement, RawTarget, RunRequest, SPEC_VERSION};
-use crate::execution::state::{AttemptPhase, AttemptState, Desired, Observation, RunState, RunStatus};
+use crate::execution::state::{AttemptPhase, AttemptState, Desired, RunState, RunStatus};
 use crate::execution::transition::{self as tr, Actor, Event};
-use crate::execution::wire::CapacityNow;
 use crate::hub::{Shared, Who};
 use crate::store::Tx;
 
@@ -117,14 +116,10 @@ pub trait Dispatch: Send + Sync {
     /// replay). A racing duplicate gets the first one's bytes.
     #[allow(clippy::result_large_err)]
     fn cancel(&self, shared: &Shared, c: &Cancel, cmd: &OwnerCommand) -> std::result::Result<(String, bool), ApiError>;
-    /// A retry's next attempt (§4.2 A28, then A1 or A30), placed in the
-    /// retry's own transaction.
-    fn place(&self, _tx: &mut Tx<'_>, _s: &mut crate::hub::Signer<'_>, _run: RunId) -> Result<crate::control::dispatch::Placed> {
-        Ok(crate::control::dispatch::Placed::Nothing)
-    }
-    /// After that commit: what was placed is driven (its worker told, or
-    /// its create run).
-    fn wake(&self, shared: &Shared, run: RunId, placed: crate::control::dispatch::Placed);
+    /// After a retry's commit (R5, after A28 for `--supersede`): the run is
+    /// queued, and the dispatcher's pass places it, or its fast path when
+    /// nothing else waits. A retry is never placed inline (M3r1-S1).
+    fn wake(&self, shared: &Shared, run: RunId);
 }
 
 /// `/api/v1/runs*` and `/api/v1/workers*`, on this build's dispatcher.
@@ -185,10 +180,18 @@ fn as_api(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// `{"error": ApiError}` with its status (§9.4).
+/// `{"error": ApiError}` with its status (§9.4); a 429 says when to try
+/// again in `retry-after` too, in whole seconds (§20.3).
 fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(json!({ "error": e }))).into_response()
+    let wait = (status == StatusCode::TOO_MANY_REQUESTS).then_some(e.retry_after_ms).flatten();
+    let mut res = (status, Json(json!({ "error": e }))).into_response();
+    if let Some(ms) = wait
+        && let Ok(v) = HeaderValue::from_str(&crate::control::admission::retry_after_secs(ms).to_string())
+    {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
 }
 
 /// A JSON body, exact bytes.
@@ -295,26 +298,27 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
 
 // ---- GET /api/v1/runs/{run} and the list ---------------------------------------------
 
-/// What `GET /api/v1/runs/{run}` answers: the run with its attempts and
-/// what's allowed now.
-#[derive(Serialize)]
-struct RunView {
-    #[serde(flatten)]
-    run: RunState,
-    permitted: Vec<&'static str>,
-}
-
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
-    let res = read(&shared, |c| {
+    let settings = super::dispatch::Settings::now();
+    let (facts, readers) = {
+        let core = shared.lock();
+        (super::dispatch::facts(&core), core.store.readers())
+    };
+    let go = |c: &Connection| {
         let id = find_run(c, &run)?;
         cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        view(c, id)
-    });
+        Ok((id, shown(c, &facts, &settings, id)?))
+    };
+    let res = match readers.read(go) {
+        Ok(Some(r)) => Ok(r),
+        Ok(None) => go(shared.lock().store.conn()),
+        Err(e) => Err(e),
+    };
     match res {
-        Ok(v) => {
+        Ok((id, v)) => {
             // An alias both hubs gave (a docket whose pen moved between them)
             // is asked about, never guessed (M2-B r1, N6).
-            if let Some(refused) = two_runs(&shared, &run, v.run.run).await {
+            if let Some(refused) = two_runs(&shared, &run, id).await {
                 return error(refused);
             }
             Json(v).into_response()
@@ -342,19 +346,21 @@ async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> 
     (there != here.hex()).then(|| super::forward::two_runs(&s, name.trim(), &here.hex(), &there))
 }
 
-/// A run with its attempts and what's allowed now.
-fn view(c: &Connection, id: RunId) -> Result<RunView> {
-    let r = cs::run(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))?;
-    let attempts = cs::attempts(c, id)?;
-    let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
-    let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-    Ok(RunView { run: r.state(states), permitted })
+/// A run with its attempts and what's allowed now: the feed's run object
+/// (`control::views`, M3-A), as a command's 200 carries it.
+fn view(c: &Connection, id: RunId) -> Result<crate::control::views::RunObject> {
+    crate::control::views::run_object(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))
 }
 
-/// What a command may do to a run now (§9.2's `permitted`): the feed's
-/// run object says the same (`control::views`, M3-A).
-fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> {
-    crate::control::views::permitted(r, current)
+/// `GET /api/v1/runs/{run}` (§23.1): the run object, plus its `placement`
+/// (`Explanation`, §18.10) and `allocations` (`[{attempt, class, amount, state}]`,
+/// §23.2): what each attempt holds and whether it's still charged.
+fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispatch::Settings, id: RunId) -> Result<Value> {
+    let mut v = serde_json::to_value(view(c, id)?)?;
+    let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
+    v["allocations"] = json!(allocations);
+    v["placement"] = serde_json::to_value(super::placement::explain_on(c, facts, settings, &id.hex())?)?;
+    Ok(v)
 }
 
 #[derive(Deserialize)]
@@ -363,17 +369,37 @@ struct ListQ {
     status: Option<String>,
     limit: Option<String>,
     after: Option<String>,
+    /// A project key (§18.2): `repo:acme/api`, `folder:/Users/you/x`, or
+    /// `acme/api` for its repo.
+    project: Option<String>,
+    /// A worker, by ID or label: the runs whose current attempt is on it.
+    worker: Option<String>,
+}
+
+/// What a list asks for, past its page: its docket, project and worker.
+#[derive(Clone, Debug, Default)]
+struct Filter {
+    docket: Option<String>,
+    project: Option<String>,
+    worker: Option<String>,
+}
+
+/// A project as the list takes it: a key as it is, or `owner/name` as its repo's.
+fn project_key(p: &str) -> String {
+    let p = p.trim();
+    if p.starts_with("repo:") || p.starts_with("folder:") { p.to_string() } else { format!("repo:{p}") }
 }
 
 /// The most a page holds.
 const PAGE_MAX: u32 = 200;
 
-/// `GET /api/v1/runs?docket=D-12&status=live&limit=50&after=<run>`:
-/// newest first, `next` naming where the next page starts.
+/// `GET /api/v1/runs?docket=D-12&status=live&limit=50&after=<run>`, with
+/// `project=` and `worker=` (M3, §23.1): newest first, `next` naming where
+/// the next page starts. `status=queued` is the runs waiting to be placed.
 async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Response {
     let status = q.status.as_deref().unwrap_or("live");
-    if !matches!(status, "live" | "ended" | "all") {
-        return error(api_error(ErrorCode::Malformed, format!("status is live, ended or all, not {status:?}.")));
+    if !matches!(status, "live" | "ended" | "all" | "queued") {
+        return error(api_error(ErrorCode::Malformed, format!("status is live, queued, ended or all, not {status:?}.")));
     }
     let limit = match q.limit.as_deref().map(str::parse::<u32>) {
         None => 50,
@@ -386,14 +412,22 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
         Some(Err(_)) => return error(api_error(ErrorCode::Malformed, "after is a run's ID, as a page's next gives it.")),
     };
     let docket = q.docket.as_deref().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty());
-    let res = read(&shared, |c| list(c, docket.as_deref(), status, limit, after));
+    let project = q.project.as_deref().filter(|p| !p.trim().is_empty()).map(project_key);
+    let worker = q.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    let res = read(&shared, |c| {
+        let worker = match &worker {
+            Some(w) => Some(crate::control::enroll::worker_named(c, w)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no worker {w}.")))?.hex()),
+            None => None,
+        };
+        list(c, &Filter { docket: docket.clone(), project: project.clone(), worker }, status, limit, after)
+    });
     match res {
         Ok((runs, next)) => {
             let mut v = json!({ "runs": runs, "next": next });
             // S9: the runs other control planes placed on this Mac, from its
             // worker's journal, labeled with their control plane's name. On
             // the first page of the live ones, for no docket in particular.
-            if after.is_none() && docket.is_none() && status != "ended" {
+            if after.is_none() && docket.is_none() && project.is_none() && worker.is_none() && matches!(status, "live" | "all") {
                 let w = shared.lock().runs.worker.clone();
                 match w.map(|w| w.elsewhere()) {
                     Some(Ok(e)) if !e.is_empty() => v["elsewhere"] = json!(e),
@@ -409,7 +443,7 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
 
 /// A page of runs, newest first, with their attempts; and the last one's ID
 /// when there's more.
-fn list(c: &Connection, docket: Option<&str>, status: &str, limit: u32, after: Option<RunId>) -> Result<(Vec<RunState>, Option<RunId>)> {
+fn list(c: &Connection, f: &Filter, status: &str, limit: u32, after: Option<RunId>) -> Result<(Vec<RunState>, Option<RunId>)> {
     let cursor: Option<(String, String)> = match after {
         Some(a) => Some(
             c.query_row("SELECT created_at, run_id FROM exec_runs WHERE run_id = ?1", [a.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -421,15 +455,18 @@ fn list(c: &Connection, docket: Option<&str>, status: &str, limit: u32, after: O
     let state = match status {
         "live" => "status <> 'ended'",
         "ended" => "status = 'ended'",
+        "queued" => "status = 'queued'",
         _ => "1",
     };
     let sql = format!(
         "SELECT run_id FROM exec_runs WHERE {state} AND (?1 IS NULL OR docket = ?1) AND (?2 IS NULL OR (created_at, run_id) < (?2, ?3))
+           AND (?5 IS NULL OR project = ?5)
+           AND (?6 IS NULL OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.run_id = exec_runs.run_id AND a.n = exec_runs.current_n AND a.worker_id = ?6))
          ORDER BY created_at DESC, run_id DESC LIMIT ?4"
     );
     let (at, id) = cursor.unzip();
     let mut st = c.prepare(&sql)?;
-    let ids: Vec<String> = st.query_map(params![docket, at, id, limit + 1], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let ids: Vec<String> = st.query_map(params![f.docket, at, id, limit + 1, f.project, f.worker], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let more = ids.len() > limit as usize;
     let mut runs = Vec::new();
     for id in ids.iter().take(limit as usize) {
@@ -587,39 +624,41 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     // A27's stop proof is the mirror's (the pane shown gone), read under the
     // same lock as the commit, so nothing moves between.
     let gone = (cmd.action == Action::Resolve).then(|| shown_gone(&core, run)).flatten();
+    // R5's new place and aging start on the hub's clock (§18.14).
+    let now = core.clock.wall();
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
         let r = match r {
-            Checked::Replay(body) => return Ok((body, true, None)),
+            Checked::Replay(body) => return Ok((body, true, None, false)),
             Checked::Run(r) => *r,
         };
         let current = r.current_n.map(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n })).transpose()?.flatten();
-        let wake = match cmd.action {
-            Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
-            Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
-            Action::Retry => {
-                let run = retry(tx, s, &r, current, cmd)?;
-                Some((run, d.place(tx, s, run)?))
-            }
+        let (wake, released) = match cmd.action {
+            Action::MarkLost => (None, mark_lost(tx, s, &r, current, cmd, &now)?),
+            Action::Resolve => (None, resolve(tx, s, &r, current, cmd, gone).map(|_| false)?),
+            Action::Retry => (Some(retry(tx, s, &r, current, cmd, &now)?), false),
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
         remember(tx.conn(), &r, cmd, &body)?;
-        Ok((body, false, wake))
+        Ok((body, false, wake, released))
     });
+    if matches!(&res, Ok(((_, false, _, true), _))) {
+        core.runs.wake();
+    }
     // A canceled run marked lost: its pane, if the mirror shows it already,
     // closes (the cancel stands, V13a).
     if cmd.action == Action::MarkLost
-        && matches!(&res, Ok(((_, false, _), _)))
+        && matches!(&res, Ok(((_, false, _, _), _)))
         && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
     {
         crate::agents::take_unknown_on(&mut core, &r.docket);
     }
     drop(core);
     match res {
-        Ok(((body, again, wake), _)) => {
-            if let Some((run, placed)) = wake {
-                d.wake(shared, run, placed);
+        Ok(((body, again, wake, _), _)) => {
+            if let Some(run) = wake {
+                d.wake(shared, run);
             }
             Ok((body, again))
         }
@@ -750,8 +789,10 @@ fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
 /// A28 on `mark_lost` (V8, §4.6): the attempt ends `lost` on your word, with
 /// no new attempt. Its slot and any lock stay held until stop or absence
 /// proof (`held`). Its release, if claimed, and `run ended` with `by`, in
-/// one commit with the command.
-fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<()> {
+/// one commit with the command. On a revoked worker, the revoke was
+/// isolation proof: the hold lets go of its slot, permits and lock at
+/// once, in that commit (M3r1-S7, §18.7, §23.5).
+fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<bool> {
     let a = live(r, current.as_ref(), "mark lost")?;
     let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|_| {
         refused_on(
@@ -767,10 +808,19 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
         by: Some(s.owner().to_string()),
         hold: true,
         release: Some(json!({ "reason": "marked lost", "block": block })),
+        at: Some(now.to_string()),
         ..Default::default()
     };
     admit::apply(tx, s, r, a, step, fx)?;
-    audit(tx.conn(), "mark_lost", r, cmd.reason().as_deref())
+    let released = if let Some(w) = a.worker_id
+        && cs::worker(tx.conn(), w)?.is_some_and(|w| w.state == "revoked")
+    {
+        cs::release_held(tx.conn(), a.attempt_ref(), now)?
+    } else {
+        false
+    };
+    audit(tx.conn(), "mark_lost", r, cmd.reason().as_deref())?;
+    Ok(released)
 }
 
 /// A27 (§4.2): a quarantined attempt ends `lost` or `canceled`, your word,
@@ -811,7 +861,7 @@ fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current:
 /// attempt when `supersede` is set: the run is queued again for a new
 /// attempt, with `run retried` on the record. The dispatcher places it
 /// once this commits (its `wake`).
-fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<RunId> {
+fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<RunId> {
     let by = s.owner().to_string();
     let mut r = r.clone();
     if let Some(a) = current.filter(|a| a.phase != AttemptPhase::Ended) {
@@ -820,9 +870,15 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
                 writable(&r, &a, "it's superseded")?;
                 let step = tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map_err(|e| anyhow!("{}: {e}", alias_of(&r, &a)))?;
                 let block = block_of(tx.conn(), &a)?;
+                // §18.7 (r2-call1): an Unknown attempt may still be running, so
+                // superseding it holds it as `mark_lost` does (V8): charged, its
+                // lock kept, until stop or absence proof. A revoked worker's
+                // runtime is fenced, which is that proof (M3r1-S7).
+                let hold = a.phase == AttemptPhase::Unknown && !on_revoked(tx.conn(), &a)?;
                 let fx = Effects {
                     end: Some(End::new(Outcome::Superseded, ReasonCode::SupersededByRun)),
                     by: Some(by.clone()),
+                    hold,
                     release: Some(json!({ "reason": "superseded", "block": block })),
                     ..Default::default()
                 };
@@ -859,18 +915,29 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
         return Err(refused_on(ErrorCode::RoleBusy, format!("{inst} is {}'s now: cancel it first.", other.alias()), &r));
     }
     let c = tx.conn();
-    let at = crate::time::now_ms();
+    let at = now.to_string();
     let mut next = r.clone();
     next.status = rs.to;
     next.outcome = rs.outcome;
     next.desired = Desired::Run;
     next.holds_role = true;
     next.queue = None;
+    // R5 enters the queue last, as R1 does: a new place, and aging from now (§27.2).
+    next.queue_seq = Some(cs::next_queue_seq(c)?);
+    next.queued_at = Some(at.clone());
     let next = cs::put_run_moved(c, &r, &next, &at, true)?;
     let n = cs::attempts(c, r.run_id)?.iter().map(|a| a.n).max().unwrap_or(0) + 1;
     let data = json!({ "what": "run", "v": 1, "event": "retried", "run": r.run_id.hex(), "attempt": n, "by": by });
     record_outbox::write(tx, s, RunEntry { docket: &next.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: r.run_id, n: None })?;
     Ok(r.run_id)
+}
+
+/// Whether an attempt's worker is revoked: its runtime instance is fenced.
+fn on_revoked(c: &rusqlite::Connection, a: &AttemptRow) -> Result<bool> {
+    Ok(match a.worker_id {
+        Some(w) => cs::worker(c, w)?.is_some_and(|x| x.state == "revoked"),
+        None => false,
+    })
 }
 
 /// A cancel goes to the dispatcher (N3) after this command's checks: the
@@ -908,32 +975,27 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
 
 // ---- GET /api/v1/workers ------------------------------------------------------------------
 
-/// A worker as the owner sees it (§9.2).
-#[derive(Clone, Debug, Serialize)]
-pub struct WorkerView {
-    pub worker: WorkerId,
-    pub label: String,
-    pub kind: String,
-    pub state: String,
-    /// Its enrollment generation: a drain, undrain or revoke names the one
-    /// it saw (`expected_enrollment`, §9.2, M2-A).
-    pub enrollment: crate::execution::ids::EnrollmentGen,
-    pub observation: Observation,
-    pub capacity: CapacityNow,
-    /// A summary of its last `Capabilities`: os, runtimes, agents, tools.
-    pub capabilities: Option<Value>,
-    pub grant: Value,
-    /// Its live attempts (held ones included: they keep their slot).
-    pub attempts: Vec<AttemptRef>,
-    pub last_seen_at: Option<String>,
+/// What a worker's view reads of its link, and the time its observation
+/// ages to (§23.2): the hub's `Links` (M3-E) and its clock, taken under the
+/// lock and used off it.
+fn link_facts(shared: &Shared) -> (crate::control::worker_api::Links, String) {
+    let core = shared.lock();
+    (core.workers.clone(), core.clock.wall())
 }
 
+/// `GET /api/v1/workers`: every worker not revoked, in full (§23.2), the
+/// hub's own first, then by label.
 async fn workers_list(State(shared): State<Shared>) -> Response {
-    let installed = crate::worker::installed().map(|w| w.worker);
+    let (links, now) = link_facts(&shared);
     let res = read(&shared, |c| {
         let mut st = c.prepare("SELECT worker_id FROM exec_workers WHERE state <> 'revoked' ORDER BY kind <> 'embedded', label")?;
         let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        ids.iter().map(|w| worker_view(c, WorkerId::parse(w).map_err(|e| anyhow!("{e}"))?, installed)).collect::<Result<Vec<_>>>()
+        let mut out = Vec::new();
+        for id in ids {
+            let w = WorkerId::parse(&id).map_err(|e| anyhow!("{e}"))?;
+            out.extend(crate::control::views::worker_view(c, w, &links, &now)?);
+        }
+        Ok(out)
     });
     match res {
         Ok(ws) => Json(json!({ "workers": ws })).into_response(),
@@ -941,23 +1003,17 @@ async fn workers_list(State(shared): State<Shared>) -> Response {
     }
 }
 
-/// One worker, by its ID or label, with its live attempts in full.
+/// One worker, by its ID or label, in full (§23.2), with its live
+/// attempts as `wh run show` shows them (`live`).
 async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -> Response {
-    let installed = crate::worker::installed().map(|w| w.worker);
+    let (links, now) = link_facts(&shared);
     let res = read(&shared, |c| {
-        let id: Option<String> = match WorkerId::parse(worker.trim()) {
-            Ok(w) => Some(w.hex()),
-            Err(_) => c.query_row("SELECT worker_id FROM exec_workers WHERE label = ?1 ORDER BY state = 'revoked' LIMIT 1", [worker.trim()], |r| r.get(0)).optional()?,
-        };
-        let id = id.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim())))?;
-        let w = WorkerId::parse(&id).map_err(|e| anyhow!("{e}"))?;
-        if cs::worker(c, w)?.is_none() {
-            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim())));
-        }
-        let view = worker_view(c, w, installed)?;
+        let missing = || refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim()));
+        let w = crate::control::enroll::worker_named(c, &worker)?.ok_or_else(missing)?;
+        let view = crate::control::views::worker_view(c, w, &links, &now)?.ok_or_else(missing)?;
         let mut live: Vec<AttemptState> = Vec::new();
         for a in &view.attempts {
-            if let (Some(r), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, *a)?) {
+            if let (Some(r), Some(at)) = (cs::run(c, a.attempt.run)?, cs::attempt(c, a.attempt)?) {
                 live.push(cs::attempt_state(c, &r, &at)?);
             }
         }
@@ -970,51 +1026,6 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
         Err(e) => error(as_api(e)),
     }
 }
-
-pub(crate) fn worker_view(c: &Connection, w: WorkerId, installed: Option<WorkerId>) -> Result<WorkerView> {
-    type Row = (String, String, String, String, Option<String>, Option<String>, i64);
-    let (label, kind, state, grant, caps, seen, enrollment): Row =
-        c.query_row("SELECT label, kind, state, grant_json, capabilities, last_seen_at, enrollment FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-        })?;
-    let enrollment = enrollment as crate::execution::ids::EnrollmentGen;
-    let grant: Value = serde_json::from_str(&grant).unwrap_or(Value::Null);
-    let caps: Option<Value> = caps.and_then(|c| serde_json::from_str(&c).ok());
-    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND (phase <> 'ended' OR held = 1) ORDER BY created_at, run_id, n")?;
-    let attempts = st
-        .query_map([w.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
-        .map(|x| {
-            let (run, n) = x?;
-            Ok(AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let charged: i64 = c.query_row("SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state = 'claimed'", [cs::slot_class(w)], |r| r.get(0))?;
-    let total = caps.as_ref().and_then(|c| c["limits"]["slots"].as_u64()).or_else(|| grant["max_slots"].as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
-    let total = total.min(grant["max_slots"].as_u64().unwrap_or(u32::MAX as u64).min(u32::MAX as u64) as u32);
-    let capacity = CapacityNow { slots_free: total.saturating_sub(charged.max(0) as u32), slots_total: total, unmanaged_agents: 0, disk_free_mb: 0, draining: state == "draining" };
-    let observation = match (&seen, kind.as_str()) {
-        // The embedded worker is this process: current while it runs here.
-        (_, "embedded") if installed == Some(w) => Observation::Current { age_ms: 0 },
-        (Some(at), _) => {
-            let age = crate::time::parse(at).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64).unwrap_or(0);
-            if age > UNREACHABLE_MS { Observation::Unreachable { since: at.clone() } } else { Observation::Current { age_ms: age } }
-        }
-        (None, _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
-    };
-    let capabilities = caps.map(|c| {
-        json!({
-            "os": c["os"],
-            "runtimes": c["runtimes"].as_array().into_iter().flatten().map(|r| json!({ "kind": r["kind"], "version": r["version"] })).collect::<Vec<_>>(),
-            "agents": c["agents"].as_array().into_iter().flatten().map(|a| a["app"].clone()).collect::<Vec<_>>(),
-            "tools": c.get("tools").cloned().unwrap_or_else(|| json!([])),
-        })
-    });
-    Ok(WorkerView { worker: w, label, kind, state, enrollment, observation, capacity, capabilities, grant, attempts, last_seen_at: seen })
-}
-
-/// A worker not heard from for three exchange intervals is unreachable
-/// (§3.4's `Unreachable`): 3 × 10 s.
-const UNREACHABLE_MS: u64 = 30_000;
 
 // ---- the run event (§9.2) -----------------------------------------------------------------
 
@@ -1202,3 +1213,6 @@ pub const REQUEST_ID_HEADER: &str = "x-wh-request-id";
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod m3_tests;

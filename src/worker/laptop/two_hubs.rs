@@ -493,3 +493,26 @@ async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
     assert_eq!(h.a_events(run, 1, "ended").iter().filter(|e| e["disposition"] == "admitted").count(), 1);
     assert_eq!(b.dockets(), dockets);
 }
+
+/// §20.3 (M3-F): a start on the laptop for a docket that's the Studio's
+/// goes there with its request ID; the Studio's admission answers 429, and
+/// the laptop's legacy route passes on that 429 and its wait, so `wh start`
+/// sends the same request again. Nothing starts on either Mac.
+#[tokio::test(flavor = "multi_thread")]
+async fn m3f_the_studios_429_reaches_the_laptops_start() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = TwoHubs::new("adm", json!({})).await;
+    let (a, b) = (&h.a, &h.b);
+    let off = crate::settings::registry::AdmissionSetting { submit_per_s: 1, submit_burst: 1, queued_max: 0, queued_per_project: 0 };
+    a.shared.admission().pin(off);
+    let _ = a.shared.admission().take("owner", 1, 1);
+    let panes = b.panes().len();
+    let work = b.s.work.to_string_lossy().into_owned();
+    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Ship the release notes" }), Some(&cs::new_id().hex())).await;
+    assert_eq!(status, 429, "{v}");
+    assert_eq!(v["code"], "admission_pressure");
+    assert!(v["error"].as_str().unwrap().contains("faster than Wheelhouse takes them"), "{v}");
+    let ms = v["retry_after_ms"].as_u64().unwrap();
+    assert!((1..=1250).contains(&ms), "{ms}");
+    assert_eq!((b.panes().len(), b.runs()), (panes, 0), "nothing started");
+}

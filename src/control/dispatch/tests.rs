@@ -5,6 +5,9 @@
 //! move's cancel (A20), and §7.2's grep.
 
 use super::*;
+
+/// M3-B's tests of the pass, its rechecks, the withdraw and the run edges.
+pub(crate) mod m3;
 use crate::control::admit::tests::{commands, entries, kinds, running};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -712,8 +715,19 @@ fn submit_refuses_what_m1_cant_run() {
     let mut r = raw(json!({ "mode": "auto" }));
     r.requires.insert("gpu".into());
     assert_eq!(submit(&shared, &Submitter::Owner, r, Origin::Api, PolicyInput::start()).unwrap_err().code, ErrorCode::UnsupportedFeature);
+    // A folder is on one Mac (§18.5); a pool nobody defined is refused before accept.
     let e = submit(&shared, &Submitter::Owner, raw(json!({ "mode": "pool", "pool": "yard:rex-claude" })), Origin::Api, PolicyInput::start()).unwrap_err();
-    assert!(e.code == ErrorCode::InvalidSpec && e.message.contains("no pools yet"), "{e:?}");
+    assert!(e.code == ErrorCode::InvalidSpec && e.message.contains("A folder is on one Mac"), "{e:?}");
+    let mut git = raw(json!({ "mode": "pool", "pool": "gpu" }));
+    git.spec.workspace = WorkspaceSpec::Git {
+        repo: "acme/api".into(),
+        base: None,
+        head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+        mode: IsolationMode::Isolated,
+        lineage: None,
+    };
+    let e = submit(&shared, &Submitter::Owner, git, Origin::Api, PolicyInput::start()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (ErrorCode::InvalidSpec, "There's no pool `gpu`."));
     assert_eq!(cs::runs_on(shared.lock().store.conn(), "D-1").unwrap().len(), 0);
 }
 
@@ -1248,7 +1262,9 @@ fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
     core.runs.set_uncertain(acc.run);
     cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "R2: ended in the queue");
-    let _ = pass(&mut core);
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let mut core = shared.lock();
     assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
 }
 

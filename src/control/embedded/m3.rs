@@ -80,7 +80,7 @@ async fn the_embedded_rekey_raises_its_enrollment() {
     let wa = &want["exec_audit"][0];
     assert_eq!((audit.0.as_str(), audit.1.as_str(), audit.2.as_str()), (wa["principal"].as_str().unwrap(), cs::worker_principal(w).as_str(), wa["reason"].as_str().unwrap()));
     // The tracker's receipts name the enrollment it moved to.
-    assert_eq!(crate::control::enroll::receipt_key(c, w, live, 2).unwrap().as_deref(), Some(new.keyid().as_str()));
-    assert_eq!(crate::control::enroll::receipt_key(c, w, live, 1).unwrap().as_deref(), Some(old.keyid().as_str()));
+    assert_eq!(crate::control::admit::receipt_key(c, w, live, 2).unwrap().as_deref(), Some(new.keyid().as_str()));
+    assert_eq!(crate::control::admit::receipt_key(c, w, live, 1).unwrap().as_deref(), Some(old.keyid().as_str()));
     assert!(!rekey(c, w, &new.keyid(), at).unwrap(), "the same key again: nothing");
 }

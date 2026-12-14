@@ -1649,10 +1649,12 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(x.edge, Edge::A3w);
     assert_eq!(ended(&s3["attempt"], first, &x), (Outcome::NotStarted, ReasonCode::Withdrawn));
     allocations(&s3["allocations"], mbp, "released");
-    let (void, release) = (&s3["outbox"][0], &s3["outbox"][1]);
-    assert_eq!((&void["cmd_seq"], void["state"].as_str()), (&row["cmd_seq"], Some("void")), "the pending Offer is voided (M3r1-S9d)");
+    // V16: the pending Offer is rewritten in place as its ReleaseOffer, at
+    // its own cmd_seq, still pending: the sequence stays contiguous.
+    assert_eq!(s3["outbox"].as_array().map(Vec::len), Some(1), "no second row: the Offer's row is the release");
+    let release = &s3["outbox"][0];
     outbox_row(release, mbp, first);
-    assert_eq!(release["cmd_seq"].as_u64(), row["cmd_seq"].as_u64().map(|n| n + 1));
+    assert_eq!(release["cmd_seq"], row["cmd_seq"]);
     let Command::ReleaseOffer(ro) = round::<Command>(&release["body"], "ReleaseOffer") else { panic!("a ReleaseOffer") };
     assert_eq!((ro.offer, ro.attempt), (offer, first));
     // R4, uncounted: requeues is already MAX_REQUEUES, and the run requeues anyway (§27.2).

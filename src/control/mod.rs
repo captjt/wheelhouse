@@ -24,6 +24,9 @@
 //!   deliveries and answers through the worker that holds the pane.
 //! - `forward`: on a Mac whose worker serves the Studio too, a start or a
 //!   run command that's the Studio's, sent there (§11, S9).
+//! - `placement`: why a run waits or where it went, a preview, and the
+//!   picker's targets, `/api/v1/runs/{run}/placement` and
+//!   `/api/v1/placement/*` (§18.10, §24.1, M3).
 //! - `views`: what the owner API and the change feed serve for a run, a
 //!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
 //! - `changes`: the change feed, `/api/v1/snapshot` and `/api/v1/changes`,
@@ -31,8 +34,12 @@
 //! - `compact`: the feed's floor and the event store's tombstones and
 //!   stream floors (§21.5, §21.6, M3).
 //! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
+//! - `admission`: run admission limits, the 429 and its wait (§20, M3).
+//! - `health`: `wh doctor`'s fleet checks and the fleet's attention items
+//!   (§23.3, M3).
 
 pub mod accept;
+pub mod admission;
 pub mod admit;
 pub mod agent_tx;
 pub mod api;
@@ -43,8 +50,10 @@ pub mod dispatch;
 pub mod embedded;
 pub mod enroll;
 pub mod forward;
+pub mod health;
 pub mod liveness;
 pub mod normalize;
+pub mod placement;
 pub mod pools;
 pub mod record_outbox;
 pub mod store;

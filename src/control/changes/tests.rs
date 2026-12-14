@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::clock::FakeClock;
 use crate::control::admit::tests as at;
+use crate::control::views::NoLinks;
 use crate::execution::ids::{AttemptRef, Id128, OfferId, RunId, WorkerId};
 use crate::execution::spec::RunSpec;
 use crate::execution::transition::AttemptKind;
