@@ -45,7 +45,10 @@ import { AttentionIcon } from "./Verify";
 import { attentionShown } from "./evidence";
 import { go, setTheme, useHub } from "./live";
 import { Kbd, Modal, useToast } from "./ui";
-import { WherePicker, lastHost, rememberFolder } from "./Where";
+import { WherePicker, rememberFolder } from "./Where";
+import { fetchV1, runBook } from "./book";
+import { buildRawRunSpec, emptyWhere, submitRun, whereProblem, type WhereValue } from "./placement";
+import { statusWord } from "./runs";
 import { focusHere, usePane } from "./Pane";
 import { STATUSES, canStartAgent, startLabel } from "./views";
 import { inboxItems } from "./Inbox";
@@ -659,16 +662,8 @@ export function StartAgent({
   const toast = useToast();
   const d = hub.byId.get(id);
   const [folders, setFolders] = useState<string[]>([]);
-  // Where its agent before it was (this Mac included); the last host used only for a docket that had none.
-  const before = d?.agent ? d.agent.host || "local" : null;
-  const [host, setHost] = useState(before ?? lastHost());
-  const [cwd, setCwd] = useState(
-    before && before !== "local"
-      ? (d?.agent?.cwd ?? "").replace(/^[^:/~]+:/, "")
-      : before
-        ? (d?.agent?.cwd ?? "")
-        : "",
-  );
+  const initialCwd = d?.agent?.cwd ? d.agent.cwd.replace(/^[^:/~]+:/, "") : "";
+  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere(initialCwd));
   const [app, setApp] = useState<StartApp>(startAppFor(d?.agent?.app));
   // From the composer's /task: what to do, after reading the docket's brief.
   const [note, setNote] = useState(
@@ -678,46 +673,72 @@ export function StartAgent({
   );
   const [busy, setBusy] = useState(false);
   const others = liveAgents(d);
+  const repos = useMemo(() => {
+    const out = new Set<string>();
+    for (const w of runBook.workers() ?? []) {
+      for (const r of w.capabilities?.workspace?.repos ?? []) out.add(r);
+    }
+    return [...out].sort();
+  }, []);
   useEffect(() => {
     get<{ folders: string[]; suggested: string | null }>(
       `/api/folders?docket=${encodeURIComponent(id)}`,
     ).then(
       (r) => {
         setFolders(r.folders);
-        if (r.suggested && host === "local") setCwd((c) => c || r.suggested!);
+        if (r.suggested) setWhereVal((w) => (w.cwd ? w : { ...w, cwd: r.suggested! }));
       },
       () => {},
     );
   }, [id]);
+  const problem = whereProblem(whereVal);
   const startIt = () => {
-    if (busy || !cwd.trim()) return;
+    if (busy || problem) return;
     setBusy(true);
-    post<{ docket: string; pane?: string; others?: number }>(
-      "/api/agents/start",
-      {
-        app,
-        cwd: cwd.trim(),
-        prompt: note.trim() || undefined,
-        docket: id,
-        host,
-      },
-    ).then(
-      (r) => {
-        rememberFolder(host, cwd.trim());
-        const n = r.others ?? 0;
-        toast(
-          `${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`,
-        );
-        // The composer's /task that asked for it is done with.
-        if (prompt)
-          window.dispatchEvent(
-            new CustomEvent("wh-task-started", { detail: id }),
+    const useLegacy = Boolean(d?.shared_from || d?.shared_as) || spawnRuntime(hub.state) === "Herdr";
+    if (useLegacy && whereVal.workspace === "folder") {
+      post<{ docket: string; pane?: string; others?: number }>(
+        "/api/agents/start",
+        {
+          app,
+          cwd: whereVal.cwd.trim(),
+          prompt: note.trim() || undefined,
+          docket: id,
+          host: "local",
+        },
+      ).then(
+        (r) => {
+          rememberFolder("local", whereVal.cwd.trim());
+          const n = r.others ?? 0;
+          toast(
+            `${appName(app)} is on ${id}, in ${r.pane ?? `wheelhouse/${id}`}${n ? `, beside ${n} other agent${n > 1 ? "s" : ""}` : ""}`,
           );
-        hub.reload();
-        onClose();
-      },
-      (e: Error) => (setBusy(false), toast(e.message, "error")),
-    );
+          if (prompt) window.dispatchEvent(new CustomEvent("wh-task-started", { detail: id }));
+          hub.reload();
+          onClose();
+        },
+        (e: Error) => (setBusy(false), toast(e.message, "error")),
+      );
+      return;
+    }
+    const spec = buildRawRunSpec({ docket: id, app, prompt: note, where: whereVal });
+    if (!spec) {
+      setBusy(false);
+      return;
+    }
+    void submitRun(fetchV1, spec).then((res) => {
+      if (!res.ok) {
+        setBusy(false);
+        toast(res.message, "error");
+        return;
+      }
+      if (whereVal.workspace === "folder") rememberFolder("local", whereVal.cwd.trim());
+      runBook.put(res.run);
+      toast(`${res.run.alias}: ${appName(app)} ${statusWord(res.run)}`);
+      if (prompt) window.dispatchEvent(new CustomEvent("wh-task-started", { detail: id }));
+      hub.reload();
+      onClose();
+    });
   };
   const keys = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
@@ -755,11 +776,13 @@ export function StartAgent({
         onKeyDown={keys}
       />
       <WherePicker
-        host={host}
-        setHost={setHost}
-        cwd={cwd}
-        setCwd={setCwd}
+        value={whereVal}
+        onChange={setWhereVal}
+        docket={id}
+        app={app}
+        prompt={note}
         suggested={folders}
+        repos={repos}
         onKeyDown={keys}
       />
       <div className="nd-row">
@@ -768,13 +791,14 @@ export function StartAgent({
       </div>
       <div className="nd-foot">
         <span className="muted small nd-hint">
-          {where(hub.state, host)}, named {id}. The agent works on this docket
-          and reads its intent.{noWh(host)}
+          {whereVal.workspace === "git"
+            ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
+            : `${where(hub.state, "local")}, named ${id}. The agent works on this docket and reads its intent.`}
         </span>
         <span className="spacer" />
         <button
           className="btn btn-primary nd-go"
-          disabled={!cwd.trim() || busy}
+          disabled={!!problem || busy}
           onClick={startIt}
         >
           {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>
@@ -794,14 +818,6 @@ function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
   if (kind === "rex")
     return `A new tab in ${name}'s wheelhouse session, in Rex`;
   return `A new tab in ${spawnRuntime(s)}'s wheelhouse session`;
-}
-
-/** What an agent on another machine gets instead of `wh`: the hub puts its brief in its prompt. */
-function noWh(host: string): string {
-  const name = host.includes(":") ? host.split(/:(.*)/s)[1] : "";
-  return name
-    ? ` ${name} has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane.`
-    : "";
 }
 
 /** Which agent to start: one button each. */
@@ -845,9 +861,15 @@ export function NewDocket({
   const [mode, setMode] = useState<"blank" | "linear" | "agent" | "call">(
     call ? "call" : agent ? "agent" : linear ? "linear" : "blank",
   );
-  const [cwd, setCwd] = useState("");
-  const [host, setHost] = useState(lastHost);
+  const [whereVal, setWhereVal] = useState<WhereValue>(() => emptyWhere(""));
   const [app, setApp] = useState<StartApp>("claude-code");
+  const repos = useMemo(() => {
+    const out = new Set<string>();
+    for (const w of runBook.workers() ?? []) {
+      for (const r of w.capabilities?.workspace?.repos ?? []) out.add(r);
+    }
+    return [...out].sort();
+  }, []);
   // Where agents have worked on this Mac, newest first.
   const folders = Array.from(
     new Set(
@@ -918,27 +940,47 @@ export function NewDocket({
   if (mode === "call")
     return <NewCall head={head} onClose={onClose} docket={docket} />;
   if (mode === "agent") {
+    const problem = whereProblem(whereVal);
     const startIt = () => {
-      if (busy || !cwd.trim()) return;
+      if (busy || problem) return;
       setBusy(true);
-      post<{ docket: string }>("/api/agents/start", {
-        app,
-        cwd: cwd.trim(),
-        prompt: note,
-        title: title || undefined,
-        host,
-      }).then(
-        (r) => {
-          rememberFolder(host, cwd.trim());
-          toast(
-            `${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}${host === "local" ? "" : ` on ${host.replace(/^[a-z]+:/, "")}`}`,
-          );
-          hub.reload();
-          onClose();
-          go(`/d/${r.docket}`);
-        },
-        (e: Error) => (setBusy(false), toast(e.message, "error")),
-      );
+      if (spawnRuntime(hub.state) === "Herdr" && whereVal.workspace === "folder") {
+        post<{ docket: string }>("/api/agents/start", {
+          app,
+          cwd: whereVal.cwd.trim(),
+          prompt: note,
+          title: title || undefined,
+          host: "local",
+        }).then(
+          (r) => {
+            rememberFolder("local", whereVal.cwd.trim());
+            toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}`);
+            hub.reload();
+            onClose();
+            go(`/d/${r.docket}`);
+          },
+          (e: Error) => (setBusy(false), toast(e.message, "error")),
+        );
+        return;
+      }
+      const spec = buildRawRunSpec({ docket: null, app, prompt: note, title, where: whereVal });
+      if (!spec) {
+        setBusy(false);
+        return;
+      }
+      void submitRun(fetchV1, spec).then((res) => {
+        if (!res.ok) {
+          setBusy(false);
+          toast(res.message, "error");
+          return;
+        }
+        if (whereVal.workspace === "folder") rememberFolder("local", whereVal.cwd.trim());
+        runBook.put(res.run);
+        toast(`${res.run.alias}: ${appName(app)} ${statusWord(res.run)}`);
+        hub.reload();
+        onClose();
+        go(`/d/${res.run.docket}`);
+      });
     };
     const keys = (e: React.KeyboardEvent) => {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
@@ -957,11 +999,14 @@ export function NewDocket({
           onKeyDown={keys}
         />
         <WherePicker
-          host={host}
-          setHost={setHost}
-          cwd={cwd}
-          setCwd={setCwd}
+          value={whereVal}
+          onChange={setWhereVal}
+          docket={null}
+          app={app}
+          prompt={note}
+          title={title}
           suggested={folders}
+          repos={repos}
           onKeyDown={keys}
         />
         <div className="nd-row">
@@ -970,12 +1015,14 @@ export function NewDocket({
         </div>
         <div className="nd-foot">
           <span className="muted small nd-hint">
-            {where(hub.state, host)}, named after the docket.{noWh(host)}
+            {whereVal.workspace === "git"
+              ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
+              : `${where(hub.state, "local")}, named after the docket.`}
           </span>
           <span className="spacer" />
           <button
             className="btn btn-primary nd-go"
-            disabled={!cwd.trim() || busy}
+            disabled={!!problem || busy}
             onClick={startIt}
           >
             {busy ? "Starting…" : "Start agent"} <Kbd>⌘↩</Kbd>

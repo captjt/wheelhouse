@@ -5,6 +5,30 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { addEvent, affects, emptyChange, isEmpty, merge } from "../src/follow.ts";
+import {
+  buildRawRunSpec,
+  choiceFromDefault,
+  choiceFromTarget,
+  emptyWhere,
+  fetchPreview,
+  fetchRunPlacement,
+  fetchTargets,
+  parseRequires,
+  previewTone,
+  queueLine,
+  queueWords,
+  reasonWord,
+  slotsRatio,
+  stageTone,
+  stageWord,
+  submitRun,
+  targetSelected,
+  targetsForWorkspace,
+  targetSummary,
+  whereProblem,
+  type Explanation,
+  type PlacementTargets,
+} from "../src/placement.ts";
 import { agentCapWords, parseCursorSeq, RunBook, slotsWords, workerRunsOn, type Fetcher, type Got, type WorkerView } from "../src/runs.ts";
 
 const m3Fixture = (name: string) =>
@@ -205,4 +229,162 @@ test("RunBook works both before and after server wires changes hints, and loops 
   const newHint = addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 25 }), 130);
   await Promise.all(b.follow(newHint));
   assert.equal(pageCount, 3);
+});
+
+// ---- placement picker, preview and explanation (§18.5, §18.10, §24.1, §24.2) ----
+
+const targetsFixture: PlacementTargets = m3Fixture("targets").response.body;
+const placementFixture = m3Fixture("placement");
+
+test("WherePicker targets from m3/targets.json: Git offers all rows, folder offers only This Mac (§18.5)", () => {
+  const gitRows = targetsForWorkspace(targetsFixture.targets, "git");
+  assert.deepEqual(
+    gitRows.map((t) => t.label),
+    ["Auto", "This Mac", "mbp", "mini", "mac"],
+  );
+  assert.equal(slotsRatio(gitRows[1].slots), "8/8");
+  assert.equal(slotsRatio(gitRows[2].slots), "2/4");
+  assert.equal(gitRows[3].reachable, false);
+  assert.equal(gitRows[4].kind, "pool");
+  assert.deepEqual(gitRows[4].members, ["studio", "mbp", "mini"]);
+
+  // Folder offers only This Mac (§18.5)
+  const folderRows = targetsForWorkspace(targetsFixture.targets, "folder");
+  assert.equal(folderRows.length, 1);
+  assert.equal(folderRows[0].label, "This Mac");
+  assert.equal(slotsRatio(folderRows[0].slots), "8/8");
+
+  // Default for Git is auto (from fixture), for folder is This Mac
+  const defGit = choiceFromDefault(targetsFixture.default, targetsFixture.targets, "git");
+  assert.deepEqual(defGit, { mode: "auto" });
+  assert.ok(targetSelected(gitRows[0], defGit));
+  const defFolder = choiceFromDefault(targetsFixture.default, targetsFixture.targets, "folder");
+  assert.equal(defFolder.mode, "pin");
+  assert.ok(targetSelected(folderRows[0], defFolder));
+
+  // Pool selection and phone sheet summary
+  const poolChoice = choiceFromTarget(gitRows[4]);
+  assert.deepEqual(poolChoice, { mode: "pool", pool: "mac" });
+  assert.ok(targetSelected(gitRows[4], poolChoice));
+  assert.deepEqual(targetSummary(choiceFromTarget(gitRows[2]), gitRows), { label: "mbp", note: "2/4 · 2 of 4 free" });
+});
+
+test("buildRawRunSpec validates folder vs Git, always pins folder to this_device, and carries requires and priority", () => {
+  // Incomplete folder / Git
+  assert.match(whereProblem(emptyWhere("")) ?? "", /folder/i);
+  assert.equal(buildRawRunSpec({ docket: "D-62", app: "claude-code", where: emptyWhere("") }), null);
+  assert.match(whereProblem({ ...emptyWhere(), workspace: "git", repo: "bad", head: "4".repeat(40) }) ?? "", /owner\/name/);
+  assert.match(whereProblem({ ...emptyWhere(), workspace: "git", repo: "acme/api", head: "not-a-sha" }) ?? "", /40- or 64/);
+
+  // Folder forces this_device even if target was pool
+  const folderSpec = buildRawRunSpec({
+    docket: "D-62",
+    app: "claude-code",
+    prompt: "Fix it",
+    where: {
+      workspace: "folder",
+      cwd: "~/git/acme",
+      repo: "",
+      head: "",
+      target: { mode: "pool", pool: "mac" },
+      requires: "rust, label:gpu, rust",
+      priority: "normal",
+    },
+  });
+  assert.deepEqual(parseRequires("rust, label:gpu  os:macos, rust"), ["rust", "label:gpu", "os:macos"]);
+  assert.deepEqual(folderSpec, {
+    v: 1,
+    target: { kind: "docket", docket: "D-62" },
+    role: { kind: "agent" },
+    agent: { app: "claude-code" },
+    prompt: { text: "Fix it" },
+    workspace: { kind: "folder", path: "~/git/acme" },
+    placement: { mode: "this_device", requires: ["rust", "label:gpu"] },
+    priority: "normal",
+  });
+
+  // Git with pool placement
+  const gitSpec = buildRawRunSpec({
+    docket: null,
+    app: "codex",
+    title: "Add tests",
+    where: {
+      workspace: "git",
+      cwd: "",
+      repo: "acme/web",
+      head: "3".repeat(40),
+      target: { mode: "pool", pool: "mac" },
+      requires: "label:gpu",
+      priority: "background",
+    },
+  });
+  assert.deepEqual(gitSpec, {
+    v: 1,
+    target: { kind: "new_docket" },
+    role: { kind: "agent" },
+    agent: { app: "codex" },
+    title: "Add tests",
+    workspace: { kind: "git", repo: "acme/web", head: "3".repeat(40), mode: "isolated" },
+    placement: { mode: "pool", pool: "mac", requires: ["label:gpu"] },
+    priority: "background",
+  });
+});
+
+test("placement preview, targets, explanation and submit against m3/placement.json and m3/targets.json", async () => {
+  const previewBody: Explanation = placementFixture.preview.response.body;
+  const expBody: Explanation = placementFixture.explanation;
+  const heldExp: Explanation = placementFixture.held.explanation;
+
+  const calls: { path: string; method: string; body?: unknown }[] = [];
+  const f: Fetcher = async (path, init = {}): Promise<Got> => {
+    calls.push({ path, method: init.method ?? "GET", body: init.body });
+    if (path.startsWith("/api/v1/placement/targets")) return { status: 200, etag: null, body: targetsFixture };
+    if (path === "/api/v1/placement/preview") return { status: 200, etag: null, body: previewBody };
+    if (path.endsWith("/placement")) return { status: 200, etag: null, body: expBody };
+    if (path === "/api/v1/runs") {
+      return {
+        status: 202,
+        etag: null,
+        body: { run: { run: "a".repeat(32), alias: "D-62/r9", docket: "D-62", role: { kind: "agent" }, desired: "run", status: "queued", revision: 1, created_at: "t", updated_at: "t" } },
+      };
+    }
+    return { status: 404, etag: null, body: { error: { code: "not_found", message: "missing" } } };
+  };
+
+  const t = await fetchTargets(f, "D-62");
+  assert.equal(t?.targets.length, 5);
+
+  const prev = await fetchPreview(f, placementFixture.preview.request.body.spec);
+  assert.equal(prev.ok, true);
+  if (prev.ok) {
+    assert.equal(prev.explanation.stage, "permits");
+    assert.equal(prev.explanation.text, "Waiting · the claude account is at its limit (6 of 6)");
+    assert.equal(previewTone(prev.explanation), "warn");
+  }
+  assert.equal(previewTone({ ...previewBody, stage: "placed", text: "Would start on studio · cached checkout · 6 of 8 free" }), "working");
+
+  const exp = await fetchRunPlacement(f, expBody.run!);
+  assert.equal(exp.ok, true);
+  if (exp.ok) {
+    assert.equal(stageWord(exp.explanation.stage), "queued");
+    assert.equal(stageTone(exp.explanation.stage), "progress");
+    assert.equal(exp.explanation.candidates?.length, 3);
+    assert.equal(exp.explanation.permits?.length, 2);
+    assert.equal(queueWords(exp.explanation.queue!), "normal (aged to interactive) · waited 11m · next in flow · 2 flows");
+  }
+  assert.equal(stageWord(heldExp.stage), "held");
+  assert.equal(stageTone(heldExp.stage), "warn");
+  assert.equal(reasonWord("permit_exhausted"), "account at its limit");
+  assert.equal(reasonWord("missing_tool"), "missing required tool or label");
+
+  // RunsPanel queueLine: avoids doubling "Waiting ·", falls back to reasonWord
+  assert.equal(queueLine({ status: "queued", queue: { code: "fair_share", text: "Waiting · other runs took the free slots first this pass", since: "t" } }), "Waiting · other runs took the free slots first this pass");
+  assert.equal(queueLine({ status: "queued", queue: { code: "no_capacity", text: "", since: "t" } }), "Waiting · no free slot");
+  assert.equal(queueLine({ status: "queued", queue: { code: "pen_away", text: "D-65's pen is on mbp", since: "t" } }), "Waiting · D-65's pen is on mbp");
+  assert.equal(queueLine({ status: "running", queue: null }), null);
+
+  // Submit sends RunRequest with v: 1 and request_id
+  const sub = await submitRun(f, placementFixture.preview.request.body.spec, "01".repeat(16));
+  assert.equal(sub.ok, true);
+  assert.equal(calls.at(-1)?.path, "/api/v1/runs");
 });

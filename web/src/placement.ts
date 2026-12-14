@@ -1,0 +1,442 @@
+// Placement targets, previews, explanations and run submission
+// (docs/fleet-v2.md §18.5, §18.10, §24.1, §24.2). Pure, so `npm test` runs it.
+import { duration } from "./evidence.ts";
+import { errorOf, newCommandId, runPath, type Fetcher, type Got, type RunState, type RunStatus, type Tone } from "./runs.ts";
+
+export type Priority = "interactive" | "normal" | "background";
+
+export const PRIORITIES: { value: Priority; label: string }[] = [
+  { value: "interactive", label: "Interactive" },
+  { value: "normal", label: "Normal" },
+  { value: "background", label: "Background" },
+];
+
+export type Stage =
+  | "held"
+  | "eligibility"
+  | "capacity"
+  | "permits"
+  | "queue"
+  | "provider"
+  | "preparation"
+  | "startup"
+  | "placed"
+  | "ended";
+
+export type QueueView = {
+  priority: Priority;
+  effective: Priority;
+  waited_ms: number;
+  ahead_in_flow: number;
+  flows: number;
+};
+
+export type Rank = {
+  affinity: number;
+  origin: boolean;
+  free_permille: number;
+  tie: string;
+};
+
+export type CandidateView = {
+  kind: "worker" | "pool" | string;
+  label: string;
+  worker?: string | null;
+  eligible: boolean;
+  reasons?: string[];
+  slots?: [number, number] | null;
+  rank?: Rank | null;
+  score: number;
+  chosen: boolean;
+};
+
+export type PermitView = {
+  account: string;
+  charged: number;
+  max: number;
+};
+
+/** §18.10's Explanation, returned by `/runs/{run}/placement` and `/placement/preview`. */
+export type Explanation = {
+  run?: string | null;
+  revision?: number | null;
+  status?: RunStatus | null;
+  stage: Stage;
+  code?: string | null;
+  text: string;
+  queue?: QueueView | null;
+  candidates?: CandidateView[];
+  permits?: PermitView[];
+  at: string;
+};
+
+export type TargetKind = "auto" | "worker" | "pool";
+
+/** One row in the placement picker (§18.10, §24.1). */
+export type PlacementTarget = {
+  kind: TargetKind;
+  worker?: string | null;
+  pool?: string | null;
+  label: string;
+  reachable: boolean;
+  /** `(used, total)` slots; null/undefined means unlimited or a pool. */
+  slots?: [number, number] | null;
+  members?: string[];
+  note: string;
+};
+
+export type PlacementDefault =
+  | { kind: "auto" }
+  | { kind: "worker"; worker: string }
+  | { kind: "pool"; pool: string };
+
+export type PlacementTargets = {
+  targets: PlacementTarget[];
+  default: PlacementDefault;
+};
+
+// ---- picker state and validation (§18.5, §24.2) ----
+
+export type WorkspaceChoice = "folder" | "git";
+
+export type TargetChoice =
+  | { mode: "auto" }
+  | { mode: "this_device" }
+  | { mode: "pin"; worker: string; label?: string }
+  | { mode: "pool"; pool: string };
+
+export type WhereValue = {
+  workspace: WorkspaceChoice;
+  cwd: string;
+  repo: string;
+  head: string;
+  target: TargetChoice;
+  requires: string;
+  priority: Priority;
+};
+
+export const emptyWhere = (cwd = ""): WhereValue => ({
+  workspace: "folder",
+  cwd,
+  repo: "",
+  head: "",
+  target: { mode: "this_device" },
+  requires: "",
+  priority: "interactive",
+});
+
+/** Split comma- or space-separated `requires` entries, deduplicated in order. */
+export function parseRequires(s: string): string[] {
+  const out: string[] = [];
+  for (const raw of s.split(/[\s,]+/)) {
+    const t = raw.trim();
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/** Valid `owner/name` repo slug for Git workspaces. */
+export function isValidRepo(s: string): boolean {
+  const t = s.trim();
+  const i = t.indexOf("/");
+  if (i <= 0 || i !== t.lastIndexOf("/") || i === t.length - 1) return false;
+  const part = (p: string) => /^[A-Za-z0-9._-]{1,100}$/.test(p);
+  return part(t.slice(0, i)) && part(t.slice(i + 1));
+}
+
+/** Valid Git object ID: 40 or 64 lowercase hex digits (§3.1). */
+export function isValidGitOid(s: string): boolean {
+  const t = s.trim().toLowerCase();
+  return /^[0-9a-f]{40}$/.test(t) || /^[0-9a-f]{64}$/.test(t);
+}
+
+/**
+ * The rows the picker offers for the selected workspace kind (§18.5, §24.2):
+ * a folder offers only This Mac; a Git workspace offers Auto, This Mac, each
+ * worker and each pool.
+ */
+export function targetsForWorkspace(targets: PlacementTarget[], workspace: WorkspaceChoice): PlacementTarget[] {
+  if (workspace === "folder") {
+    const local = targets.find((t) => t.kind === "worker" && t.label === "This Mac");
+    return [local ?? { kind: "worker", label: "This Mac", reachable: true, slots: null, note: "this Mac" }];
+  }
+  return targets;
+}
+
+/** Stable row key for a PlacementTarget. */
+export function targetKey(t: PlacementTarget): string {
+  if (t.kind === "auto") return "auto";
+  if (t.kind === "pool") return `pool:${t.pool ?? t.label}`;
+  if (t.label === "This Mac" && !t.worker) return "this_device";
+  return `worker:${t.worker ?? t.label}`;
+}
+
+/** Convert a PlacementTarget row into a TargetChoice. */
+export function choiceFromTarget(t: PlacementTarget): TargetChoice {
+  if (t.kind === "auto") return { mode: "auto" };
+  if (t.kind === "pool") return { mode: "pool", pool: t.pool ?? t.label };
+  if (t.label === "This Mac" && !t.worker) return { mode: "this_device" };
+  return t.worker ? { mode: "pin", worker: t.worker, label: t.label } : { mode: "this_device" };
+}
+
+/** Convert the server's PlacementDefault into a TargetChoice, honoring §18.5 for folders. */
+export function choiceFromDefault(def: PlacementDefault, targets: PlacementTarget[], workspace: WorkspaceChoice): TargetChoice {
+  if (workspace === "folder") {
+    const local = targets.find((t) => t.kind === "worker" && t.label === "This Mac");
+    return local?.worker ? { mode: "pin", worker: local.worker, label: "This Mac" } : { mode: "this_device" };
+  }
+  if (def.kind === "auto") return { mode: "auto" };
+  if (def.kind === "pool") return { mode: "pool", pool: def.pool };
+  const match = targets.find((t) => t.kind === "worker" && t.worker === def.worker);
+  return { mode: "pin", worker: def.worker, label: match?.label };
+}
+
+/** Whether a PlacementTarget row matches the current TargetChoice. */
+export function targetSelected(t: PlacementTarget, choice: TargetChoice): boolean {
+  if (choice.mode === "auto") return t.kind === "auto";
+  if (choice.mode === "pool") return t.kind === "pool" && (t.pool ?? t.label) === choice.pool;
+  if (choice.mode === "this_device") return t.kind === "worker" && t.label === "This Mac";
+  return t.kind === "worker" && t.worker === choice.worker;
+}
+
+/** Compact `used/total` slots text for a picker target or candidate row. */
+export function slotsRatio(slots: [number, number] | null | undefined): string | null {
+  if (!slots) return null;
+  return `${slots[0]}/${slots[1]}`;
+}
+
+/** Human summary of the chosen target for the phone sheet trigger button. */
+export function targetSummary(choice: TargetChoice, targets: PlacementTarget[]): { label: string; note: string } {
+  const row = targets.find((t) => targetSelected(t, choice));
+  if (row) {
+    const ratio = slotsRatio(row.slots);
+    const note = [ratio, row.note].filter(Boolean).join(" · ");
+    return { label: row.label, note };
+  }
+  if (choice.mode === "auto") return { label: "Auto", note: "the best worker for each run" };
+  if (choice.mode === "this_device") return { label: "This Mac", note: "" };
+  if (choice.mode === "pool") return { label: choice.pool, note: "pool" };
+  return { label: choice.label || choice.worker.slice(0, 8), note: "" };
+}
+
+/** Why the picker cannot submit or preview yet, or null when ready. */
+export function whereProblem(w: WhereValue): string | null {
+  if (w.workspace === "folder") {
+    if (!w.cwd.trim()) return "Pick a folder on this Mac.";
+    return null;
+  }
+  if (!w.repo.trim()) return "Enter a repository as owner/name.";
+  if (!isValidRepo(w.repo)) return "A repository is owner/name (for example, acme/api).";
+  if (!w.head.trim()) return "Enter the commit SHA (40 hex digits).";
+  if (!isValidGitOid(w.head)) return "Head must be a 40- or 64-character lowercase hex commit SHA.";
+  return null;
+}
+
+/** Build the RawPlacement object for a RawRunSpec. Folder always pins to this device (§18.5). */
+export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
+  const reqs = parseRequires(w.requires);
+  const extra = reqs.length > 0 ? { requires: reqs } : {};
+  if (w.workspace === "folder") {
+    return { mode: "this_device", ...extra };
+  }
+  switch (w.target.mode) {
+    case "auto":
+      return { mode: "auto", ...extra };
+    case "this_device":
+      return { mode: "this_device", ...extra };
+    case "pin":
+      return { mode: "pin", worker: w.target.worker, ...extra };
+    case "pool":
+      return { mode: "pool", pool: w.target.pool, ...extra };
+  }
+}
+
+/** Build a RawRunSpec for `/api/v1/placement/preview` or `/api/v1/runs`. Returns null when incomplete. */
+export function buildRawRunSpec(opts: {
+  docket?: string | null;
+  app: string;
+  prompt?: string;
+  title?: string;
+  where: WhereValue;
+}): Record<string, unknown> | null {
+  if (whereProblem(opts.where)) return null;
+  const spec: Record<string, unknown> = {
+    v: 1,
+    target: opts.docket ? { kind: "docket", docket: opts.docket } : { kind: "new_docket" },
+    role: { kind: "agent" },
+    agent: { app: opts.app },
+    workspace:
+      opts.where.workspace === "git"
+        ? { kind: "git", repo: opts.where.repo.trim(), head: opts.where.head.trim().toLowerCase(), mode: "isolated" }
+        : { kind: "folder", path: opts.where.cwd.trim() },
+    placement: buildRawPlacement(opts.where),
+    priority: opts.where.priority,
+  };
+  if (opts.prompt?.trim()) spec.prompt = { text: opts.prompt.trim() };
+  if (!opts.docket && opts.title?.trim()) spec.title = opts.title.trim();
+  return spec;
+}
+
+// ---- API helpers ----
+
+export async function fetchTargets(f: Fetcher, docket?: string | null): Promise<PlacementTargets | null> {
+  const path = docket ? `/api/v1/placement/targets?docket=${encodeURIComponent(docket)}` : "/api/v1/placement/targets";
+  try {
+    const g = await f(path);
+    if (g.status === 200 && g.body && typeof g.body === "object") return g.body as PlacementTargets;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export type PreviewResult =
+  | { ok: true; explanation: Explanation }
+  | { ok: false; code: string; message: string };
+
+/** `POST /api/v1/placement/preview`: explains where a run would go; nothing is accepted. */
+export async function fetchPreview(f: Fetcher, spec: Record<string, unknown>): Promise<PreviewResult> {
+  let g: Got;
+  try {
+    g = await f("/api/v1/placement/preview", { method: "POST", body: { spec } });
+  } catch (e) {
+    return { ok: false, code: "unavailable", message: (e as Error).message || "The hub didn't answer." };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object") {
+    return { ok: true, explanation: g.body as Explanation };
+  }
+  const err = errorOf(g);
+  return { ok: false, code: err.code, message: err.message };
+}
+
+/** `GET /api/v1/runs/{run}/placement`: live placement explanation for an existing run. */
+export async function fetchRunPlacement(f: Fetcher, runId: string): Promise<{ ok: true; explanation: Explanation } | { ok: false; message: string }> {
+  let g: Got;
+  try {
+    g = await f(`${runPath(runId)}/placement`);
+  } catch (e) {
+    return { ok: false, message: (e as Error).message || "The hub didn't answer." };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object") {
+    return { ok: true, explanation: g.body as Explanation };
+  }
+  return { ok: false, message: errorOf(g).message };
+}
+
+export type SubmitResult =
+  | { ok: true; run: RunState }
+  | { ok: false; code: string; message: string; retryAfterMs?: number };
+
+/** `POST /api/v1/runs`: submit a new run with an idempotent request ID. */
+export async function submitRun(f: Fetcher, spec: Record<string, unknown>, requestId: string = newCommandId()): Promise<SubmitResult> {
+  let g: Got;
+  try {
+    g = await f("/api/v1/runs", { method: "POST", body: { v: 1, request_id: requestId, spec } });
+  } catch (e) {
+    return { ok: false, code: "unavailable", message: (e as Error).message || "The hub didn't answer." };
+  }
+  if (g.status >= 200 && g.status < 300 && g.body && typeof g.body === "object") {
+    const run = (g.body as { run?: RunState }).run;
+    if (run) return { ok: true, run };
+  }
+  const err = errorOf(g);
+  return { ok: false, code: err.code, message: err.message, retryAfterMs: err.retry_after_ms };
+}
+
+// ---- words for explanations, stages, candidates and queue codes (§18.10, §23.5) ----
+
+const REASON_WORDS: Record<string, string> = {
+  pinned_worker_offline: "pinned worker isn't reporting",
+  pinned_worker_draining: "pinned worker is draining",
+  no_capacity: "no free slot",
+  interactive_reserve: "last slot kept for interactive work",
+  preparing_full: "preparation slots full",
+  permit_exhausted: "account at its limit",
+  fair_share: "other runs took the free slots first",
+  project_cap: "project active limit reached",
+  not_in_pool: "not in pool",
+  missing_tool: "missing required tool or label",
+  missing_agent: "missing required agent",
+  os_mismatch: "platform mismatch",
+  missing_feature: "missing feature",
+  no_source: "repo not checked out",
+  unsupported_mode: "workspace mode unsupported",
+  worker_unreachable: "isn't reporting",
+  worker_draining: "draining",
+  worker_quarantined: "quarantined",
+  runtime_unavailable: "Rex isn't available",
+  identity_conflict: "Rex belongs to an enrolled worker",
+  withdrawn: "taken back from quiet worker",
+  grant_project: "repo not allowed by grant",
+  grant_role: "role not allowed by grant",
+  disk_low: "low on disk",
+  no_eligible_worker: "no worker can take it now",
+  declined_here: "declined recently",
+  workspace_locked: "workspace held by earlier attempt",
+  pen_away: "pen is on another Mac",
+  docket_not_writable: "docket isn't writable here",
+};
+
+/** Plain-English words for a scheduler reason/queue code (§18.10). */
+export function reasonWord(code: string): string {
+  return REASON_WORDS[code] ?? code.replace(/_/g, " ");
+}
+
+/** Stage label for display in RunDetail. */
+export function stageWord(stage: Stage): string {
+  switch (stage) {
+    case "queue":
+      return "queued";
+    case "preparation":
+      return "preparing";
+    case "startup":
+      return "starting";
+    default:
+      return stage;
+  }
+}
+
+/** Color token tone for a placement stage. */
+export function stageTone(stage: Stage): Tone {
+  switch (stage) {
+    case "placed":
+      return "working";
+    case "ended":
+      return "idle";
+    case "held":
+    case "eligibility":
+    case "capacity":
+    case "permits":
+      return "warn";
+    default:
+      return "progress";
+  }
+}
+
+/** Tone for a preview line: green when it would start now, else its stage's tone. */
+export function previewTone(x: Explanation): Tone {
+  if (x.text.startsWith("Would start")) return "working";
+  return stageTone(x.stage);
+}
+
+/** Queue position line from Explanation.queue (§18.10). */
+export function queueWords(q: QueueView): string {
+  const pri = q.effective !== q.priority ? `${q.priority} (aged to ${q.effective})` : q.priority;
+  const waited = q.waited_ms > 0 ? `waited ${duration(q.waited_ms)}` : null;
+  const ahead = q.ahead_in_flow === 0 ? "next in flow" : `${q.ahead_in_flow} ahead in flow`;
+  const flows = q.flows === 1 ? "1 flow" : `${q.flows} flows`;
+  return [pri, waited, ahead, flows].filter(Boolean).join(" · ");
+}
+
+/**
+ * One-line queue text for RunsPanel (§24.2): uses the hub's stored text
+ * without doubling "Waiting ·", or falls back to §18.10's code words when
+ * text is absent.
+ */
+export function queueLine(r: Pick<RunState, "status" | "queue">): string | null {
+  const text = r.queue?.text?.trim();
+  if (text) return /^waiting\b/i.test(text) ? text : `Waiting · ${text}`;
+  if (r.queue?.code) return `Waiting · ${reasonWord(r.queue.code)}`;
+  if (r.status === "queued") return "Waiting";
+  return null;
+}
