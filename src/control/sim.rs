@@ -1501,8 +1501,10 @@ mod tests {
             real_w.journal(|j| j.ack(w.control, &resp1.acks)).unwrap();
             assert_eq!(w.phase(run), Some(AttemptPhase::Reserved), "control plane admitted A2 Reserved from real worker");
 
-            // Route ReleaseOffer through real worker's `commands.rs:638` -> releases reservation
-            // and journals signed `Declined { reason: OfferExpired }`.
+            // Route a hand-made `ReleaseOffer` (`cmd_seq + 100`, not emitted by the
+            // control plane) directly through the real worker's `commands.rs:638`
+            // (`release_offer`) to exercise reservation release and signed
+            // `Declined { reason: OfferExpired }` -> control-plane A3 admission.
             let rel_cmd = WireCommand {
                 cmd_seq: offer_cmd.cmd_seq + 100,
                 command: crate::execution::ids::CommandId(cs::new_id()),
@@ -2433,11 +2435,7 @@ mod tests {
             // Find every worker with a pending Offer row whose open held exchange was just woken.
             let pending_offer_workers: BTreeSet<WorkerId> = {
                 let core = w.shared.lock();
-                let mut st = core
-                    .store
-                    .conn()
-                    .prepare("SELECT DISTINCT principal FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"type\":\"offer\"%'")
-                    .unwrap();
+                let mut st = core.store.conn().prepare("SELECT DISTINCT principal FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"type\":\"offer\"%'").unwrap();
                 st.query_map([], |row| row.get::<_, String>(0))
                     .unwrap()
                     .filter_map(Result::ok)
@@ -2540,16 +2538,7 @@ mod tests {
         assert!(max_hop_ms <= 10_500, "P03 ({label}): every dark-worker V18 withdrawal must stay within offer_unacked_after + 2 passes (10500 ms), got {max_hop_ms} ms");
         assert!(min_dead_ms <= 10_500, "P03 ({label}): single-hop dead-worker recovery {min_dead_ms} ms > offer_unacked_after + 2 passes (10500 ms)");
 
-        MidHoldStats {
-            dead_hits: dead_pre_ms.len(),
-            healthy_hits: healthy_pre_ms.len(),
-            p95_healthy_ms,
-            min_dead_ms,
-            p50_dead_ms,
-            max_dead_ms,
-            max_hop_ms,
-            mid_hold_dark_wakes,
-        }
+        MidHoldStats { dead_hits: dead_pre_ms.len(), healthy_hits: healthy_pre_ms.len(), p95_healthy_ms, min_dead_ms, p50_dead_ms, max_dead_ms, max_hop_ms, mid_hold_dark_wakes }
     }
 
     /// P03 (§29.3, simulated): 50 workers register at once, then 10 go dark
@@ -2686,15 +2675,7 @@ mod tests {
                  p95_slot_to_healthy={p95_slot_ms}ms p95_total_to_healthy={p95_total_ms}ms | \
                  pre-sweep auto (mid-hold): {}/40 hit dead workers ({} mid-hold wakes, healthy {} p95={}ms sim, dead {} min={}ms p50={}ms max={}ms max_hop={}ms sim via V18) | \
                  40 healthy pinned in {healthy_place_wall_ms}ms wall, 40 post-sweep auto in {auto_place_wall_ms}ms wall",
-                st.dead_hits,
-                st.mid_hold_dark_wakes,
-                st.healthy_hits,
-                st.p95_healthy_ms,
-                st.dead_hits,
-                st.min_dead_ms,
-                st.p50_dead_ms,
-                st.max_dead_ms,
-                st.max_hop_ms,
+                st.dead_hits, st.mid_hold_dark_wakes, st.healthy_hits, st.p95_healthy_ms, st.dead_hits, st.min_dead_ms, st.p50_dead_ms, st.max_dead_ms, st.max_hop_ms,
             );
         }
 
