@@ -221,3 +221,262 @@ async fn a_worker_six_minutes_off_is_refused_and_told_why() {
     assert!(body.contains("6 min behind"), "{body}");
     server.abort();
 }
+
+/// Helper for V18 real-HTTP tests: register a worker advertising `acme/api`
+/// with `slots` capacity so `auto` Git runs can be offered to it.
+async fn register_auto_worker(s: &Sim, instance: &str, slots: u32) -> Welcome {
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    caps.runtimes[0].instance = instance.into();
+    caps.limits.slots = slots;
+    caps.workspace.repos.insert("acme/api".into());
+    let mut inv = inventory(1, None, instance);
+    inv.capacity.slots_total = slots;
+    inv.capacity.slots_free = slots;
+    let r = Register {
+        v: 1,
+        minor_min: 0,
+        minor_max: 0,
+        control: s.control,
+        principal: Principal::Worker { worker: s.worker, enrollment: s.enrollment },
+        boot: BootId(cs::new_id()),
+        capabilities: Some(caps),
+        pools: vec![],
+        inventory: inv,
+        cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+    };
+    let body = serde_json::to_vec(&r).unwrap();
+    let (status, bytes) = s.post("/worker/v1/register", body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Submit an `auto` Git run for `acme/api` on the test hub.
+fn submit_auto_git(shared: &Shared) -> crate::execution::ids::RunId {
+    let spec = json!({
+        "v": 1,
+        "target": { "kind": "new_docket" },
+        "role": { "kind": "agent" },
+        "agent": { "app": "claude-code" },
+        "workspace": { "kind": "git", "repo": "acme/api", "head": "1111111111111111111111111111111111111111", "mode": "isolated" },
+        "placement": { "mode": "auto" },
+    });
+    let req: crate::execution::spec::RunRequest = serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": spec })).unwrap();
+    crate::control::dispatch::submit(
+        shared,
+        &crate::control::dispatch::Submitter::Owner,
+        req,
+        crate::control::dispatch::Origin::Api,
+        crate::control::dispatch::PolicyInput::start(),
+    )
+    .unwrap()
+    .run
+}
+
+/// B1 regression (r2-B1): a worker goes dark *while its long poll is held*
+/// (real HTTP, real router, real `dispatch::run`, `wait_ms = 10_000`). The
+/// Offer wakes the held exchange and writes its reply into the dead
+/// connection; the worker never sees or acks it. Because V18 counts only
+/// request arrivals (`seen_now`), not reply completions, V18 still withdraws
+/// the unacked Offer after `offer_unacked_after` (~10 s), rewrites its
+/// outbox row in place as `ReleaseOffer` (V16), and places attempt 2 onto a
+/// healthy worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
+    let shared = hub();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = crate::server::router(shared.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let dispatcher = tokio::spawn(crate::control::dispatch::run(shared.clone()));
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+
+    let enroll_auto = |label: &str, seed_byte: u8| {
+        let key = Key::from_seed("worker", &[seed_byte; 32]).unwrap();
+        let req: InviteRequest = serde_json::from_value(json!({
+            "label": label,
+            "grant": { "roles": ["agent"], "projects": ["*"], "max_slots": 4 }
+        }))
+        .unwrap();
+        let code = invite(&shared, req).unwrap().code;
+        let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: label.into(), capabilities: None, prior: None }).unwrap();
+        Arc::new(Sim { key, worker: e.worker, enrollment: e.enrollment, control: e.control, offset_ms: 0, base: base.clone(), client: client.clone() })
+    };
+
+    let dark = enroll_auto("dark", 41);
+    let healthy = enroll_auto("healthy", 42);
+    let w_dark = register_auto_worker(&dark, "host-dark", 4).await;
+
+    // One short healthy poll before going dark.
+    let body = serde_json::to_vec(&ExchangeRequest { header: w_dark.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 100 }).unwrap();
+    let (st, _) = dark.post("/worker/v1/exchange", body).await;
+    assert_eq!(st, 200);
+
+    let seq_before_hold = shared.lock().workers.exchange_seq(dark.worker);
+    // Worker starts a 10 s held long poll and then goes dark (never reads reply or sends another request).
+    let dark_bg = dark.clone();
+    let hdr_dark = w_dark.header.clone();
+    let held = tokio::spawn(async move {
+        let body = serde_json::to_vec(&ExchangeRequest { header: hdr_dark, ack_commands: 0, events: vec![], inventory: None, wait_ms: 10_000 }).unwrap();
+        let (st, bytes) = dark_bg.post("/worker/v1/exchange", body).await;
+        assert_eq!(st, 200);
+        let r: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+        r.commands.len()
+    });
+    // Wait until the held exchange has arrived on the hub and parked.
+    let wait_hold = Instant::now();
+    while shared.lock().workers.exchange_seq(dark.worker) <= seq_before_hold {
+        assert!(wait_hold.elapsed() < Duration::from_secs(5), "held exchange never arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Submit an auto run while only `dark` is registered: Offer wakes `dark`'s held exchange.
+    let run = submit_auto_git(&shared);
+    let delivered_cmds = held.await.unwrap();
+    assert_eq!(delivered_cmds, 1, "held exchange received the Offer into the dead connection");
+
+    // Register `healthy` so V18's requeue has somewhere to place attempt 2.
+    let _w_healthy = register_auto_worker(&healthy, "host-healthy", 4).await;
+
+    // Wait up to 16 s for V18 (default 10 s + dispatcher loop tick) to withdraw attempt 1 and re-offer on `healthy`.
+    let t0 = Instant::now();
+    let mut withdrawn = false;
+    while t0.elapsed() < Duration::from_secs(16) {
+        let done = {
+            let core = shared.lock();
+            let c = core.store.conn();
+            let a1 = cs::attempt(c, AttemptRef { run, n: 1 }).unwrap();
+            let a2 = cs::attempt(c, AttemptRef { run, n: 2 }).unwrap();
+            matches!(a1, Some(ref a) if a.phase == AttemptPhase::Ended && a.end_reason == Some(ReasonCode::Withdrawn))
+                && matches!(a2, Some(ref a) if a.worker_id == Some(healthy.worker))
+        };
+        if done {
+            withdrawn = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(withdrawn, "V18 did not withdraw the mid-hold Offer from dark worker within 16 s");
+
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let a1 = cs::attempt(c, AttemptRef { run, n: 1 }).unwrap().unwrap();
+        assert_eq!((a1.phase, a1.outcome, a1.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+        let rows = cs::outbox_of(c, AttemptRef { run, n: 1 }).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].body, Command::ReleaseOffer(_)), "V16 pending Offer rewritten in place as ReleaseOffer");
+        let a2 = cs::attempt(c, AttemptRef { run, n: 2 }).unwrap().unwrap();
+        assert_eq!(a2.worker_id, Some(healthy.worker));
+    }
+
+    server.abort();
+    dispatcher.abort();
+}
+
+/// B1 healthy control (r2-B1): 6 healthy long-polling workers (`wait_ms = 10_000`)
+/// ack Offers only on their next exchange while 24 `auto` offers arrive at
+/// seeded points across their holds. V18 must never fire on any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v18_never_fires_on_healthy_long_polling_workers() {
+    let shared = hub();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = crate::server::router(shared.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let dispatcher = tokio::spawn(crate::control::dispatch::run(shared.clone()));
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+
+    let n = 6usize;
+    let mut sims = Vec::with_capacity(n);
+    for i in 0..n {
+        let key = Key::from_seed("worker", &[50 + i as u8; 32]).unwrap();
+        let req: InviteRequest = serde_json::from_value(json!({
+            "label": format!("lp-{i}"),
+            "grant": { "roles": ["agent"], "projects": ["*"], "max_slots": 16 }
+        }))
+        .unwrap();
+        let code = invite(&shared, req).unwrap().code;
+        let e = enroll::enroll(&shared, &Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: format!("lp-{i}"), capabilities: None, prior: None }).unwrap();
+        sims.push(Arc::new(Sim { key, worker: e.worker, enrollment: e.enrollment, control: e.control, offset_ms: 0, base: base.clone(), client: client.clone() }));
+    }
+
+    let offers_got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut tasks = Vec::with_capacity(n);
+    for (i, s) in sims.iter().enumerate() {
+        let (s, offers_got) = (s.clone(), offers_got.clone());
+        tasks.push(tokio::spawn(async move {
+            let w = register_auto_worker(&s, &format!("host-lp-{i}"), 16).await;
+            let mut acked = 0u64;
+            loop {
+                let body = serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: acked, events: vec![], inventory: None, wait_ms: 10_000 }).unwrap();
+                let (status, bytes) = s.post("/worker/v1/exchange", body).await;
+                if status != 200 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                let r: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+                for c in &r.commands {
+                    acked = acked.max(c.cmd_seq);
+                    if matches!(c.body, Command::Offer(_)) {
+                        offers_got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }));
+    }
+
+    let links = shared.lock().workers.clone();
+    let t0 = Instant::now();
+    while sims.iter().any(|s| links.healthy_at(s.worker).is_none()) {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Let every worker park inside its 10 s held exchange.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Submit 24 auto runs at seeded intervals across the workers' holds (~9 s spread).
+    let mut rng = 0xB1_0000_0024u64;
+    let mut runs = Vec::with_capacity(24);
+    for _ in 0..24 {
+        runs.push(submit_auto_git(&shared));
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let delay_ms = 150 + ((rng >> 33) % 500);
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    // Wait for all 24 offers to be delivered and acked, then one full V18 window + pass.
+    let wait_deliv = Instant::now();
+    while offers_got.load(std::sync::atomic::Ordering::SeqCst) < 24 {
+        assert!(wait_deliv.elapsed() < Duration::from_secs(10), "only {} of 24 offers delivered", offers_got.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(12)).await;
+
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let facts = crate::control::dispatch::facts(&core);
+        for s in &sims {
+            assert!(!facts.links.get(&s.worker).is_some_and(|l| l.offer_silent), "healthy worker {} wrongly marked offer_silent", s.worker.short());
+        }
+        let mut withdrawn = 0usize;
+        for &r in &runs {
+            for a in cs::attempts(c, r).unwrap() {
+                if a.end_reason == Some(ReasonCode::Withdrawn) {
+                    withdrawn += 1;
+                }
+            }
+        }
+        assert_eq!(withdrawn, 0, "V18 must never fire on healthy long-polling workers");
+    }
+
+    for t in tasks {
+        t.abort();
+    }
+    server.abort();
+    dispatcher.abort();
+}

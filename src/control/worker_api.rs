@@ -707,10 +707,20 @@ impl Links {
         lock(&self.0.held).retain(|(p, _), _| p != principal);
     }
 
+    /// Record a request arrival (Register or Exchange) from `w`: updates
+    /// row 2's staleness clock and bumps `exchange_seq` for V18.
     pub(crate) fn seen_now(&self, w: WorkerId) {
         let now = self.now();
         lock(&self.0.last).insert(w, now);
         *lock(&self.0.exchange_seq).entry(w).or_insert(0) += 1;
+    }
+
+    /// Record an exchange reply leaving the hub for `w`: refreshes row 2's
+    /// staleness clock without bumping V18's request-arrival `exchange_seq`,
+    /// so waking a held poll on a dark connection never hides an unacked Offer.
+    fn reply_sent(&self, w: WorkerId) {
+        let now = self.now();
+        lock(&self.0.last).insert(w, now);
     }
 
     /// This control plane's boot timestamp (`mono_ms` on the hub's clock, M3r1-S9 / V18).
@@ -718,7 +728,7 @@ impl Links {
         self.0.boot
     }
 
-    /// Monotonic count of exchanges (and registers) `w` completed this boot (V18).
+    /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
     pub fn exchange_seq(&self, w: WorkerId) -> u64 {
         lock(&self.0.exchange_seq).get(&w).copied().unwrap_or(0)
     }
@@ -1598,7 +1608,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             _ = tokio::time::sleep_until(deadline) => {}
         }
     };
-    links.seen_now(who.worker);
+    links.reply_sent(who.worker);
     // §19.2: from the first reply after the grant changed until the next
     // Register, every reply carries it; the worker applies it before the
     // reply's commands.
