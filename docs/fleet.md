@@ -1149,6 +1149,10 @@ moving work, "Working state off the record"):
 | `exec_worker_keys` | Node-local | Every key a worker held, by enrollment: the control plane's own |
 | `exec_pools` | Node-local | Host pools the owner defined |
 | `exec_changes` | Node-local | Change rows for clients' cursors; rebuilt as a new epoch if lost |
+| `exec_effects` | Node-local | Outward effects ledger (propose, authorize, send, confirm or unknown). Essential for disaster recovery: the signed log can't rebuild what was sent |
+| `exec_lineages` | Node-local | Each Build's writable workspace lineage, its home worker, generation and verified checkpoint. Essential for recovery |
+| `exec_checkpoints` | Node-local | Verified and pending workspace checkpoints per lineage, by manifest digest. Essential for recovery |
+| `exec_results` | Node-local | Role results handed back by workers (drafts, verdicts, plans, bundles). Essential for recovery |
 
 The `exec_*` tables are Fleet v2's control plane ([fleet-v2.md](fleet-v2.md)
 §5.2, §5.6): every one is this node's own, never sent to a peer and never
