@@ -436,3 +436,93 @@ async fn r5_n3_consumed_activate_skips_reclaim_while_fresh() {
     let after = expires_of();
     assert_eq!(after, before, "already-consumed activate must skip re-claiming while fresh");
 }
+
+/// r5-N4: when the mirror shows a pane with `pid: None` and a foreground
+/// process name (`zsh`) that does not match the registered pid's `ps comm`,
+/// `launch_of` must refuse (403) instead of trusting the pid alone.
+#[tokio::test]
+async fn r5_n4_launch_of_checks_process_name_when_mirror_pid_is_none() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use crate::execution::ids::{ActivationId, AttemptRef, BindingId, ControlId, CorrelationId, RunId};
+    use crate::execution::journal::{CreateOutcome, ExecReport, WrapperRegistration};
+    use crate::execution::wire::{Activate, Launch};
+    use crate::mirror::Coverage;
+    use crate::worker::journal::random_id;
+    use crate::worker::local::{self, Peer};
+    use crate::worker::observe::{Observe, PaneView, Seen};
+    use crate::worker::{Settings, Worker, rex};
+
+    struct ZshNoPidObserve;
+    impl Observe for ZshNoPidObserve {
+        fn coverage(&self) -> Coverage {
+            Coverage::Complete
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn pane(&self, block: &str) -> Seen {
+            Seen::Here(PaneView { block: block.into(), session: "session:1".into(), process: Some("zsh".into()), pid: None, current: true, ..Default::default() })
+        }
+        fn panes(&self) -> Vec<PaneView> {
+            vec![]
+        }
+    }
+
+    let dir = crate::worker::journal::temp_dir("r5n4");
+    let mut settings = Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+    settings.path = Some("/usr/bin:/bin".into());
+    let w = Worker::open(&dir.0.join("worker"), settings, std::sync::Arc::new(ZshNoPidObserve), rex::RexAdapter::open(Default::default())).unwrap();
+
+    // Pin a remote control plane so `w.is_remote(control)` is true.
+    let control = ControlId(random_id());
+    w.tx(|t| {
+        let p = format!("control.{control}.");
+        t.set_meta(&format!("{p}key"), &format!("ed25519:{}", "00".repeat(32)))?;
+        t.set_meta(&format!("{p}worker_id"), &w.worker.hex())?;
+        t.set_meta(&format!("{p}enrollment"), "1")?;
+        t.set_meta(&format!("{p}endpoint"), "http://127.0.0.1:1")?;
+        t.set_meta(&format!("{p}label"), "studio")?;
+        t.set_meta(&format!("{p}authority"), "1")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let attempt = AttemptRef { run: RunId(random_id()), n: 1 };
+    let binding = BindingId(random_id());
+    let corr = CorrelationId(random_id());
+    let act = Activate {
+        attempt,
+        activation: ActivationId(random_id()),
+        binding,
+        generation: 1,
+        intent_revision: 1,
+        ttl_ms: 60_000,
+        launch: Launch { argv: vec!["/bin/true".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true },
+    };
+    let my_pid = std::process::id();
+    w.tx(|t| {
+        t.put_launch(control, attempt, binding, 1, 1, corr, None)?;
+        t.set_create(binding, 1, &CreateOutcome::Created { session: "session:1".into(), window: None, block: "block:n4".into() })?;
+        t.set_registered(binding, 1, &WrapperRegistration { block: "block:n4".into(), pid: my_pid, at: crate::time::now_ms() })?;
+        t.put_activation(control, &act, w.boot, w.mono_ms() + 60_000)?;
+        t.consume_at(binding, 1, Some((w.boot, w.mono_ms())))?;
+        t.set_exec(binding, &ExecReport::Started)?;
+        Ok(())
+    })
+    .unwrap();
+    let l = w.read(|t| t.launch(binding, 1)).unwrap().unwrap();
+    let token = w.run_secret(&l);
+
+    // Call `/agent/v1/brief` from `my_pid` (whose `ps comm` is the test binary,
+    // not `zsh`). With mirror pid `None` and process `zsh`, `launch_of` must
+    // refuse with 403 rather than accepting and forwarding (which would 503).
+    let app = local::with_agents(local::router(w.clone()), w.clone(), None);
+    let mut req = Request::builder().method("GET").uri("/agent/v1/brief").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(ConnectInfo(Peer { pid: Some(my_pid as i32), uid: None }));
+    let st = app.oneshot(req).await.unwrap().status().as_u16();
+    assert_eq!(st, 403, "mismatched mirror process name with pid: None must be refused 403");
+}

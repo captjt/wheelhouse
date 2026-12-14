@@ -1011,17 +1011,26 @@ impl Agents {
             return None;
         }
         let by_pid: std::collections::HashMap<i32, &super::journal::Launch> = launches.iter().filter_map(|l| l.registered.as_ref().map(|r| (r.pid as i32, l))).collect();
+        let wrapper = self.w.settings.wrapper_name();
         let mut p = pid;
         for _ in 0..64 {
             if let Some(l) = by_pid.get(&p) {
-                // A pid used again by another process isn't the agent: its
-                // pane's foreground says whose it is now (N5). A pane this
-                // boot made a moment ago may not be in the mirror yet: its
-                // absence there proves nothing until then.
+                // The registered pid must be live in `ps`. When the mirror
+                // reports the pane's foreground pid, it must match `p`. When
+                // the mirror omits the pid (`pid: None`) but reports a
+                // foreground process name other than the wrapper (which may
+                // briefly lag right after exec), require `ps comm` to match
+                // that name (r5-N4). Under `Seen::Unknown` (transient Rex
+                // disconnect or partial coverage), post-exec `argv[0]` is
+                // not compared against `ps comm` because agents and scripts
+                // exec interpreters (`node`, `sh`) or versioned binaries;
+                // the live pid check plus the 256-bit bearer token still
+                // hold.
+                let Some((_, comm)) = anc.get(&p) else { return None };
                 let block = l.block()?;
                 return match self.w.observe.pane(block) {
-                    super::observe::Seen::Here(v) if v.pid.is_none_or(|x| x as i32 == p) => Some((*l).clone()),
-                    super::observe::Seen::Here(_) => None,
+                    super::observe::Seen::Here(v) if v.pid.is_some() => (v.pid == Some(p as u32)).then(|| (*l).clone()),
+                    super::observe::Seen::Here(v) => v.process.as_deref().is_none_or(|n| n == wrapper || n == comm).then(|| (*l).clone()),
                     super::observe::Seen::Gone if !self.w.fresh(block) => None,
                     _ => Some((*l).clone()),
                 };
