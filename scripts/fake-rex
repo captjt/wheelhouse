@@ -168,16 +168,32 @@ spawn_argv() { # session block cwd tty argv... ; sets $pane_pid
   pane_pid=$!
 }
 
-# Kill a pane's stand-in program only if the pid still names one (R3-2):
-# under load, an exited program's pid can be reused by an unrelated process
-# (such as another fake-rex holding a world lock).
-kill_pane_pid() { # signal pid
-  local sig=$1 pid=$2 comm args
+# Kill a pane's stand-in program only if the pid still names one owned by
+# this test world (R3-2, S3, N2): one `ps -ww -o ucomm=,args=` call checks
+# both the command and ownership (world dir or the pane's --correlation), so
+# a reused pid never kills a real `claude`, another test's wrapper, or an
+# unrelated process. `ucomm=` avoids macOS truncating path-prefixed `comm=`
+# to 16 columns when `args=` follows.
+kill_pane_pid() { # signal pid [correlation]
+  local sig=$1 pid=$2 corr=${3:-} line comm args world_dir
   case $pid in '' | *[!0-9]*) return 0 ;; esac
   [ "$pid" -le 99999 ] || return 0
-  comm=$(ps -ww -o comm= -p "$pid" 2>/dev/null | sed 's#.*/##' || true)
-  args=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
-  case $comm in
+  line=$(ps -ww -o ucomm=,args= -p "$pid" 2>/dev/null || true)
+  [ -n "$line" ] || return 0
+  read -r comm args <<<"$line"
+  world_dir=${world%/*}
+  [ "$world_dir" != "$world" ] || world_dir=$PWD
+  case "$args" in
+    *"$world_dir/"* | *"$world_dir" | *"$world_dir "*) ;;
+    *)
+      if [ -n "$corr" ]; then
+        case " $args " in *" $corr "*) ;; *) return 0 ;; esac
+      else
+        return 0
+      fi
+      ;;
+  esac
+  case ${comm##*/} in
     sleep | claude) ;;
     wh) case " $args " in *" __activate "*) ;; *) return 0 ;; esac ;;
     sh) case "$args" in *sleep* | */bin/claude*) ;; *) return 0 ;; esac ;;
@@ -190,12 +206,12 @@ kill_pane_pid() { # signal pid
 # it writes become the pane's records (owned by it), and its name is read
 # again as it runs (an exec changes it). Then the pane closes, or with
 # "keep_open" shows a shell with only its done, error and idle records.
-monitor() { # session block pid tty
-  local sid=$1 b=$2 pid=$3 tty=$4 applied=0 last="" name reports n
+monitor() { # session block pid tty [correlation]
+  local sid=$1 b=$2 pid=$3 tty=$4 corr=${5:-} applied=0 last="" name reports n
   while :; do
     # The world went with its test: so does the pane's program.
     if [ ! -e "$world" ]; then
-      kill_pane_pid -9 "$pid"
+      kill_pane_pid -9 "$pid" "$corr"
       return
     fi
     if kill -0 "$pid" 2>/dev/null; then
@@ -250,9 +266,17 @@ monitor() { # session block pid tty
 
 # A new pane's program, when the world runs argvs: started (gated on a FIFO
 # until edit writes the pane into $world), then released and followed.
-start_argv() { # session block cwd argv... ; sets $pane_pid and $pane_tty
-  local sid=$1 b=$2 c=$3
+start_argv() { # session block cwd argv... ; sets $pane_pid, $pane_tty and $pane_corr
+  local sid=$1 b=$2 c=$3 i
   shift 3
+  pane_corr=""
+  for ((i = 1; i < $#; i++)); do
+    if [ "${!i}" = --correlation ]; then
+      i=$((i + 1))
+      pane_corr=${!i}
+      break
+    fi
+  done
   pane_tty="$world.$RANDOM$RANDOM.tty"
   pane_gate="$pane_tty.gate"
   : >"$pane_tty"
@@ -268,7 +292,7 @@ start_argv() { # session block cwd argv... ; sets $pane_pid and $pane_tty
 follow_argv() { # session block
   printf 'go\n' >&3
   exec 3>&-
-  monitor "$1" "$2" "$pane_pid" "$pane_tty" >/dev/null 2>&1 </dev/null &
+  monitor "$1" "$2" "$pane_pid" "$pane_tty" "${pane_corr:-}" >/dev/null 2>&1 </dev/null &
   disown $! 2>/dev/null || true
 }
 
@@ -606,7 +630,8 @@ case "${1:-}" in
           exit 1
         fi
         pid=$(block "$4" "$5" '.pid // empty')
-        [ -z "$pid" ] || kill_pane_pid -HUP "$pid"
+        corr=$(block "$4" "$5" '(.argv // []) as $a | [range(0; $a | length) | select($a[.] == "--correlation") | $a[. + 1]][0] // empty')
+        [ -z "$pid" ] || kill_pane_pid -HUP "$pid" "$corr"
         edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]
           | .block_event_seq = ((.block_event_seq // 0) + 1)
           | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_closed", session_id: $s, block_id: $b}])[-200:])' \

@@ -88,7 +88,7 @@ impl World {
 }
 
 struct Harness {
-    _dir: crate::hub::TestDir,
+    dir: crate::hub::TestDir,
     _env: crate::settings::EnvGuard,
     work: PathBuf,
     world: World,
@@ -108,15 +108,15 @@ impl Drop for Harness {
         // The programs fake-rex runs end with their panes.
         for b in self.world.blocks() {
             if let Some(pid) = b["pid"].as_u64() {
-                kill9(pid as u32);
+                kill9(pid as u32, &self.dir.0);
             }
         }
     }
 }
 
-/// End a program a fake-rex pane runs (R3-2).
-fn kill9(pid: u32) {
-    crate::control::dispatch::tests::kill_pane_pid(u64::from(pid));
+/// End a program a fake-rex pane runs (R3-2, S3, N2).
+fn kill9(pid: u32, owner: &Path) {
+    crate::control::dispatch::tests::kill_pane_pid(u64::from(pid), owner);
 }
 
 impl Harness {
@@ -133,6 +133,9 @@ impl Harness {
     async fn unserved(tag: &str, world: Value, tune: impl FnOnce(&mut Settings)) -> Harness {
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-w{tag}-{}", random_id().short())));
         std::fs::create_dir_all(&dir.0).unwrap();
+        let bin = dir.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", bin.join("sleep")).unwrap();
         let work = dir.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let world_path = dir.0.join("world.json");
@@ -154,7 +157,7 @@ impl Harness {
         let w = Worker::open(&dir.0.join("worker"), settings, Arc::new(MirrorObserve(shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
         let admit = Arc::new(FakeAdmit::default());
         w.set_admit(admit.clone());
-        let h = Harness { _dir: dir, _env: env, work, world: World(world_path), shared, w, admit, control: ControlId(random_id()), seq: Mutex::new(0), tasks };
+        let h = Harness { dir, _env: env, work, world: World(world_path), shared, w, admit, control: ControlId(random_id()), seq: Mutex::new(0), tasks };
         h.until("the follower reads fake-rex", || h.w.observe.coverage() == crate::mirror::Coverage::Complete).await;
         let _ = h.w.rex.refresh().await;
         h
@@ -283,18 +286,22 @@ impl Harness {
         self.apply(Command::Activate(Activate { attempt: s.a, activation, binding: s.binding, generation: 1, intent_revision: 3, ttl_ms, launch })).await;
         activation
     }
+    fn sleep_bin(&self) -> PathBuf {
+        self.dir.0.join("bin/sleep")
+    }
+
+    /// The agent the tests start: it writes what it got, then waits in a
+    /// `sleep` symlink inside this harness's temp dir (S3).
+    fn agent(&self, out: &Path) -> Vec<String> {
+        let script = format!("echo \"run=$TEST_RUN_ID pwd=$(pwd) path=$PATH hc=${{HC_TERMINAL_ID:-none}}\" >> {}; exec '{}' 30", out.display(), self.sleep_bin().display());
+        vec!["/bin/sh".into(), "-c".into(), script]
+    }
 }
 
 struct Started {
     a: AttemptRef,
     binding: BindingId,
     correlation: CorrelationId,
-}
-
-/// The agent the tests start: it writes what it got, then waits.
-fn agent(out: &Path) -> Vec<String> {
-    let script = format!("echo \"run=$TEST_RUN_ID pwd=$(pwd) path=$PATH hc=${{HC_TERMINAL_ID:-none}}\" >> {}; exec sleep 30", out.display());
-    vec!["/bin/sh".into(), "-c".into(), script]
 }
 
 /// The whole path, end to end (§8.3, B2, N4): the pane runs the real
@@ -341,7 +348,7 @@ async fn the_wrapper_registers_activates_execs_and_clears_its_record() {
     assert!(h.w.partition.contains(&block));
 
     let out = h.work.join("agent.out");
-    let activation = h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    let activation = h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("the agent runs", || out.is_file()).await;
     let line = std::fs::read_to_string(&out).unwrap();
     assert!(line.contains(&format!("run={}", s.a.run.hex())), "{line}");
@@ -377,7 +384,7 @@ async fn a_failed_admission_sends_the_wrapper_back_for_the_same_launch() {
     let s = h.start("D-8").await;
     h.registered(&s).await;
     let out = h.work.join("agent.out");
-    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("the agent runs", || out.is_file()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(h.admit.calls.lock().unwrap().len(), 3, "two refusals, then the admission");
@@ -404,7 +411,7 @@ async fn a_lost_create_reply_is_settled_by_the_wrappers_registration() {
     assert!(matches!(&l.create, CreateOutcome::Created { block, .. } if block == &reg.block), "{:?}", l.create);
     assert_eq!(h.world.blocks().len(), 1, "one pane: no second create");
     let out = h.work.join("agent.out");
-    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("the agent runs", || out.is_file()).await;
 }
 
@@ -465,7 +472,7 @@ async fn a_wrapper_killed_after_registering_is_gone() {
     h.until("the mirror shows the wrapper", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.runs("wh", reg.pid))).await;
     h.w.sweep(Pass::Tick).await;
     assert!(h.launch(s.binding).void.is_none(), "alive: kept");
-    kill9(reg.pid);
+    kill9(reg.pid, &h.dir.0);
     h.until("the pane shows a shell", || h.world.block(&reg.block).is_some_and(|b| b["process"] == "zsh")).await;
     h.eventually("the worker sees it gone", async || {
         h.w.sweep(Pass::Tick).await;
@@ -550,7 +557,7 @@ async fn the_create_takes_the_mirrors_session_and_a_closed_one_falls_back_to_the
     let world = json!({ "sessions": [{ "session_id": "session:wh-1", "label": "wheelhouse", "windows": [] }] });
     let h = Harness::new("hint", world, |_| {}).await;
     let cwd = h.work.to_string_lossy().into_owned();
-    let argv = vec!["/bin/sleep".to_string(), "30".to_string()];
+    let argv = vec![h.sleep_bin().to_string_lossy().into_owned(), "30".to_string()];
     let place = Place::Tab;
     let req = |session, label| super::rex::CreateReq { session_label: "wheelhouse", session, label, cwd: &cwd, argv: &argv, place: &place, anchor: None, idempotency_key: None };
     assert_eq!(h.w.observe.session_id("wheelhouse").as_deref(), Some("session:wh-1"), "the mirror knows it");
@@ -730,6 +737,63 @@ fn r5_s2_fake_rex_gate_does_not_orphan_when_world_goes() {
     assert!(!ran.exists(), "the gated child ran its program after the world was gone");
 }
 
+/// S3 (review r4): fake-rex's `block close` refuses to signal a pid whose
+/// process does not belong to this world's directory, even if its command is
+/// `sleep`, and still signals one that does.
+#[test]
+fn r5_s3_fake_rex_refuses_to_kill_an_unowned_process() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wown-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    let mut outsider = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let owned_bin = dir.0.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &owned_bin).unwrap();
+    let mut owned = std::process::Command::new(&owned_bin).arg("60").spawn().unwrap();
+    std::fs::write(
+        &world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:wh",
+                "label": "wheelhouse",
+                "windows": [{
+                    "window_id": "window:1",
+                    "label": "w",
+                    "blocks": [
+                        { "block_id": "block:out", "label": "out", "cwd": "/", "process": "sleep", "pid": outsider.id(), "records": [] },
+                        { "block_id": "block:own", "label": "own", "cwd": "/", "process": "sleep", "pid": owned.id(), "records": [] }
+                    ]
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let out = std::process::Command::new(&fake).args(["block", "close", "-s", "session:wh", "block:out"]).env("WH_WORLD", &world.0).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::thread::sleep(Duration::from_millis(100));
+    let outsider_alive = outsider.try_wait().unwrap().is_none();
+    let _ = outsider.kill();
+    let _ = outsider.wait();
+    assert!(outsider_alive, "fake-rex killed a sleep process that does not belong to its test world");
+
+    let out = std::process::Command::new(&fake).args(["block", "close", "-s", "session:wh", "block:own"]).env("WH_WORLD", &world.0).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut exited = false;
+    for _ in 0..40 {
+        if owned.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !exited {
+        let _ = owned.kill();
+        let _ = owned.wait();
+    }
+    assert!(exited, "fake-rex did not signal its own test world's sleep process");
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
@@ -741,7 +805,7 @@ async fn a_rex_restore_that_leaves_a_shell_ends_through_wrapper_gone() {
     let reg = h.registered(&s).await;
     // Rex restarts: the program is gone, the pane comes back as a shell
     // with another pid, and Rex has a new instance_id.
-    kill9(reg.pid);
+    kill9(reg.pid, &h.dir.0);
     h.until("the pane shows a shell", || h.world.block(&reg.block).is_some_and(|b| b["process"] == "zsh")).await;
     h.world.edit(|w| {
         w["instance_id"] = json!("rex-boot-2");
@@ -953,7 +1017,7 @@ async fn a_refused_exec_never_runs_the_agent() {
         let s = h.start(if canceled { "D-20" } else { "D-19" }).await;
         let reg = h.registered(&s).await;
         let out = h.work.join(format!("agent-{canceled}.out"));
-        h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+        h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
         h.until("the attempt ends", || h.kinds(s.a).iter().any(|k| k == "not_admitted" || k == "stopped")).await;
         let last = h.events(s.a).last().cloned().unwrap();
         if canceled {
@@ -1151,7 +1215,7 @@ async fn deliveries_follow_deckhands_rules() {
     let s = h.start("D-24").await;
     let reg = h.registered(&s).await;
     let out = h.work.join("agent.out");
-    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("the agent runs", || out.is_file()).await;
     // The agent reports itself idle at an empty prompt, as Claude Code does.
     let screen = "● ready\n────────────────\n❯\n────────────────\n  ⏵⏵ auto mode on";
@@ -1435,9 +1499,11 @@ async fn the_osc_7501_record_is_rexs() {
     let world = World(dir.0.join("world.json"));
     std::fs::write(&world.0, json!({ "sessions": [], "exec_argv": true }).to_string()).unwrap();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let sleep_bin = dir.0.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
     let out = std::process::Command::new(&fake)
         .env("WH_WORLD", &world.0)
-        .args(["new", "wheelhouse", "-c", "/", "--window", "osc", "--json", "--", "/bin/sh", "-c", &format!("cat {}; exec sleep 5", bytes.display())])
+        .args(["new", "wheelhouse", "-c", "/", "--window", "osc", "--json", "--", "/bin/sh", "-c", &format!("cat {}; exec '{}' 5", bytes.display(), sleep_bin.display())])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1456,7 +1522,7 @@ async fn the_osc_7501_record_is_rexs() {
     }
     assert!(made["owner"]["pid"].is_u64() && made["owner"]["name"].is_string());
     if let Some(pid) = world.blocks().first().and_then(|b| b["pid"].as_u64()) {
-        kill9(pid as u32);
+        kill9(pid as u32, &dir.0);
     }
 }
 
@@ -1552,7 +1618,7 @@ async fn r2_consumed_unadmitted(h: &Harness, label: &str) -> (Started, WrapperRe
     let s = h.start(label).await;
     let reg = h.registered(&s).await;
     let out = h.work.join(format!("{label}.out"));
-    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("its Launch is consumed, its admission failing", || {
         h.launch(s.binding).activation.is_some_and(|a| a.consumed_at.is_some() && matches!(a.exec, Some(ExecReport::Admitting)))
     })
@@ -1654,7 +1720,7 @@ async fn r2_c2_a_fenced_launch_never_ends_through_wrapper_gone() {
     h.until("the mirror shows the wrapper", || matches!(h.w.observe.pane(&reg.block), Seen::Here(p) if p.runs("wh", reg.pid))).await;
     h.world.edit(|w| w["fail_close"] = json!(100));
     h.apply(Command::Cancel(Cancel { attempt: s.a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true })).await;
-    kill9(reg.pid);
+    kill9(reg.pid, &h.dir.0);
     h.until("its pane closes with its program", || h.world.block(&reg.block).is_none()).await;
     h.eventually("the sweep ends it", async || {
         h.w.sweep(Pass::Tick).await;
@@ -2105,7 +2171,7 @@ async fn r3_r2_4_a_cancel_during_the_create_then_a_restart_ends_with_proof() {
     h.w.apply(h.control, &cancel).await.unwrap();
     // The restart: a new boot on the same journal, nothing in memory.
     let w2 =
-        Worker::open(&h._dir.0.join("worker"), h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
+        Worker::open(&h.dir.0.join("worker"), h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
     let l = w2.read(|t| t.launch(binding, 1)).unwrap().unwrap();
     assert!(l.fenced && l.block().is_none() && matches!(l.create, CreateOutcome::Pending), "fenced, its create's reply never journaled");
     for pass in [super::recover::Pass::Boot, super::recover::Pass::RexRestart, super::recover::Pass::One, super::recover::Pass::Tick] {
@@ -2406,7 +2472,7 @@ async fn probe_r3_an_embedded_agent_whose_cancel_close_failed_is_closed_again() 
     let s = h.start("D-93").await;
     h.registered(&s).await;
     let out = h.work.join("agent.out");
-    h.activate(&s, &agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
+    h.activate(&s, &h.agent(&out).iter().map(String::as_str).collect::<Vec<_>>(), 60_000).await;
     h.until("the agent runs", || out.is_file()).await;
     let block = h.launch(s.binding).block().unwrap().to_string();
     h.world.edit(|w| w["fail_close"] = json!(1));
@@ -2536,7 +2602,7 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     let s = Started { a, binding, correlation };
     h.registered(&s).await;
     let out = root.0.join("agent.out");
-    let launch = Launch { argv: agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
+    let launch = Launch { argv: h.agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
     h.apply(Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch })).await;
     h.until("the agent runs", || out.is_file()).await;
     let line = std::fs::read_to_string(&out).unwrap();

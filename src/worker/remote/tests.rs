@@ -220,7 +220,7 @@ impl Drop for Mac {
         }
         for b in self.world.blocks(None) {
             if let Some(pid) = b["pid"].as_u64() {
-                crate::control::dispatch::tests::kill_pane_pid(pid);
+                crate::control::dispatch::tests::kill_pane_pid(pid, &self.dir.0);
             }
         }
     }
@@ -233,8 +233,10 @@ impl Mac {
         let bin = dir.0.join("bin");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
+        let sleep_bin = bin.join("sleep");
+        std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
         let agent = bin.join("claude");
-        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec sleep 600\n", dir.0.join("ran").display())).unwrap();
+        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec '{}' 600\n", dir.0.join("ran").display(), sleep_bin.display())).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let world_path = dir.0.join("world.json");
@@ -308,7 +310,7 @@ impl Mac {
     pub(crate) fn quit(&self, block: &str) {
         let pid = self.world.blocks(None).into_iter().find(|b| b["block_id"] == block).and_then(|b| b["pid"].as_u64()).expect("the pane runs a process");
         assert!(pid <= 99_999, "a real process");
-        crate::control::dispatch::tests::kill_pane_pid(pid);
+        crate::control::dispatch::tests::kill_pane_pid(pid, &self.dir.0);
     }
 }
 

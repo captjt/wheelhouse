@@ -1005,7 +1005,7 @@ impl StartHub {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let pid = pid.unwrap_or_else(|| panic!("{}'s stand-in agent never ran: {:?}", self.name, self.panes()));
-        crate::control::dispatch::tests::kill_pane_pid(pid);
+        crate::control::dispatch::tests::kill_pane_pid(pid, &self.dir);
         for _ in 0..200 {
             if self.panes().is_empty() {
                 break;

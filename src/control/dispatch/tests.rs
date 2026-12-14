@@ -75,11 +75,24 @@ impl World {
     }
 }
 
-/// Whether `ps` says a process is a stand-in pane program (`wh __activate`,
-/// `sleep`, `claude`, or a test `/bin/sh` running one) and never an
-/// unrelated process that reused the pid (R3-2).
-fn is_pane_program(comm: &str, args: &str) -> bool {
-    let base = comm.trim().rsplit('/').next().unwrap_or("");
+/// Whether a `ps -ww -o ucomm=,args=` line names a stand-in pane program
+/// owned by `owner` (`wh __activate`, `sleep`, `claude`, or a test `/bin/sh`
+/// running one, with `owner` in its args) and never an unrelated process or
+/// real `claude` that reused the pid (R3-2, S3, N2).
+fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
+    let line = ps_line.trim();
+    let Some((comm, args)) = line.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let args = args.trim_start();
+    let Some(owner) = owner.to_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let owned = args.contains(&format!("{owner}/")) || args.split_whitespace().any(|t| t == owner);
+    if !owned {
+        return false;
+    }
+    let base = comm.rsplit('/').next().unwrap_or("");
     match base {
         "sleep" | "claude" => true,
         "wh" => args.split_whitespace().any(|a| a == "__activate"),
@@ -88,28 +101,22 @@ fn is_pane_program(comm: &str, args: &str) -> bool {
     }
 }
 
-/// End a program a fake-rex pane runs (R3-2). Never a pid above 99,999
-/// (fake-rex's synthetic shell pids), and only when `ps` shows it still
-/// runs a stand-in pane program, never an unrelated process that reused
-/// the pid.
-pub(crate) fn kill_pane_pid(pid: u64) {
+/// End a program a fake-rex pane runs (R3-2, S3, N2). Never a pid above
+/// 99,999 (fake-rex's synthetic shell pids), and only when a single `ps`
+/// call (`ucomm=,args=`, avoiding macOS 16-column path truncation of `comm=`)
+/// shows it still runs a stand-in pane program owned by `owner`.
+pub(crate) fn kill_pane_pid(pid: u64, owner: &Path) {
     if pid == 0 || pid > 99_999 {
         return;
     }
     let id = pid.to_string();
-    let Ok(comm) = std::process::Command::new("ps").args(["-ww", "-o", "comm=", "-p", &id]).output() else {
+    let Ok(out) = std::process::Command::new("ps").args(["-ww", "-o", "ucomm=,args=", "-p", &id]).output() else {
         return;
     };
-    if !comm.status.success() {
+    if !out.status.success() {
         return;
     }
-    let Ok(args) = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &id]).output() else {
-        return;
-    };
-    if !args.status.success() {
-        return;
-    }
-    if !is_pane_program(&String::from_utf8_lossy(&comm.stdout), &String::from_utf8_lossy(&args.stdout)) {
+    if !is_pane_program(&String::from_utf8_lossy(&out.stdout), owner) {
         return;
     }
     let _ = std::process::Command::new("kill").arg("-9").arg(id).status();
@@ -137,7 +144,7 @@ impl Drop for Scratch {
         }
         for b in self.world.blocks(None) {
             if let Some(pid) = b["pid"].as_u64() {
-                kill_pane_pid(pid);
+                kill_pane_pid(pid, &self.dir.0);
             }
         }
         // What opened on a Rex host is remembered process-wide as that
@@ -175,8 +182,10 @@ impl Scratch {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         // The agent: says where it ran and with what, then waits as one does.
+        let sleep_bin = bin.join("sleep");
+        std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
         let agent = bin.join("claude");
-        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec sleep 600\n", dir.0.join("ran").display())).unwrap();
+        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec '{}' 600\n", dir.0.join("ran").display(), sleep_bin.display())).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let world_path = dir.0.join("world.json");
@@ -1412,31 +1421,51 @@ fn t12_a_cancel_at_every_phase_ends_once() {
     }
 }
 
-/// R3-2 (M1-F): `kill_pane_pid` checks the pid's command before signaling it,
-/// so a reused pid never kills an unrelated process (like `bash`, `jq` or `wh serve`).
+/// R3-2, S3, N2 (M1-F): `kill_pane_pid` checks both the pid's command and
+/// test ownership in one `ps` call before signaling it, so a reused pid never
+/// kills an unrelated process, a real `claude`, or another test's stand-in.
 #[test]
 fn r3_2_kill_pane_pid_checks_the_command_before_killing() {
-    assert!(is_pane_program("/bin/sleep", "/bin/sleep 600"));
-    assert!(is_pane_program("/tmp/real/claude", "/tmp/real/claude 3600"));
-    assert!(is_pane_program("/tmp/wh", "/tmp/wh __activate --correlation c1 --socket /tmp/w.sock"));
-    assert!(is_pane_program("/bin/sh", "/bin/sh -c exec sleep 30"));
-    assert!(is_pane_program("/bin/sh", "/bin/sh /tmp/bin/claude --arg"));
-    assert!(!is_pane_program("/bin/bash", "/bin/bash scripts/fake-rex run"));
-    assert!(!is_pane_program("/usr/bin/jq", "jq -c . world.json"));
-    assert!(!is_pane_program("/tmp/wh", "/tmp/wh serve"));
-    assert!(!is_pane_program("/bin/cat", "/bin/cat"));
+    let owner = Path::new("/tmp/wh-test-own");
+    assert!(is_pane_program("sleep /tmp/wh-test-own/bin/sleep 600", owner));
+    assert!(is_pane_program("sleep /tmp/wh-test-own/real/claude 3600", owner));
+    assert!(is_pane_program("wh /tmp/wh __activate --correlation c1 --socket /tmp/wh-test-own/w.sock", owner));
+    assert!(is_pane_program("sh /bin/sh -c exec /tmp/wh-test-own/bin/sleep 30", owner));
+    assert!(is_pane_program("sh /bin/sh /tmp/wh-test-own/bin/claude --arg", owner));
+    assert!(!is_pane_program("sleep /bin/sleep 600", owner), "unowned sleep");
+    assert!(!is_pane_program("claude /usr/local/bin/claude --resume x", owner), "real claude");
+    assert!(!is_pane_program("wh /tmp/wh __activate --correlation c1 --socket /tmp/wh-other/w.sock", owner), "other test wrapper");
+    assert!(!is_pane_program("sleep /tmp/wh-test-owner/bin/sleep 600", owner), "prefix collision");
+    assert!(!is_pane_program("bash /bin/bash scripts/fake-rex run /tmp/wh-test-own/world.json", owner));
+    assert!(!is_pane_program("jq jq -c . /tmp/wh-test-own/world.json", owner));
+    assert!(!is_pane_program("wh /tmp/wh serve /tmp/wh-test-own", owner));
+    assert!(!is_pane_program("cat /bin/cat /tmp/wh-test-own/f", owner));
+
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-killown-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
 
     // An unrelated live process isn't killed.
     let mut unrelated = std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
-    kill_pane_pid(u64::from(unrelated.id()));
+    kill_pane_pid(u64::from(unrelated.id()), &dir.0);
     std::thread::sleep(Duration::from_millis(50));
     assert!(unrelated.try_wait().unwrap().is_none(), "unrelated process must not be killed");
     let _ = unrelated.kill();
     let _ = unrelated.wait();
 
-    // A stand-in pane program (`sleep`) is killed.
-    let mut standin = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    kill_pane_pid(u64::from(standin.id()));
+    // Even a bare `/bin/sleep` outside this test's dir isn't killed (S3).
+    let mut outsider = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    kill_pane_pid(u64::from(outsider.id()), &dir.0);
+    std::thread::sleep(Duration::from_millis(50));
+    let alive = outsider.try_wait().unwrap().is_none();
+    let _ = outsider.kill();
+    let _ = outsider.wait();
+    assert!(alive, "unowned /bin/sleep must not be killed");
+
+    // A stand-in pane program owned by this test dir IS killed.
+    let owned_sleep = dir.0.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &owned_sleep).unwrap();
+    let mut standin = std::process::Command::new(&owned_sleep).arg("60").spawn().unwrap();
+    kill_pane_pid(u64::from(standin.id()), &dir.0);
     let status = standin.wait().unwrap();
-    assert!(!status.success(), "stand-in sleep should be killed");
+    assert!(!status.success(), "owned stand-in sleep should be killed");
 }
