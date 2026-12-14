@@ -488,6 +488,7 @@ async fn a_run_reads_with_its_attempts_binding_and_what_it_permits() {
 #[tokio::test]
 async fn a_get_has_an_etag_and_honors_if_none_match() {
     let mut c = core();
+    c.clock = Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
     let acc = accept::submit_in(&mut c, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
     let shared = Shared::new(c);
     let app = crate::server::router(shared.clone());

@@ -86,8 +86,9 @@ async fn workers_are_served_in_full_as_the_feed_serves_them() {
     assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (404, Some("not_found")));
 }
 
-/// §23.1: `GET /api/v1/runs/{run}` adds the run's allocations, what each
-/// attempt holds; a command's 200 carries the run object as before.
+/// §23.1: `GET /api/v1/runs/{run}` adds the run's `placement` (`Explanation`)
+/// and `allocations`, what each attempt holds; a command's 200 carries the
+/// run object as before.
 #[tokio::test]
 async fn a_run_shows_its_allocations() {
     let mut c = core();
@@ -96,8 +97,58 @@ async fn a_run_shows_its_allocations() {
     let (st, v) = get(&shared, &format!("/api/v1/runs/{}", crate::enc(&acc.alias))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["allocations"], json!([{ "attempt": { "run": me.run.hex(), "n": 1 }, "class": cs::slot_class(worker()), "amount": 1, "state": "claimed" }]));
+    assert_eq!(v["placement"]["run"].as_str(), Some(me.run.hex().as_str()), "{v}");
+    assert_eq!(v["placement"]["stage"].as_str(), Some("placed"), "{v}");
     assert_eq!(v["permitted"], json!(["cancel"]));
     assert_eq!((v["project"].as_str(), v["priority"].as_str()), (Some("folder:/Users/you/git/api"), Some("interactive")), "RunState's M3 fields");
+}
+
+/// §23.1, §24.1, §28.4: `control::placement::routes()` is mounted in
+/// `server::router`, and `GET /api/v1/runs/{run}` carries the same live
+/// `Explanation` as `GET /api/v1/runs/{run}/placement`.
+#[tokio::test]
+async fn placement_routes_are_mounted_and_match_the_runs_placement_field() {
+    let mut c = core();
+    c.clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
+    let queued = accept::submit_in(&mut c, &submission(spec_a(), "d799ea38df6c4621924c0e6580551bf0")).unwrap();
+    let shared = Shared::new(c);
+
+    // GET /api/v1/runs/{run} carries the live placement explanation.
+    let (st, shown) = get(&shared, &format!("/api/v1/runs/{}", queued.run.short())).await;
+    assert_eq!(st, StatusCode::OK, "{shown}");
+    let (st, why) = get(&shared, &format!("/api/v1/runs/{}/placement", crate::enc(&queued.alias))).await;
+    assert_eq!(st, StatusCode::OK, "{why}");
+    assert_eq!(shown["placement"], why);
+    assert_eq!(why["run"].as_str(), Some(queued.run.hex().as_str()));
+    assert_eq!(why["candidates"][0]["label"].as_str(), Some("mbp"));
+    assert_eq!(why["candidates"][0]["eligible"], json!(true));
+
+    // POST /api/v1/placement/preview answers an Explanation and accepts nothing.
+    let before: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs", [], |r| r.get(0)).unwrap();
+    let preview_body = json!({
+        "spec": {
+            "v": 1,
+            "target": { "kind": "new_docket" },
+            "role": { "kind": "agent" },
+            "agent": { "app": "claude-code" },
+            "workspace": { "kind": "folder", "path": "/Users/you/git/api" },
+            "placement": { "mode": "pin", "worker": worker() }
+        }
+    });
+    let (st, prev) = call(&shared, "POST", "/api/v1/placement/preview", preview_body).await;
+    assert_eq!(st, StatusCode::OK, "{prev}");
+    assert!(prev.get("run").is_none(), "a preview names no run: {prev}");
+    assert!(prev["text"].as_str().unwrap_or("").starts_with("Would start on mbp"), "{prev}");
+    let after: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, before, "preview accepts nothing");
+
+    // GET /api/v1/placement/targets?docket=... answers PlacementTargets.
+    let (st, t) = get(&shared, &format!("/api/v1/placement/targets?docket={}", queued.docket)).await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(t["targets"][0]["kind"].as_str(), Some("auto"), "{t}");
+    assert_eq!(t["targets"][1]["kind"].as_str(), Some("worker"), "{t}");
+    assert_eq!(t["targets"][1]["label"].as_str(), Some("This Mac"), "{t}");
+    assert_eq!(t["default"], json!({ "kind": "worker", "worker": worker().hex() }), "{t}");
 }
 
 /// §23.1's `wh run ls --project P --worker W --status queued`: the list

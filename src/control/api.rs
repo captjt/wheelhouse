@@ -299,11 +299,21 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
 // ---- GET /api/v1/runs/{run} and the list ---------------------------------------------
 
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
-    let res = read(&shared, |c| {
+    let settings = super::dispatch::Settings::now();
+    let (facts, readers) = {
+        let core = shared.lock();
+        (super::dispatch::facts(&core), core.store.readers())
+    };
+    let go = |c: &Connection| {
         let id = find_run(c, &run)?;
         cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        Ok((id, shown(c, id)?))
-    });
+        Ok((id, shown(c, &facts, &settings, id)?))
+    };
+    let res = match readers.read(go) {
+        Ok(Some(r)) => Ok(r),
+        Ok(None) => go(shared.lock().store.conn()),
+        Err(e) => Err(e),
+    };
     match res {
         Ok((id, v)) => {
             // An alias both hubs gave (a docket whose pen moved between them)
@@ -342,13 +352,14 @@ fn view(c: &Connection, id: RunId) -> Result<crate::control::views::RunObject> {
     crate::control::views::run_object(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))
 }
 
-/// `GET /api/v1/runs/{run}` (§23.1): the run object, plus its allocations
-/// (`[{attempt, class, amount, state}]`, §23.2): what each attempt holds
-/// and whether it's still charged.
-fn shown(c: &Connection, id: RunId) -> Result<Value> {
+/// `GET /api/v1/runs/{run}` (§23.1): the run object, plus its `placement`
+/// (`Explanation`, §18.10) and `allocations` (`[{attempt, class, amount, state}]`,
+/// §23.2): what each attempt holds and whether it's still charged.
+fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispatch::Settings, id: RunId) -> Result<Value> {
     let mut v = serde_json::to_value(view(c, id)?)?;
     let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
     v["allocations"] = json!(allocations);
+    v["placement"] = serde_json::to_value(super::placement::explain_on(c, facts, settings, &id.hex())?)?;
     Ok(v)
 }
 
