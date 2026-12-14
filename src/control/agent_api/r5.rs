@@ -324,3 +324,13 @@ async fn r5_sd_wrapper_routes_fail_closed_on_socket_without_peer_pid() {
         }
     }
 }
+
+/// r5-N1: constant-time bearer comparison.
+#[test]
+fn r5_n1_constant_time_bearer_eq() {
+    use crate::worker::local::ct_eq;
+    assert!(ct_eq(b"whrun1_abcdef", b"whrun1_abcdef"));
+    assert!(!ct_eq(b"whrun1_abcdef", b"whrun1_abcdeg"));
+    assert!(!ct_eq(b"whrun1_abcdef", b"whrun1_abcde"));
+    assert!(ct_eq(b"", b""));
+}

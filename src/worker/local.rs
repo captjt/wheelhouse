@@ -870,6 +870,19 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
     }
 }
 
+/// Constant-time equality over two byte slices (r5-N1): compares every byte
+/// when lengths match to avoid timing leaks on the local bearer token.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 impl Agents {
     async fn handle(&self, req: axum::extract::Request) -> Response {
         use axum::extract::ConnectInfo;
@@ -904,7 +917,7 @@ impl Agents {
             .map(str::trim)
             .unwrap_or_default()
             .to_string();
-        if bearer != own {
+        if !ct_eq(bearer.as_bytes(), own.as_bytes()) {
             return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
         }
         // Validate the path and rebuild known routes from parsed segments
