@@ -13,6 +13,7 @@ struct InboxScreen: View {
     @State private var showSnoozed = false
     @State private var revisingRow: (msgId: Int, option: String)?
     @State private var replyingRowId: String?
+    @State private var inboxRunAction: (runId: String, action: RunAction?)?
 
     var body: some View {
         let snoozeStore = InboxSnoozeStore.shared
@@ -184,7 +185,10 @@ struct InboxScreen: View {
             if !concerns.isEmpty {
                 Section {
                     ForEach(concerns) { c in
-                        ConcernRow(c: c)
+                        ConcernRow(c: c, onRunAction: { runId, action in
+                            nav.select(c.id, in: .inbox)
+                            inboxRunAction = (runId, action)
+                        })
                             .tag(c.id)
                             .swipeActions(edge: .trailing) { concernSwipe(c) }
                     }
@@ -222,8 +226,13 @@ struct InboxScreen: View {
     private func inboxDetail(concern: Concern?, current: InboxItem?, concerns: [Concern]) -> some View {
         if let c = concern ?? (current == nil ? concerns.first : nil) {
             if c.kind == "quarantined", c.remoteQuarantinedWords == nil, let runId = c.targetRunId {
+                let selectedAction = Binding<RunAction?>(
+                    get: { inboxRunAction?.runId == runId ? inboxRunAction?.action : nil },
+                    set: { next in inboxRunAction = next.map { (runId, $0) } }
+                )
                 RunDetailView(
                     runId: runId,
+                    externalAction: selectedAction,
                     onOpenDocket: c.docket.flatMap { id in store.docket(id) != nil ? { nav.show($0, store: store) } : nil }
                 )
                 .id("run:\(runId)")
@@ -797,6 +806,7 @@ struct InboxHeader<Icon: View>: View {
 /// Something worth a look: what it is, on which docket, and since when.
 struct ConcernRow: View {
     let c: Concern
+    var onRunAction: ((String, RunAction?) -> Void)? = nil
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
 
@@ -839,14 +849,21 @@ struct ConcernRow: View {
                             .foregroundStyle(K.muted)
                             .lineLimit(2)
                     } else if let runId = c.targetRunId {
-                        HStack(spacing: 6) {
-                            Button("Inspect") { nav.openRun(runId) }
-                            if c.prefersResolve {
-                                Button("Resolve") { nav.openRun(runId, action: .resolve) }
+                        let openRun: (RunAction?) -> Void = { action in
+                            if let onRunAction {
+                                onRunAction(runId, action)
                             } else {
-                                Button("Retry") { nav.openRun(runId, action: .retry) }
+                                nav.openRun(runId, action: action)
                             }
-                            Button("Mark lost") { nav.openRun(runId, action: .markLost) }
+                        }
+                        HStack(spacing: 6) {
+                            Button("Inspect") { openRun(nil) }
+                            if c.prefersResolve {
+                                Button("Resolve") { openRun(.resolve) }
+                            } else {
+                                Button("Retry") { openRun(.retry) }
+                            }
+                            Button("Mark lost") { openRun(.markLost) }
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)

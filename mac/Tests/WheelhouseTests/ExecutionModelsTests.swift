@@ -408,3 +408,24 @@ private func decode<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
     let roundTrip = try JSONDecoder().decode(RuntimeCoverage.self, from: try JSONEncoder().encode(cov))
     #expect(roundTrip == cov)
 }
+
+@Test func runStateShortProjectFormatsFolderAndRepoKeys() {
+    let base = { (project: String?) in
+        RunState(
+            run: "r1",
+            alias: "D-1/r1",
+            docket: "D-1",
+            role: RoleSpec(kind: "agent"),
+            desired: .run,
+            status: .queued,
+            revision: 1,
+            project: project,
+            createdAt: "2026-12-13T10:00:00Z",
+            updatedAt: "2026-12-13T10:00:00Z"
+        )
+    }
+    #expect(base("folder:/private/var/folders/ab/cd/T/tmp.123/work").shortProject == "work")
+    #expect(base("folder:/Users/you/git/api/").shortProject == "api")
+    #expect(base("repo:acme/api").shortProject == "acme/api")
+    #expect(base(nil).shortProject == nil)
+}

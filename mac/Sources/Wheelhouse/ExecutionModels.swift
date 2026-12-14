@@ -660,6 +660,23 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         return attempts.last
     }
 
+    /// Short display form of `project`: `owner/name` for `repo:...`, last path
+    /// component for `folder:...`, or the raw value if neither prefix is used.
+    var shortProject: String? {
+        guard let project, !project.isEmpty else { return nil }
+        if project.hasPrefix("repo:") {
+            let rest = String(project.dropFirst("repo:".count))
+            return rest.isEmpty ? nil : rest
+        }
+        if project.hasPrefix("folder:") {
+            let path = String(project.dropFirst("folder:".count))
+            let trimmed = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+            let name = (trimmed as NSString).lastPathComponent
+            return name.isEmpty ? trimmed : name
+        }
+        return project
+    }
+
     /// Queue explanation line for a queued run, falling back to formatted code words.
     var queueWords: String? {
         guard let queue else { return nil }

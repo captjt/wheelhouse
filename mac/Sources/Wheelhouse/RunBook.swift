@@ -48,7 +48,6 @@ final class RunBook {
     private(set) var runs: [String: RunState] = [:]
     private(set) var workers: [String: WorkerView] = [:]
     private(set) var pools: [String: PoolView] = [:]
-    private(set) var docketHints: [String: DocketHint] = [:]
 
     private(set) var cursor: String?
     private(set) var lastSeq: UInt64 = 0
@@ -180,34 +179,42 @@ final class RunBook {
         }
     }
 
-    private func sleepOrWake(seconds: Double) async {
+    func sleepOrWake(seconds: Double) async {
         if pendingWake {
             pendingWake = false
             return
         }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try? await Task.sleep(for: .seconds(seconds))
-            }
-            group.addTask { @MainActor [weak self] in
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    guard let self else {
-                        cont.resume()
-                        return
-                    }
-                    if self.pendingWake {
-                        self.pendingWake = false
-                        cont.resume()
-                    } else {
-                        self.wakeContinuation = cont
-                    }
+        var timer: Task<Void, Never>?
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if self.pendingWake || Task.isCancelled {
+                    self.pendingWake = false
+                    cont.resume()
+                    return
+                }
+                self.wakeContinuation = cont
+                timer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(seconds))
+                    self?.resumeWake()
                 }
             }
-            await group.next()
-            group.cancelAll()
-            resumeWake()
-            pendingWake = false
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeWake()
+            }
         }
+        timer?.cancel()
+        pendingWake = false
+    }
+
+    /// Compute retry sleep with jitter, honoring a server-supplied `retry_after_ms`.
+    static func backoffSeconds(base: Double, retryAfterMs: UInt64?, jitterUnit: Double) -> Double {
+        let u = min(max(jitterUnit, 0.0), 1.0)
+        if let ms = retryAfterMs, ms > 0 {
+            let floor = Double(ms) / 1000.0
+            return floor + 0.25 * u
+        }
+        return base * (0.8 + 0.4 * u)
     }
 
     private func runLoop() async {
@@ -231,7 +238,14 @@ final class RunBook {
                 continue
             } catch {
                 self.error = Self.errorMessage(error)
-                await sleepOrWake(seconds: backoff)
+                let retryAfterMs: UInt64?
+                if case let FeedSyncError.http(status, _, ms) = error, status == 503 || status == 429 {
+                    retryAfterMs = ms
+                } else {
+                    retryAfterMs = nil
+                }
+                let wait = Self.backoffSeconds(base: backoff, retryAfterMs: retryAfterMs, jitterUnit: Double.random(in: 0 ... 1))
+                await sleepOrWake(seconds: wait)
                 backoff = min(backoff * 2, 10.0)
             }
         }
@@ -267,7 +281,6 @@ final class RunBook {
         runs.removeAll()
         workers.removeAll()
         pools.removeAll()
-        docketHints.removeAll()
         subjectSeq.removeAll()
         runVersions.removeAll()
         feedRunVersions.removeAll()
@@ -287,13 +300,12 @@ final class RunBook {
         var stagedRuns: [String: RunState] = [:]
         var stagedWorkers: [String: WorkerView] = [:]
         var stagedPools: [String: PoolView] = [:]
-        var stagedDockets: [String: DocketHint] = [:]
         var stagedSeq: [String: UInt64] = [:]
         var stagedRunVersions: [String: Int] = [:]
         var stagedFeedRunVersions: [String: Int] = [:]
 
         repeat {
-            var path = "/api/v1/snapshot?kinds=run,worker,pool,docket&limit=200"
+            var path = "/api/v1/snapshot?kinds=run,worker,pool&limit=200"
             if let token = nextPageToken {
                 path += "&page=\(Self.queryEncode(token))"
             }
@@ -303,9 +315,10 @@ final class RunBook {
                 throw FeedSyncError.cursorExpired
             }
             guard (200 ..< 300).contains(res.status) else {
-                throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+                let err = Self.decodeApiError(res)
+                throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
             }
-            let page = try JSONDecoder().decode(FeedSnapshotPage.self, from: res.data)
+            let page = try await Self.decodeOffMain(FeedSnapshotPage.self, from: res.data)
             guard gen == generation else { return }
             snapCursor = page.cursor
             for item in page.items {
@@ -323,9 +336,7 @@ final class RunBook {
                         stagedWorkers[w.worker] = w
                     case let .pool(p):
                         stagedPools[p.name] = p
-                    case let .docket(d):
-                        stagedDockets[d.docket] = d
-                    case .ignored, nil:
+                    case .docket, .ignored, nil:
                         break
                     }
                 case .remove:
@@ -333,8 +344,7 @@ final class RunBook {
                     case let .run(id): stagedRuns.removeValue(forKey: id)
                     case let .worker(id): stagedWorkers.removeValue(forKey: id)
                     case let .pool(name): stagedPools.removeValue(forKey: name)
-                    case let .docket(id): stagedDockets.removeValue(forKey: id)
-                    case .provider, .other: break
+                    case .docket, .provider, .other: break
                     }
                 case .other:
                     break
@@ -350,8 +360,7 @@ final class RunBook {
                         case let .run(id): stagedRuns.removeValue(forKey: id)
                         case let .worker(id): stagedWorkers.removeValue(forKey: id)
                         case let .pool(name): stagedPools.removeValue(forKey: name)
-                        case let .docket(id): stagedDockets.removeValue(forKey: id)
-                        case .provider, .other: break
+                        case .docket, .provider, .other: break
                         }
                     }
                 }
@@ -362,7 +371,6 @@ final class RunBook {
         runs = stagedRuns
         workers = stagedWorkers
         pools = stagedPools
-        docketHints = stagedDockets
         subjectSeq = stagedSeq
         runVersions = stagedRunVersions
         feedRunVersions = stagedFeedRunVersions
@@ -387,7 +395,7 @@ final class RunBook {
         guard let currentCursor = cursor else {
             throw FeedSyncError.cursorExpired
         }
-        var path = "/api/v1/changes?cursor=\(Self.queryEncode(currentCursor))&limit=500&kinds=run,worker,pool,docket"
+        var path = "/api/v1/changes?cursor=\(Self.queryEncode(currentCursor))&limit=500&kinds=run,worker,pool"
         if waitMs > 0 {
             path += "&wait_ms=\(min(waitMs, 25_000))"
         }
@@ -397,9 +405,10 @@ final class RunBook {
             throw FeedSyncError.cursorExpired
         }
         guard (200 ..< 300).contains(res.status) else {
-            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
         }
-        let page = try JSONDecoder().decode(FeedChangesPage.self, from: res.data)
+        let page = try await Self.decodeOffMain(FeedChangesPage.self, from: res.data)
         guard gen == generation else { return (false, false) }
         var appliedAny = false
         for change in page.changes {
@@ -450,10 +459,7 @@ final class RunBook {
             case let .pool(p):
                 pools[p.name] = p
                 return true
-            case let .docket(d):
-                docketHints[d.docket] = d
-                return true
-            case .ignored, nil:
+            case .docket, .ignored, nil:
                 return false
             }
         case .remove:
@@ -471,10 +477,7 @@ final class RunBook {
             case let .pool(name):
                 pools.removeValue(forKey: name)
                 return true
-            case let .docket(id):
-                docketHints.removeValue(forKey: id)
-                return true
-            case .provider, .other:
+            case .docket, .provider, .other:
                 return false
             }
         case .other:
@@ -500,9 +503,7 @@ final class RunBook {
             return workers.removeValue(forKey: id) != nil
         case let .pool(name):
             return pools.removeValue(forKey: name) != nil
-        case let .docket(id):
-            return docketHints.removeValue(forKey: id) != nil
-        case .provider, .other:
+        case .docket, .provider, .other:
             return false
         }
     }
@@ -558,7 +559,7 @@ final class RunBook {
         guard let res = try? await transport.get(path, longPoll: false),
               gen == generation,
               (200 ..< 300).contains(res.status),
-              let page = try? JSONDecoder().decode(RunsListResponse.self, from: res.data),
+              let page = try? await Self.decodeOffMain(RunsListResponse.self, from: res.data),
               gen == generation
         else { return }
         var changed = false
@@ -590,23 +591,14 @@ final class RunBook {
         let path = "/api/v1/runs/\(Self.pathEncode(id))"
         let res = try await transport.get(path, longPoll: false)
         guard (200 ..< 300).contains(res.status) else {
-            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
         }
-        let detail = try JSONDecoder().decode(RunDetailResponse.self, from: res.data)
+        let detail = try await Self.decodeOffMain(RunDetailResponse.self, from: res.data)
         if gen == generation, (subjectSeq["run:\(id)"] ?? 0) == seqBefore {
             mergeRun(detail.run, fromCommand: false)
         }
         return detail
-    }
-
-    /// Read a run's live placement explanation (`GET /api/v1/runs/{run}/placement`).
-    func fetchPlacement(_ id: String) async throws -> Explanation {
-        let path = "/api/v1/runs/\(Self.pathEncode(id))/placement"
-        let res = try await transport.get(path, longPoll: false)
-        guard (200 ..< 300).contains(res.status) else {
-            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
-        }
-        return try JSONDecoder().decode(Explanation.self, from: res.data)
     }
 
     /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
@@ -619,7 +611,7 @@ final class RunBook {
         guard let res = try? await transport.get("/api/v1/workers", longPoll: false),
               gen == generation,
               (200 ..< 300).contains(res.status),
-              let list = try? JSONDecoder().decode(WorkersListResponse.self, from: res.data),
+              let list = try? await Self.decodeOffMain(WorkersListResponse.self, from: res.data),
               gen == generation
         else { return }
         var changed = false
@@ -760,8 +752,14 @@ final class RunBook {
         return ApiErrorBody(code: "unknown", message: raw.isEmpty ? "The hub answered \(res.status)." : raw)
     }
 
+    private nonisolated static func decodeOffMain<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
+        try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(type, from: data)
+        }.value
+    }
+
     private static func errorMessage(_ error: Error) -> String {
-        if case let FeedSyncError.http(_, msg) = error { return msg }
+        if case let FeedSyncError.http(_, msg, _) = error { return msg }
         if let h = error as? HubError { return h.message }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain, [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorCannotFindHost].contains(ns.code) {
@@ -781,5 +779,5 @@ final class RunBook {
 
 enum FeedSyncError: Error, Equatable {
     case cursorExpired
-    case http(status: Int, message: String)
+    case http(status: Int, message: String, retryAfterMs: UInt64? = nil)
 }

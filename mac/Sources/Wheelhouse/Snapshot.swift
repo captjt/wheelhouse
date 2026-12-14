@@ -268,6 +268,17 @@ enum Snapshot {
                 WorkersNav.shared.selectedWorkerId = target?.worker
             }
         },
+        Shot(name: "inbox-attention", place: .inbox, optIn: true) { nav in
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let target = Store.shared.concerns.first { $0.kind == "quarantined" }
+                    ?? Store.shared.concerns.first { $0.kind == "worker" || $0.kind == "fleet" }
+                    ?? Store.shared.concerns.first
+                if let id = target?.id {
+                    nav.select(id, in: .inbox)
+                }
+            }
+        },
     ]
 
     /// Scroll the docket to a section, once it's there.

@@ -294,8 +294,10 @@ private struct WorkerCard: View {
                     ForEach(actions) { action in
                         let view = worker.actionView(action)
                         if view.destructive {
-                            Button(view.label, role: .destructive) { asking = action }
-                                .controlSize(.small)
+                            Button(role: .destructive) { asking = action } label: {
+                                Text(view.label).foregroundStyle(K.error)
+                            }
+                            .controlSize(.small)
                         } else {
                             Button(view.label) { asking = action }
                                 .controlSize(.small)

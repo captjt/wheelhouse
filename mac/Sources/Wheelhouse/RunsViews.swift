@@ -177,6 +177,7 @@ struct RunDetailSheet: View {
 struct RunDetailView: View {
     let runId: String
     var initialAction: RunAction? = nil
+    var externalAction: Binding<RunAction?>? = nil
     var onOpenDocket: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
@@ -186,12 +187,19 @@ struct RunDetailView: View {
     @State private var loading = false
     @State private var asking: RunAction?
 
-    init(runId: String, initialAction: RunAction? = nil, onOpenDocket: ((String) -> Void)? = nil, onClose: (() -> Void)? = nil) {
+    init(
+        runId: String,
+        initialAction: RunAction? = nil,
+        externalAction: Binding<RunAction?>? = nil,
+        onOpenDocket: ((String) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
         self.runId = runId
         self.initialAction = initialAction
+        self.externalAction = externalAction
         self.onOpenDocket = onOpenDocket
         self.onClose = onClose
-        _asking = State(initialValue: initialAction)
+        _asking = State(initialValue: externalAction?.wrappedValue ?? initialAction)
     }
 
     var body: some View {
@@ -251,6 +259,11 @@ struct RunDetailView: View {
         .task(id: "\(runId):\(feedVersion)") {
             await loadDetail()
         }
+        .onChange(of: externalAction?.wrappedValue) { _, next in
+            if externalAction != nil {
+                asking = next
+            }
+        }
     }
 
     @ViewBuilder
@@ -281,7 +294,7 @@ struct RunDetailView: View {
     private func subtitle(run: RunState) -> some View {
         var parts = ["\(run.role.displayText) on \(run.docket)"]
         if let p = run.priority { parts.append(p.rawValue) }
-        if let proj = run.project { parts.append(proj) }
+        if let proj = run.shortProject { parts.append(proj) }
         parts.append("requested \(agoLong(run.createdAt))")
         parts.append("run \(run.run.prefix(8)), rev \(run.revision)")
         return Text(parts.joined(separator: " · "))
@@ -349,7 +362,10 @@ struct RunDetailView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(K.muted)
             } else if let action = asking {
-                RunCommandForm(run: run, action: action, onDone: { asking = nil })
+                RunCommandForm(run: run, action: action, onDone: {
+                    asking = nil
+                    externalAction?.wrappedValue = nil
+                })
                     .id("\(run.run):\(action.rawValue)")
             } else if run.permitted == nil {
                 Text("Reading what it permits…")
@@ -370,8 +386,10 @@ struct RunDetailView: View {
                                     .tint(K.accent)
                                     .controlSize(.small)
                             } else if act.destructive {
-                                Button(act.label, role: .destructive) { asking = act.action }
-                                    .controlSize(.small)
+                                Button(role: .destructive) { asking = act.action } label: {
+                                    Text(act.label).foregroundStyle(K.error)
+                                }
+                                .controlSize(.small)
                             } else {
                                 Button(act.label) { asking = act.action }
                                     .controlSize(.small)

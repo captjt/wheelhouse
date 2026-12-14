@@ -236,10 +236,16 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
         "changes": [
             [
                 "seq": 11,
-                "subject": ["kind": "docket", "docket": "D-1"],
+                "subject": ["kind": "pool", "pool": "mac"],
                 "op": "upsert",
                 "revision": 2,
-                "object": ["docket": "D-1", "head": 2, "status": "in_progress"],
+                "object": [
+                    "name": "mac",
+                    "kind": "host",
+                    "generation": 1,
+                    "members": [],
+                    "revision": 2,
+                ],
             ],
         ],
         "next": "c1.3f9a2c4e5b6d7081.11",
@@ -268,13 +274,13 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
 
     try await book.syncStep()
     #expect(book.cursor == "c1.3f9a2c4e5b6d7081.12")
-    #expect(book.docketHints["D-1"]?.head == 2)
+    #expect(book.pools["mac"]?.revision == 2)
 
     await #expect(throws: (any Error).self) {
         _ = try await book.syncStep()
     }
     #expect(book.cursor == "c1.3f9a2c4e5b6d7081.12")
-    #expect(book.docketHints["D-1"]?.head == 2)
+    #expect(book.pools["mac"]?.revision == 2)
 }
 
 @Test @MainActor func changesHintAndUnknownEventsInStoreReach() {
@@ -793,4 +799,47 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     #expect(book.run(recentRunId)?.currentAttempt?.observation.isUnreachable == true)
     #expect(book.docketHasMoreRuns("D-12") == true)
     #expect(mock.calls.last?.path == "/api/v1/runs?docket=D-12&status=all&limit=200")
+}
+
+@Test @MainActor func runBookBackoffHonorsRetryAfterMsAndJitter() async throws {
+    // Backoff without retry_after_ms jitters around base (±20%).
+    let low = RunBook.backoffSeconds(base: 2.0, retryAfterMs: nil, jitterUnit: 0.0)
+    let high = RunBook.backoffSeconds(base: 2.0, retryAfterMs: nil, jitterUnit: 1.0)
+    #expect(abs(low - 1.6) < 1e-9)
+    #expect(abs(high - 2.4) < 1e-9)
+    #expect(low < high)
+
+    // With retry_after_ms on 503, never sleeps less than retry_after_ms and adds small jitter.
+    let retryLow = RunBook.backoffSeconds(base: 1.0, retryAfterMs: 4000, jitterUnit: 0.0)
+    let retryHigh = RunBook.backoffSeconds(base: 1.0, retryAfterMs: 4000, jitterUnit: 1.0)
+    #expect(retryLow >= 4.0)
+    #expect(retryHigh > retryLow)
+    #expect(retryHigh <= 4.5)
+
+    // 503 response carries retry_after_ms through FeedSyncError.http.
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(503, body: [
+        "error": [
+            "code": "admission_pressure",
+            "message": "Busy; try again shortly.",
+            "retry_after_ms": 2500,
+        ],
+    ])
+    let book = RunBook(transport: mock)
+    do {
+        try await book.takeSnapshot()
+        Issue.record("expected 503 error")
+    } catch let FeedSyncError.http(status, _, retryAfterMs) {
+        #expect(status == 503)
+        #expect(retryAfterMs == 2500)
+    }
+
+    // sleepOrWake handles zero-duration sleeps and immediate nudges without hanging or double-resuming.
+    for _ in 0 ..< 20 {
+        await book.sleepOrWake(seconds: 0)
+    }
+    let waiter = Task { await book.sleepOrWake(seconds: 5.0) }
+    try await Task.sleep(for: .milliseconds(20))
+    book.nudge()
+    await waiter.value
 }
