@@ -312,3 +312,126 @@ fn a_pools_members_are_in_worker_id_order() {
     let m: Vec<(WorkerId, String)> = pool_view(c, "mac").unwrap().unwrap().members.into_iter().map(|m| (m.worker, m.label)).collect();
     assert_eq!(m, [(wid(1), "zulu".to_string()), (wid(9), "alpha".to_string())]);
 }
+
+/// §26.6, §28.2: `run_object` includes admitted `results` (never late ones)
+/// and `finish_requested_at`.
+#[test]
+fn run_object_includes_admitted_results_and_finish_requested_at() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    host(c, wid(1), "mbp", r#"{"revision":1,"roles":["reviewer"],"max_slots":4,"trust":"owner"}"#, None);
+    let r = rid(5);
+    run_on(c, r, "D-42");
+    c.execute("UPDATE exec_runs SET finish_requested_at = ?2 WHERE run_id = ?1", params![r.hex(), AT]).unwrap();
+    c.execute(
+        "INSERT INTO exec_results (run_id, n, name, version, marker, files, disposition, at) VALUES
+         (?1, 1, 'draft', 1, 'READY_TO_POST 2222222', '[{\"path\":\".tmp/rounds/2/review.json\",\"digest\":\"sha256:5c2c39fba90ca9abae3be623ec01bc967dc1d078b37be4af06dc788b384f5e30\",\"bytes\":101}]', 'admitted', ?2),
+         (?1, 1, 'draft', 2, 'READY_TO_POST 3333333', '[]', 'late', ?2)",
+        params![r.hex(), AT],
+    )
+    .unwrap();
+    let o = run_object(c, r).unwrap().unwrap();
+    assert_eq!(o.run.finish_requested_at.as_deref(), Some(AT));
+    assert_eq!(o.run.results.len(), 1);
+    assert_eq!(o.run.results[0].name, "draft");
+    assert_eq!(o.run.results[0].version, 1);
+    assert_eq!(o.run.results[0].files.len(), 1);
+}
+
+/// §25.3, §25.4, §25.9, r2-N2b: `effect_view` builds every field, computes
+/// `permitted` per state/sends/absence, and resolves `acme/api#N` once a
+/// `reviewers_request`'s `pr_create` parent confirms.
+#[test]
+fn effect_view_builds_fields_permitted_and_parent_target() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let pr_id = EffectId(Id128::from_bytes([0x5f; 16]));
+    let rev_id = EffectId(Id128::from_bytes([0xeb; 16]));
+    let d1 = "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986";
+    let d2 = "sha256:ba59659a5c3a2cd12623892968dbbaefa96f15c7fb8904fb2fe8dfdf5491ada9";
+
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-40:open:pr:wh/D-40:v1', 'build', 'pr_create', 'D-40', 'acme/api', 'acme/api wh/D-40', ?2, 'proposed', 1, ?3, ?3)",
+        params![pr_id.hex(), d1, AT],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, parent, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-40:open:rerequest:v1', 'build', 'reviewers_request', 'D-40', 'acme/api', 'acme/api (the PR its parent opens)', ?2, 'authorized', ?3, 1, ?4, ?4)",
+        params![rev_id.hex(), d2, pr_id.hex(), AT],
+    )
+    .unwrap();
+
+    // Before parent confirms: reviewers_request keeps placeholder target; proposed permits authorize + deny.
+    let v_pr = effect_view(c, pr_id).unwrap().unwrap();
+    assert_eq!(v_pr.permitted, ["authorize", "deny"]);
+    let v_rev = effect_view(c, rev_id).unwrap().unwrap();
+    assert_eq!(v_rev.target, "acme/api (the PR its parent opens)");
+    assert_eq!(v_rev.permitted, ["deny"]);
+
+    // Parent confirms with PR #88: child's target resolves to `acme/api#88`.
+    let receipt = r#"{"kind":"pr","number":88,"url":"https://github.com/acme/api/pull/88","reused":false}"#;
+    c.execute("UPDATE exec_effects SET state = 'confirmed', receipt = ?2, revision = 2 WHERE effect_id = ?1", params![pr_id.hex(), receipt]).unwrap();
+    let v_pr = effect_view(c, pr_id).unwrap().unwrap();
+    assert!(v_pr.permitted.is_empty());
+    let v_rev = effect_view(c, rev_id).unwrap().unwrap();
+    assert_eq!(v_rev.target, "acme/api#88");
+
+    // E14 (r2-N2): Unknown below MAX_SENDS permits resolve + lookup; at MAX_SENDS with absent_at it adds retry.
+    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, 1, None), ["resolve", "lookup"]);
+    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, MAX_SENDS, None), ["resolve", "lookup"]);
+    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, MAX_SENDS, Some(AT)), ["resolve", "lookup", "retry"]);
+    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::ReviewersRequest, MAX_SENDS, None), ["resolve", "lookup", "retry"]);
+    assert_eq!(effect_permitted(EffectState::Failed, EffectKind::Push, 1, None), ["retry"]);
+    assert_eq!(effect_permitted(EffectState::Invalidated, EffectKind::Push, 1, None), ["retry"]);
+    assert!(effect_view(c, EffectId(Id128::from_bytes([0x99; 16]))).unwrap().is_none());
+}
+
+/// §26.5, §28.4: `lineage_view` joins worker label, `last_writer`, and the
+/// verified checkpoint summary with `excluded` read from the manifest blob.
+#[test]
+fn lineage_view_joins_worker_and_checkpoint_exclusions() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let w = wid(0xa3);
+    host(c, w, "mbp", r#"{"revision":1,"roles":["builder"],"max_slots":4,"trust":"owner"}"#, None);
+
+    let f: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m4/checkpoint.json")).unwrap()).unwrap();
+    let cp_bytes = f["checkpoint_bytes"].as_str().unwrap();
+    let cp_digest = f["checkpoint_digest"].as_str().unwrap();
+    let tip = f["checkpoint"]["tip"].as_str().unwrap();
+    let tree = f["checkpoint"]["tree"].as_str().unwrap();
+    let run_id = f["checkpoint"]["creator"]["run"].as_str().unwrap();
+
+    c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![cp_digest, cp_bytes.len() as i64, cp_bytes.as_bytes(), AT]).unwrap();
+    c.execute(
+        "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, checkpoint, last_writer_run, last_writer_n, writer_seq, state, revision, created_at, updated_at)
+         VALUES ('build:D-40', 'acme/api', 'D-40', ?1, 1, ?2, ?3, 1, 3, 'live', 4, ?4, ?4)",
+        params![w.hex(), cp_digest, run_id, AT],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, state, at)
+         VALUES (?1, 'build:D-40', 1, ?2, 1, ?3, ?4, ?5, 'verified', ?6)",
+        params![cp_digest, run_id, w.hex(), tip, tree, AT],
+    )
+    .unwrap();
+
+    let lv = lineage_view(c, "build:D-40").unwrap().unwrap();
+    assert_eq!(lv.lineage, "build:D-40");
+    assert_eq!(lv.worker, Some(w));
+    assert_eq!(lv.label.as_deref(), Some("mbp"));
+    assert_eq!(lv.generation, 1);
+    assert_eq!(lv.state, LineageState::Live);
+    assert_eq!(lv.last_writer, Some(AttemptRef { run: RunId::parse(run_id).unwrap(), n: 1 }));
+    let cp = lv.checkpoint.expect("checkpoint summary");
+    assert_eq!(cp.digest.as_str(), cp_digest);
+    assert_eq!(cp.tip.as_str(), tip);
+    assert_eq!(cp.tree.as_str(), tree);
+    assert_eq!(cp.excluded.len(), 2, "exclusions read from checkpoint blob");
+    assert_eq!(cp.excluded[0].path, ".env");
+    assert_eq!(cp.excluded[1].path, "vendor/model.bin");
+    assert!(lineage_view(c, "build:D-999").unwrap().is_none());
+}

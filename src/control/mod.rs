@@ -37,6 +37,7 @@
 //! - `admission`: run admission limits, the 429 and its wait (§20, M3).
 //! - `health`: `wh doctor`'s fleet checks and the fleet's attention items
 //!   (§23.3, M3).
+//! - `hooks`: durable controller hooks for settled effects (§25.8, M4).
 
 pub mod accept;
 pub mod admission;
@@ -51,6 +52,7 @@ pub mod embedded;
 pub mod enroll;
 pub mod forward;
 pub mod health;
+pub mod hooks;
 pub mod liveness;
 pub mod normalize;
 pub mod placement;
