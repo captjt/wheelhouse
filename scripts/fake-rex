@@ -60,7 +60,7 @@
 set -euo pipefail
 world=${WH_WORLD:?set WH_WORLD to a world file}
 pane_gate=""
-trap 'rm -f "${pane_gate:-}"' EXIT
+trap 'exec 3>&- 2>/dev/null || true; rm -f "${pane_gate:-}"' EXIT
 
 # -S LABEL picks another host's part of the world.
 args=()
@@ -147,20 +147,25 @@ open_reply() { # json
 }
 
 # Run a new pane's argv for real, in the background: its output goes to a
-# file standing for the terminal, never to this call's own output. Waits
-# until fake-rex has written this pane and its pid into $world (R3-1), so a
-# wrapper can never register and be closed before its pane exists in $world.
-spawn_argv() { # session block cwd tty gate argv... ; prints the pid
-  local sid=$1 b=$2 c=$3 tty=$4 gate=$5
-  shift 5
+# file standing for the terminal, never to this call's own output. Waits on
+# FD 4 until fake-rex writes this pane and its pid into $world (R3-1, S2),
+# so a wrapper can never register and be closed before its pane exists, and
+# exits without running the program if fake-rex aborts or the world is gone.
+spawn_argv() { # session block cwd tty argv... ; sets $pane_pid
+  local sid=$1 b=$2 c=$3 tty=$4
+  shift 4
   (
+    exec 3>&-
     cd "$c" 2>/dev/null || cd /
     export REX_BLOCK=$b REX_SESSION=$sid
     unset REX_CLIENT REX_SERVER
-    while [ -e "$gate" ] && [ -e "$world" ]; do sleep 0.002; done
+    go=""
+    IFS= read -r go <&4 || true
+    exec 4<&-
+    [ "$go" = go ] && [ -e "$world" ] || exit 0
     exec "$@"
   ) >"$tty" 2>&1 </dev/null &
-  echo $!
+  pane_pid=$!
 }
 
 # Kill a pane's stand-in program only if the pid still names one (R3-2):
@@ -243,21 +248,26 @@ monitor() { # session block pid tty
   done
 }
 
-# A new pane's program, when the world runs argvs: started (gated until
-# edit writes the pane into $world), then released and followed.
-start_argv() { # session block cwd argv... ; sets $pane_pid, $pane_tty and $pane_gate
+# A new pane's program, when the world runs argvs: started (gated on a FIFO
+# until edit writes the pane into $world), then released and followed.
+start_argv() { # session block cwd argv... ; sets $pane_pid and $pane_tty
   local sid=$1 b=$2 c=$3
   shift 3
   pane_tty="$world.$RANDOM$RANDOM.tty"
   pane_gate="$pane_tty.gate"
   : >"$pane_tty"
-  : >"$pane_gate"
-  pane_pid=$(spawn_argv "$sid" "$b" "$c" "$pane_tty" "$pane_gate" "$@")
+  mkfifo "$pane_gate"
+  exec 3<>"$pane_gate"
+  exec 4<"$pane_gate"
+  rm -f "$pane_gate"
+  pane_gate=""
+  spawn_argv "$sid" "$b" "$c" "$pane_tty" "$@"
+  exec 4<&-
 }
 
 follow_argv() { # session block
-  rm -f "$pane_gate"
-  pane_gate=""
+  printf 'go\n' >&3
+  exec 3>&-
   monitor "$1" "$2" "$pane_pid" "$pane_tty" >/dev/null 2>&1 </dev/null &
   disown $! 2>/dev/null || true
 }

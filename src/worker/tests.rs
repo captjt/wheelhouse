@@ -701,6 +701,35 @@ fn r5_b1_fake_rex_emits_block_created_and_block_closed_for_short_lived_pane() {
     assert!(saw_closed, "fake-rex events must emit block_closed for {block}");
 }
 
+/// S2 (review r4): when a world goes away while `fake-rex` waits on its lock,
+/// the gated child exits instead of running the pane's program as an orphan.
+#[test]
+fn r5_s2_fake_rex_gate_does_not_orphan_when_world_goes() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wgate-gone-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [], "exec_argv": true }).to_string()).unwrap();
+    let lock = PathBuf::from(format!("{}.lock", world.0.display()));
+    std::fs::create_dir(&lock).unwrap();
+    let ran = dir.0.join("orphan-ran");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let script = format!("echo ran > '{}'", ran.display());
+    let mut child = std::process::Command::new(&fake)
+        .args(["new", "gate-gone", "-c", "/", "--window", "w", "--json", "--", "/bin/sh", "-c", &script])
+        .env("WH_WORLD", &world.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // End the world while fake-rex is still waiting on the lock.
+    std::fs::remove_file(&world.0).unwrap();
+    let _ = std::fs::remove_dir(&lock);
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!ran.exists(), "the gated child ran its program after the world was gone");
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
