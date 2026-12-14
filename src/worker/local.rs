@@ -1026,7 +1026,7 @@ impl Agents {
                 // exec interpreters (`node`, `sh`) or versioned binaries;
                 // the live pid check plus the 256-bit bearer token still
                 // hold.
-                let Some((_, comm)) = anc.get(&p) else { return None };
+                let (_, comm) = anc.get(&p)?;
                 let block = l.block()?;
                 return match self.w.observe.pane(block) {
                     super::observe::Seen::Here(v) if v.pid.is_some() => (v.pid == Some(p as u32)).then(|| (*l).clone()),

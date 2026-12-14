@@ -65,10 +65,10 @@ async fn r5_sa_proxy_refuses_path_traversal_and_unknown_routes() {
     for path in [
         format!("/agent/v1/%2e%2e/%2e%2e/api/dockets/{docket2}/brief"),
         format!("/agent/v1/%2E%2E/%2E%2E/api/dockets/{docket2}/brief"),
-        format!("/agent/v1/./brief"),
-        format!("/agent/v1//brief"),
-        format!("/agent/v1/images/sha256:aa%2f..%2fbrief"),
-        format!("/agent/v1/approve"),
+        "/agent/v1/./brief".to_string(),
+        "/agent/v1//brief".to_string(),
+        "/agent/v1/images/sha256:aa%2f..%2fbrief".to_string(),
+        "/agent/v1/approve".to_string(),
     ] {
         let cmd =
             format!("curl -s --path-as-is -w '\\n%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H \"Authorization: Bearer $(cat \"$WH_RUN_TOKEN_FILE\")\" http://localhost{path}");
