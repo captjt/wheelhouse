@@ -66,6 +66,11 @@ pub struct Tracked {
     /// When its run's attempt was last noted seen `current` (review m1-d1
     /// r3a): at most every `OBSERVED_EVERY`.
     observed: Option<std::time::Instant>,
+    /// For a Rex pane adopted before the mirror showed it as an agent: the
+    /// server's full-read counter at adoption (review m1-f r5 SF1). Absence
+    /// counts only from a full read that started after this value (`>`), or
+    /// positive close evidence (`mirror.gone`). Cleared once shown as an agent.
+    adopted_at_read: Option<u64>,
 }
 
 /// How often a followed run's attempt is noted seen: well inside the
@@ -150,6 +155,7 @@ impl Tracked {
             pending_prompt: None,
             turn_ended: None,
             observed: None,
+            adopted_at_read: None,
         }
     }
 }
@@ -423,6 +429,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
                 t.missing = None;
+                t.adopted_at_read = None;
             }
             // Followed from before its name was read: it may be the pane of
             // a start whose outcome was unknown.
@@ -474,7 +481,21 @@ pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
 /// mirror shows (WH-FLEET I07): only a shown absence counts toward its
 /// release. A failed read, or a runtime that isn't followed, holds it.
 fn judge(core: &mut Core, block: &str) {
-    let seen = core.mirror.seen(block);
+    let mut seen = core.mirror.seen(block);
+    // A Rex pane never yet shown as an agent in the mirror is judged by
+    // absence only from a full read that started after its adoption (review
+    // m1-f r5 SF1, probe Q5). Positive close evidence (`mirror.gone`) counts
+    // at once.
+    if seen == Seen::Gone
+        && !core.mirror.gone.contains(block)
+        && let Some(at) = core.agents.by_block.get(block).and_then(|t| t.adopted_at_read)
+    {
+        let k = crate::runtime::of(block);
+        let host = if k == crate::runtime::Kind::Rex { crate::runtime::rex::host_of(block) } else { None };
+        if core.mirror.full_read_seq(k, host.as_deref()) <= at {
+            seen = Seen::Unknown;
+        }
+    }
     let Some(t) = core.agents.by_block.get_mut(block) else { return };
     match seen {
         Seen::Gone => t.missing.get_or_insert_with(Grace::default).run(),
@@ -483,7 +504,10 @@ fn judge(core: &mut Core, block: &str) {
                 g.hold();
             }
         }
-        Seen::Agent => t.missing = None,
+        Seen::Agent => {
+            t.missing = None;
+            t.adopted_at_read = None;
+        }
     }
 }
 
@@ -1121,8 +1145,19 @@ pub fn holds(prompt: &str, typed: &str) -> bool {
 
 /// Track a pane Wheelhouse started on a docket it already opened.
 pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) {
-    core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), ..Tracked::on(docket, &a.app, None) });
+    let shown_agent = core.mirror.panes.get(&a.block).is_some_and(|p| p.is_agent());
+    let (adopted_at_read, resync_host) = if !shown_agent && crate::runtime::of(&a.block) == crate::runtime::Kind::Rex {
+        let host = crate::runtime::rex::host_of(&a.block);
+        let seq = core.mirror.read_seq(crate::runtime::Kind::Rex, host.as_deref());
+        (Some(seq), Some(host))
+    } else {
+        (None, None)
+    };
+    core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), adopted_at_read, ..Tracked::on(docket, &a.app, None) });
     core.agents.gone_seen.remove(&a.block);
+    if let Some(host) = resync_host {
+        crate::runtime::rex::request_resync(host.as_deref());
+    }
     // A real `block_closed` may have landed before `/exec` adopted the pane
     // (review m1-f r4 B1): start its grace now instead of missing the close.
     if core.mirror.gone.contains(&a.block) && served_elsewhere(core, &a.block).is_none() {
@@ -1234,9 +1269,11 @@ fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, stat
 }
 
 /// The hub stopped following this pane's Rex host on purpose: release it with
-/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt (N1).
+/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt (N1, N-c).
 pub fn release_forgotten_host(core: &mut Core, block: &str, reason: &str) -> Result<()> {
-    flush_turn(core, block)?;
+    if let Err(e) = flush_turn(core, block) {
+        say!("agents: turn {block}: {e:#}");
+    }
     let Some(t) = core.agents.by_block.remove(block) else { return Ok(()) };
     core.mirror.gone.remove(block);
     core.agents.gone_seen.remove(block);

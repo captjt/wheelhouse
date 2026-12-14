@@ -1649,3 +1649,68 @@ fn r5_b1_a_block_closed_before_adopt_still_ends_the_attempt() {
     let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
     assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
 }
+
+/// SF1 (review r5, probe Q5): a full read that started before adoption and
+/// lands after it must not start a grace for a never-shown pane (I07), while a
+/// full read that starts after adoption and still finds it absent does end it.
+#[test]
+fn r7_sf1_read_started_before_adopt_never_ends_live_run() {
+    let mut core = at::core();
+    signing();
+    followed(&mut core);
+    core.mirror.sessions.insert(
+        "session:wh-1".into(),
+        crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:wh-1".into(),
+            label: "wheelhouse".into(),
+            windows: vec![],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        },
+    );
+    // Start a full read BEFORE adopt (as resync/install does before awaiting).
+    let g_before = core.mirror.begin_full_read(crate::runtime::Kind::Rex, None);
+    let (_a, me, _) = at::running(&mut core, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "block:q5");
+    // The pre-adopt read lands and reconciles tracked panes on the server.
+    core.mirror.finish_full_read(crate::runtime::Kind::Rex, None, g_before);
+    reconcile(&mut core, ["block:q5".to_string()]);
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "Q5: read started before adopt must not end live run");
+
+    // A later full read starts AFTER adopt and still finds the pane absent:
+    // its grace starts and the closed pane ends once GRACE passes.
+    let g_after = core.mirror.begin_full_read(crate::runtime::Kind::Rex, None);
+    core.mirror.finish_full_read(crate::runtime::Kind::Rex, None, g_after);
+    reconcile(&mut core, ["block:q5".to_string()]);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "grace runs first");
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+}
+
+/// N-c (review r5): when `flush_turn` fails inside `release_forgotten_host`,
+/// the error is logged and the pane is still removed and released with no
+/// receipt (never falling back to local judging).
+#[test]
+fn r7_nc_release_forgotten_host_still_releases_when_flush_turn_fails() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "block:nc-turn");
+    core.store
+        .conn()
+        .execute("UPDATE exec_attempts SET kind = 'basic', activation = 'not_required', offer_id = NULL, workspace_key = NULL WHERE run_id = ?1", [acc.run.hex()])
+        .unwrap();
+    core.agents.turns.insert("block:nc-turn".into(), PendingTurn { since: Instant::now(), status: Some("done".into()), message: Some("finished".into()) });
+    core.store.conn().execute_batch("CREATE TRIGGER fail_turn BEFORE INSERT ON entries WHEN NEW.kind = 'turn' BEGIN SELECT RAISE(ABORT, 'turn write failed'); END;").unwrap();
+
+    release_forgotten_host(&mut core, "block:nc-turn", "stopped following Rex on mini: gone").unwrap();
+
+    core.store.conn().execute_batch("DROP TRIGGER fail_turn;").unwrap();
+    assert_eq!(docket_of(&core, "block:nc-turn"), None, "pane must be removed from tracker even when flush_turn fails");
+    let a = attempt(&core, me);
+    assert_eq!((a.phase, a.end_reason), (AttemptPhase::Ended, Some(ReasonCode::Left)));
+    assert!(a.receipt.is_none(), "deliberate host let-go must not sign a receipt");
+}

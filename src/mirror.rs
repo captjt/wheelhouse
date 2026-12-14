@@ -325,6 +325,14 @@ pub struct Mirror {
     /// while an agent's docket still tracks them (`agents::tick`).
     #[serde(skip)]
     pub gone: BTreeSet<String>,
+    /// Per-server full-read generation: raised when a full read starts, and
+    /// recorded in `full_read_seq` once that read lands with every layout read
+    /// (review m1-f r5 SF1). A never-shown tracked pane is judged by absence
+    /// only from a full read that started after its adoption.
+    #[serde(skip)]
+    read_seq: BTreeMap<(Kind, Option<String>), u64>,
+    #[serde(skip)]
+    full_read_seq: BTreeMap<(Kind, Option<String>), u64>,
 }
 
 fn s(v: &Value) -> Option<String> {
@@ -349,6 +357,39 @@ impl Mirror {
 
     pub fn drop_host_link(&mut self, host: &str) {
         self.host_links.remove(host);
+    }
+
+    pub fn read_seq(&self, k: Kind, server: Option<&str>) -> u64 {
+        self.read_seq.get(&(k, server.map(str::to_string))).copied().unwrap_or(0)
+    }
+
+    pub fn full_read_seq(&self, k: Kind, server: Option<&str>) -> u64 {
+        self.full_read_seq.get(&(k, server.map(str::to_string))).copied().unwrap_or(0)
+    }
+
+    /// Note that a full read of `(k, server)` is starting now, before any
+    /// lock release, and return its generation.
+    pub fn begin_full_read(&mut self, k: Kind, server: Option<&str>) -> u64 {
+        let entry = self.read_seq.entry((k, server.map(str::to_string))).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    /// Note that the full read started at `started_gen` landed with every
+    /// layout on `(k, server)` read.
+    pub fn finish_full_read(&mut self, k: Kind, server: Option<&str>, started_gen: u64) {
+        let entry = self.full_read_seq.entry((k, server.map(str::to_string))).or_insert(0);
+        if started_gen > *entry {
+            *entry = started_gen;
+        }
+    }
+
+    pub fn events_lost_on(&self, k: Kind, server: Option<&str>) -> bool {
+        let l = match server {
+            Some(h) if k == Kind::Rex => self.host_links.get(h),
+            _ => self.links.get(&k),
+        };
+        l.is_some_and(|l| l.connected && l.events_lost)
     }
 
     /// The link of the server the pane or session `id` is on: its
@@ -430,10 +471,18 @@ impl Mirror {
     /// session and pane on it was read too. A server read in part says so
     /// in its link's error, the apps' reason for its stale panes.
     pub fn settle_coverage(&mut self, k: Kind, server: Option<&str>, listed: bool) -> Coverage {
+        self.settle_coverage_list(k, server, listed, listed)
+    }
+
+    /// As [`Mirror::settle_coverage`], with `fresh_list` distinguishing a real
+    /// session-list read from a session-only resync: only a real session-list
+    /// read clears `events_lost` (review m1-f r5 N-b, probe S1a).
+    pub fn settle_coverage_list(&mut self, k: Kind, server: Option<&str>, listed: bool, fresh_list: bool) -> Coverage {
         let on = |runtime: Kind, host: Option<&str>| on_server(runtime, host, k, server);
         let unread = self.sessions.values().any(|s| on(s.runtime, s.host.as_deref()) && s.coverage == Coverage::Failed)
             || self.panes.values().any(|p| on(p.runtime, p.host.as_deref()) && p.coverage == Coverage::Failed);
-        let c = match (listed, unread) {
+        let lost = !fresh_list && self.events_lost_on(k, server);
+        let c = match (listed, unread || lost) {
             (false, _) => Coverage::Failed,
             (true, true) => Coverage::Partial,
             (true, false) => Coverage::Complete,
@@ -448,13 +497,14 @@ impl Mirror {
         };
         if let Some(l) = l.filter(|l| l.connected) {
             l.coverage = c;
-            if listed {
+            if fresh_list {
                 l.events_lost = false;
             }
-            l.error = match c {
-                Coverage::Complete => None,
-                Coverage::Partial => Some(format!("Some panes in {name} couldn't be read; retrying")),
-                Coverage::Failed => Some(format!("{name}'s sessions couldn't be listed; retrying")),
+            l.error = match (c, l.events_lost) {
+                (Coverage::Complete, _) => None,
+                (Coverage::Partial, true) => Some("Rex's events fell behind; reading it all again".into()),
+                (Coverage::Partial, false) => Some(format!("Some panes in {name} couldn't be read; retrying")),
+                (Coverage::Failed, _) => Some(format!("{name}'s sessions couldn't be listed; retrying")),
             };
         }
         c

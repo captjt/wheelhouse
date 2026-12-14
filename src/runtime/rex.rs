@@ -72,6 +72,20 @@ pub fn host_of(id: &str) -> Option<String> {
     hosts_map().get(id).cloned()
 }
 
+/// Per-server resync wake handles, keyed by Rex host (`None`: local server).
+/// `agents::adopt` nudges the follower so a newly adopted pane is confirmed
+/// (or proved absent) by a full read that started after adoption (review m1-f r5 SF1).
+static RESYNC_NOTIFY: std::sync::Mutex<std::collections::BTreeMap<Option<String>, Arc<tokio::sync::Notify>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn resync_notify(server: Option<&str>) -> Arc<tokio::sync::Notify> {
+    RESYNC_NOTIFY.lock().unwrap_or_else(|e| e.into_inner()).entry(server.map(str::to_string)).or_insert_with(|| Arc::new(tokio::sync::Notify::new())).clone()
+}
+
+/// Request a full resync on `server` (`None`: local Rex) soon.
+pub fn request_resync(server: Option<&str>) {
+    resync_notify(server).notify_one();
+}
+
 /// Forget every session and pane on `host`: it's gone from `rex hosts`.
 fn forget_host(host: &str) {
     hosts_map().retain(|_, h| h != host);
@@ -486,7 +500,7 @@ impl Rex {
     /// another machine's.
     pub async fn hosts(&self) -> Result<Vec<Value>> {
         if !rex_bin().is_file() {
-            return Ok(Vec::new());
+            bail!("rex binary not found at {}", rex_bin().display());
         }
         let status = self.api(None, "server.status", &json!({})).await?;
         let v = self.run_json(&["hosts", "list", "--json"], None).await?;
@@ -859,6 +873,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     };
     let lines = BufReader::new(stdout).lines();
 
+    let read_gen = shared.lock().mirror.begin_full_read(Kind::Rex, server);
     let snap = match snapshot(rex, None).await {
         Ok(s) => s,
         Err(e) => {
@@ -868,7 +883,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
             return Err(e);
         }
     };
-    let coverage = install(&mut shared.lock(), snap, server);
+    let coverage = install_at(&mut shared.lock(), snap, server, Some(read_gen));
     match server {
         None => say!("following Rex"),
         Some(h) => say!("following Rex on {h}"),
@@ -893,8 +908,9 @@ pub(crate) async fn follow_api_once(shared: &Shared, client: ::rex::Client) -> R
     let events = client.events();
     let floor = attach_all(&client).await?;
     let src = Src::Api(client);
+    let read_gen = shared.lock().mirror.begin_full_read(Kind::Rex, None);
     let snap = snapshot(&src, None).await?;
-    let coverage = install(&mut shared.lock(), snap, None);
+    let coverage = install_at(&mut shared.lock(), snap, None, Some(read_gen));
     say!("following Rex (its API)");
     follow_feed(shared, &src, Feed::Api { events, floor }, coverage).await
 }
@@ -974,6 +990,7 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
     // What a read missed is read again, waiting longer each time it fails.
     let mut retry = Retry::default();
     retry.after(coverage);
+    let wake = resync_notify(server);
     loop {
         tokio::select! {
             got = feed.next() => {
@@ -985,8 +1002,9 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
                         missed_events(&mut shared.lock(), server);
                         let (Src::Api(c), Feed::Api { floor, .. }) = (src, &mut feed) else { continue };
                         *floor = attach_all(c).await?;
+                        let read_gen = shared.lock().mirror.begin_full_read(Kind::Rex, server);
                         let snap = snapshot(src, None).await?;
-                        let coverage = install(&mut shared.lock(), snap, server);
+                        let coverage = install_at(&mut shared.lock(), snap, server, Some(read_gen));
                         (pending, pending_all, deadline) = (BTreeSet::new(), false, None);
                         retry.after(coverage);
                         continue;
@@ -1002,6 +1020,10 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
                     pending_all |= changes.resync_all;
                     deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
                 }
+            }
+            _ = wake.notified() => {
+                pending_all = true;
+                deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
             }
             _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                 deadline = None;
@@ -1058,7 +1080,12 @@ fn missed_events(core: &mut crate::hub::Core, server: Option<&str>) {
 /// away while the hub was down are released, once that's shown. Other
 /// servers' and runtimes' agents are their followers'. Returns how much of
 /// the server the mirror covers now.
+#[cfg_attr(not(test), allow(dead_code))]
 fn install(core: &mut crate::hub::Core, snap: Snapshot, server: Option<&str>) -> Coverage {
+    install_at(core, snap, server, None)
+}
+
+fn install_at(core: &mut crate::hub::Core, snap: Snapshot, server: Option<&str>, read_gen: Option<u64>) -> Coverage {
     match server {
         None => core.mirror.set_link(Kind::Rex, true, None, true),
         Some(h) => core.mirror.set_host_link(h, true, None),
@@ -1074,6 +1101,11 @@ fn install(core: &mut crate::hub::Core, snap: Snapshot, server: Option<&str>) ->
         }
     }
     let coverage = core.mirror.settle_coverage(Kind::Rex, server, true);
+    if let Some(g) = read_gen
+        && core.mirror.layout_read_on(Kind::Rex, server)
+    {
+        core.mirror.finish_full_read(Kind::Rex, server, g);
+    }
     note_terminal(&core.mirror, server);
     let mut all: BTreeSet<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
     all.extend(core.agents.by_block.keys().filter(|b| mine(b, server)).cloned());
@@ -1289,11 +1321,13 @@ enum Fetch {
 async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()> {
     let rex: Src = src.into();
     let server = rex.server();
-    let (known, laid_out) = {
-        let core = shared.lock();
+    let (known, laid_out, read_gen) = {
+        let mut core = shared.lock();
         let known: BTreeSet<String> =
             core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server && p.coverage == Coverage::Complete).map(|p| p.block_id.clone()).collect();
-        (known, core.mirror.layout_read_on(Kind::Rex, server))
+        let laid_out = core.mirror.layout_read_on(Kind::Rex, server);
+        let read_gen = matches!(what, Fetch::All | Fetch::Missing).then(|| core.mirror.begin_full_read(Kind::Rex, server));
+        (known, laid_out, read_gen)
     };
     let (sessions, listed) = match what {
         Fetch::Sessions(s) => (s, false),
@@ -1323,13 +1357,23 @@ async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()>
     let mut core = shared.lock();
     let before = core.mirror.coverage_on(Kind::Rex, server);
     let mut changed = apply_snapshot(&mut core.mirror, snap, server);
-    // A list that failed before still counts until one is read.
+    // A list that failed before still counts until one is read; only a real
+    // session-list read (`fresh_list`) clears `events_lost` (review m1-f r5 N-b).
+    let fresh_list = listed;
     let listed = listed || before != Coverage::Failed;
-    let after = core.mirror.settle_coverage(Kind::Rex, server, listed);
+    let after = core.mirror.settle_coverage_list(Kind::Rex, server, listed, fresh_list);
+    if let Some(g) = read_gen
+        && core.mirror.layout_read_on(Kind::Rex, server)
+    {
+        core.mirror.finish_full_read(Kind::Rex, server, g);
+    }
     note_terminal(&core.mirror, server);
-    // Every layout read again, or read in full again: an agent a partial
-    // read couldn't show gone or here, whose pane is in none, is judged again.
-    if (!laid_out && core.mirror.layout_read_on(Kind::Rex, server)) || (before != Coverage::Complete && after == Coverage::Complete) {
+    // Every layout read again, or read in full again, or a full read landed
+    // (confirming panes adopted before it): judge tracked panes on this server.
+    if (!laid_out && core.mirror.layout_read_on(Kind::Rex, server))
+        || (before != Coverage::Complete && after == Coverage::Complete)
+        || (read_gen.is_some() && core.mirror.layout_read_on(Kind::Rex, server))
+    {
         changed.extend(mine_tracked(&core, server));
     }
     if before != after {
@@ -1492,6 +1536,7 @@ pub async fn follow_hosts(shared: Shared) {
 
 pub(crate) fn drop_host(core: &mut crate::hub::Core, host: &str, why: &str) {
     HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(host);
+    RESYNC_NOTIFY.lock().unwrap_or_else(|e| e.into_inner()).remove(&Some(host.to_string()));
     let _ = core.mirror.replace_on(Kind::Rex, Some(host), Mirror::default());
     let reason = format!("stopped following Rex on {host}: {why}");
     // Let go on purpose, not lost: release every tracked pane on this host
@@ -2505,5 +2550,59 @@ mod tests {
         }
         assert!(crate::runtime::maybe_created(&nameless.expect_err("no pane named")));
         assert!(crate::runtime::maybe_created(&slow.expect_err("too slow")));
+    }
+
+    /// SF2 (review r5): when the `rex` binary is missing (e.g. during a Rex
+    /// reinstall), `Rex::hosts()` returns `Err` instead of `Ok([])`, so three
+    /// listings with no binary never drop a followed host.
+    #[tokio::test]
+    async fn r7_sf2_missing_rex_binary_returns_err_and_drops_no_host() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("r7-nobin", "session:r7-nobin", "block:r7-nobin");
+        let world = World::new("r7-nobin", host, session, block);
+        let shared = Shared::new(crate::hub::test_core());
+        let follower = tokio::spawn(follow_hosts(shared.clone()));
+        let connected = || shared.lock().mirror.host_links.get(host).is_some_and(|l| l.connected);
+        let since = std::time::Instant::now();
+        while !connected() && since.elapsed() < Duration::from_secs(10) {
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(connected(), "host must be followed first");
+
+        // Point WH_REX at a missing path (simulating a Rex reinstall) and
+        // trigger more than HOST_MISSES listings via foreign_changed.
+        let missing = world.dir.join("no-such-rex");
+        unsafe { std::env::set_var("WH_REX", &missing) };
+        let err = Rex::default().hosts().await;
+        for _ in 0..4 {
+            shared.lock().link.foreign_changed.notify_one();
+            sleep(Duration::from_millis(120)).await;
+        }
+        let still_followed = shared.lock().mirror.host_links.contains_key(host);
+        follower.abort();
+        let _ = follower.await;
+        drop(world);
+        assert!(err.is_err(), "missing rex binary must return Err, not Ok([]): {err:?}");
+        assert!(still_followed, "missing rex binary must not drop followed hosts");
+    }
+
+    /// N-b (review r5, probe S1a): after `missed_events`, a session-only
+    /// `resync(Fetch::Sessions)` must not clear `events_lost`; only a real
+    /// session-list read (`Fetch::All`) clears it.
+    #[tokio::test]
+    async fn r7_nb_session_resync_after_missed_events_keeps_layout_unread() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let (host, session, block) = ("r7-s1a", "session:r7-s1a", "block:r7-s1a");
+        let _world = World::new("r7-s1a", host, session, block);
+        let shared = Shared::new(crate::hub::test_core());
+        let rex = Rex::on(Some(host));
+        let snap = snapshot(&rex, None).await.unwrap();
+        assert_eq!(install(&mut shared.lock(), snap, Some(host)), Coverage::Complete);
+        missed_events(&mut shared.lock(), Some(host));
+        assert!(!shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)));
+        resync(&shared, &rex, Fetch::Sessions(BTreeSet::from([session.to_string()]))).await.unwrap();
+        assert!(!shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)), "S1a: session-only resync must not clear events_lost");
+        resync(&shared, &rex, Fetch::All).await.unwrap();
+        assert!(shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)), "Fetch::All clears events_lost once the session list lands");
     }
 }
