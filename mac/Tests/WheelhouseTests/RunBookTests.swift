@@ -28,23 +28,23 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var getHandlers: [(String) throws -> HubClient.RawResponse] = []
+    private var getHandlers: [(delayMs: Int, handler: (String) throws -> HubClient.RawResponse)] = []
     private var postHandlers: [(String, Data) throws -> HubClient.RawResponse] = []
     private(set) var calls: [Call] = []
 
-    func enqueueGet(_ status: Int, body: Any) throws {
+    func enqueueGet(_ status: Int, body: Any, delayMs: Int = 0) throws {
         let data = try jsonData(body)
         lock.withLock {
-            getHandlers.append { _ in HubClient.RawResponse(status: status, data: data, etag: nil) }
+            getHandlers.append((delayMs, { _ in HubClient.RawResponse(status: status, data: data, etag: nil) }))
         }
     }
 
-    func enqueueGetHandler(_ handler: @escaping (String) throws -> HubClient.RawResponse) {
-        lock.withLock { getHandlers.append(handler) }
+    func enqueueGetHandler(delayMs: Int = 0, _ handler: @escaping (String) throws -> HubClient.RawResponse) {
+        lock.withLock { getHandlers.append((delayMs, handler)) }
     }
 
-    func enqueueGetError(_ error: Error) {
-        lock.withLock { getHandlers.append { _ in throw error } }
+    func enqueueGetError(_ error: Error, delayMs: Int = 0) {
+        lock.withLock { getHandlers.append((delayMs, { _ in throw error })) }
     }
 
     func enqueuePost(_ status: Int, body: Any) throws {
@@ -59,12 +59,15 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     }
 
     func get(_ path: String, longPoll _: Bool) async throws -> HubClient.RawResponse {
-        let handler: (String) throws -> HubClient.RawResponse = lock.withLock {
+        let entry: (delayMs: Int, handler: (String) throws -> HubClient.RawResponse) = lock.withLock {
             calls.append(Call(method: "GET", path: path, body: nil))
             precondition(!getHandlers.isEmpty, "unexpected GET \(path)")
             return getHandlers.removeFirst()
         }
-        return try handler(path)
+        if entry.delayMs > 0 {
+            try await Task.sleep(for: .milliseconds(entry.delayMs))
+        }
+        return try entry.handler(path)
     }
 
     func post(_ path: String, body: [String: Any], timeout _: TimeInterval) async throws -> HubClient.RawResponse {
@@ -513,4 +516,57 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     }
     #expect(revoked.state == .revoked)
     #expect(book.worker(mbp.worker) == nil)
+}
+
+// MARK: - Round 1 review regressions
+
+@Test @MainActor func runBookResetDuringInFlightPollDropsStaleResultAndResnapshots() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let body = try #require((snap[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let items = try #require(body["items"] as? [[String: Any]])
+    let obj = try #require(items[0]["object"] as? [String: Any])
+    let oneSnap: [String: Any] = [
+        "cursor": "c1.3f9a2c4e5b6d7081.1342",
+        "items": [[
+            "seq": 1342,
+            "subject": ["kind": "run", "run": obj["run"]!],
+            "op": "upsert",
+            "revision": 3,
+            "object": obj,
+        ]],
+    ]
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: oneSnap)
+    try mock.enqueueGet(200, body: [
+        "changes": [],
+        "next": "c1.3f9a2c4e5b6d7081.1350",
+        "more": false,
+    ], delayMs: 250)
+    try mock.enqueueGet(200, body: oneSnap)
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep()
+    #expect(book.runs.count == 1)
+
+    let poll = Task { try await book.pollChanges(waitMs: 25_000) }
+    try await Task.sleep(for: .milliseconds(40))
+    book.resetAndResnapshot()
+    #expect(book.cursor == nil)
+    #expect(book.runs.isEmpty)
+
+    _ = try await poll.value
+    // The stale poll from before reset must not restore cursor or leave the book stuck without a snapshot.
+    #expect(book.cursor == nil)
+    #expect(book.runs.isEmpty)
+    #expect(book.resnapshotting)
+    #expect(!book.hasSnapshot)
+
+    // The next syncStep takes a fresh snapshot and restores live state.
+    try await book.syncStep()
+    #expect(book.hasSnapshot)
+    #expect(!book.resnapshotting)
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1342")
+    #expect(book.runs.count == 1)
 }

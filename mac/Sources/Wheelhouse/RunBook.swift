@@ -65,6 +65,8 @@ final class RunBook {
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var wakeContinuation: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var pendingWake = false
+    /// Monotonic counter bumped on every reset/resnapshot so in-flight reads from an older generation are dropped.
+    @ObservationIgnored private var generation: UInt64 = 0
     /// Highest `seq` announced by a `{"type": "changes", "seq": N}` hint.
     @ObservationIgnored private(set) var lastHintSeq: UInt64 = 0
 
@@ -141,8 +143,16 @@ final class RunBook {
 
     /// Drop cached state and take a fresh snapshot (e.g. hub address changed).
     func resetAndResnapshot() {
+        let wasRunning = loopTask != nil
         clearForResnapshot()
-        nudge()
+        if wasRunning {
+            loopTask?.cancel()
+            loopTask = nil
+            resumeWake()
+            start()
+        } else {
+            nudge()
+        }
     }
 
     private func resumeWake() {
@@ -235,6 +245,7 @@ final class RunBook {
 
     /// Drop every cached object on 410 so nothing stale shows as actionable (§21.8).
     func clearForResnapshot() {
+        generation &+= 1
         runs.removeAll()
         workers.removeAll()
         pools.removeAll()
@@ -250,6 +261,7 @@ final class RunBook {
 
     /// Walk `/api/v1/snapshot` page by page and install the snapshot state.
     func takeSnapshot() async throws {
+        let gen = generation
         var nextPageToken: String?
         var snapCursor: String?
         var stagedRuns: [String: RunState] = [:]
@@ -265,6 +277,7 @@ final class RunBook {
                 path += "&page=\(Self.queryEncode(token))"
             }
             let res = try await transport.get(path, longPoll: false)
+            guard gen == generation else { return }
             if res.status == 410 {
                 throw FeedSyncError.cursorExpired
             }
@@ -272,6 +285,7 @@ final class RunBook {
                 throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
             }
             let page = try JSONDecoder().decode(FeedSnapshotPage.self, from: res.data)
+            guard gen == generation else { return }
             snapCursor = page.cursor
             for item in page.items {
                 guard let key = item.subject.key else { continue }
@@ -328,6 +342,7 @@ final class RunBook {
     }
 
     private func pollChangesDetailed(waitMs: Int) async throws -> (more: Bool, appliedAny: Bool) {
+        let gen = generation
         guard let currentCursor = cursor else {
             throw FeedSyncError.cursorExpired
         }
@@ -336,6 +351,7 @@ final class RunBook {
             path += "&wait_ms=\(min(waitMs, 25_000))"
         }
         let res = try await transport.get(path, longPoll: waitMs > 0)
+        guard gen == generation else { return (false, false) }
         if res.status == 410 {
             throw FeedSyncError.cursorExpired
         }
@@ -343,6 +359,7 @@ final class RunBook {
             throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
         }
         let page = try JSONDecoder().decode(FeedChangesPage.self, from: res.data)
+        guard gen == generation else { return (false, false) }
         var appliedAny = false
         for change in page.changes {
             if apply(change) {
@@ -444,13 +461,16 @@ final class RunBook {
     /// Read one run in full (`GET /api/v1/runs/{run}`), including its M3
     /// placement `Explanation` and `allocations`.
     func fetchRunDetail(_ id: String) async throws -> RunDetailResponse {
+        let gen = generation
         let path = "/api/v1/runs/\(Self.pathEncode(id))"
         let res = try await transport.get(path, longPoll: false)
         guard (200 ..< 300).contains(res.status) else {
             throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
         }
         let detail = try JSONDecoder().decode(RunDetailResponse.self, from: res.data)
-        mergeRun(detail.run)
+        if gen == generation {
+            mergeRun(detail.run)
+        }
         return detail
     }
 
@@ -468,9 +488,12 @@ final class RunBook {
     /// observation ages stay fresh while Settings › Workers is open (§21.1).
     func refreshWorkers() async {
         guard !resnapshotting else { return }
+        let gen = generation
         guard let res = try? await transport.get("/api/v1/workers", longPoll: false),
+              gen == generation,
               (200 ..< 300).contains(res.status),
-              let list = try? JSONDecoder().decode(WorkersListResponse.self, from: res.data)
+              let list = try? JSONDecoder().decode(WorkersListResponse.self, from: res.data),
+              gen == generation
         else { return }
         var changed = false
         for w in list.workers {
