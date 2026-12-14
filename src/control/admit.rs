@@ -140,6 +140,11 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     let c = tx.conn();
     // Every edge taken is a committed change: a revision on (§3.1).
     let next = cs::put_attempt_moved(c, a, &next, &at, true)?;
+    // R5-1: marked lost while its run was canceled. The cancel stands for
+    // this attempt's pane, whatever the run does next (a retry).
+    if step.edge == Edge::A28 && run.desired == crate::execution::state::Desired::Cancel {
+        c.execute("INSERT OR IGNORE INTO exec_canceled_lost (run_id, n, at) VALUES (?1, ?2, ?3)", params![me.run.hex(), me.n, at])?;
+    }
 
     // Its binding and what it holds.
     if let Some(b) = &binding {
@@ -304,7 +309,11 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        if !quiet {
+        // An offer or a reservation voided (A3) stays off the record (§6.3)
+        // unless the run ends with it (R6): placed again (R4), nothing is
+        // written (M1-F, lead). A3w's withdrawal (`quiet`) also stays off.
+        let off_record = quiet || (step.edge == Edge::A3 && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
+        if !off_record {
             put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         }
         // A docket made for a run that never started goes, the reason

@@ -112,7 +112,12 @@ pub fn submit_with(core: &mut Core, sub: &Submission, placing: &Placing) -> std:
     let at = core.clock.wall();
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, placing, &spec_bytes, &spec_digest, &policy, &at));
     match res {
-        Ok((a, _)) => Ok(a),
+        Ok((a, _)) => {
+            if !a.replayed {
+                crate::fault::point("accept.commit");
+            }
+            Ok(a)
+        }
         Err(e) => match e.downcast::<Refused>() {
             Ok(Refused(api)) => Err(api),
             Err(e) => {

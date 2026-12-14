@@ -614,10 +614,13 @@ pub fn roster_moved(core: &mut Core) {
         match core.append(&docket, crate::record::fold::PEN, &Who::Hub, None, data) {
             Ok(s) => {
                 say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq);
-                // What its runs couldn't write while it was away (docs/fleet-v2.md §5.4 #6).
+                // What its runs couldn't write while it was away goes first, so
+                // settle finds their releases on the record (docs/fleet-v2.md §5.4 #6).
                 if let Err(e) = crate::control::record_outbox::drain(core, &docket) {
-                    say!("runs: {docket}: the entries that waited for its pen didn't go on the record: {e:#}");
+                    say!("runs: {docket}: the entries that waited for its pen didn't go on the record, so its agents aren't settled yet: {e:#}");
+                    continue;
                 }
+                crate::agents::settle(core, &docket);
             }
             Err(e) => say!("fleet: couldn't take {docket}'s pen back from {holder}: {e:#}"),
         }
@@ -804,5 +807,52 @@ mod tests {
         .unwrap();
         let (_, why) = movable(&core, &d).unwrap_err();
         assert_eq!(why, format!("{d} has a run whose state is uncertain ({}): try again once it's settled, or cancel it", acc.alias));
+    }
+
+    /// R3-3 (review r4): reclaiming a docket's pen from a revoked node drains
+    /// its queued run entries first and then calls `agents::settle`, so a
+    /// non-run agent that left while the pen was away gets its release and a
+    /// queued run's release is written once.
+    #[test]
+    fn r3_3_reclaim_from_revoked_node_drains_and_settles_agents() {
+        use crate::control::agent_tx::{self, TrackerEnd};
+        use crate::execution::codes::ReasonCode;
+        let mut core = mbp();
+        let (acc, _me, _) = at::running(&mut core, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", "block:run");
+        let d = acc.docket.clone();
+        // A second, plain (non-run) agent claimed on the same docket.
+        let plain = crate::record::fold::AgentRef {
+            app: "claude-code".into(),
+            host: "mbp".into(),
+            block: "block:plain".into(),
+            rex_session: "session:1".into(),
+            pane: "plain".into(),
+            cwd: Some("/tmp".into()),
+        };
+        core.append(&d, "claim", &Who::Hub, None, json!({ "agent": plain, "session": "s-plain" })).unwrap();
+        assert_eq!(core.store.state(&d).unwrap().unwrap().agents_on().count(), 2);
+        // Hand the pen to studio.
+        core.append(&d, crate::record::fold::PEN, &Who::Hub, None, json!({ "to": "studio", "request": { "by": "you", "on": "mbp", "how": "give" } })).unwrap();
+        assert_eq!(core.pen_away(&d).as_deref(), Some("studio"));
+
+        // While the pen is away, the run's pane leaves (queued in record_outbox)
+        // and the plain pane is no longer tracked in `core.agents.by_block`.
+        core.commit(&[Who::Hub], |tx, s| agent_tx::release_only(tx, s, &d, "block:run", "pane closed", TrackerEnd::new(ReasonCode::PaneClosed))).unwrap();
+        assert!(crate::control::record_outbox::waits(core.store.conn(), &d).unwrap());
+
+        // Revoke studio in the fleet roster and reclaim its pens.
+        let studio = core.link.roster.as_mut().unwrap().nodes.get_mut("studio").unwrap();
+        studio.revoked_at = Some("2026-12-14T00:00:00Z".into());
+        studio.revoked_seq = Some(9);
+        roster_moved(&mut core);
+
+        assert!(core.pen_away(&d).is_none(), "pen reclaimed");
+        assert!(!crate::control::record_outbox::waits(core.store.conn(), &d).unwrap(), "outbox drained");
+        let entries: Vec<_> = core.store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).collect();
+        let releases_for = |block: &str| entries.iter().filter(|e| e.kind == "release" && e.data["block"] == block).count();
+        assert_eq!(releases_for("block:run"), 1, "queued run release written once (not doubled by settle)");
+        assert_eq!(releases_for("block:plain"), 1, "untracked agent that left while pen was away is settled on reclaim");
+        let st = core.store.state(&d).unwrap().unwrap();
+        assert_eq!(st.agents_on().count(), 0, "no stale agents left on the docket");
     }
 }

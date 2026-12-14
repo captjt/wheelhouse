@@ -130,7 +130,9 @@ pub struct RexAdapter {
 
 pub struct CreateReq<'a> {
     pub session_label: &'a str, // `wheelhouse`, Review's, Build's
-    pub label: &'a str,         // the pane's name
+    /// That session's id as the hub's mirror last read it, if it has one.
+    pub session: Option<&'a str>,
+    pub label: &'a str, // the pane's name
     pub cwd: &'a str,
     pub argv: &'a [String], // the wrapper's: `wh __activate --correlation …`
     pub place: &'a Place,
@@ -416,16 +418,32 @@ impl RexAdapter {
     /// Open the wrapper in a new pane (§8.3 step 1): M0's three outcomes.
     /// A failure to find the session is a definite "not created": the
     /// create call was never made. Renaming is cosmetic, off the create's way.
+    ///
+    /// The session the mirror knows is used as it is, with no session list
+    /// first: a list costs a Rex call on every start (P01, M1-F). A session
+    /// closed since it was read makes Rex refuse the create, which is a
+    /// definite no, so then the list is read and the create made once more.
     pub async fn create(&self, req: &CreateReq<'_>) -> CreateOutcome {
         match self.api_client().await {
             Ok(Some(c)) => return self.api.create(&c, req).await,
             Ok(None) => {}
             Err(e) => return CreateOutcome::NotCreated { why: format!("Rex's API isn't reachable, so nothing was sent: {e:#}") },
         }
+        if let Some(sid) = req.session {
+            match self.create_in(Some(sid.to_string()), req).await {
+                CreateOutcome::NotCreated { .. } => {}
+                made => return made,
+            }
+        }
         let session = match self.session(req.session_label).await {
             Ok(s) => s,
             Err(e) => return CreateOutcome::NotCreated { why: format!("{e:#}") },
         };
+        self.create_in(session, req).await
+    }
+
+    /// The create, in `session` (or in a new session with the label).
+    async fn create_in(&self, session: Option<String>, req: &CreateReq<'_>) -> CreateOutcome {
         let rex = &self.cli;
         let made = match (&session, req.place, req.anchor) {
             (Some(sid), Place::Beside { dir, .. }, Some(anchor)) => rex.run_in(sid, req.label, req.cwd, req.argv, Some((dir.as_str(), anchor))).await,

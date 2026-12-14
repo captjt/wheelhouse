@@ -1565,7 +1565,10 @@ mod tests {
         }
         let mut out = Vec::new();
         for reply in ["", "lost"] {
-            std::fs::write(&world, json!({ "sessions": [], "hosts": { host: { "sessions": [], "open_delay": 1, "open_reply": reply } } }).to_string()).unwrap();
+            // Under fake-rex's lock: the first start's last fake-rex edit
+            // may still be under way, and would write the world it read
+            // over this one (its `open_reply` lost).
+            crate::control::dispatch::tests::World(world.clone()).put(json!({ "sessions": [], "hosts": { host: { "sessions": [], "open_delay": 1, "open_reply": reply } } }));
             let d = shared.lock().open(&Who::Owner, &format!("Gone early {reply}"), json!({})).unwrap();
             let on = format!("rex:{host}");
             let caller = start(&shared, "claude", "/tmp/m0-gone", Some("Fix it"), None, Some(&d), Some(&on));
@@ -2313,8 +2316,23 @@ mod tests {
                 }
                 (acc.run, acc.docket)
             };
+            // The run's panes in Rex's world: by the name it was given, or
+            // by a block one of its bindings names, so a pane not renamed
+            // yet (a new session's first, named after its program) counts.
             let mine = |h: &Scratch| {
-                h.world.blocks(host).into_iter().filter(|b| b["label"].as_str().is_some_and(|l| l == docket || l.starts_with(&format!("{docket}-")))).collect::<Vec<_>>()
+                let blocks: Vec<String> = {
+                    let core = h.shared.lock();
+                    let mut st = core.store.conn().prepare("SELECT block FROM exec_bindings WHERE run_id = ?1 AND block IS NOT NULL").unwrap();
+                    st.query_map([run.hex()], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                };
+                h.world
+                    .blocks(host)
+                    .into_iter()
+                    .filter(|b| {
+                        b["label"].as_str().is_some_and(|l| l == docket || l.starts_with(&format!("{docket}-")))
+                            || b["block_id"].as_str().is_some_and(|id| blocks.iter().any(|x| x == id))
+                    })
+                    .collect::<Vec<_>>()
             };
             let binding = |h: &Scratch| cs::binding_of(h.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap();
             let failing = |h: &Scratch| {
@@ -2391,10 +2409,9 @@ mod tests {
             }
             // Driven to its end: the sweeps close again what a cancel left
             // open (V13a), and the tracker ends a run whose pane is gone, for
-            // its whole grace (here at once, `gone_for_good`): once its mirror
-            // shows it gone, or Rex's world has on eight reads in a row (a
-            // host's mirror follows by polling).
-            let mut absent = 0;
+            // its whole grace (here at once, `gone_for_good`), only once the
+            // hub's mirror no longer shows it: a mirror that keeps showing a
+            // pane Rex closed is a product failure, and the case fails.
             let now = std::time::Instant::now();
             let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
             for _ in 0..200 {
@@ -2403,11 +2420,10 @@ mod tests {
                 if ended && panes.is_empty() {
                     break;
                 }
-                absent = if panes.is_empty() { absent + 1 } else { 0 };
                 if !ended
                     && panes.is_empty()
                     && let Some(b) = binding(h).and_then(|b| b.block)
-                    && (absent >= 8 || !h.shared.lock().mirror.panes.contains_key(&b))
+                    && !h.shared.lock().mirror.panes.contains_key(&b)
                 {
                     crate::agents::gone_for_good(&mut h.shared.lock(), &b);
                 }
@@ -2632,6 +2648,219 @@ mod tests {
             let second = attempt(&h, acc2.run);
             eprintln!("PROBE r3-C2: after run 2's reply: run 1 {:?}, run 2 {:?}, panes on mini {}", attempt(&h, run1).phase, second.phase, h.world.blocks(Some("mini")).len());
             assert_eq!(h.world.blocks(Some("mini")).len(), 1, "PROBE r3-C2: run 2's new agent was closed as run 1's (canceled) pane");
+        }
+
+        /// The owner's command, through the hub's router.
+        async fn owner_command(h: &Scratch, run: RunId, body: Value) -> (u16, Value) {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/commands", run.hex()))
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("content-type", "application/json");
+            let res = crate::server::router(h.shared.clone()).oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap()).await.unwrap();
+            let status = res.status().as_u16();
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap()).unwrap_or(Value::Null);
+            (status, v)
+        }
+
+        /// R5-2 (review m1-f r2): a join run canceled while Rex refuses its
+        /// close, quarantined from Stopping (A33). `wh join` from its pane,
+        /// still there, was let through as a join run's (B3), but A19t has
+        /// no row from Quarantined, so the new run's binding hit the unique
+        /// index on the pane (`UNIQUE constraint failed`). It's refused
+        /// `binding_managed` now, saying what to do, and nothing changes.
+        /// The index stays: it keeps V13a's sweep off a pane that joined
+        /// elsewhere.
+        #[tokio::test]
+        async fn r5_2_a_join_from_a_quarantined_join_runs_pane_is_binding_managed() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5a1").await;
+            let block = "block:att-p5".to_string();
+            let at = crate::time::now();
+            h.world.edit(|v| {
+                let pane =
+                    json!({ "block_id": block, "label": "att-p5", "cwd": "/srv", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": at }] });
+                v["sessions"] =
+                    json!([{ "session_id": "session:here-p5", "label": "wheelhouse", "windows": [{ "window_id": "window:att-p5", "label": "att", "blocks": [pane] }] }]);
+            });
+            h.until("the tracker follows it", || h.shared.lock().agents.by_block.contains_key(&block)).await;
+            let d1 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined first", json!({ "protocol": "none" })).unwrap();
+            crate::agents::join(&mut h.shared.lock(), &block, &d1, None).unwrap();
+            let run1 = cs::runs_on(h.shared.lock().store.conn(), &d1).unwrap()[0].run_id;
+            assert_eq!(attempt(&h, run1).phase, AttemptPhase::Running);
+            // Rex refuses closes for a while: the cancel's and the sweeps'.
+            h.world.edit(|v| v["fail_close"] = json!(100_000));
+            cancel(&h, run1);
+            let a = attempt(&h, run1);
+            let due =
+                crate::control::liveness::Due { attempt: a.attempt_ref(), kind: a.kind, phase: a.phase, revision: a.revision, act: crate::control::liveness::Act::Quarantine };
+            assert!(crate::control::liveness::quarantine(&mut h.shared.lock(), &due).unwrap(), "A33 from Stopping");
+            assert_eq!(attempt(&h, run1).phase, AttemptPhase::Quarantined);
+            assert!(h.world.blocks(None).iter().any(|b| b["block_id"] == block.as_str()), "the pane stays: Rex refused its close");
+            let d2 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined second", json!({ "protocol": "none" })).unwrap();
+            let j = crate::agents::join(&mut h.shared.lock(), &block, &d2, None);
+            let e = j.expect_err("a quarantined join run's pane doesn't join elsewhere");
+            let m = e.downcast_ref::<crate::control::agent_tx::Managed>().unwrap_or_else(|| panic!("binding_managed, not: {e:#}"));
+            let alias = cs::run(h.shared.lock().store.conn(), run1).unwrap().unwrap().alias();
+            assert_eq!(m.0, format!("this pane is {alias}'s, quarantined: resolve it or mark it lost first"));
+            let core = h.shared.lock();
+            assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run: run1, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Quarantined, "nothing moved");
+            assert!(cs::runs_on(core.store.conn(), &d2).unwrap().is_empty(), "no run on {d2}");
+            assert!(core.store.state(&d2).unwrap().unwrap().agents_on().next().is_none(), "no agent on {d2}");
+            assert_eq!(core.agents.by_block.get(&block).map(|t| t.docket.clone()), Some(d1.clone()), "still followed on {d1}");
+        }
+
+        /// R5-3 (review m1-f r2): V13a's sweep read what to close again under
+        /// the hub lock, then closed each pane after, without it. A pane
+        /// whose binding moved meanwhile was closed all the same: here, two
+        /// canceled join runs whose closes Rex refused; while the sweep
+        /// closes the first (Rex slow), the second's pane joins another
+        /// docket, which ends its run (B3) and binds it to the new one. The
+        /// sweep then closed the new run's pane. Each close is checked again
+        /// under the lock now, just before it's made.
+        #[tokio::test]
+        async fn r5_3_the_sweep_closes_no_pane_whose_binding_moved_since_it_read() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5s3").await;
+            let at = crate::time::now();
+            let pane = |b: &str| json!({ "block_id": b, "label": b.trim_start_matches("block:"), "cwd": "/srv", "process": "claude", "records": [{ "state": "idle", "app": "claude-code", "updated_at": at }] });
+            h.world.edit(|v| {
+                v["sessions"] = json!([{ "session_id": "session:here-s3", "label": "wheelhouse", "windows": [{ "window_id": "window:s3", "label": "s3", "blocks": [pane("block:s3-a"), pane("block:s3-b")] }] }]);
+            });
+            h.until("the tracker follows both", || ["block:s3-a", "block:s3-b"].iter().all(|b| h.shared.lock().agents.by_block.contains_key(*b))).await;
+            // Rex refuses the cancels' closes: both runs stay Stopping, on their panes.
+            h.world.edit(|v| v["fail_close"] = json!(2));
+            let mut runs = Vec::new();
+            for b in ["block:s3-a", "block:s3-b"] {
+                let d = h.shared.lock().open(&crate::hub::Who::Owner, b, json!({ "protocol": "none" })).unwrap();
+                crate::agents::join(&mut h.shared.lock(), b, &d, None).unwrap();
+                let run = cs::runs_on(h.shared.lock().store.conn(), &d).unwrap()[0].run_id;
+                cancel(&h, run);
+                runs.push((run, b));
+            }
+            h.until("both closes were refused", || h.world.read()["fail_close"] == json!(0)).await;
+            for (run, _) in &runs {
+                assert_eq!(attempt(&h, *run).phase, AttemptPhase::Stopping);
+            }
+            // The sweep closes them again in its order (by run): the first slowly.
+            runs.sort_by_key(|(r, _)| r.hex());
+            let (first, second) = (runs[0].1, runs[1].1);
+            h.world.edit(|v| v["close_delay"] = json!(1));
+            let shared = h.shared.clone();
+            let sweep = tokio::spawn(async move {
+                let now = std::time::Instant::now();
+                let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), now);
+                crate::control::liveness::sweep(&shared, &mut st, now).await
+            });
+            h.until("the sweep's first close is under way", || h.world.read()["closing"].as_u64().unwrap_or(0) >= 1).await;
+            // Meanwhile the second pane joins another docket: its run ends (B3).
+            let d3 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined meanwhile", json!({ "protocol": "none" })).unwrap();
+            crate::agents::join(&mut h.shared.lock(), second, &d3, None).unwrap();
+            let run3 = cs::runs_on(h.shared.lock().store.conn(), &d3).unwrap()[0].run_id;
+            assert_eq!(attempt(&h, run3).phase, AttemptPhase::Running);
+            sweep.await.unwrap();
+            let here = |b: &str| h.world.blocks(None).iter().any(|x| x["block_id"] == b);
+            assert!(!here(first), "the first canceled pane closed again");
+            assert!(here(second), "the sweep closed {second}, which {d3}'s run holds now");
+            assert_eq!(attempt(&h, run3).phase, AttemptPhase::Running, "{d3}'s run runs on");
+        }
+
+        /// A canceled basic run whose create's reply is held, then lost
+        /// (A31us), marked lost by its owner (A28: held, a binding with a
+        /// name and no pane). The pane is out of mini's list until the test
+        /// puts it back. Returns the run, its docket, the pane and its
+        /// session as Rex had them.
+        async fn canceled_and_marked_lost(h: &Scratch, prompt: &str) -> (RunId, String, String, Value) {
+            h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(true));
+            let (run, d) = submit(h, prompt);
+            let block = held_pane(h).await;
+            let saved = h.world.read()["hosts"]["mini"]["sessions"].clone();
+            cancel(h, run);
+            h.world.edit(|v| {
+                v["hosts"]["mini"]["sessions"] = json!([]);
+                v["hosts"]["mini"]["hold_reply"] = json!(false);
+                v["hosts"]["mini"]["open_reply"] = json!("lost");
+            });
+            h.until("A31us: Unknown", || attempt(h, run).phase == AttemptPhase::Unknown).await;
+            let rev = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().revision;
+            let (st, v) = owner_command(h, run, json!({ "command_id": cs::new_id().hex(), "action": "mark_lost", "expected_revision": rev, "reason": "gone" })).await;
+            assert_eq!(st, 200, "{v}");
+            h.world.edit(|v| v["hosts"]["mini"]["open_reply"] = Value::Null);
+            let a = attempt(h, run);
+            assert!(a.phase == AttemptPhase::Ended && a.held, "A28, held: {a:?}");
+            (run, d, block, saved)
+        }
+
+        /// The marked-lost attempt's pane turns up now, by its own name.
+        fn turns_up(h: &Scratch, saved: &Value) {
+            h.world.edit(|v| {
+                let mut old = saved.as_array().cloned().unwrap_or_default();
+                for s in old.iter_mut() {
+                    s["session_id"] = json!("session:old-1");
+                }
+                v["hosts"]["mini"]["sessions"].as_array_mut().unwrap().extend(old);
+            });
+        }
+
+        /// R5-1 (review m1-f r2): a canceled basic run marked lost (A28),
+        /// then retried. Its first attempt's pane turns up after the retry,
+        /// by its own name. The close by that name was decided by the run's
+        /// current attempt and `desired`, which the retry changed, so the
+        /// canceled agent ran on beside the retry's. Decided per attempt
+        /// now: the old pane closes, and the retry's is untouched.
+        #[tokio::test]
+        async fn r5_1_a_retry_after_a_canceled_mark_lost_closes_only_the_old_pane() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5r1").await;
+            let (run, d, block1, saved) = canceled_and_marked_lost(&h, "Lost, then retried").await;
+            let rev = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().revision;
+            let (st, v) = owner_command(&h, run, json!({ "command_id": cs::new_id().hex(), "action": "retry", "expected_revision": rev })).await;
+            assert_eq!(st, 200, "{v}");
+            let second = AttemptRef { run, n: 2 };
+            h.until("the retry's attempt runs", || cs::attempt(h.shared.lock().store.conn(), second).unwrap().is_some_and(|a| a.phase == AttemptPhase::Running)).await;
+            let block2 = cs::binding_of(h.shared.lock().store.conn(), second).unwrap().and_then(|b| b.block).expect("the retry's pane");
+            turns_up(&h, &saved);
+            h.until("the mirror shows attempt 1's pane", || h.shared.lock().mirror.panes.contains_key(&block1)).await;
+            sweep_once(&h).await;
+            let here = |b: &str| h.world.blocks(Some("mini")).iter().any(|x| x["block_id"] == b);
+            h.until("attempt 1's canceled agent is closed", || !here(&block1)).await;
+            assert!(here(&block2), "the retry's pane is untouched");
+            assert_eq!(cs::attempt(h.shared.lock().store.conn(), second).unwrap().unwrap().phase, AttemptPhase::Running, "the retry runs on");
+            let core = h.shared.lock();
+            assert!(core.agents.by_block.get(&block1).is_none_or(|t| t.docket != d), "never put on {d}");
+            let claims = crate::control::admit::tests::entries(&core, &d).into_iter().filter(|e| e.kind == "claim" && e.data["agent"]["block"] == block1.as_str()).count();
+            assert_eq!(claims, 0, "nothing on {d}'s record for the old pane");
+        }
+
+        /// M1-D1's open item (review m1-f r2): a canceled run marked lost
+        /// (A28) is held, keeping its slot until its pane is shown gone. Its
+        /// pane, found by its name and closed, had no block on its binding,
+        /// and the tracker didn't follow it, so nothing let go of the slot.
+        /// The binding gains the pane as it closes, and the tracker's
+        /// absence proof lets go of the slot once it's gone.
+        #[tokio::test]
+        async fn r5_a_lost_runs_pane_found_by_name_lets_go_of_its_slot_once_gone() {
+            let _lock = crate::settings::ENV_LOCK.lock().await;
+            let h = scratch("p5h1").await;
+            let (run, _d, block1, saved) = canceled_and_marked_lost(&h, "Lost, then found").await;
+            let me = AttemptRef { run, n: 1 };
+            // A basic attempt's slot on its host is its being held (V8).
+            let charged = |h: &Scratch| cs::attempt(h.shared.lock().store.conn(), me).unwrap().unwrap().held;
+            turns_up(&h, &saved);
+            h.until("its pane closes", || h.world.blocks(Some("mini")).iter().all(|b| b["block_id"] != block1.as_str())).await;
+            let block: Option<String> = h.shared.lock().store.conn().query_row("SELECT block FROM exec_bindings WHERE run_id = ?1 AND n = 1", [run.hex()], |r| r.get(0)).unwrap();
+            assert_eq!(block, Some(block1.clone()), "its binding (released at A28) has the pane");
+            assert!(charged(&h), "held until the absence is proved");
+            h.until("the mirror shows it gone", || h.shared.lock().mirror.seen(&block1) == crate::mirror::Seen::Gone).await;
+            {
+                let mut core = h.shared.lock();
+                crate::agents::tick(&mut core);
+                crate::agents::pass(crate::agents::GRACE);
+                crate::agents::tick(&mut core);
+            }
+            assert!(!charged(&h), "its slot is let go of");
         }
     }
 

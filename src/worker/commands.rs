@@ -176,6 +176,7 @@ impl Worker {
             }
         })?;
         if reserved {
+            crate::fault::point("reserve.journal");
             self.mem(|m| m.spaces.insert(o.offer, (o.workspace.clone(), None)));
         }
         self.events.notify_waiters();
@@ -261,6 +262,21 @@ impl Worker {
         (2..).map(|i| format!("{base}-{i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
     }
 
+    /// After a restart, the folder of a reservation a spawn was launched
+    /// from (M1-F's F2): its workspace key, `folder:<this worker>:<path>`,
+    /// checked again as Prepare checks it (still a folder on this Mac).
+    /// Never a held one's (the new boot declines it, A3), nor another
+    /// worker's key.
+    fn launched_folder(&self, r: &Reservation) -> Option<String> {
+        if r.state != ReservationState::Launched {
+            return None;
+        }
+        let key = r.workspace.as_ref()?;
+        let path = key.0.strip_prefix(&format!("folder:{}:", self.worker))?;
+        let p = std::path::Path::new(path);
+        (p.is_absolute() && p.is_dir()).then(|| path.to_string())
+    }
+
     fn pending_names(&self) -> Result<Vec<String>> {
         Ok(self.mem(|m| m.names.values().cloned().collect()))
     }
@@ -274,9 +290,11 @@ impl Worker {
         if let Some(other) = self.read(|t| t.latest_launch(b.binding))?.filter(|l| l.control != control) {
             anyhow::bail!("binding {} is another control plane's here ({})", b.binding.short(), other.control.short());
         }
-        // The folder or worktree Prepare made ready. A restart since then
-        // lost it: nothing is created, which is definite (A8a, then A8).
-        let cwd = self.read(|t| Ok(t.reservation_of(control, b.attempt)?.map(|r| r.offer)))?.and_then(|o| self.mem(|m| m.spaces.get(&o).and_then(|s| s.1.clone())));
+        // The folder or worktree Prepare made ready, kept in memory. After a
+        // restart, a launched folder reservation's own key names it (F2). With
+        // neither, nothing is created, which is definite (A8a, then A8).
+        let cwd =
+            self.read(|t| t.reservation_of(control, b.attempt))?.and_then(|r| self.mem(|m| m.spaces.get(&r.offer).and_then(|s| s.1.clone())).or_else(|| self.launched_folder(&r)));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
         let wrong = self.tx(|t| {
@@ -311,6 +329,7 @@ impl Worker {
             return Ok(());
         }
         self.mem(|m| m.names.insert((b.binding, b.spawn), label.clone()));
+        crate::fault::point("launch.intent");
         let cwd = cwd.unwrap_or_default();
         let argv = self.wrapper_argv(b.correlation);
         let anchor = match &b.place {
@@ -324,13 +343,25 @@ impl Worker {
         // intent is journaled and the command accepted already, its outcome
         // is journaled and said as events when Rex answers, and the commands
         // after it (another start's Bind) don't wait on this one's Rex.
+        let session = self.observe.session_id(&b.session_label);
         let w = self.clone();
         let b = b.clone();
         self.creating(true);
         tokio::spawn(async move {
-            let req =
-                super::rex::CreateReq { session_label: &b.session_label, label: &label, cwd: &cwd, argv: &argv, place: &b.place, anchor: anchor.as_deref(), idempotency_key: None };
+            let req = super::rex::CreateReq {
+                session_label: &b.session_label,
+                session: session.as_deref(),
+                label: &label,
+                cwd: &cwd,
+                argv: &argv,
+                place: &b.place,
+                anchor: anchor.as_deref(),
+                idempotency_key: None,
+            };
             let outcome = w.rex.create(&req).await;
+            if matches!(outcome, CreateOutcome::Created { .. }) {
+                crate::fault::point("launch.created");
+            }
             if let Err(e) = w.created(control, &b, &label, outcome) {
                 say!("worker: {}'s create: {e:#}", b.attempt);
             }

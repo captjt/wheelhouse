@@ -66,6 +66,11 @@ pub struct Tracked {
     /// When its run's attempt was last noted seen `current` (review m1-d1
     /// r3a): at most every `OBSERVED_EVERY`.
     observed: Option<std::time::Instant>,
+    /// For a Rex pane adopted before the mirror showed it as an agent: the
+    /// server's full-read counter at adoption (review m1-f r5 SF1). Absence
+    /// counts only from a full read that started after this value (`>`), or
+    /// positive close evidence (`mirror.gone`). Cleared once shown as an agent.
+    adopted_at_read: Option<u64>,
 }
 
 /// How often a followed run's attempt is noted seen: well inside the
@@ -150,6 +155,7 @@ impl Tracked {
             pending_prompt: None,
             turn_ended: None,
             observed: None,
+            adopted_at_read: None,
         }
     }
 }
@@ -167,6 +173,15 @@ pub struct Tracker {
     /// Panes answering a prompt you sent from the app: the reply is pushed
     /// to you, since you're away from the terminal.
     pub remote: std::collections::HashSet<String>,
+    /// The panes of attempts `mark_lost` kept charged (V8) that no docket
+    /// follows: a canceled run's pane, found by its name and closed. Each
+    /// lets go of its attempt's slot once shown gone for the grace, as a
+    /// followed pane's release does ([`held_absent`]).
+    held: BTreeMap<String, Grace>,
+    /// When an untracked `mirror.gone` entry was first noticed on a tick:
+    /// kept for one `GRACE` so a `block_closed` arriving right before
+    /// `adopt` isn't dropped on the next tick (review m1-f r4 B1).
+    gone_seen: BTreeMap<String, Instant>,
 }
 
 /// Pick up the dockets agents held when the hub last stopped: open, with
@@ -224,13 +239,20 @@ pub fn load(core: &mut Core) -> Result<()> {
             core.agents.by_block.insert(a.agent.block.clone(), Tracked::on(&st.id, &a.agent.app, a.session.clone()));
         }
     }
+    // A canceled run's pane found by its name, its attempt still held: its
+    // absence is waited for again.
+    for b in cs::held_lost_blocks(core.store.conn())? {
+        if !core.agents.by_block.contains_key(&b) {
+            core.agents.held.entry(b).or_default();
+        }
+    }
     for (docket, block, h) in theirs {
         if !core.writable(&docket) {
             continue;
         }
         let name = elsewhere_name(core, &h);
         let reason = format!("its pane runs {name}'s run {}", h.attempt);
-        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None).and_then(|_| {
+        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None, false).and_then(|_| {
             let body = format!("{block} runs {name}'s run {} ({}). It's {name}'s, not this docket's: it left here.", h.attempt, h.attempt.run.short());
             core.append(&docket, "note", &Who::Hub, Some(body), json!({ "block": block, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n })).map(|_| ())
         });
@@ -339,7 +361,7 @@ pub fn settle(core: &mut Core, docket: &str) {
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
         // A run's pane ends its attempt here too (§7.3's table, B1).
-        if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None) {
+        if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None, false) {
             say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
         }
     }
@@ -407,6 +429,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
                 t.missing = None;
+                t.adopted_at_read = None;
             }
             // Followed from before its name was read: it may be the pane of
             // a start whose outcome was unknown.
@@ -458,7 +481,21 @@ pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
 /// mirror shows (WH-FLEET I07): only a shown absence counts toward its
 /// release. A failed read, or a runtime that isn't followed, holds it.
 fn judge(core: &mut Core, block: &str) {
-    let seen = core.mirror.seen(block);
+    let mut seen = core.mirror.seen(block);
+    // A Rex pane never yet shown as an agent in the mirror is judged by
+    // absence only from a full read that started after its adoption (review
+    // m1-f r5 SF1, probe Q5). Positive close evidence (`mirror.gone`) counts
+    // at once.
+    if seen == Seen::Gone
+        && !core.mirror.gone.contains(block)
+        && let Some(at) = core.agents.by_block.get(block).and_then(|t| t.adopted_at_read)
+    {
+        let k = crate::runtime::of(block);
+        let host = if k == crate::runtime::Kind::Rex { crate::runtime::rex::host_of(block) } else { None };
+        if core.mirror.full_read_seq(k, host.as_deref()) <= at {
+            seen = Seen::Unknown;
+        }
+    }
     let Some(t) = core.agents.by_block.get_mut(block) else { return };
     match seen {
         Seen::Gone => t.missing.get_or_insert_with(Grace::default).run(),
@@ -467,7 +504,10 @@ fn judge(core: &mut Core, block: &str) {
                 g.hold();
             }
         }
-        Seen::Agent => t.missing = None,
+        Seen::Agent => {
+            t.missing = None;
+            t.adopted_at_read = None;
+        }
     }
 }
 
@@ -490,7 +530,8 @@ pub fn tick(core: &mut Core) {
     }
     // What the mirror shows can change with no pane changing (a runtime
     // lost or followed again, a read that failed or landed): each grace is
-    // run or held by what it shows now.
+    // run or held by what it shows now. Never judge panes the mirror hasn't
+    // reported on yet (I07: an older full read never proves a newer pane gone).
     let missing: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.is_some()).map(|(b, _)| b.clone()).collect();
     for b in &missing {
         judge(core, b);
@@ -503,9 +544,67 @@ pub fn tick(core: &mut Core) {
         }
     }
     observe(core);
-    // A pane shown gone matters only while an agent's docket tracks it.
+    held_absent(core);
+    // Keep `mirror.gone` while an agent's docket tracks the pane, or for one
+    // `GRACE` if untracked so a `block_closed` arriving before `adopt` isn't
+    // dropped before `/exec` adopts it (review m1-f r4 B1).
+    let tnow = now();
     let Core { mirror, agents, .. } = core;
-    mirror.gone.retain(|b| agents.by_block.contains_key(b));
+    for b in &mirror.gone {
+        if !agents.by_block.contains_key(b) {
+            agents.gone_seen.entry(b.clone()).or_insert(tnow);
+        }
+    }
+    mirror.gone.retain(|b| agents.by_block.contains_key(b) || agents.gone_seen.get(b).is_some_and(|at| tnow.saturating_duration_since(*at) < GRACE));
+    agents.gone_seen.retain(|b, _| mirror.gone.contains(b));
+}
+
+/// V8's absence proof for the panes of attempts `mark_lost` kept charged
+/// that no docket follows ([`Tracker::held`]): each one's grace runs while
+/// the mirror shows it gone, holds while it can't say, and starts over
+/// while it shows the agent, as a followed pane's does. Once over, its
+/// attempts let go of their slot (`release_held`, by its block). Nothing
+/// goes on the record: they ended at A28.
+fn held_absent(core: &mut Core) {
+    if core.agents.held.is_empty() {
+        return;
+    }
+    let blocks: Vec<String> = core.agents.held.keys().cloned().collect();
+    for b in blocks {
+        // Followed after all: its release does it.
+        if core.agents.by_block.contains_key(&b) {
+            core.agents.held.remove(&b);
+            continue;
+        }
+        let seen = core.mirror.seen(&b);
+        let Some(g) = core.agents.held.get_mut(&b) else { continue };
+        match seen {
+            Seen::Gone => g.run(),
+            Seen::Unknown => g.hold(),
+            Seen::Agent => *g = Grace::default(),
+        }
+        if !g.over() {
+            continue;
+        }
+        core.agents.held.remove(&b);
+        let let_go = core.store.write(|tx| {
+            let at = crate::time::now_ms();
+            let mut out = Vec::new();
+            for a in cs::held_on_block(tx.conn(), &b)? {
+                if cs::release_held(tx.conn(), a, &at)? {
+                    out.push(a);
+                }
+            }
+            Ok(out)
+        });
+        match let_go {
+            Ok(v) if !v.is_empty() => {
+                say!("runs: {b} is gone: {} let go of {} slot", v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "), if v.len() == 1 { "its" } else { "their" })
+            }
+            Ok(_) => {}
+            Err(e) => say!("runs: {b} is gone, but what was kept for it couldn't be let go: {e:#}"),
+        }
+    }
 }
 
 /// Review m1-d1 r3a (§3.4): a run's attempt that runs, whose pane this
@@ -729,16 +828,26 @@ fn basic_unknown(core: &Core, docket: &str, names: &[String], host: &str, runtim
     })
 }
 
+/// What [`lost_canceled_of`] found: the name, and the attempt it's the
+/// pane of, with that attempt's binding.
+pub(crate) struct LostCanceled {
+    pub name: String,
+    pub attempt: crate::execution::ids::AttemptRef,
+    binding: String,
+}
+
 /// V13a after A28: the name `p` carries, when it's the pane of a canceled
-/// basic run that was marked lost (by its owner, or by a share, V13d)
-/// before its pane was seen. The cancel stands, so the pane closes; nothing
-/// goes on the record, its attempt having ended. Only by a name that's its
-/// own (V13c): one such run, still held (A28 kept it charged), whose
-/// binding, never given a pane, carries the name on `p`'s host, and no
-/// other pane by that name there. Looked for as a pane turns up or
-/// changes, and over the panes shown already once a run is marked lost
-/// ([`take_unknown_on`]).
-fn lost_canceled_of(core: &Core, p: &Pane, names: &[String]) -> Option<String> {
+/// basic run's attempt that was marked lost (by its owner, or by a share,
+/// V13d) before its pane was seen. The cancel stands, so the pane closes;
+/// nothing goes on the record, its attempt having ended. Per attempt
+/// (R5-1): one marked lost while its run was canceled (`exec_canceled_lost`), even
+/// once the run was retried and its current attempt is another. Only by a
+/// name that's its own (V13c): one such attempt, still held (A28 kept it
+/// charged), whose binding carries the name on `p`'s host, with no pane
+/// yet or this one, and no other pane by that name there. Looked for as a
+/// pane turns up or changes, and over the panes shown already once a run
+/// is marked lost ([`take_unknown_on`]).
+fn lost_canceled_of(core: &Core, p: &Pane, names: &[String]) -> Option<LostCanceled> {
     if p.runtime != crate::runtime::Kind::Rex {
         return None;
     }
@@ -750,42 +859,68 @@ fn lost_canceled_of(core: &Core, p: &Pane, names: &[String]) -> Option<String> {
     let mut found = Vec::new();
     for d in dockets {
         for r in cs::runs_on(c, &d).ok()? {
-            let Some(n) = r.current_n else { continue };
-            let me = crate::execution::ids::AttemptRef { run: r.run_id, n };
-            let Some(a) = cs::attempt(c, me).ok()? else { continue };
-            let canceled = r.desired == crate::execution::state::Desired::Cancel;
-            if !canceled || a.kind != AttemptKind::Basic || a.phase != crate::execution::state::AttemptPhase::Ended || !a.held {
+            let on = matches!(r.spec().ok().map(|s| s.placement), Some(crate::execution::spec::Placement::Basic { host: h }) if h == host);
+            if !on {
                 continue;
             }
-            let on = matches!(r.spec().ok().map(|s| s.placement), Some(crate::execution::spec::Placement::Basic { host: h }) if h == host);
-            // Its binding, released as A28 ended the attempt.
-            let bound: Option<(String, Option<String>)> = c
-                .query_row("SELECT label, block FROM exec_bindings WHERE run_id = ?1 AND n = ?2 ORDER BY created_at DESC LIMIT 1", rusqlite::params![me.run.hex(), me.n], |x| {
-                    Ok((x.get(0)?, x.get(1)?))
-                })
-                .ok();
-            let Some((label, block)) = bound else { continue };
-            if on && block.is_none() && !label.is_empty() && names.contains(&label) {
-                found.push(label);
+            let held: Vec<u32> = c
+                .prepare(
+                    "SELECT a.n FROM exec_attempts a JOIN exec_canceled_lost l ON l.run_id = a.run_id AND l.n = a.n
+                     WHERE a.run_id = ?1 AND a.held = 1 AND a.kind = 'basic' AND a.phase = 'ended' ORDER BY a.n",
+                )
+                .and_then(|mut st| st.query_map([r.run_id.hex()], |x| x.get(0))?.collect())
+                .ok()?;
+            for n in held {
+                // Its binding, released as A28 ended the attempt.
+                let bound: Option<(String, String, Option<String>)> = c
+                    .query_row(
+                        "SELECT binding_id, label, block FROM exec_bindings WHERE run_id = ?1 AND n = ?2 ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![r.run_id.hex(), n],
+                        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+                    )
+                    .ok();
+                let Some((binding, label, block)) = bound else { continue };
+                if block.as_deref().is_none_or(|b| b == p.block_id) && !label.is_empty() && names.contains(&label) {
+                    found.push(LostCanceled { name: label, attempt: crate::execution::ids::AttemptRef { run: r.run_id, n }, binding });
+                }
             }
         }
     }
-    let [name] = found.as_slice() else { return None };
+    let [one] = <[LostCanceled; 1]>::try_from(found).ok()?;
     let twins = core
         .mirror
         .panes
         .values()
-        .any(|o| o.block_id != p.block_id && o.runtime == p.runtime && crate::runtime::host_id(&o.block_id) == host && start_names(core, o).contains(name));
-    (!twins).then(|| name.clone())
+        .any(|o| o.block_id != p.block_id && o.runtime == p.runtime && crate::runtime::host_id(&o.block_id) == host && start_names(core, o).contains(&one.name));
+    (!twins).then_some(one)
+}
+
+/// A pane [`lost_canceled_of`] found, closing: its attempt's binding
+/// gains the pane (it had none), so the tracker's absence proof lets go of
+/// the attempt's slot once it's gone (`release_held` looks up by block).
+/// The tracker waits for that absence itself when no docket follows the
+/// pane ([`held_absent`]).
+fn closing_lost(core: &mut Core, lost: &LostCanceled, p: &Pane) {
+    let filled = core.store.write(|tx| {
+        Ok(tx.conn().execute(
+            "UPDATE exec_bindings SET block = ?2, session = COALESCE(session, ?3), window = COALESCE(window, ?4), updated_at = ?5 WHERE binding_id = ?1 AND block IS NULL",
+            rusqlite::params![lost.binding, p.block_id, p.session_id, p.window_id, crate::time::now_ms()],
+        )?)
+    });
+    if let Err(e) = filled {
+        say!("runs: {}'s pane {} couldn't be kept on its binding: {e:#}", lost.attempt, p.block_id);
+    }
+    if !core.agents.by_block.contains_key(&p.block_id) {
+        core.agents.held.entry(p.block_id.clone()).or_default();
+    }
 }
 
 /// V13a after A28, each sweep: the panes [`lost_canceled_of`] finds now,
 /// as (session, block), to close again until they're gone. Nothing to look
-/// for while no canceled basic attempt is kept charged.
+/// for while no attempt marked lost after a cancel is kept charged.
 pub(crate) fn lost_canceled_panes(core: &Core) -> Vec<(String, String)> {
     let any = core.store.conn().query_row(
-        "SELECT EXISTS (SELECT 1 FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
-         WHERE a.held = 1 AND a.kind = 'basic' AND r.desired = 'cancel')",
+        "SELECT EXISTS (SELECT 1 FROM exec_attempts a JOIN exec_canceled_lost l ON l.run_id = a.run_id AND l.n = a.n WHERE a.held = 1 AND a.kind = 'basic')",
         [],
         |r| r.get::<_, bool>(0),
     );
@@ -833,8 +968,9 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     let Some(Unknown { docket, agent, prompt, run }) = unknown_start_of(core, p, &names) else {
         // V13a after A28: a canceled run's pane turning up after it was
         // marked lost still closes.
-        if let Some(name) = lost_canceled_of(core, p, &names) {
-            say!("runs: {} turned up as {name}, the pane of a run canceled and then marked lost: it closes, as its cancel stands", p.block_id);
+        if let Some(lost) = lost_canceled_of(core, p, &names) {
+            say!("runs: {} turned up as {}, the pane of {}, canceled and then marked lost: it closes, as its cancel stands", p.block_id, lost.name, lost.attempt);
+            closing_lost(core, &lost, p);
             crate::start::close_later(p.session_id.clone(), p.block_id.clone());
             return Ok(true);
         }
@@ -1009,7 +1145,24 @@ pub fn holds(prompt: &str, typed: &str) -> bool {
 
 /// Track a pane Wheelhouse started on a docket it already opened.
 pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) {
-    core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), ..Tracked::on(docket, &a.app, None) });
+    let shown_agent = core.mirror.panes.get(&a.block).is_some_and(|p| p.is_agent());
+    let (adopted_at_read, resync_host) = if !shown_agent && crate::runtime::of(&a.block) == crate::runtime::Kind::Rex {
+        let host = crate::runtime::rex::host_of(&a.block);
+        let seq = core.mirror.read_seq(crate::runtime::Kind::Rex, host.as_deref());
+        (Some(seq), Some(host))
+    } else {
+        (None, None)
+    };
+    core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), adopted_at_read, ..Tracked::on(docket, &a.app, None) });
+    core.agents.gone_seen.remove(&a.block);
+    if let Some(host) = resync_host {
+        crate::runtime::rex::request_resync(host.as_deref());
+    }
+    // A real `block_closed` may have landed before `/exec` adopted the pane
+    // (review m1-f r4 B1): start its grace now instead of missing the close.
+    if core.mirror.gone.contains(&a.block) && served_elsewhere(core, &a.block).is_none() {
+        judge(core, &a.block);
+    }
 }
 
 /// Write what changed in a tracked pane's program status.
@@ -1109,17 +1262,32 @@ fn release_as(core: &mut Core, block: &str, reason: &str, status: &str) -> Resul
 fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<Option<String>> {
     flush_turn(core, block)?;
     let Some(t) = core.agents.by_block.remove(block) else { return Ok(None) };
-    let_go(core, &t.docket, block, reason, why, status)?;
+    core.mirror.gone.remove(block);
+    core.agents.gone_seen.remove(block);
+    let_go(core, &t.docket, block, reason, why, status, false)?;
     Ok(Some(t.docket))
+}
+
+/// The hub stopped following this pane's Rex host on purpose: release it with
+/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt (N1, N-c).
+pub fn release_forgotten_host(core: &mut Core, block: &str, reason: &str) -> Result<()> {
+    if let Err(e) = flush_turn(core, block) {
+        say!("agents: turn {block}: {e:#}");
+    }
+    let Some(t) = core.agents.by_block.remove(block) else { return Ok(()) };
+    core.mirror.gone.remove(block);
+    core.agents.gone_seen.remove(block);
+    let_go(core, &t.docket, block, reason, ReasonCode::Left, Some("done"), true)
 }
 
 /// The record of a pane leaving `docket`: its `release` and, with
 /// `status`, `release_as`'s status rule (the last agent on a docket whose
 /// status is its own to set). When the pane is a run's (embedded, basic or
 /// attached), its attempt ends in the same commit (A19t, B1), `why` its
-/// reason, with the receipt §4.2 gives it. A shared docket's is M0's,
-/// written through its workspace, with no run (§6.4, N9).
-fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<()> {
+/// reason, with the receipt §4.2 gives it (unless `no_receipt` is set for a
+/// deliberate let-go). A shared docket's is M0's, written through its
+/// workspace, with no run (§6.4, N9).
+fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>, no_receipt: bool) -> Result<()> {
     if shared(core, docket) {
         core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": block }))?;
         if let Some(status) = status {
@@ -1135,13 +1303,15 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
         }
         return Ok(());
     }
-    let signer = receipts();
-    let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let signer = (!no_receipt).then(receipts).flatten();
+    let end = TrackerEnd { why, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt };
+    crate::fault::point("tracker.release");
     let (out, _) = core.commit(&[Who::Hub], |tx, s| match status {
         Some(status) => agent_tx::release_as(tx, s, docket, block, reason, status, end),
         None => agent_tx::release_only(tx, s, docket, block, reason, end),
     })?;
     if let Some(a) = out.ended {
+        crate::fault::point("tracker.released");
         say!("runs: {docket}: {block} left ({reason}), and its attempt {a} ended");
         settle_wake(core);
     }
@@ -1233,7 +1403,7 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
             say!("agents: turn {block}: {e:#}");
         }
         let signer = receipts();
-        let end = TrackerEnd { why: ReasonCode::Left, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let end = TrackerEnd { why: ReasonCode::Left, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
         let release = json!({ "reason": format!("shared as {to}"), "block": block, "via": "share" });
         match core.commit(&[Who::Hub], |tx, s| agent_tx::release_with(tx, s, local, &block, release, end)) {
             Ok((r, _)) => out.extend(r.ended),
@@ -1268,7 +1438,7 @@ pub fn exec_failed(core: &mut Core, block: &str) -> Result<()> {
         Some(_) => Ok(()),
         // Not tracked (a restart since): the attempt still ends.
         None => match binding_of(core, block) {
-            Some((_, run, _)) => let_go(core, &run.docket, block, "agent exited", ReasonCode::ExecFailed, Some("done")),
+            Some((_, run, _)) => let_go(core, &run.docket, block, "agent exited", ReasonCode::ExecFailed, Some("done"), false),
             None => Ok(()),
         },
     }
@@ -1355,10 +1525,13 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     }
     // A pane another run holds isn't joined elsewhere (§7.2, 409
     // `binding_managed`): a dispatched or basic run's, or Review's or
-    // Build's. A join run's is exempt: the move ends it below (B3).
+    // Build's. A join run's is exempt: the move ends it below (B3). Not a
+    // quarantined one's, which no release ends (A19t has no row from
+    // Quarantined): its owner resolves it or marks it lost first (R5-2).
     let bound = binding_of(core, block);
-    if let Some((_, run, _)) = bound.as_ref().filter(|(_, run, a)| a.phase != crate::execution::state::AttemptPhase::Ended && run.origin != "join") {
-        return Err(agent_tx::Managed(format!("this pane is {}'s", run.alias())).into());
+    use crate::execution::state::AttemptPhase;
+    if let Some((_, run, a)) = bound.as_ref().filter(|(_, run, a)| a.phase != AttemptPhase::Ended && (run.origin != "join" || a.phase == AttemptPhase::Quarantined)) {
+        return Err(agent_tx::Managed(agent_tx::managed_words(run, a)).into());
     }
     let app = p.app().unwrap_or("agent").to_string();
     let session = t.as_ref().and_then(|t| t.session.clone());
@@ -1408,7 +1581,7 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     }
     let was = core.agents.by_block.remove(block);
     let signer = receipts();
-    let end = TrackerEnd { why: ReasonCode::JoinedElsewhere, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+    let end = TrackerEnd { why: ReasonCode::JoinedElsewhere, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
     let joined = core.commit(&[Who::Hub], |tx, s| {
         if let Some((old, fresh)) = &leave_old {
             agent_tx::release_as(tx, s, old, block, &leaving, if *fresh { "dropped" } else { "done" }, end)?;
@@ -1682,7 +1855,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
             flush_turn(core, block)?;
         }
         let signer = receipts();
-        let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt) };
+        let end = TrackerEnd { why: ReasonCode::NewSession, receipts: signer.as_ref().map(|s| s as &dyn SignReceipt), no_receipt: false };
         let docket = t.docket.clone();
         let ends = |tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>| -> Result<()> {
             if let RunClaim::Ends(reason) = run {

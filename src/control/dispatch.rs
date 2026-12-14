@@ -1194,6 +1194,9 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
         }
         Ok(out)
     })?;
+    if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
+        crate::fault::point("dispatch.commit");
+    }
     Ok(done)
 }
 
@@ -1726,7 +1729,10 @@ pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Boun
     let mut rx = shared.lock().runs.watch(run);
     loop {
         let now = {
-            let core = shared.lock();
+            let mut core = shared.lock();
+            if let Err(e) = fill_session(&mut core, run) {
+                say!("runs: {run}'s pane couldn't be filled in from the mirror: {e:#}");
+            }
             bound_now(core.store.conn(), run)
         };
         match now {
@@ -1744,6 +1750,37 @@ pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Boun
         }
         let _ = tokio::time::timeout(left.min(Duration::from_secs(2)), rx.changed()).await;
     }
+}
+
+/// M1-F's F4: an embedded attempt that runs, whose live binding has its
+/// block but no session, takes the session from the mirror once it shows
+/// that pane, under the lock `bound_now` reads under. That's a wrapper
+/// that registered, and an exec admitted, before the mirror read the pane,
+/// with no `Bound` after (the hub died before the create's reply was
+/// journaled): R2-8's exec had nothing to fill in. Nothing else changes.
+fn fill_session(core: &mut Core, run: RunId) -> Result<()> {
+    let c = core.store.conn();
+    let Some(n) = cs::run(c, run)?.and_then(|r| r.current_n) else { return Ok(()) };
+    let me = AttemptRef { run, n };
+    let Some(a) = cs::attempt(c, me)? else { return Ok(()) };
+    let runs = matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing);
+    if a.kind != AttemptKind::Embedded || !runs {
+        return Ok(());
+    }
+    let Some(b) = cs::binding_of(c, me)?.filter(|b| b.state == crate::execution::binding::BindingState::Live && b.session.is_none()) else { return Ok(()) };
+    let Some(p) = b.block.as_deref().and_then(|block| core.mirror.panes.get(block)).filter(|p| p.runtime == crate::runtime::Kind::Rex && p.host.is_none()) else {
+        return Ok(());
+    };
+    let (session, window) = (p.session_id.clone(), p.window_id.clone());
+    core.store.write(|tx| {
+        tx.conn().execute(
+            "UPDATE exec_bindings SET session = ?2, window = COALESCE(window, ?3), updated_at = ?4 WHERE binding_id = ?1 AND session IS NULL",
+            params![b.binding_id.hex(), session, window, crate::time::now_ms()],
+        )?;
+        Ok(())
+    })?;
+    say!("runs: {}.{n}'s pane {} is in {session}, as the mirror shows it", cs::run(core.store.conn(), run)?.map(|r| r.alias()).unwrap_or_default(), b.block.unwrap_or_default());
+    Ok(())
 }
 
 /// The run's state as `until_bound` answers it, or None while it's still
@@ -2032,7 +2069,7 @@ fn cancel_tx(
                 n: None,
             },
         )?;
-        let end = TrackerEnd { why: ReasonCode::CanceledByOwner, receipts };
+        let end = TrackerEnd { why: ReasonCode::CanceledByOwner, receipts, no_receipt: false };
         let released = agent_tx::release_only(tx, s, &r.docket, block, "canceled", end)?;
         anyhow::ensure!(released.ended == Some(a.attempt_ref()), "{}.{}'s release didn't end it", r.alias(), a.n);
         after.forget.push(block.clone());

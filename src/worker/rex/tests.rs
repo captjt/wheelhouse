@@ -41,7 +41,7 @@ fn argv() -> Vec<String> {
 }
 
 fn req<'a>(session_label: &'a str, label: &'a str, argv: &'a [String], place: &'a Place, anchor: Option<&'a str>, key: Option<&'a str>) -> CreateReq<'a> {
-    CreateReq { session_label, label, cwd: "/w", argv, place, anchor, idempotency_key: key }
+    CreateReq { session_label, session: None, label, cwd: "/w", argv, place, anchor, idempotency_key: key }
 }
 
 /// A Created outcome's ids.

@@ -50,7 +50,9 @@ fn a_release_and_its_attempts_end_commit_together() {
     let (acc, me, binding) = running(&mut core, "d799ea38df6c4621924c0e6580551bf0", "block:91");
     let before = core.store.entries(&acc.docket).unwrap().len();
     let (out, _) = core
-        .commit(&[Who::Hub], |tx, s| release_as(tx, s, &acc.docket, "block:91", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer) }))
+        .commit(&[Who::Hub], |tx, s| {
+            release_as(tx, s, &acc.docket, "block:91", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer), no_receipt: false })
+        })
         .unwrap();
     assert_eq!(out.ended, Some(me));
     let c = core.store.conn();
@@ -91,7 +93,9 @@ fn a_release_and_its_attempts_end_commit_together() {
     let n = core.store.entries(&acc.docket).unwrap().len();
     core.store.conn().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON exec_receipts BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
     let err = core
-        .commit(&[Who::Hub], |tx, s| release_as(tx, s, &acc.docket, "block:92", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer) }))
+        .commit(&[Who::Hub], |tx, s| {
+            release_as(tx, s, &acc.docket, "block:92", "pane closed", "done", TrackerEnd { why: ReasonCode::PaneClosed, receipts: Some(&signer), no_receipt: false })
+        })
         .unwrap_err();
     assert!(format!("{err:#}").contains("disk full"));
     core.store.conn().execute_batch("DROP TRIGGER refuse").unwrap();

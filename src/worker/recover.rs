@@ -108,8 +108,23 @@ pub enum Step {
     CloseRan,
 }
 
-/// §8.6's table, row by row, for one launch that isn't void.
+/// §8.6's table, row by row, for one launch that isn't void. A launch
+/// its wrapper registered before the create's reply was journaled knows
+/// its block and no session, and no `Bound` was said (the hub died in
+/// between, M1-F's F4): where its row finds it live, the pane the mirror
+/// shows identifies it, as the create's reply would have (`Created`,
+/// which says `Bound` with the session).
 pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
+    let step = row(l, f, pass);
+    match (&step, &f.pane) {
+        (Step::Keep(Some(Evidence::Live)), Seen::Here(p)) if !l.fenced && l.session().is_none() && l.registered.as_ref().is_some_and(|r| r.block == p.block) => {
+            Step::Created(p.clone())
+        }
+        _ => step,
+    }
+}
+
+fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
     let here = match &f.pane {
         Seen::Here(p) => Some(p),
         _ => None,

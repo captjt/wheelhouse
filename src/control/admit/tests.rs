@@ -660,6 +660,36 @@ fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
 }
 
+/// M1-F's F1 (T05's `reserve.journal` and `admit.commit`): the embedded
+/// worker's new boot declines the reservation its last boot made (A3,
+/// `new_boot`), and R4 places the run again. A3 writes nothing unless the
+/// run ends with it (R6, §6.2): offers and reservations stay off the
+/// record (§6.3). It used to write `run ended: not started (new boot)` for
+/// a run that goes on.
+#[test]
+fn a_declined_offer_placed_again_writes_no_run_ended() {
+    let mut core = core();
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let me = a.attempt_ref();
+    let offer_id = a.offer_id.unwrap();
+    send(&mut core, me, &[EventBody::Reserved { offer: offer_id, workspace: None }]);
+    send(&mut core, me, &[EventBody::Declined { offer: offer_id, reason: ReasonCode::NewBoot, permanent: false }]);
+    let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Queued, "R4 placed it again");
+    let ended: Vec<_> = entries(&core, &acc.docket).into_iter().filter(|e| e.kind == "observed" && e.data["event"] == "ended").map(|e| e.data).collect();
+    assert!(ended.is_empty(), "the run goes on, yet the record says it ended: {ended:?}");
+    // A decline that ends the run (R6) says so, once.
+    let acc = accept::submit_in(&mut core, &submission(spec_a(), "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f2")).unwrap();
+    let a = offer(&mut core, acc.run);
+    let offer_id = a.offer_id.unwrap();
+    send(&mut core, a.attempt_ref(), &[EventBody::Declined { offer: offer_id, reason: ReasonCode::Declined, permanent: true }]);
+    assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "R6");
+    let ended: Vec<_> = entries(&core, &acc.docket).into_iter().filter(|e| e.kind == "observed" && e.data["event"] == "ended").map(|e| e.data).collect();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!((ended[0]["outcome"].as_str(), ended[0]["attempt"].as_u64()), (Some("not_started"), Some(1)));
+}
+
 /// R2-6 (review m1-d1 r2, reviewer A's probe 6): A9 (the create's outcome
 /// uncertain, prior Starting), then the wrapper's `Registered`. A7 writes
 /// its pending binding, but no Activate is issued: A10 is from Starting
@@ -958,8 +988,7 @@ fn a_settle_keeps_the_workspace_while_its_pane_outlives_the_attempt() {
         let mut core = core();
         let block = format!("block:k{n}");
         let (acc, me, _) = running(&mut core, &format!("{n:02x}").repeat(16), &block);
-        core.commit(&[Who::Hub], |tx, s| crate::control::agent_tx::release_only(tx, s, &acc.docket, &block, "gone", crate::control::agent_tx::TrackerEnd { why, receipts: None }))
-            .unwrap();
+        core.commit(&[Who::Hub], |tx, s| crate::control::agent_tx::release_only(tx, s, &acc.docket, &block, "gone", crate::control::agent_tx::TrackerEnd::new(why))).unwrap();
         assert_eq!(settle_of(&core, me), want, "{why:?}");
     }
     // A cancel that keeps the pane: retained.

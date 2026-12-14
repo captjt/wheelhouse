@@ -149,6 +149,7 @@ impl Worker {
         if !first {
             return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
         }
+        crate::fault::point("wrapper.registered");
         // Held for its control plane at once (M2-B r1, N5).
         self.hold_block(l.control, l.attempt, &b.block);
         self.made(&b.block);
@@ -197,7 +198,8 @@ impl Worker {
         // Cancel's fence can't slip in between a read and the consume.
         let at = Some((self.boot, self.mono_ms()));
         match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
-            Consumed::Now | Consumed::Already => {}
+            Consumed::Now => crate::fault::point("activate.consumed"),
+            Consumed::Already => {}
             Consumed::Missing => return Ok(None),
             Consumed::Void => return Ok(Some(error(ErrorCode::Gone, GONE))),
             Consumed::Fenced => return Ok(Some(error(ErrorCode::AlreadyEnded, CANCELED))),
@@ -283,9 +285,11 @@ impl Worker {
             return Ok(error(ErrorCode::Unavailable, "Wheelhouse can't start agents here yet: try again."));
         };
         self.tx(|t| t.set_exec(l.binding, &ExecReport::Admitting))?;
+        crate::fault::point("exec.admitting");
         // No journal lock from here: admission takes the hub's (§5.4).
         match admit.started(&start) {
             Admission::Admitted => {
+                crate::fault::point("exec.admitted");
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Started))?;
                 if let Some(block) = l.block() {
                     self.hold_block(l.control, l.attempt, block);

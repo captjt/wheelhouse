@@ -64,6 +64,10 @@ pub trait Observe: Send + Sync {
     fn pane(&self, block: &str) -> Seen;
     /// Every pane of the local Rex.
     fn panes(&self) -> Vec<PaneView>;
+    /// The id of the local Rex's session with this label, as last read.
+    fn session_id(&self, _label: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The hub's mirror, read under its lock, briefly: never while the
@@ -114,6 +118,11 @@ impl Observe for MirrorObserve {
         let m = &core.mirror;
         m.panes.values().filter(|p| local_rex(p)).map(|p| view(m, p)).collect()
     }
+
+    fn session_id(&self, label: &str) -> Option<String> {
+        let core = self.0.lock();
+        core.mirror.sessions.values().find(|s| s.runtime == Kind::Rex && s.host.is_none() && s.label == label).map(|s| s.session_id.clone())
+    }
 }
 
 /// An `Observe` installed after the worker boots: `worker::boot` runs
@@ -143,6 +152,10 @@ impl Observe for Later {
 
     fn panes(&self) -> Vec<PaneView> {
         self.0.get().map(|o| o.panes()).unwrap_or_default()
+    }
+
+    fn session_id(&self, label: &str) -> Option<String> {
+        self.0.get().and_then(|o| o.session_id(label))
     }
 }
 

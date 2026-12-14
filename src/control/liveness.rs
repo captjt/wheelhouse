@@ -240,6 +240,13 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
         Vec::new()
     });
     for (a, session, block) in closes {
+        // Each close is made off the lock, one after another: what was read
+        // is checked again under it, just before (R5-3). A pane whose
+        // binding moved since (it joined elsewhere, its attempt ended) is
+        // no longer this attempt's to close.
+        if !still_stuck(&shared.lock(), a, &block) {
+            continue;
+        }
         if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
             say!("runs: {a}'s pane {block} didn't close again: {e:#}");
         }
@@ -249,6 +256,9 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
     // turning up by its own name: closed again each pass until it's gone.
     let lost = crate::agents::lost_canceled_panes(&shared.lock());
     for (session, block) in lost {
+        if !crate::agents::lost_canceled_panes(&shared.lock()).iter().any(|(_, b)| *b == block) {
+            continue;
+        }
         if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
             say!("runs: {block}, the pane of a run canceled and then marked lost, didn't close again: {e:#}");
         }
@@ -383,6 +393,23 @@ fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
         }
     }
     Ok(out)
+}
+
+/// R5-3: whether `a` is still one [`stuck_closes`] gives, with its pane
+/// still `block`: its run at `desired = cancel`, it the run's current
+/// attempt, live, and the block's binding its own.
+fn still_stuck(core: &Core, a: AttemptRef, block: &str) -> bool {
+    let c = core.store.conn();
+    let check = || -> Result<bool> {
+        let (Some(r), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, a)?) else { return Ok(false) };
+        let live = r.desired == crate::execution::state::Desired::Cancel && r.current_n == Some(a.n) && at.phase != AttemptPhase::Ended;
+        let its = cs::binding_by_block(c, block)?.is_some_and(|b| b.attempt_ref() == a);
+        Ok(live && matches!(at.kind, AttemptKind::Basic | AttemptKind::Attached) && its)
+    };
+    check().unwrap_or_else(|e| {
+        say!("runs: {a}'s pane {block} couldn't be checked again before its close: {e:#}");
+        false
+    })
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as

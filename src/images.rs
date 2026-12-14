@@ -1197,6 +1197,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// This thread's CPU time: what a pass costs, whatever else the Mac
+    /// runs meanwhile. A wall clock also counts the time the thread waited
+    /// for a core, and under load a linear pass went past the bound (M1-F).
+    fn thread_cpu() -> std::time::Duration {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const THREAD_CPUTIME: i32 = 16;
+        #[cfg(not(target_os = "macos"))]
+        const THREAD_CPUTIME: i32 = 3;
+        let mut t = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: a valid out pointer, and a clock both macOS and Linux have.
+        assert_eq!(unsafe { clock_gettime(THREAD_CPUTIME, &mut t) }, 0, "clock_gettime");
+        std::time::Duration::new(t.sec as u64, t.nsec as u32)
+    }
+
     #[test]
     fn a_long_line_is_read_in_one_pass() {
         let blob = format!("/api/blobs/sha256:{}", "a".repeat(64));
@@ -1210,10 +1232,13 @@ mod tests {
             "![a](/api/blobs/zz) ".repeat(14_000),
             format!("{}](x) ![b]({blob})", "![".repeat(128 << 10)),
         ] {
-            let t = std::time::Instant::now();
+            // The work the pass does, not the wall time: one reading of the
+            // text costs milliseconds, a quadratic one many seconds.
+            let t = thread_cpu();
             let found = in_markdown(&md);
             let gh = for_github(&md);
-            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{} bytes: {:?}", md.len(), t.elapsed());
+            let took = thread_cpu().saturating_sub(t);
+            assert!(took < std::time::Duration::from_millis(500), "{} bytes: {took:?} of CPU", md.len());
             assert!(found.len() <= 1);
             assert_eq!(found.len() == 1, gh.contains("*(image on the docket: b)*"), "the same links, read either way");
         }
