@@ -59,6 +59,8 @@
 # real folders: "~" is its server's "home", a folder on this Mac.
 set -euo pipefail
 world=${WH_WORLD:?set WH_WORLD to a world file}
+pane_gate=""
+trap 'rm -f "${pane_gate:-}"' EXIT
 
 # -S LABEL picks another host's part of the world.
 args=()
@@ -145,14 +147,17 @@ open_reply() { # json
 }
 
 # Run a new pane's argv for real, in the background: its output goes to a
-# file standing for the terminal, never to this call's own output.
-spawn_argv() { # session block cwd tty argv... ; prints the pid
-  local sid=$1 b=$2 c=$3 tty=$4
-  shift 4
+# file standing for the terminal, never to this call's own output. Waits
+# until fake-rex has written this pane and its pid into $world (R3-1), so a
+# wrapper can never register and be closed before its pane exists in $world.
+spawn_argv() { # session block cwd tty gate argv... ; prints the pid
+  local sid=$1 b=$2 c=$3 tty=$4 gate=$5
+  shift 5
   (
     cd "$c" 2>/dev/null || cd /
     export REX_BLOCK=$b REX_SESSION=$sid
     unset REX_CLIENT REX_SERVER
+    while [ -e "$gate" ] && [ -e "$world" ]; do sleep 0.002; done
     exec "$@"
   ) >"$tty" 2>&1 </dev/null &
   echo $!
@@ -236,16 +241,21 @@ monitor() { # session block pid tty
   done
 }
 
-# A new pane's program, when the world runs argvs: started, then followed.
-start_argv() { # session block cwd argv... ; sets $pane_pid and $pane_tty
+# A new pane's program, when the world runs argvs: started (gated until
+# edit writes the pane into $world), then released and followed.
+start_argv() { # session block cwd argv... ; sets $pane_pid, $pane_tty and $pane_gate
   local sid=$1 b=$2 c=$3
   shift 3
   pane_tty="$world.$RANDOM$RANDOM.tty"
+  pane_gate="$pane_tty.gate"
   : >"$pane_tty"
-  pane_pid=$(spawn_argv "$sid" "$b" "$c" "$pane_tty" "$@")
+  : >"$pane_gate"
+  pane_pid=$(spawn_argv "$sid" "$b" "$c" "$pane_tty" "$pane_gate" "$@")
 }
 
 follow_argv() { # session block
+  rm -f "$pane_gate"
+  pane_gate=""
   monitor "$1" "$2" "$pane_pid" "$pane_tty" >/dev/null 2>&1 </dev/null &
   disown $! 2>/dev/null || true
 }
@@ -412,6 +422,7 @@ case "${1:-}" in
     first=$label
     [ "$(q '$w.fail_rename // 0')" = 0 ] || first=claude
     played=""
+    pane_pid=""
     if [ "$(q '$w.exec_argv // false')" = true ]; then
       start_argv "$sid" "$bid" "$cwd" "$@"
       pane=$(exec_pane_json "$bid" "$first" "$cwd" "$pane_pid" "$@")
@@ -423,7 +434,7 @@ case "${1:-}" in
     fi
     edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)' \
       --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
-    [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
+    [ -n "$pane_pid" ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
     ;;
@@ -446,6 +457,7 @@ case "${1:-}" in
     n=$RANDOM
     bid="block:$label-$n"
     played=""
+    pane_pid=""
     if [ "$(q '$w.exec_argv // false')" = true ]; then
       start_argv "$sid" "$bid" "$cwd" "$@"
       pane=$(exec_pane_json "$bid" "$label" "$cwd" "$pane_pid" "$@")
@@ -465,7 +477,7 @@ case "${1:-}" in
       edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}] | .creates = ((.creates // 0) + 1)' \
         --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
     fi
-    [ "$(q '$w.exec_argv // false')" = true ] && follow_argv "$sid" "$bid"
+    [ -n "$pane_pid" ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg wi "$wid" --arg b "$bid" '{window_id: $wi, block_ids: [$b]}')"
     ;;

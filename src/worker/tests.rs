@@ -599,6 +599,48 @@ fn fake_rex_follows_a_program_that_ends_while_its_name_is_read() {
     panic!("the pane never showed a shell after its program ended: {}", world.read());
 }
 
+/// R3-1 (M1-F): fake-rex writes a new pane (and its pid) into the world
+/// before running its program. Previously, `start_argv` spawned the wrapper
+/// before `edit` added the pane to the world, so under load a wrapper could
+/// register, run, and even be closed before its pane existed in the world,
+/// after which `edit` added it back as a stray pane.
+#[test]
+fn fake_rex_writes_a_new_pane_to_the_world_before_running_its_program() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wgate-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [], "exec_argv": true }).to_string()).unwrap();
+    let lock = PathBuf::from(format!("{}.lock", world.0.display()));
+    std::fs::create_dir(&lock).unwrap();
+    let seen = dir.0.join("seen");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let script = format!("if grep -q \"$REX_BLOCK\" '{}'; then echo found; else echo missing; fi > '{}'", world.0.display(), seen.display());
+    let child = std::process::Command::new(&fake)
+        .args(["new", "gate-test", "-c", "/", "--window", "w", "--json", "--", "/bin/sh", "-c", &script])
+        .env("WH_WORLD", &world.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold the world lock while fake-rex prepares the new pane: its program
+    // must not run until the lock is released and the pane is written.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!seen.exists(), "the pane's program ran before its pane was written to the world");
+    std::fs::remove_dir(&lock).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "fake-rex new: {}", String::from_utf8_lossy(&out.stderr));
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&seen)
+            && !text.is_empty()
+        {
+            assert_eq!(text.trim(), "found");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the pane's program never ran after the world write");
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
