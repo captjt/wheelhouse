@@ -368,6 +368,55 @@ async fn sign_refusals(State(shared): State<Shared>, req: axum::extract::Request
     Response::from_parts(parts, Body::from(bytes))
 }
 
+/// In-memory dispatch for a signed worker `POST` (`/worker/v1/register` or
+/// `/worker/v1/exchange`) without HTTP, used by the simulator (`control::sim`).
+#[cfg(any(test, feature = "faults"))]
+pub async fn call_signed(shared: Shared, path: &str, headers: HeaderMap, body: Bytes) -> Response {
+    let uri: Uri = match path.parse() {
+        Ok(u) => u,
+        Err(_) => return error(api_error(ErrorCode::Malformed, "Bad worker transport path.")),
+    };
+    let worker = headers.get("x-wh-worker").and_then(|v| v.to_str().ok()).and_then(|w| WorkerId::parse(w).ok());
+    let request_sig = headers.get("x-wh-sig").map(|v| v.as_bytes().to_vec());
+    let res = if path == "/worker/v1/enroll" {
+        enroll_route(State(shared.clone()), body).await
+    } else {
+        match authenticate(&shared, &Method::POST, &uri, &headers) {
+            Err(d) => deny(d),
+            Ok(who) => {
+                let named = BodyHash(headers.get(wire::CONTENT_SHA256).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+                match path {
+                    "/worker/v1/register" => register_route(State(shared.clone()), Extension(who), Extension(named), body).await,
+                    "/worker/v1/exchange" => exchange_route(State(shared.clone()), Extension(who), Extension(named), body).await,
+                    _ => (StatusCode::NOT_FOUND, "unknown worker route").into_response(),
+                }
+            }
+        }
+    };
+    if res.status().is_success() {
+        return res;
+    }
+    let (Some(worker), Some(request_sig)) = (worker, request_sig) else { return res };
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "a refusal too large to sign").into_response();
+    };
+    let sig = {
+        let mut core = shared.lock();
+        let c = core.store.conn();
+        let control: Option<ControlId> = c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |x| x.get::<_, String>(0)).ok().and_then(|v| ControlId::parse(&v).ok());
+        let enrollment = row(c, worker).ok().flatten().map_or(0, |r| r.enrollment);
+        control.and_then(|control| {
+            let key = enroll::control_key(&mut core).ok()?;
+            Some(enroll::sign_lines(&key, &wire::refusal_lines(control, &worker.hex(), enrollment, parts.status.as_u16(), &bytes, &request_sig)))
+        })
+    };
+    if let Some(v) = sig.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        parts.headers.insert("x-wh-control-sig", v);
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
 fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
     let mut api = api_error(ErrorCode::Unavailable, "The control plane couldn't take this just now. Try again.");
     say!("workers: {what} failed ({}): {e:#}", api.correlation);

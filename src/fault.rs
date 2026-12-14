@@ -14,9 +14,9 @@
 #[cfg(any(test, feature = "faults"))]
 pub const POINTS: &[&str] = &[
     // control/accept.rs `submit_in`: the run's accept committed, its reply not sent.
-    "accept.commit", // control/dispatch.rs `commit_plan_with`: the scheduler planned offers, nothing committed yet (M3, T06).
-    "dispatch.planned", // control/dispatch.rs `commit_plan_with`: A1 committed, the Offer in the outbox (M1 T05).
-    "dispatch.commit", // control/dispatch.rs `commit_plan_with`: planned offers committed to the outbox, before waking links (M3, T06).
+    "accept.commit",      // control/dispatch.rs `commit_plan_with`: the scheduler planned offers, nothing committed yet (M3, T06).
+    "dispatch.planned",   // control/dispatch.rs `commit_plan_with`: A1 committed, the Offer in the outbox (M1 T05).
+    "dispatch.commit",    // control/dispatch.rs `commit_plan_with`: planned offers committed to the outbox, before waking links (M3, T06).
     "dispatch.committed", // worker/commands.rs `offer`: the reservation journaled, `Reserved` not sent.
     "reserve.journal", "launch.intent",      // worker/commands.rs `bind`'s create: Rex made the pane, its receipt not journaled.
     "launch.created",     // worker/local.rs `register`: the registration journaled, the wrapper not answered.
