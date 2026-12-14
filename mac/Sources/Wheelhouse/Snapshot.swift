@@ -261,7 +261,13 @@ enum Snapshot {
                 }
             }
         },
-        Shot(name: "settings-workers", place: .inbox, target: .settings, tab: "workers", optIn: true),
+        Shot(name: "settings-workers", place: .inbox, target: .settings, tab: "workers", optIn: true) { _ in
+            Task {
+                try? await Task.sleep(for: .milliseconds(400))
+                let target = Store.shared.runBook.orderedWorkers.first { $0.kind != .embedded } ?? Store.shared.runBook.orderedWorkers.first
+                WorkersNav.shared.selectedWorkerId = target?.worker
+            }
+        },
     ]
 
     /// Scroll the docket to a section, once it's there.
