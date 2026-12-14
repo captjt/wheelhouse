@@ -55,51 +55,56 @@ export function useBook(): number {
   return useSyncExternalStore(subscribe, version);
 }
 
-/** A docket's runs, live ones first, backed by the change feed. Null: none to read here. */
+/** A docket's runs, live ones first, backed by the change feed plus older ended history. Null: none to read here. */
 export function useDocketRuns(docket: string | null): { runs: RunState[] | undefined; more: boolean; resyncing: boolean; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
+  const resyncing = runBook.resyncing;
   useEffect(() => {
-    if (!docket) return;
+    if (!docket || resyncing) return;
     const hide = runBook.showList(docket);
-    // Sync the feed first; if the hub doesn't serve the feed, fall back to readList.
+    // Sync the feed first, then load the docket's page of up to 200 runs so
+    // ended runs older than the 7-day snapshot window and the `more` flag show.
     runBook
       .sync()
       .then(() => {
-        if (!runBook.feedActive) return runBook.readList(docket);
+        if (runBook.resyncing) return;
+        return runBook.feedActive ? runBook.readList(docket).catch(() => {}) : runBook.readList(docket);
       })
       .then(
         () => setError(null),
         (e: Error) => setError(e.message),
       );
     return hide;
-  }, [docket]);
+  }, [docket, resyncing]);
   if (!docket) return { runs: undefined, more: false, resyncing: false, error: null };
-  return { runs: runBook.list(docket), more: runBook.more(docket), resyncing: runBook.resyncing, error };
+  return { runs: runBook.list(docket), more: runBook.more(docket), resyncing, error };
 }
 
 /**
- * One run with what it permits and its latest feed sequence. It's read once
- * as it's shown (a 304 when what's held is current), and again whenever what's
- * held doesn't say what it permits (e.g. a command's answer).
+ * One run with what it permits and its latest feed sequence. On the change
+ * feed, runs already carry `permitted`, so no extra GET runs unless the run
+ * is absent or lacks `permitted`.
  */
 export function useRun(id: string | null): { run: RunState | undefined; seq: number; resyncing: boolean; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
   const run = id ? runBook.run(id) : undefined;
   const seq = id ? runBook.runSeq(id) : 0;
-  const needs = !!id && !run?.permitted;
+  const needs = !!id && (!run || !run.permitted);
   const rev = run?.revision;
   const readFor = useRef<string | null>(null);
   useEffect(() => (id ? runBook.showRun(id) : undefined), [id]);
   useEffect(() => {
-    if (!id || runBook.resyncing || (readFor.current === id && !needs)) return;
+    if (!id || runBook.resyncing) return;
+    if (runBook.feedActive && !needs) return;
+    if (!runBook.feedActive && readFor.current === id && !needs) return;
     readFor.current = id;
     runBook.readRun(id).then(
       () => setError(null),
       (e: Error) => setError(e.message),
     );
-  }, [id, needs, rev, runBook.resyncing]);
+  }, [id, needs, rev, runBook.resyncing, runBook.feedActive]);
   return { run, seq, resyncing: runBook.resyncing, error };
 }
 

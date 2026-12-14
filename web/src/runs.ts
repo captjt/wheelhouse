@@ -634,6 +634,17 @@ export const BURST_READS = 5;
 /** What a read holds of one run: it, and the ETag of the bytes it came as (only from its own GET). */
 type Held = { run: RunState; etag: string | null };
 
+/** Error from a change-feed HTTP read, carrying server backoff (`retry_after_ms`) if sent. */
+class FeedError extends Error {
+  retryAfterMs?: number;
+  status?: number;
+  constructor(message: string, opts: { retryAfterMs?: number; status?: number } = {}) {
+    super(message);
+    this.retryAfterMs = opts.retryAfterMs;
+    this.status = opts.status;
+  }
+}
+
 /**
  * The runs, workers and pools the app holds, shared by every view of them
  * (docs/fleet-v2.md §21.8).
@@ -642,7 +653,8 @@ type Held = { run: RunState; etag: string | null };
  * from its cursor. Every subject is ordered by its change row's `seq`
  * (higher wins; repeated or older changes are no-ops; `remove` drops it).
  * A 410 `cursor_expired` drops every cached object (`resyncing = true`, so
- * nothing stale shows as actionable) and takes a fresh snapshot.
+ * nothing stale shows as actionable) and takes a fresh snapshot. Failed
+ * feed reads retry with exponential backoff, honoring `retry_after_ms`.
  *
  * Works both with `{"type": "changes", "seq": N}` hints on `/api/events`
  * and before the server sends them (falling back to pulling on M1 `run`
@@ -658,6 +670,7 @@ export class RunBook {
   private runSeqs = new Map<string, number>();
   private workerSeqs = new Map<string, number>();
   private poolSeqs = new Map<string, number>();
+  private maxPoolSeq = 0;
   /** How many views show each docket's list, and each run on its own. */
   private shownLists = new Map<string, number>();
   private shownRuns = new Map<string, number>();
@@ -672,11 +685,19 @@ export class RunBook {
   resyncing = false;
   hasChangesHint = false;
   private feedUnsupported = false;
+  private wantedSeq = 0;
+  private retryFailures = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryToken = 0;
+  private stopped = false;
   /** Bumped on every change, so a view can tell it moved on. */
   version = 0;
   private gap: number;
+  private retryBaseMs: number;
+  private retryMaxMs: number;
   private now: () => number;
   private sleep: (ms: number) => Promise<void>;
+  private customSleep: boolean;
 
   private f: Fetcher;
 
@@ -684,11 +705,59 @@ export class RunBook {
    * `gap`: the least time between two reads of one thing (a second, as the
    * app's other reads), so a stream of revisions can't read faster.
    */
-  constructor(f: Fetcher, o: { gap?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {}) {
+  constructor(
+    f: Fetcher,
+    o: {
+      gap?: number;
+      now?: () => number;
+      sleep?: (ms: number) => Promise<void>;
+      retryBaseMs?: number;
+      retryMaxMs?: number;
+    } = {},
+  ) {
     this.f = f;
     this.gap = o.gap ?? 1000;
+    this.retryBaseMs = o.retryBaseMs ?? 500;
+    this.retryMaxMs = o.retryMaxMs ?? 15_000;
     this.now = o.now ?? (() => Date.now());
+    this.customSleep = !!o.sleep;
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  /** Stop any scheduled background feed retries. */
+  stop() {
+    this.stopped = true;
+    this.clearRetry();
+  }
+
+  private clearRetry() {
+    this.retryToken++;
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry(err: unknown) {
+    if (this.stopped || this.feedUnsupported) return;
+    this.retryFailures++;
+    const exp = Math.min(this.retryMaxMs, this.retryBaseMs * Math.pow(2, this.retryFailures - 1));
+    const serverWait = err instanceof FeedError && typeof err.retryAfterMs === "number" && err.retryAfterMs > 0 ? err.retryAfterMs : 0;
+    const delay = Math.max(exp, serverWait);
+    this.clearRetry();
+    const token = this.retryToken;
+    const trigger = () => {
+      if (this.stopped || token !== this.retryToken) return;
+      this.retryTimer = null;
+      void this.pullChanges().catch(() => {});
+    };
+    if (this.customSleep) {
+      void this.sleep(delay).then(trigger);
+    } else {
+      const t = setTimeout(trigger, delay);
+      (t as { unref?: () => void }).unref?.();
+      this.retryTimer = t;
+    }
   }
 
   private static count(m: Map<string, number>, k: string, by: number): number {
@@ -745,6 +814,16 @@ export class RunBook {
     return this.runSeqs.get(id) ?? 0;
   }
 
+  /** Highest change-feed sequence applied for a worker. */
+  workerSeq(id: string): number {
+    return this.workerSeqs.get(id) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for any pool. */
+  poolsSeq(): number {
+    return this.maxPoolSeq;
+  }
+
   /** All workers currently held from the feed, sorted by label (undefined while unsynced or resyncing). */
   workers(): WorkerView[] | undefined {
     if (!this.feedActive || this.resyncing) return undefined;
@@ -793,10 +872,12 @@ export class RunBook {
     return !!this.lists.get(docket)?.more;
   }
 
-  /** Keep a run as some answer gave it, unless a newer revision is held. `etag`: only from its own GET. */
+  /** Keep a run as some answer gave it, unless a newer revision or feed seq is held. `etag`: only from its own GET. */
   put(run: RunState, etag: string | null = null) {
     const had = this.runs.get(run.run);
     if (had && had.run.revision > run.revision) return;
+    // Do not overwrite feed-authoritative state at the same revision.
+    if (this.feedActive && this.runSeqs.has(run.run) && had && had.run.revision === run.revision && had.run.permitted) return;
     // The same revision from a list keeps what its own read said (`permitted`).
     if (had && had.run.revision === run.revision && had.run.permitted && !run.permitted) return;
     this.runs.set(run.run, { run, etag });
@@ -855,6 +936,7 @@ export class RunBook {
         const prev = this.poolSeqs.get(name) ?? -1;
         if (ch.seq <= prev) return false;
         this.poolSeqs.set(name, ch.seq);
+        if (ch.seq > this.maxPoolSeq) this.maxPoolSeq = ch.seq;
         if (ch.op === "remove") return this.poolsMap.delete(name);
         if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
           this.poolsMap.set(name, ch.object as PoolView);
@@ -880,6 +962,7 @@ export class RunBook {
     this.runSeqs.clear();
     this.workerSeqs.clear();
     this.poolSeqs.clear();
+    this.maxPoolSeq = 0;
     this.cursor = null;
     this.cursorSeq = 0;
     this.resyncing = true;
@@ -903,13 +986,18 @@ export class RunBook {
         if (g.status === 404) {
           this.feedUnsupported = true;
           this.resyncing = false;
+          this.retryFailures = 0;
+          this.clearRetry();
           return;
         }
         if (g.status === 410) {
           expired = true;
           break;
         }
-        if (g.status !== 200) throw new Error(errorOf(g).message);
+        if (g.status !== 200) {
+          const err = errorOf(g);
+          throw new FeedError(err.message, { retryAfterMs: err.retry_after_ms, status: g.status });
+        }
         const body = g.body as SnapshotPage;
         if (!cursor) cursor = body.cursor;
         if (Array.isArray(body.items)) items.push(...body.items);
@@ -923,54 +1011,68 @@ export class RunBook {
       this.runSeqs.clear();
       this.workerSeqs.clear();
       this.poolSeqs.clear();
+      this.maxPoolSeq = 0;
       for (const item of items) this.applyChange(item);
       this.cursor = cursor;
       this.cursorSeq = parseCursorSeq(cursor);
       this.feedActive = true;
       this.resyncing = false;
+      this.retryFailures = 0;
+      this.clearRetry();
       this.changed();
       return;
     }
-    throw new Error("The snapshot cursor expired repeatedly.");
+    throw new FeedError("The snapshot cursor expired repeatedly.");
   }
 
   /**
    * Poll `/api/v1/changes` from the held cursor (§21.4, §21.8).
    * Follows `more: true` immediately; on 410 drops all cached state and takes
-   * a fresh snapshot; on transport failure leaves the cursor unchanged.
+   * a fresh snapshot; on transport or 5xx/429 failure leaves the cursor
+   * unchanged and schedules a retry with exponential backoff (honoring `retry_after_ms`).
    */
   pullChanges(o: { waitMs?: number; kinds?: string; limit?: number } = {}): Promise<void> {
     const kinds = o.kinds ?? "run,worker,pool";
     const limit = o.limit ?? 500;
     return this.once("feed:sync", async () => {
-      if (this.feedUnsupported) return;
-      if (!this.cursor) {
-        await this.snapshot(kinds);
-        return;
-      }
-      let waitMs = o.waitMs ?? 0;
-      while (true) {
-        const qs = new URLSearchParams({ cursor: this.cursor, kinds, limit: String(limit) });
-        if (waitMs > 0) qs.set("wait_ms", String(waitMs));
-        const g = await this.f(`/api/v1/changes?${qs.toString()}`);
-        if (g.status === 410) {
-          this.clearForResync();
+      this.clearRetry();
+      try {
+        if (this.feedUnsupported) return;
+        if (!this.cursor) {
           await this.snapshot(kinds);
           return;
         }
-        if (g.status !== 200) throw new Error(errorOf(g).message);
-        const page = g.body as ChangesPage;
-        let dirty = false;
-        for (const ch of page.changes ?? []) {
-          if (this.applyChange(ch)) dirty = true;
+        let waitMs = o.waitMs ?? 0;
+        while (true) {
+          const qs = new URLSearchParams({ cursor: this.cursor, kinds, limit: String(limit) });
+          if (waitMs > 0) qs.set("wait_ms", String(waitMs));
+          const g = await this.f(`/api/v1/changes?${qs.toString()}`);
+          if (g.status === 410) {
+            this.clearForResync();
+            await this.snapshot(kinds);
+            return;
+          }
+          if (g.status !== 200) {
+            const err = errorOf(g);
+            throw new FeedError(err.message, { retryAfterMs: err.retry_after_ms, status: g.status });
+          }
+          const page = g.body as ChangesPage;
+          let dirty = false;
+          for (const ch of page.changes ?? []) {
+            if (this.applyChange(ch)) dirty = true;
+          }
+          if (page.next) {
+            this.cursor = page.next;
+            this.cursorSeq = parseCursorSeq(page.next);
+          }
+          this.retryFailures = 0;
+          if (dirty) this.changed();
+          if (!page.more) return;
+          waitMs = 0;
         }
-        if (page.next) {
-          this.cursor = page.next;
-          this.cursorSeq = parseCursorSeq(page.next);
-        }
-        if (dirty) this.changed();
-        if (!page.more) return;
-        waitMs = 0;
+      } catch (e) {
+        this.scheduleRetry(e);
+        throw e;
       }
     });
   }
@@ -1011,13 +1113,14 @@ export class RunBook {
     return slot.done;
   }
 
-  /** A docket's runs, every status, newest first (its first page of 200). */
+  /** A docket's runs, every status, newest first (its first page of 200). Never clobbers feed-owned runs. */
   readList(docket: string): Promise<void> {
     return this.once(`list:${docket}`, async () => {
       const g = await this.f(`/api/v1/runs?docket=${encodeURIComponent(docket)}&status=all&limit=200`);
       if (g.status !== 200) throw new Error(errorOf(g).message);
       const page = g.body as { runs: RunState[]; next?: string | null };
       for (const r of page.runs) {
+        if (this.feedActive && this.runSeqs.has(r.run)) continue;
         const had = this.runs.get(r.run);
         if (!had || had.run.revision < r.revision) this.runs.set(r.run, { run: r, etag: null });
       }
@@ -1026,16 +1129,22 @@ export class RunBook {
     });
   }
 
-  /** One run, with `If-None-Match` when its own bytes are held: a 304 keeps them. */
+  /** One run, with `If-None-Match` when its own bytes are held: a 304 keeps them. Never overwrites newer feed state. */
   readRun(id: string): Promise<void> {
     return this.once(`run:${id}`, async () => {
       const had = this.runs.get(id);
+      const seqBefore = this.runSeqs.get(id) ?? -1;
       const g = await this.f(runPath(id), { etag: had?.etag ?? null });
       if (g.status === 304) return;
       if (g.status !== 200) throw new Error(errorOf(g).message);
       const run = g.body as RunState;
+      const seqAfter = this.runSeqs.get(id) ?? -1;
+      // A newer change-feed row arrived while this GET was in flight (even at the same revision).
+      if (seqAfter > seqBefore) return;
       const now = this.runs.get(id);
       if (now && now.run.revision > run.revision) return;
+      // Feed-authoritative state with `permitted` at the same revision stands.
+      if (this.feedActive && seqAfter >= 0 && now && now.run.revision === run.revision && now.run.permitted) return;
       this.runs.set(run.run, { run, etag: g.etag });
       const l = this.lists.get(run.docket);
       if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
@@ -1095,13 +1204,16 @@ export class RunBook {
   follow(c: { all: boolean; refresh: boolean; runs: Map<string, { docket: string; revision: number }>; changesSeq?: number | null }): Promise<void>[] {
     if (this.seen.has(c)) return [];
     this.seen.add(c);
+    // Stream reconnected: a restarted hub may not send `changes` hints yet, so re-enable the M1 fallback until a hint arrives.
+    if (c.all) this.hasChangesHint = false;
     if (c.changesSeq != null) {
       this.hasChangesHint = true;
+      if (c.changesSeq > this.wantedSeq) this.wantedSeq = c.changesSeq;
       if (!this.feedActive || !this.cursor) return [this.sync().catch(() => {})];
-      if (c.changesSeq > this.cursorSeq) return [this.pullChanges().catch(() => {})];
+      if (c.changesSeq > this.cursorSeq || c.all || c.refresh) return [this.pullChanges().catch(() => {})];
       return [];
     }
-    if (this.feedActive) {
+    if (this.feedActive || this.resyncing) {
       if (c.all || c.refresh) return [this.pullChanges().catch(() => {})];
       // Before the server wires `changes` hints, M1's `run` event wakes a changes pull.
       // Once `changes` hints are arriving, M1's `run` event is ignored (§21.8).
