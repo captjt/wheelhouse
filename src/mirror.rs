@@ -300,11 +300,16 @@ pub struct Link {
     /// How much of the server its follower's reads cover now: `failed`
     /// while it isn't followed or its session list couldn't be read.
     pub coverage: Coverage,
+    /// Events from this server were missed (`EventsLost`): its session list
+    /// and layouts are unread until a full re-read lands, even when no
+    /// sessions are in the mirror yet (review m1-f r4 S1).
+    #[serde(skip)]
+    pub events_lost: bool,
 }
 
 impl Default for Link {
     fn default() -> Self {
-        Link { connected: false, error: None, installed: false, coverage: Coverage::Failed }
+        Link { connected: false, error: None, installed: false, coverage: Coverage::Failed, events_lost: false }
     }
 }
 
@@ -334,12 +339,12 @@ impl Mirror {
     /// Note whether runtime `k` is followed. Connected, it's taken as read
     /// in full until its follower says otherwise (`settle_coverage`).
     pub fn set_link(&mut self, k: Kind, connected: bool, error: Option<String>, installed: bool) {
-        self.links.insert(k, Link { connected, error, installed, coverage: if connected { Coverage::Complete } else { Coverage::Failed } });
+        self.links.insert(k, Link { connected, error, installed, coverage: if connected { Coverage::Complete } else { Coverage::Failed }, events_lost: false });
     }
 
     pub fn set_host_link(&mut self, host: &str, connected: bool, error: Option<String>) {
         let coverage = if connected { Coverage::Complete } else { Coverage::Failed };
-        self.host_links.insert(host.to_string(), Link { connected, error, installed: true, coverage });
+        self.host_links.insert(host.to_string(), Link { connected, error, installed: true, coverage, events_lost: false });
     }
 
     pub fn drop_host_link(&mut self, host: &str) {
@@ -400,7 +405,14 @@ impl Mirror {
     /// list and every session's layout read, so a pane missing from them
     /// all isn't there.
     pub fn layout_read_on(&self, k: Kind, server: Option<&str>) -> bool {
-        self.coverage_on(k, server) != Coverage::Failed && !self.sessions.values().any(|s| on_server(s.runtime, s.host.as_deref(), k, server) && s.coverage == Coverage::Failed)
+        let l = match server {
+            Some(h) if k == Kind::Rex => self.host_links.get(h),
+            _ => self.links.get(&k),
+        };
+        if l.is_none_or(|l| !l.connected || l.coverage == Coverage::Failed || l.events_lost) {
+            return false;
+        }
+        !self.sessions.values().any(|s| on_server(s.runtime, s.host.as_deref(), k, server) && s.coverage == Coverage::Failed)
     }
 
     /// How much of runtime `k`'s server `server` the mirror covers now,
@@ -436,6 +448,9 @@ impl Mirror {
         };
         if let Some(l) = l.filter(|l| l.connected) {
             l.coverage = c;
+            if listed {
+                l.events_lost = false;
+            }
             l.error = match c {
                 Coverage::Complete => None,
                 Coverage::Partial => Some(format!("Some panes in {name} couldn't be read; retrying")),

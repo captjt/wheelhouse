@@ -641,6 +641,66 @@ fn fake_rex_writes_a_new_pane_to_the_world_before_running_its_program() {
     panic!("the pane's program never ran after the world write");
 }
 
+/// B1 (review r4): fake-rex's `events` emits `block_created` and
+/// `block_closed` even when a pane is opened and closed within one poll.
+#[test]
+fn r5_b1_fake_rex_emits_block_created_and_block_closed_for_short_lived_pane() {
+    use std::io::BufRead;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wbc-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [{ "session_id": "session:wh", "label": "wheelhouse", "windows": [] }] }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let mut ev = std::process::Command::new(&fake)
+        .args(["events", "--all", "--json"])
+        .env("WH_WORLD", &world.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = ev.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let out = std::process::Command::new(&fake)
+        .args(["run", "-s", "session:wh", "--label", "D-1", "-c", "/", "--focus=false", "--json", "--", "claude"])
+        .env("WH_WORLD", &world.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let block = made["block_ids"][0].as_str().unwrap().to_string();
+    // Immediately close it inside the same 400 ms poll window.
+    let close = std::process::Command::new(&fake).args(["block", "close", "-s", "session:wh", &block]).env("WH_WORLD", &world.0).output().unwrap();
+    assert!(close.status.success(), "{}", String::from_utf8_lossy(&close.stderr));
+
+    let mut saw_created = false;
+    let mut saw_closed = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && !(saw_created && saw_closed) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            let inner = &v["payload"]["event"];
+            if inner["payload"]["block_id"].as_str() == Some(block.as_str()) {
+                match inner["type"].as_str() {
+                    Some("block_created") => saw_created = true,
+                    Some("block_closed") => saw_closed = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = ev.kill();
+    let _ = ev.wait();
+    assert!(saw_created, "fake-rex events must emit block_created for {block}");
+    assert!(saw_closed, "fake-rex events must emit block_closed for {block}");
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.

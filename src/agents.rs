@@ -172,6 +172,10 @@ pub struct Tracker {
     /// lets go of its attempt's slot once shown gone for the grace, as a
     /// followed pane's release does ([`held_absent`]).
     held: BTreeMap<String, Grace>,
+    /// When an untracked `mirror.gone` entry was first noticed on a tick:
+    /// kept for one `GRACE` so a `block_closed` arriving right before
+    /// `adopt` isn't dropped on the next tick (review m1-f r4 B1).
+    gone_seen: BTreeMap<String, Instant>,
 }
 
 /// Pick up the dockets agents held when the hub last stopped: open, with
@@ -501,12 +505,11 @@ pub fn tick(core: &mut Core) {
         }
     }
     // What the mirror shows can change with no pane changing (a runtime
-    // lost or followed again, a read that failed or landed), and a pane
-    // adopted before the mirror ever showed it (closed before its first
-    // resync, R3-4) never gets a mirror event of its own: judge every
-    // tracked pane outside the remote partition by what the mirror shows now.
-    let tracked: Vec<String> = core.agents.by_block.keys().filter(|b| served_elsewhere(core, b).is_none()).cloned().collect();
-    for b in &tracked {
+    // lost or followed again, a read that failed or landed): each grace is
+    // run or held by what it shows now. Never judge panes the mirror hasn't
+    // reported on yet (I07: an older full read never proves a newer pane gone).
+    let missing: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.is_some()).map(|(b, _)| b.clone()).collect();
+    for b in &missing {
         judge(core, b);
     }
     let gone: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.as_ref().is_some_and(Grace::over)).map(|(b, _)| b.clone()).collect();
@@ -518,9 +521,18 @@ pub fn tick(core: &mut Core) {
     }
     observe(core);
     held_absent(core);
-    // A pane shown gone matters only while an agent's docket tracks it.
+    // Keep `mirror.gone` while an agent's docket tracks the pane, or for one
+    // `GRACE` if untracked so a `block_closed` arriving before `adopt` isn't
+    // dropped before `/exec` adopts it (review m1-f r4 B1).
+    let tnow = now();
     let Core { mirror, agents, .. } = core;
-    mirror.gone.retain(|b| agents.by_block.contains_key(b));
+    for b in &mirror.gone {
+        if !agents.by_block.contains_key(b) {
+            agents.gone_seen.entry(b.clone()).or_insert(tnow);
+        }
+    }
+    mirror.gone.retain(|b| agents.by_block.contains_key(b) || agents.gone_seen.get(b).is_some_and(|at| tnow.saturating_duration_since(*at) < GRACE));
+    agents.gone_seen.retain(|b, _| mirror.gone.contains(b));
 }
 
 /// V8's absence proof for the panes of attempts `mark_lost` kept charged
@@ -1110,6 +1122,12 @@ pub fn holds(prompt: &str, typed: &str) -> bool {
 /// Track a pane Wheelhouse started on a docket it already opened.
 pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) {
     core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), ..Tracked::on(docket, &a.app, None) });
+    core.agents.gone_seen.remove(&a.block);
+    // A real `block_closed` may have landed before `/exec` adopted the pane
+    // (review m1-f r4 B1): start its grace now instead of missing the close.
+    if core.mirror.gone.contains(&a.block) && served_elsewhere(core, &a.block).is_none() {
+        judge(core, &a.block);
+    }
 }
 
 /// Write what changed in a tracked pane's program status.
@@ -1209,6 +1227,8 @@ fn release_as(core: &mut Core, block: &str, reason: &str, status: &str) -> Resul
 fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<Option<String>> {
     flush_turn(core, block)?;
     let Some(t) = core.agents.by_block.remove(block) else { return Ok(None) };
+    core.mirror.gone.remove(block);
+    core.agents.gone_seen.remove(block);
     let_go(core, &t.docket, block, reason, why, status)?;
     Ok(Some(t.docket))
 }

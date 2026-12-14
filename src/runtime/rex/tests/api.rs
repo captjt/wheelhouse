@@ -352,3 +352,21 @@ fn missed_events_never_show_an_unread_pane_gone() {
     missed_events(&mut core, None);
     assert_eq!(core.mirror.seen("block:new"), crate::mirror::Seen::Unknown, "events were missed: unknown until read again");
 }
+
+/// S1 (review m1-f r4, P5): `missed_events` on a server with no sessions in
+/// the mirror yet still makes `layout_read_on` false and `seen` Unknown until
+/// the full re-read lands.
+#[test]
+fn r5_s1_missed_events_with_no_session_in_mirror_makes_layout_unread() {
+    let mut core = crate::hub::test_core();
+    core.mirror.set_link(Kind::Rex, true, None, true);
+    assert!(core.mirror.sessions.is_empty());
+    assert!(core.mirror.layout_read_on(Kind::Rex, None));
+    missed_events(&mut core, None);
+    assert_eq!(core.mirror.coverage_on(Kind::Rex, None), Coverage::Partial);
+    assert!(!core.mirror.layout_read_on(Kind::Rex, None), "missed events must make layout_read_on false even with no sessions");
+    assert_eq!(core.mirror.seen("block:p5"), crate::mirror::Seen::Unknown, "absent pane is Unknown until full re-read");
+    // Once a full list is read (`settle_coverage(..., true)`), layout_read_on recovers.
+    core.mirror.settle_coverage(Kind::Rex, None, true);
+    assert!(core.mirror.layout_read_on(Kind::Rex, None));
+}

@@ -233,7 +233,9 @@ monitor() { # session block pid tty
         edit '(.sessions[] | select(.session_id == $s) | .windows[].blocks[] | select(.block_id == $b)) |=
           (.process = "zsh" | .pid = $shell | .records = [(.records // [])[] | select(.state != "working" and .state != "blocked")])' --arg s "$sid" --arg b "$b" --argjson shell "$((1000000 + pid))"
       else
-        edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' --arg s "$sid" --arg b "$b"
+        edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]
+          | .block_event_seq = ((.block_event_seq // 0) + 1)
+          | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_closed", session_id: $s, block_id: $b}])[-200:])' --arg s "$sid" --arg b "$b"
       fi
       return
     fi
@@ -295,7 +297,9 @@ play_wrapper_loop() { # session block pid argv...
     curl -sS -m 30 --unix-socket "$sock" -H 'content-type: application/json' -X POST -d "$2" -w '\n%{http_code}' "http://localhost/worker/local/v1/$1" 2>/dev/null || printf '\n000'
   }
   close() {
-    edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' --arg s "$sid" --arg b "$b" || true
+    edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]
+      | .block_event_seq = ((.block_event_seq // 0) + 1)
+      | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_closed", session_id: $s, block_id: $b}])[-200:])' --arg s "$sid" --arg b "$b" || true
   }
   deadline=$(($(date +%s) + 120))
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -368,6 +372,9 @@ case "${1:-}" in
       exit 1
     fi
     restarts=$(q '$w.restarts // 0')
+    blocks_q='[($w.sessions // [])[] as $s | $s.windows[].blocks[] | {key: .block_id, value: $s.session_id}] | from_entries'
+    prev_blocks=$(q "$blocks_q")
+    prev_ev_seq=$(q '$w.block_event_seq // 0')
     prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
     procs='[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: {name: .process, pid: .pid, cwd: .cwd}}] | from_entries'
     prev_procs=$(q "$procs")
@@ -382,6 +389,21 @@ case "${1:-}" in
       if [ "$now" != "$last" ]; then
         last=$now
         echo '{"type":"session_world_changed"}'
+        # Real Rex emits block_created and block_closed as panes open and
+        # close: replay logged events (even within one 400 ms poll), plus
+        # any block IDs added or removed by direct world edits (review r4 B1).
+        q '($w.block_events // [])[] | select(.seq > $since)
+          | {type: "session_event", payload: {session_id: .session_id, event: {type: .type, payload: {block_id: .block_id}}}}' --argjson since "$prev_ev_seq"
+        q '([($w.block_events // [])[] | select(.seq > $since) | select(.type == "block_created") | .block_id]) as $logged
+          | ($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+          | select(($prev[$b.block_id] == null) and (($logged | index($b.block_id)) == null))
+          | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_created", payload: {block_id: $b.block_id}}}}' \
+          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks"
+        q '([($w.block_events // [])[] | select(.seq > $since) | select(.type == "block_closed") | .block_id]) as $logged
+          | ([($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: true}] | from_entries) as $cur
+          | ($prev | to_entries[]) | select(($cur[.key] == null) and (($logged | index(.key)) == null))
+          | {type: "session_event", payload: {session_id: .value, event: {type: "block_closed", payload: {block_id: .key}}}}' \
+          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks"
         q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
           | ([($b.records // [])[] | (.id // "")]) as $cur
           | (($prev[$b.block_id] // []) - $cur) as $gone
@@ -399,6 +421,8 @@ case "${1:-}" in
           | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
               block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "process_changed",
               payload: {foreground: ($now | with_entries(select(.value != null)))}}}}}' --argjson prev "$prev_procs"
+        prev_blocks=$(q "$blocks_q")
+        prev_ev_seq=$(q '$w.block_event_seq // 0')
         prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
         prev_procs=$(q "$procs")
       fi
@@ -432,8 +456,10 @@ case "${1:-}" in
     else
       pane=$(pane_json "$bid" "$first" "$cwd" "$@")
     fi
-    edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)' \
-      --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
+    edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)
+      | .block_event_seq = ((.block_event_seq // 0) + 1)
+      | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_created", session_id: $s, block_id: $b}])[-200:])' \
+      --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --arg b "$bid" --argjson p "$pane"
     [ -n "$pane_pid" ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"
@@ -470,12 +496,16 @@ case "${1:-}" in
     if [ -n "$anchor" ]; then
       # Beside the anchor, in its window.
       wid=$(q '[$w.sessions[] | select(.session_id == $s) | .windows[] | select(any(.blocks[]; .block_id == $a)) | .window_id][0]' --arg s "$sid" --arg a "$anchor" | jq -r .)
-      edit '(.sessions[] | select(.session_id == $s) | .windows[] | select(.window_id == $wi) | .blocks) += [$p] | .creates = ((.creates // 0) + 1)' \
-        --arg s "$sid" --arg wi "$wid" --argjson p "$pane"
+      edit '(.sessions[] | select(.session_id == $s) | .windows[] | select(.window_id == $wi) | .blocks) += [$p] | .creates = ((.creates // 0) + 1)
+        | .block_event_seq = ((.block_event_seq // 0) + 1)
+        | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_created", session_id: $s, block_id: $b}])[-200:])' \
+        --arg s "$sid" --arg wi "$wid" --arg b "$bid" --argjson p "$pane"
     else
       wid="window:$label-$n"
-      edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}] | .creates = ((.creates // 0) + 1)' \
-        --arg s "$sid" --arg wi "$wid" --arg l "$label" --argjson p "$pane"
+      edit '(.sessions[] | select(.session_id == $s) | .windows) += [{window_id: $wi, label: $l, blocks: [$p]}] | .creates = ((.creates // 0) + 1)
+        | .block_event_seq = ((.block_event_seq // 0) + 1)
+        | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_created", session_id: $s, block_id: $b}])[-200:])' \
+        --arg s "$sid" --arg wi "$wid" --arg l "$label" --arg b "$bid" --argjson p "$pane"
     fi
     [ -n "$pane_pid" ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
@@ -567,7 +597,9 @@ case "${1:-}" in
         fi
         pid=$(block "$4" "$5" '.pid // empty')
         [ -z "$pid" ] || kill_pane_pid -HUP "$pid"
-        edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]' \
+        edit '(.sessions[] | select(.session_id == $s) | .windows) |= [.[] | .blocks |= [.[] | select(.block_id != $b)] | select(.blocks | length > 0)]
+          | .block_event_seq = ((.block_event_seq // 0) + 1)
+          | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_closed", session_id: $s, block_id: $b}])[-200:])' \
           --arg s "$4" --arg b "$5"
         echo '{}'
         exit 0

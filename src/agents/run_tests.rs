@@ -1522,7 +1522,9 @@ fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
     .unwrap();
     let held = |core: &Core| attempt(core, me).held;
     assert!(held(&core), "A28 kept it charged");
-    core.mirror.host_links.insert("mini".into(), crate::mirror::Link { connected: true, error: None, installed: true, coverage: crate::mirror::Coverage::Complete });
+    core.mirror
+        .host_links
+        .insert("mini".into(), crate::mirror::Link { connected: true, error: None, installed: true, coverage: crate::mirror::Coverage::Complete, events_lost: false });
     on_host(&mut core, "mini", "block:lh1", &acc.docket);
     assert!(!core.agents.by_block.contains_key("block:lh1"), "closed, not followed");
     let block: Option<String> = core.store.conn().query_row("SELECT block FROM exec_bindings WHERE run_id = ?1 AND n = 1", [acc.run.hex()], |r| r.get(0)).unwrap();
@@ -1547,51 +1549,103 @@ fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
     assert!(cs::held_on_block(core.store.conn(), "block:lh1").unwrap().is_empty());
 }
 
-/// R3-4 (M1-F): a pane adopted at exec and closed before the mirror ever
-/// showed it (for example, a close-cancel right after start) never gets a
-/// mirror event of its own. `tick` still judges every tracked pane by what
-/// the mirror shows now: holds under missing coverage (I07), resets if the
-/// pane appears in the mirror, and ends the attempt once its absence passes
-/// the grace.
+/// B1 (review r4, P1/P2/P3/P5): a read taken before a pane was adopted
+/// never counts as proof that the pane is gone (I07). A live run adopted at
+/// `/exec` (local, on a Rex host, while the mirror still shows the wrapper,
+/// or after `EventsLost`) stays Running past `GRACE` without a mirror event.
 #[test]
-fn r3_4_a_tracked_pane_never_shown_in_the_mirror_ends_once_its_grace_passes() {
+fn r5_b1_old_reads_never_end_a_newly_adopted_live_run() {
+    let mut core = at::core();
+    signing();
+    followed(&mut core);
+    shown(&mut core, "block:other", "other");
+    core.mirror.sessions.insert(
+        "session:wh-1".into(),
+        crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:wh-1".into(),
+            label: "wheelhouse".into(),
+            windows: vec![],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        },
+    );
+
+    // P1: local run adopted at /exec, pane not in mirror yet.
+    let (_a1, m1, _) = at::running(&mut core, "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "block:p1");
+    assert!(!core.mirror.panes.contains_key("block:p1"));
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m1).phase, AttemptPhase::Running, "P1: local live run stays Running");
+
+    // P2: Rex host follower connected and read in full, pane not yet in host's part.
+    crate::runtime::rex::remember("block:p2", Some("probe-host"));
+    core.mirror.set_host_link("probe-host", true, None);
+    let (_a2, m2, _) = at::running(&mut core, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "block:p2");
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m2).phase, AttemptPhase::Running, "P2: host live run stays Running");
+    crate::runtime::rex::remember("block:p2", None);
+
+    // P3: adopted at /exec while the mirror still shows the wrapper `wh`.
+    let fg = json!({ "foreground": { "name": "wh", "cwd": "/" } });
+    let recs = vec![Record { state: "working".into(), app: Some(crate::mirror::WRAPPER_APP.into()), ..Default::default() }];
+    core.mirror.apply_pane_status("session:wh-1", "block:p3", recs, Some(&fg), None);
+    let (_a3, m3, _) = at::running(&mut core, "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3", "block:p3");
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m3).phase, AttemptPhase::Running, "P3: wrapper-still-shown run stays Running");
+
+    // P5: EventsLost on a server with no sessions in the mirror yet.
+    let mut core5 = at::core();
+    signing();
+    followed(&mut core5);
+    let (_a5, m5, _) = at::running(&mut core5, "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6", "block:p5");
+    if let Some(l) = core5.mirror.links.get_mut(&crate::runtime::Kind::Rex) {
+        l.coverage = crate::mirror::Coverage::Partial;
+    }
+    tick(&mut core5);
+    pass(GRACE);
+    tick(&mut core5);
+    assert_eq!(attempt(&core5, m5).phase, AttemptPhase::Running, "P5: EventsLost with no sessions stays Running");
+}
+
+/// B1 (review r4): a real `block_closed` that arrives before adoption (even
+/// with a tick in between, and even under partial coverage) is kept for one
+/// grace and judged at adopt, ending the attempt once its grace passes.
+#[test]
+fn r5_b1_a_block_closed_before_adopt_still_ends_the_attempt() {
     use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
     let mut core = at::core();
     signing();
-    let (acc, me, _) = at::running(&mut core, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", "block:r34");
-    assert_eq!(docket_of(&core, "block:r34").as_deref(), Some(acc.docket.as_str()), "adopted at exec");
-    assert!(!core.mirror.panes.contains_key("block:r34"), "the mirror never showed it");
+    followed(&mut core);
+    // Partial coverage (another session unread): only positive `block_closed`
+    // proves the pane is gone, never a missing layout read.
+    core.mirror.unread_session(crate::runtime::Kind::Rex, None, "session:other-unread");
+
+    // `block_closed` arrives before adoption, and a tick fires in between.
+    let ev = json!({ "type": "session_event", "payload": { "session_id": "session:wh-1", "event": { "type": "block_closed", "payload": { "block_id": "block:r34-early" } } } });
+    let changed = crate::runtime::rex::apply_event(&mut core.mirror, &ev).panes;
+    reconcile(&mut core, changed);
+    tick(&mut core);
+    pass(GRACE / 2);
+    tick(&mut core);
+
+    // Now `/exec` adopts the pane and a close-cancel moves it to Stopping.
+    let (acc, me, _) = at::running(&mut core, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", "block:r34-early");
     cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping);
 
-    // Without a connected mirror (I07), ticks never release it.
-    tick(&mut core);
-    pass(GRACE);
-    tick(&mut core);
-    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "I07: never released without a followed mirror");
-
-    // Mirror is connected and read in full, and doesn't show the pane:
-    // grace starts on the tick, not released before GRACE.
-    followed(&mut core);
+    // Not before the grace; ended canceled once the grace passes.
     tick(&mut core);
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "not before the grace");
-
-    // Once the grace passes, the tracker releases it and ends the run canceled.
     pass(GRACE);
     tick(&mut core);
-    assert!(docket_of(&core, "block:r34").is_none());
+    assert!(docket_of(&core, "block:r34-early").is_none());
     assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
     let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
     assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
-
-    // A second pane adopted before the mirror reads it that DOES appear
-    // before the grace resets its grace and stays running.
-    let (acc2, me2, _) = at::running(&mut core, "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5", "block:r34-live");
-    tick(&mut core);
-    pass(GRACE / 2);
-    shown(&mut core, "block:r34-live", &acc2.docket);
-    tick(&mut core);
-    pass(GRACE);
-    tick(&mut core);
-    assert_eq!(attempt(&core, me2).phase, AttemptPhase::Running, "appearing in the mirror resets the grace");
 }

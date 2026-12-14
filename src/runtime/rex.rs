@@ -1045,6 +1045,7 @@ fn missed_events(core: &mut crate::hub::Core, server: Option<&str>) {
     };
     if let Some(l) = link.filter(|l| l.connected) {
         l.coverage = Coverage::Partial;
+        l.events_lost = true;
         l.error = Some("Rex's events fell behind; reading it all again".into());
     }
     core.live_changed();
