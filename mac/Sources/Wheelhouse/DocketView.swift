@@ -163,6 +163,7 @@ struct DocketWindow: View {
             .modifier(PenAskAlert(nav: nav))
             .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
             .sheet(item: Binding(get: { nav.closing }, set: { nav.closing = $0 })) { c in CloseOnWordSheet(closing: c) }
+            .sheet(item: Binding(get: { nav.inspectingRun }, set: { nav.inspectingRun = $0 })) { target in RunDetailSheet(target: target) }
             .background(WindowReader { Windows.register($0, nav) })
             .navigationTitle(store.docket(id).map { "\($0.id) · \($0.title)" } ?? id)
     }
@@ -540,6 +541,7 @@ struct DocketBody: View {
             ReviewPanel(d: d)
             BuildPanel(d: d)
             SubagentsSection(d: d)
+            RunsSection(d: d)
             if !d.isCall { AgentsSection(d: d) }
 
             // Segmented tab strip for secondary sections, synced to ui.desktop.docket_tabs.
