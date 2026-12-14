@@ -100,12 +100,14 @@ const DUPLICATE: &str = "Another pane already holds this launch: this one gets n
 /// §8.3 step 2. Void: 410, and the worker closes the pane. Another pane or
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
-async fn register(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<RegisterBody>) -> Response {
-    // The pid it names is the caller's own, or one of its ancestors', as
-    // the kernel and `ps` say (M2-C r2): never another process's, live or
-    // not. With no peer credentials (an older unit-test harness's socket)
-    // there's nothing to check; `serve` always has them.
-    if let Some(p) = peer
+async fn register(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<RegisterBody>) -> Response {
+    // The pid it names is the caller's own, or its direct parent's, as the
+    // kernel and `ps` say (M2-C r2): never another process's, live or not.
+    // On a Unix socket (`OnSocket`), a missing peer pid fails closed (r5-S-D).
+    if peer.on_socket && peer.pid.is_none() {
+        return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is registering on its socket.");
+    }
+    if let Some(p) = peer.pid
         && p != b.pid as i32
         && !may_register(&ancestry().await, p, b.pid as i32)
     {
@@ -169,9 +171,13 @@ impl Worker {
 }
 
 /// Check that a socket peer calling `/activate` or `/exec` is the launch's
-/// live registered wrapper or a process under it (M2-C r2, r5-S-B).
-async fn check_wrapper_peer(w: &Worker, peer: Option<i32>, correlation: CorrelationId, message: &str) -> Option<Response> {
-    if let Some(p) = peer
+/// live registered wrapper or a process under it (M2-C r2, r5-S-B). On a
+/// Unix socket (`OnSocket`), a missing peer pid fails closed (r5-S-D).
+async fn check_wrapper_peer(w: &Worker, peer: SocketPeer, correlation: CorrelationId, message: &str) -> Option<Response> {
+    if peer.on_socket && peer.pid.is_none() {
+        return Some(error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket."));
+    }
+    if let Some(p) = peer.pid
         && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(correlation))
         && let Some(r) = &l.registered
         && p != r.pid as i32
@@ -184,7 +190,7 @@ async fn check_wrapper_peer(w: &Worker, peer: Option<i32>, correlation: Correlat
 
 /// §8.3 steps 3 and 4: the same `Launch` to the same registered wrapper,
 /// consumed once (V6: never for a void launch).
-async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
+async fn activate(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ActivateBody>) -> Response {
     // Only the live registered wrapper, or a process under it, asks for its
     // Launch (M2-C r2). When the kernel's peer pid already equals the
     // registered wrapper's (`p == r.pid`), skip `ps`: a real wrapper connects
@@ -192,9 +198,8 @@ async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json
     // past `launch.created` (leaving the activation unconsumed across a
     // restart, `ActivationExpired`). Any other caller checks `ps` via
     // `may_activate`; a dead wrapper's child is refused and the liveness
-    // sweep takes it as gone (`WrapperGone`). With no peer credentials (an
-    // older unit-test harness's socket) there's nothing to check; `serve`
-    // always has them.
+    // sweep takes it as gone (`WrapperGone`). On a Unix socket (`OnSocket`),
+    // a missing peer pid fails closed (r5-S-D).
     if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "This launch's Launch goes to its own live wrapper.").await {
         return resp;
     }
@@ -281,7 +286,7 @@ impl Worker {
 /// §8.3 step 5 (B2, N1, N10). Embedded: journal `admitting`, let go of the
 /// journal, admit (A11, or A23a), then journal `started` and answer 200.
 /// The wrapper execs only after that 200.
-async fn exec(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ExecBody>) -> Response {
+async fn exec(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ExecBody>) -> Response {
     if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "Only a launch's own live wrapper reports its exec.").await {
         return resp;
     }
@@ -713,6 +718,23 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerPid {
     type Rejection = std::convert::Infallible;
     async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(PeerPid(parts.extensions.get::<axum::extract::ConnectInfo<Peer>>().and_then(|c| c.0.pid)))
+    }
+}
+
+/// The socket peer's pid and whether the request came over a Unix socket
+/// marked [`crate::peer::OnSocket`] (which fails closed when `pid` is absent,
+/// r5-S-D).
+struct SocketPeer {
+    pid: Option<i32>,
+    on_socket: bool,
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for SocketPeer {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let pid = parts.extensions.get::<axum::extract::ConnectInfo<Peer>>().and_then(|c| c.0.pid);
+        let on_socket = parts.extensions.get::<crate::peer::OnSocket>().is_some();
+        Ok(SocketPeer { pid, on_socket })
     }
 }
 

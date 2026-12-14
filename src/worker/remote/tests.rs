@@ -276,7 +276,8 @@ impl Mac {
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         // As `serve` mounts it: the agents' `/agent/v1/*` through the worker,
         // each request knowing its peer's process (M2-C).
-        let app = super::super::local::with_agents(super::super::local::router(self.w.clone()), self.w.clone(), Some(self.hub.clone()));
+        let app =
+            super::super::local::with_agents(super::super::local::router(self.w.clone()), self.w.clone(), Some(self.hub.clone())).layer(axum::Extension(crate::peer::OnSocket));
         self.worker_tasks.push(tokio::spawn(async move {
             let _ = super::super::local::serve(listener, app).await;
         }));

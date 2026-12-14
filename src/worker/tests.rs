@@ -165,9 +165,9 @@ impl Harness {
 
     fn serve(&mut self) {
         let listener = tokio::net::UnixListener::bind(&self.w.settings.socket).unwrap();
-        let app = super::local::router(self.w.clone());
+        let app = super::local::router(self.w.clone()).layer(axum::Extension(crate::peer::OnSocket));
         self.tasks.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = super::local::serve(listener, app).await;
         }));
     }
 

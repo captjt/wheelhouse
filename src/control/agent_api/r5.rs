@@ -288,3 +288,39 @@ async fn r5_sc_unconsumed_activation_at_restart_requeues_to_attempt_2() {
     let has_offer_2 = crate::control::admit::tests::commands(&core).into_iter().any(|c| matches!(c.body, Command::Offer(o) if o.attempt == AttemptRef { run: acc.run, n: 2 }));
     assert!(has_offer_2, "Offer for attempt 2 must be in outbox");
 }
+
+/// r5-S-D (probes P3, P4): with `OnSocket` set and no peer pid (`Peer { pid: None }`
+/// or missing `ConnectInfo`), `/register`, `/activate`, and `/exec` fail
+/// closed with 403 instead of skipping the pid check.
+#[tokio::test]
+async fn r5_sd_wrapper_routes_fail_closed_on_socket_without_peer_pid() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use crate::worker::local::{self, Peer};
+    use crate::worker::{Settings, Worker, observe, rex};
+
+    let dir = crate::worker::journal::temp_dir("r5sd");
+    let mut settings = Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+    settings.path = Some("/usr/bin:/bin".into());
+    let w = Worker::open(&dir.0.join("worker"), settings, std::sync::Arc::new(observe::Later::default()), rex::RexAdapter::open(Default::default())).unwrap();
+
+    let routes = [
+        (local::REGISTER, json!({ "correlation": cs::new_id(), "block": "block:x", "pid": 1 }).to_string()),
+        (local::ACTIVATE, json!({ "correlation": cs::new_id() }).to_string()),
+        (local::EXEC, json!({ "correlation": cs::new_id(), "ok": false, "why": "closed" }).to_string()),
+    ];
+    for (uri, body) in &routes {
+        for with_none_peer in [true, false] {
+            let app = local::router(w.clone()).layer(axum::Extension(crate::peer::OnSocket));
+            let mut req = Request::builder().method("POST").uri(*uri).header("content-type", "application/json").body(Body::from(body.clone())).unwrap();
+            if with_none_peer {
+                req.extensions_mut().insert(ConnectInfo(Peer { pid: None, uid: Some(501) }));
+            }
+            let st = app.oneshot(req).await.unwrap().status().as_u16();
+            assert_eq!(st, 403, "{uri} with OnSocket and no peer pid (ConnectInfo={with_none_peer}) must fail closed");
+        }
+    }
+}

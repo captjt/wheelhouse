@@ -219,9 +219,9 @@ impl Scratch {
         .unwrap();
         crate::control::embedded::install(&shared, &w).unwrap();
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let app = crate::worker::local::router(w.clone());
+        let app = crate::worker::local::router(w.clone()).layer(axum::Extension(crate::peer::OnSocket));
         tasks.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = crate::worker::local::serve(listener, app).await;
         }));
         let h = Scratch { dir, _env: env, work, world: World(world_path), shared, w, tasks };
         h.until("the follower reads fake-rex", || h.w.observe.coverage() == crate::mirror::Coverage::Complete).await;
