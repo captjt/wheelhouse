@@ -929,6 +929,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
     }
     let digest = crate::record::hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&body).unwrap_or_default()));
     let mut core = shared.lock();
+    // The answer is the worker's full view (§23.2, §28.4), as the owner routes give it.
+    let (links, now) = (core.workers.clone(), core.clock.wall());
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
         let Some(worker) = worker_named(c, name)? else { return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim()))) };
@@ -1014,7 +1016,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             WorkerAction::Grant => "grant",
         };
         audit(c, "owner", action, &subject, cmd.reason.as_deref(), &at)?;
-        let view = serde_json::to_string(&crate::control::api::worker_view(c, worker, crate::worker::installed().map(|w| w.worker))?)?;
+        let view = serde_json::to_string(&crate::control::views::worker_view(c, worker, &links, &now)?.ok_or_else(|| anyhow!("worker {worker} wasn't kept"))?)?;
         c.execute(
             "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
             params![cmd.command_id.hex(), subject, digest, view, at],

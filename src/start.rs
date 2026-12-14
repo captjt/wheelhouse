@@ -529,6 +529,15 @@ impl Answer {
         a
     }
 
+    /// Admission's 429 (§20.3) in this route's shape: `error` is the
+    /// message, beside `code` and `retry_after_ms` (r2-N7).
+    pub(crate) fn pressure(e: crate::execution::codes::ApiError) -> Answer {
+        let mut a = Answer::coded("admission_pressure", &e.message);
+        a.status = 429;
+        a.body["retry_after_ms"] = json!(e.retry_after_ms.unwrap_or(crate::control::admission::QUEUE_WAIT_MS));
+        a
+    }
+
     /// M0's error, as today: 400 `{error}`.
     fn plain(e: anyhow::Error) -> Answer {
         Answer { status: 400, body: json!({ "error": format!("{e:#}") }) }
@@ -699,6 +708,10 @@ pub(crate) async fn request_within(
     crate::control::normalize::refresh_checkouts(now);
     let spec = crate::control::normalize::legacy(&body, &crate::control::normalize::Ctx::here(worker)).map_err(Answer::refused)?;
     let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
+    // §20.1, §20.3: run admission's limits, off the hub lock, after
+    // normalization, as `dispatch::submit_spec` checks them; 429 in this
+    // route's own shape.
+    crate::control::admission::admit(shared, &Submitter::Owner.principal(), request, &spec).map_err(Answer::pressure)?;
     let (acc, ticket) = {
         let mut core = shared.lock();
         let acc = dispatch::submit_in(&mut core, &Submitter::Owner, request, spec, None, Origin::Start, PolicyInput::start(), &hosts).map_err(|e| match e.code {

@@ -488,6 +488,7 @@ async fn a_run_reads_with_its_attempts_binding_and_what_it_permits() {
 #[tokio::test]
 async fn a_get_has_an_etag_and_honors_if_none_match() {
     let mut c = core();
+    c.clock = Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
     let acc = accept::submit_in(&mut c, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
     let shared = Shared::new(c);
     let app = crate::server::router(shared.clone());
@@ -547,7 +548,7 @@ fn what_a_run_permits_follows_its_state() {
     let get = |c: &Core| {
         let r = cs::run(c.store.conn(), acc.run).unwrap().unwrap();
         let a = cs::attempt(c.store.conn(), me).unwrap();
-        permitted(&r, a.as_ref())
+        crate::control::views::permitted(&r, a.as_ref())
     };
     assert_eq!(get(&c), ["cancel"]);
     to_phase(&mut c, me, Event::Reconcile(Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
@@ -992,9 +993,10 @@ async fn the_embedded_worker_is_listed_with_its_live_attempts() {
         (w["worker"].as_str(), w["label"].as_str(), w["kind"].as_str(), w["state"].as_str()),
         (Some(worker().hex().as_str()), Some("mbp"), Some("embedded"), Some("active"))
     );
-    assert_eq!(w["attempts"], json!([{ "run": me.run.hex(), "n": 1 }]));
-    assert_eq!((w["capacity"]["slots_total"].as_u64(), w["capacity"]["slots_free"].as_u64()), (Some(u32::MAX as u64), Some(u32::MAX as u64 - 1)), "one slot charged");
-    assert_eq!(w["observation"]["quality"], "unknown", "no worker runs in this test");
+    // M3: §23.2's view, in full (control::views).
+    assert_eq!(w["attempts"][0]["attempt"], json!({ "run": me.run.hex(), "n": 1 }));
+    assert_eq!((w["charged"].as_u64(), &w["slots"]), (Some(1), &Value::Null), "one slot charged, of no limit");
+    assert_eq!(w["observation"]["quality"], "current", "the hub's own worker");
     assert_eq!(w["grant"]["trust"], "owner");
     for name in ["mbp", WORKER_HEX] {
         let (st, one) = hub.get(&format!("/api/v1/workers/{name}")).await;

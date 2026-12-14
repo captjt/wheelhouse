@@ -143,6 +143,10 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     }
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
     out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
+    // wh doctor's bad fleet lines that need an owner (§23.3, §24.2): a
+    // worker silent a day, a duplicate Rex, a rotation stuck, a stream
+    // stopped at a conflict.
+    out.extend(crate::control::health::attention(core).into_iter().map(|v| (1, v)));
     for (key, a) in &core.review.attention {
         let d = crate::review::docket_of(core, key);
         out.push((0, json!({ "docket": d, "title": key, "kind": "review", "text": format!("Review of {key}: {}", a.text), "at": null })));

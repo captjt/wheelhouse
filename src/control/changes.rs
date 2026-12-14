@@ -35,7 +35,7 @@ use tokio::time::Instant;
 
 use super::accept::api_error;
 use super::store as cs;
-use super::views::{self, LinkSource, NoLinks};
+use super::views::{self, LinkSource};
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::feed::{Change, ChangeOp, ChangesPage, Cursor, SnapshotPage, Subject};
 use crate::execution::worker::WorkerState;
@@ -70,16 +70,15 @@ const HINT_GAP: Duration = Duration::from_millis(250);
 /// capacity, its link and its runtimes as last seen.
 pub type Links = Arc<dyn Fn(&Core) -> Arc<dyn LinkSource + Send + Sync> + Send + Sync>;
 
-/// This build's link facts: none yet. Once M3-E implements `LinkSource`
-/// on `worker_api::Links`, this answers `Arc::new(core.workers.clone())`.
+/// This build's link facts: the hub's `worker_api::Links`, which
+/// implements `LinkSource` (M3-E), as the owner routes read them (M3-F).
 fn hub_links() -> Links {
-    Arc::new(|_: &Core| Arc::new(NoLinks) as Arc<dyn LinkSource + Send + Sync>)
+    Arc::new(|core: &Core| Arc::new(core.workers.clone()) as Arc<dyn LinkSource + Send + Sync>)
 }
 
 // ---- routes ----------------------------------------------------------------------------
 
 /// `/api/v1/snapshot` and `/api/v1/changes`, for M3-F to merge.
-#[allow(dead_code)] // M3-F merges them into `server::router`.
 pub fn routes() -> Router<Shared> {
     routes_with(hub_links())
 }

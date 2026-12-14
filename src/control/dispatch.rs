@@ -376,6 +376,9 @@ pub fn submit_spec(
 ) -> Result<Accepted, ApiError> {
     let now = shared.lock().clock.mono_ms();
     normalize::refresh_checkouts(now);
+    // §20.1 (M3-F's line): run admission's limits, after normalization,
+    // off the hub lock. A replay passes.
+    crate::control::admission::admit(shared, &by.principal(), request, &spec)?;
     submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
 }
 
