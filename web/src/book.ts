@@ -1,25 +1,28 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ago, useChanges } from "./live";
-import { COMMAND_TIMEOUT_MS, RunBook, type Fetcher, type RunState } from "./runs";
+import { COMMAND_TIMEOUT_MS, RunBook, type Fetcher, type PoolView, type RunState, type WorkerView } from "./runs";
 
-// The owner API from the browser, and the one book every view of runs reads
-// through (docs/fleet-v2.md §9): read once, then only the run a `run` event
-// names, with `If-None-Match`.
+// The owner API from the browser, and the one book every view of runs,
+// workers and pools reads through (docs/fleet-v2.md §9, §21.8): a snapshot
+// page by page, then changes from its cursor, driven by `changes` hints
+// (or M1 `run` events until the server sends hints).
 
 /** The owner API from the browser: JSON both ways, `If-None-Match` when an ETag is held. */
 export const fetchV1: Fetcher = async (path, init = {}) => {
+  const method = init.method ?? "GET";
+  const isWrite = method !== "GET";
   const headers: Record<string, string> = { Accept: "application/json" };
   if (init.etag) headers["If-None-Match"] = init.etag;
-  if (init.method === "POST") {
+  if (isWrite) {
     headers["Content-Type"] = "application/json";
     headers["X-Wheelhouse"] = "web";
   }
   const res = await fetch(path, {
-    method: init.method ?? "GET",
+    method,
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
     // A command that doesn't come back in time has an unknown outcome (sendCommand says so).
-    signal: init.method === "POST" ? AbortSignal.timeout(COMMAND_TIMEOUT_MS) : undefined,
+    signal: isWrite ? AbortSignal.timeout(COMMAND_TIMEOUT_MS) : undefined,
   });
   const text = res.status === 304 ? "" : await res.text();
   let body: unknown = text;
@@ -37,55 +40,101 @@ export const since = (iso?: string | null) => {
   return a === "now" ? "just now" : a ? `${a} ago` : "";
 };
 
-/** Every view of runs reads through this one book. */
+/** Every view of runs, workers and pools reads through this one book. */
 export const runBook = new RunBook(fetchV1);
 
 const subscribe = (fn: () => void) => runBook.subscribe(fn);
 const version = () => runBook.version;
 
-/** Renders again when the book changes, and gives each burst of the hub's events to it. */
-function useBook(): number {
+/** Renders again when the book changes, initializes the feed, and forwards event bursts. */
+export function useBook(): number {
   useChanges((c) => void runBook.follow(c));
+  useEffect(() => {
+    if (!runBook.feedActive) void runBook.sync().catch(() => {});
+  }, []);
   return useSyncExternalStore(subscribe, version);
 }
 
-/** A docket's runs, live ones first, read once and then as `run` events name them. Null: none to read here. */
-export function useDocketRuns(docket: string | null): { runs: RunState[] | undefined; more: boolean; error: string | null } {
+/** A docket's runs, live ones first, backed by the change feed. Null: none to read here. */
+export function useDocketRuns(docket: string | null): { runs: RunState[] | undefined; more: boolean; resyncing: boolean; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!docket) return;
     const hide = runBook.showList(docket);
-    runBook.readList(docket).then(
-      () => setError(null),
-      (e: Error) => setError(e.message),
-    );
+    // Sync the feed first; if the hub doesn't serve the feed, fall back to readList.
+    runBook
+      .sync()
+      .then(() => {
+        if (!runBook.feedActive) return runBook.readList(docket);
+      })
+      .then(
+        () => setError(null),
+        (e: Error) => setError(e.message),
+      );
     return hide;
   }, [docket]);
-  if (!docket) return { runs: undefined, more: false, error: null };
-  return { runs: runBook.list(docket), more: runBook.more(docket), error };
+  if (!docket) return { runs: undefined, more: false, resyncing: false, error: null };
+  return { runs: runBook.list(docket), more: runBook.more(docket), resyncing: runBook.resyncing, error };
 }
 
 /**
- * One run with what it permits. It's read once as it's shown (a 304 when
- * what's held is current), and again whenever what's held doesn't say what
- * it permits (a command's answer).
+ * One run with what it permits and its latest feed sequence. It's read once
+ * as it's shown (a 304 when what's held is current), and again whenever what's
+ * held doesn't say what it permits (e.g. a command's answer).
  */
-export function useRun(id: string | null): { run: RunState | undefined; error: string | null } {
+export function useRun(id: string | null): { run: RunState | undefined; seq: number; resyncing: boolean; error: string | null } {
   useBook();
   const [error, setError] = useState<string | null>(null);
   const run = id ? runBook.run(id) : undefined;
+  const seq = id ? runBook.runSeq(id) : 0;
   const needs = !!id && !run?.permitted;
   const rev = run?.revision;
   const readFor = useRef<string | null>(null);
   useEffect(() => (id ? runBook.showRun(id) : undefined), [id]);
   useEffect(() => {
-    if (!id || (readFor.current === id && !needs)) return;
+    if (!id || runBook.resyncing || (readFor.current === id && !needs)) return;
     readFor.current = id;
     runBook.readRun(id).then(
       () => setError(null),
       (e: Error) => setError(e.message),
     );
-  }, [id, needs, rev]);
-  return { run, error };
+  }, [id, needs, rev, runBook.resyncing]);
+  return { run, seq, resyncing: runBook.resyncing, error };
+}
+
+/** Workers from the change feed, refreshed every 10 s while open (§21.1, §21.8). */
+export function useWorkers(): { workers: WorkerView[] | undefined; resyncing: boolean; error: string | null; reload: () => void } {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const reload = () => {
+    void runBook.pullChanges().then(
+      () => setError(null),
+      (e: Error) => setError(e.message),
+    );
+  };
+  useEffect(() => {
+    reload();
+    const timer = window.setInterval(reload, 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return { workers: runBook.workers(), resyncing: runBook.resyncing, error, reload };
+}
+
+/** Pools from the change feed, refreshed every 10 s while open (§21.8). */
+export function usePools(): { pools: PoolView[] | undefined; resyncing: boolean; error: string | null; reload: () => void } {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const reload = () => {
+    void runBook.pullChanges().then(
+      () => setError(null),
+      (e: Error) => setError(e.message),
+    );
+  };
+  useEffect(() => {
+    reload();
+    const timer = window.setInterval(reload, 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return { pools: runBook.pools(), resyncing: runBook.resyncing, error, reload };
 }

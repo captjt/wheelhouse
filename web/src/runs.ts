@@ -276,6 +276,76 @@ export type WorkerView = {
   live?: AttemptState[];
 };
 
+/** One pool member on PoolView (§19.6). */
+export type PoolMember = {
+  worker: string;
+  label: string;
+  state: string;
+};
+
+/** A provider pool's offer (§3.13, §19.1). */
+export type PoolOffer = {
+  pool: string;
+  description?: string | null;
+  capacity?: { kind: string; max?: number | null; affinity?: string };
+  capabilities?: Capabilities;
+  max?: number | null;
+  affinity?: string;
+};
+
+/** A host pool or provider pool (§19.6, §23.2). */
+export type PoolView = {
+  name: string;
+  kind: "host" | "provider";
+  generation: number;
+  provider?: string | null;
+  description?: string | null;
+  projects: string[];
+  roles: string[];
+  members: PoolMember[];
+  offer?: PoolOffer | null;
+  revision: number;
+};
+
+/** One subject in the change feed (§21.2). Unknown kinds are skipped safely. */
+export type FeedSubject =
+  | { kind: "run"; run: string }
+  | { kind: "worker"; worker: string }
+  | { kind: "pool"; pool: string }
+  | { kind: "provider"; provider: string }
+  | { kind: "docket"; docket: string }
+  | { kind: string; [key: string]: unknown };
+
+/** One item in a snapshot page or changes page (§21.2). */
+export type FeedChange = {
+  seq: number;
+  subject: FeedSubject;
+  op: "upsert" | "remove";
+  revision: number;
+  object?: unknown;
+};
+
+export type SnapshotPage = {
+  cursor: string;
+  items: FeedChange[];
+  page?: string | null;
+};
+
+export type ChangesPage = {
+  changes: FeedChange[];
+  next: string;
+  more: boolean;
+};
+
+/** Parse the numeric sequence from an opaque cursor `c1.<epoch>.<seq>`. */
+export function parseCursorSeq(cursor: string | null | undefined): number {
+  if (!cursor) return 0;
+  const parts = cursor.split(".");
+  if (parts.length !== 3) return 0;
+  const n = Number(parts[2]);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 /** The `run` event on `/api/events` (§9.2). */
 export type RunEvent = { run: string; docket: string; revision: number };
 
@@ -491,7 +561,7 @@ export function newCommandId(): string {
 /** One HTTP answer: its status, ETag and body (JSON, or the text when it isn't). */
 export type Got = { status: number; etag: string | null; body: unknown };
 /** What reaches the hub. It throws only when nothing came back. */
-export type Fetcher = (path: string, init?: { method?: "GET" | "POST"; body?: unknown; etag?: string | null }) => Promise<Got>;
+export type Fetcher = (path: string, init?: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; etag?: string | null }) => Promise<Got>;
 
 /** The API's error in an answer, or a plain one made from what came back. */
 export function errorOf(g: Got): ApiErrorBody {
@@ -565,17 +635,29 @@ export const BURST_READS = 5;
 type Held = { run: RunState; etag: string | null };
 
 /**
- * The runs the app has read, shared by every view of them: a docket's list,
- * a run's detail, the Inbox's actions. It re-reads only what a `run` event
- * names (§9.2), and only while a view shows it: a run it holds, with
- * `If-None-Match`, unless it holds that revision already; and a docket's
- * list when the run is new to it. What no view shows is forgotten instead,
- * so the next view to show it reads it fresh. Reads of one thing never
- * overlap, and come at most once per gap.
+ * The runs, workers and pools the app holds, shared by every view of them
+ * (docs/fleet-v2.md §21.8).
+ *
+ * In M3 it follows the change feed: a snapshot page by page, then `changes`
+ * from its cursor. Every subject is ordered by its change row's `seq`
+ * (higher wins; repeated or older changes are no-ops; `remove` drops it).
+ * A 410 `cursor_expired` drops every cached object (`resyncing = true`, so
+ * nothing stale shows as actionable) and takes a fresh snapshot.
+ *
+ * Works both with `{"type": "changes", "seq": N}` hints on `/api/events`
+ * and before the server sends them (falling back to pulling on M1 `run`
+ * events). Also retains M2 readList/readRun compatibility when the feed
+ * hasn't been started or isn't served by an older hub.
  */
 export class RunBook {
   private runs = new Map<string, Held>();
   private lists = new Map<string, { ids: string[]; more: boolean }>();
+  private workersMap = new Map<string, WorkerView>();
+  private poolsMap = new Map<string, PoolView>();
+  /** Highest change-feed seq seen per subject (including removals), for §21.8 ordering. */
+  private runSeqs = new Map<string, number>();
+  private workerSeqs = new Map<string, number>();
+  private poolSeqs = new Map<string, number>();
   /** How many views show each docket's list, and each run on its own. */
   private shownLists = new Map<string, number>();
   private shownRuns = new Map<string, number>();
@@ -583,6 +665,13 @@ export class RunBook {
   private subs = new Set<() => void>();
   private started = new Map<string, number>();
   private seen = new WeakSet<object>();
+  /** Change-feed state (§21.8). */
+  cursor: string | null = null;
+  cursorSeq = 0;
+  feedActive = false;
+  resyncing = false;
+  hasChangesHint = false;
+  private feedUnsupported = false;
   /** Bumped on every change, so a view can tell it moved on. */
   version = 0;
   private gap: number;
@@ -619,13 +708,13 @@ export class RunBook {
 
   /**
    * A view shows one run (its detail) until the function it gets back is
-   * called. Then, if no view shows it, it's forgotten: nothing follows its
-   * events, so the next view to show it reads it fresh.
+   * called. In M2 mode (without the feed), unshown runs are forgotten so the
+   * next view reads them fresh; on the feed, all runs stay current.
    */
   showRun(id: string): () => void {
     RunBook.count(this.shownRuns, id, 1);
     return () => {
-      if (RunBook.count(this.shownRuns, id, -1) === 0 && !this.shown(id) && this.runs.delete(id)) this.changed();
+      if (RunBook.count(this.shownRuns, id, -1) === 0 && !this.feedActive && !this.shown(id) && this.runs.delete(id)) this.changed();
     };
   }
 
@@ -647,12 +736,54 @@ export class RunBook {
   }
 
   run(id: string): RunState | undefined {
+    if (this.resyncing) return undefined;
     return this.runs.get(id)?.run;
+  }
+
+  /** Highest change-feed sequence applied for a run (used to trigger placement re-reads). */
+  runSeq(id: string): number {
+    return this.runSeqs.get(id) ?? 0;
+  }
+
+  /** All workers currently held from the feed, sorted by label (undefined while unsynced or resyncing). */
+  workers(): WorkerView[] | undefined {
+    if (!this.feedActive || this.resyncing) return undefined;
+    return [...this.workersMap.values()].sort((a, b) => a.label.localeCompare(b.label) || a.worker.localeCompare(b.worker));
+  }
+
+  /** One worker from the feed. */
+  worker(id: string): WorkerView | undefined {
+    if (this.resyncing) return undefined;
+    return this.workersMap.get(id);
+  }
+
+  /** All pools currently held from the feed, sorted by name (undefined while unsynced or resyncing). */
+  pools(): PoolView[] | undefined {
+    if (!this.feedActive || this.resyncing) return undefined;
+    return [...this.poolsMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** One pool from the feed. */
+  pool(name: string): PoolView | undefined {
+    if (this.resyncing) return undefined;
+    return this.poolsMap.get(name);
   }
 
   /** A docket's runs in the page's order, or undefined until read. */
   list(docket: string): RunState[] | undefined {
+    if (this.resyncing) return undefined;
     const l = this.lists.get(docket);
+    if (this.feedActive) {
+      const byId = new Map<string, RunState>();
+      for (const h of this.runs.values()) if (h.run.docket === docket) byId.set(h.run.run, h.run);
+      if (l) {
+        for (const id of l.ids) {
+          const r = this.runs.get(id)?.run;
+          if (r && r.docket === docket) byId.set(r.run, r);
+        }
+      }
+      return orderRuns([...byId.values()]);
+    }
     if (!l) return undefined;
     return orderRuns(l.ids.map((id) => this.runs.get(id)?.run).filter((r): r is RunState => !!r));
   }
@@ -672,6 +803,181 @@ export class RunBook {
     const l = this.lists.get(run.docket);
     if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
     this.changed();
+  }
+
+  /**
+   * Apply one change from a snapshot or changes page (§21.8).
+   * Higher `seq` wins; a repeated or older `seq` is a no-op; `remove` drops
+   * the subject. Unknown subject kinds are ignored safely.
+   */
+  applyChange(ch: FeedChange): boolean {
+    if (!ch || !ch.subject || typeof ch.subject.kind !== "string") return false;
+    switch (ch.subject.kind) {
+      case "run": {
+        const id = typeof ch.subject.run === "string" ? ch.subject.run : "";
+        if (!id) return false;
+        const prev = this.runSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.runSeqs.set(id, ch.seq);
+        if (ch.op === "remove") {
+          const had = this.runs.delete(id);
+          for (const l of this.lists.values()) {
+            const idx = l.ids.indexOf(id);
+            if (idx >= 0) l.ids.splice(idx, 1);
+          }
+          return had;
+        }
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          const r = ch.object as RunState;
+          this.runs.set(id, { run: r, etag: null });
+          const l = this.lists.get(r.docket);
+          if (l && !l.ids.includes(id)) l.ids.push(id);
+          return true;
+        }
+        return false;
+      }
+      case "worker": {
+        const id = typeof ch.subject.worker === "string" ? ch.subject.worker : "";
+        if (!id) return false;
+        const prev = this.workerSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.workerSeqs.set(id, ch.seq);
+        if (ch.op === "remove") return this.workersMap.delete(id);
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.workersMap.set(id, ch.object as WorkerView);
+          return true;
+        }
+        return false;
+      }
+      case "pool": {
+        const name = typeof ch.subject.pool === "string" ? ch.subject.pool : "";
+        if (!name) return false;
+        const prev = this.poolSeqs.get(name) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.poolSeqs.set(name, ch.seq);
+        if (ch.op === "remove") return this.poolsMap.delete(name);
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.poolsMap.set(name, ch.object as PoolView);
+          return true;
+        }
+        return false;
+      }
+      default:
+        // docket hints, provider, effect, lineage, or future kinds: ignored safely (§21.2).
+        return false;
+    }
+  }
+
+  /**
+   * Drop every cached subject on a 410 `cursor_expired` (§21.8) and mark
+   * `resyncing = true` so views show nothing stale as actionable meanwhile.
+   */
+  private clearForResync() {
+    this.runs.clear();
+    this.lists.clear();
+    this.workersMap.clear();
+    this.poolsMap.clear();
+    this.runSeqs.clear();
+    this.workerSeqs.clear();
+    this.poolSeqs.clear();
+    this.cursor = null;
+    this.cursorSeq = 0;
+    this.resyncing = true;
+    this.changed();
+  }
+
+  /**
+   * Take a full snapshot page by page (§21.3, §21.8). Restarts from page 1
+   * if a page token expires with 410 mid-snapshot.
+   */
+  async snapshot(kinds = "run,worker,pool", limit = 200): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const items: FeedChange[] = [];
+      let cursor: string | null = null;
+      let pageToken: string | null = null;
+      let expired = false;
+      while (true) {
+        const qs = new URLSearchParams({ kinds, limit: String(limit) });
+        if (pageToken) qs.set("page", pageToken);
+        const g = await this.f(`/api/v1/snapshot?${qs.toString()}`);
+        if (g.status === 404) {
+          this.feedUnsupported = true;
+          this.resyncing = false;
+          return;
+        }
+        if (g.status === 410) {
+          expired = true;
+          break;
+        }
+        if (g.status !== 200) throw new Error(errorOf(g).message);
+        const body = g.body as SnapshotPage;
+        if (!cursor) cursor = body.cursor;
+        if (Array.isArray(body.items)) items.push(...body.items);
+        if (!body.page) break;
+        pageToken = body.page;
+      }
+      if (expired) continue;
+      this.runs.clear();
+      this.workersMap.clear();
+      this.poolsMap.clear();
+      this.runSeqs.clear();
+      this.workerSeqs.clear();
+      this.poolSeqs.clear();
+      for (const item of items) this.applyChange(item);
+      this.cursor = cursor;
+      this.cursorSeq = parseCursorSeq(cursor);
+      this.feedActive = true;
+      this.resyncing = false;
+      this.changed();
+      return;
+    }
+    throw new Error("The snapshot cursor expired repeatedly.");
+  }
+
+  /**
+   * Poll `/api/v1/changes` from the held cursor (§21.4, §21.8).
+   * Follows `more: true` immediately; on 410 drops all cached state and takes
+   * a fresh snapshot; on transport failure leaves the cursor unchanged.
+   */
+  pullChanges(o: { waitMs?: number; kinds?: string; limit?: number } = {}): Promise<void> {
+    const kinds = o.kinds ?? "run,worker,pool";
+    const limit = o.limit ?? 500;
+    return this.once("feed:sync", async () => {
+      if (this.feedUnsupported) return;
+      if (!this.cursor) {
+        await this.snapshot(kinds);
+        return;
+      }
+      let waitMs = o.waitMs ?? 0;
+      while (true) {
+        const qs = new URLSearchParams({ cursor: this.cursor, kinds, limit: String(limit) });
+        if (waitMs > 0) qs.set("wait_ms", String(waitMs));
+        const g = await this.f(`/api/v1/changes?${qs.toString()}`);
+        if (g.status === 410) {
+          this.clearForResync();
+          await this.snapshot(kinds);
+          return;
+        }
+        if (g.status !== 200) throw new Error(errorOf(g).message);
+        const page = g.body as ChangesPage;
+        let dirty = false;
+        for (const ch of page.changes ?? []) {
+          if (this.applyChange(ch)) dirty = true;
+        }
+        if (page.next) {
+          this.cursor = page.next;
+          this.cursorSeq = parseCursorSeq(page.next);
+        }
+        if (dirty) this.changed();
+        if (!page.more) return;
+        waitMs = 0;
+      }
+    });
+  }
+
+  /** Ensure the feed is initialized (snapshot if needed, else pull changes). */
+  sync(): Promise<void> {
+    return this.pullChanges();
   }
 
   /**
@@ -786,9 +1092,22 @@ export class RunBook {
    * One burst of the hub's events (follow.ts's `Change`), as every view of
    * runs gets it: acted on once however many views follow it.
    */
-  follow(c: { all: boolean; refresh: boolean; runs: Map<string, { docket: string; revision: number }> }): Promise<void>[] {
+  follow(c: { all: boolean; refresh: boolean; runs: Map<string, { docket: string; revision: number }>; changesSeq?: number | null }): Promise<void>[] {
     if (this.seen.has(c)) return [];
     this.seen.add(c);
+    if (c.changesSeq != null) {
+      this.hasChangesHint = true;
+      if (!this.feedActive || !this.cursor) return [this.sync().catch(() => {})];
+      if (c.changesSeq > this.cursorSeq) return [this.pullChanges().catch(() => {})];
+      return [];
+    }
+    if (this.feedActive) {
+      if (c.all || c.refresh) return [this.pullChanges().catch(() => {})];
+      // Before the server wires `changes` hints, M1's `run` event wakes a changes pull.
+      // Once `changes` hints are arriving, M1's `run` event is ignored (§21.8).
+      if (c.runs.size > 0 && !this.hasChangesHint) return [this.pullChanges().catch(() => {})];
+      return [];
+    }
     if (c.all || c.refresh) return this.rereadAll();
     return this.onEvents([...c.runs].map(([run, r]) => ({ run, docket: r.docket, revision: r.revision })));
   }
