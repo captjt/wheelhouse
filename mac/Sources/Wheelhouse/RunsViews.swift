@@ -186,7 +186,7 @@ struct RunDetailView: View {
 
     var body: some View {
         let run = store.runBook.run(runId) ?? detail?.run
-        let feedVersion = store.runBook.runVersion(runId)
+        let feedVersion = store.runBook.feedRunVersion(runId)
 
         VStack(alignment: .leading, spacing: 0) {
             header(run: run)

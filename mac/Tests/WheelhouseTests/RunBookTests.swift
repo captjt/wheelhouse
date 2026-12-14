@@ -570,3 +570,48 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1342")
     #expect(book.runs.count == 1)
 }
+
+@Test @MainActor func runBookIdenticalDetailGetsDoNotBumpVersion() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let body = try #require((snap[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let items = try #require(body["items"] as? [[String: Any]])
+    let obj = try #require(items[0]["object"] as? [String: Any])
+    let id = try #require(obj["run"] as? String)
+    let oneSnap: [String: Any] = [
+        "cursor": "c1.3f9a2c4e5b6d7081.1342",
+        "items": [[
+            "seq": 1342,
+            "subject": ["kind": "run", "run": id],
+            "op": "upsert",
+            "revision": 3,
+            "object": obj,
+        ]],
+    ]
+
+    let mock = MockFeedTransport()
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+    let ch0 = try #require((changes[0]["response"] as? [String: Any])?["body"])
+    try mock.enqueueGet(200, body: oneSnap)
+    try mock.enqueueGet(200, body: obj)
+    try mock.enqueueGet(200, body: obj)
+    try mock.enqueueGet(200, body: obj)
+    try mock.enqueueGet(200, body: ch0)
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep()
+
+    let initialRunVersion = book.runVersion(id)
+    let initialFeedVersion = book.feedRunVersion(id)
+    let initialBookVersion = book.version
+    for _ in 0 ..< 3 {
+        _ = try await book.fetchRunDetail(id)
+        #expect(book.runVersion(id) == initialRunVersion)
+        #expect(book.feedRunVersion(id) == initialFeedVersion)
+        #expect(book.version == initialBookVersion)
+    }
+
+    // A feed change for this run DOES bump feedRunVersion so RunDetailView refreshes placement.
+    try await book.syncStep()
+    #expect(book.feedRunVersion(id) == initialFeedVersion + 1)
+}

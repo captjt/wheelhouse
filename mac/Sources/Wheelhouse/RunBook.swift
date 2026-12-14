@@ -60,8 +60,10 @@ final class RunBook {
 
     /// Highest applied change sequence per subject key (`run:<id>`, `worker:<id>`, ...).
     @ObservationIgnored private var subjectSeq: [String: UInt64] = [:]
-    /// Per-run version bump so RunDetailView knows when only its own run changed.
+    /// Per-run version bump whenever a run's stored state changes.
     @ObservationIgnored private var runVersions: [String: Int] = [:]
+    /// Per-run version bump strictly when the change feed (snapshot or changes) updates that run.
+    @ObservationIgnored private var feedRunVersions: [String: Int] = [:]
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var wakeContinuation: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var pendingWake = false
@@ -86,6 +88,11 @@ final class RunBook {
     func runVersion(_ id: String) -> Int {
         _ = version
         return runVersions[id] ?? 0
+    }
+
+    func feedRunVersion(_ id: String) -> Int {
+        _ = version
+        return feedRunVersions[id] ?? 0
     }
 
     /// Runs for a docket, live first then ended, each newest first.
@@ -252,6 +259,7 @@ final class RunBook {
         docketHints.removeAll()
         subjectSeq.removeAll()
         runVersions.removeAll()
+        feedRunVersions.removeAll()
         cursor = nil
         lastSeq = 0
         hasSnapshot = false
@@ -270,6 +278,7 @@ final class RunBook {
         var stagedDockets: [String: DocketHint] = [:]
         var stagedSeq: [String: UInt64] = [:]
         var stagedRunVersions: [String: Int] = [:]
+        var stagedFeedRunVersions: [String: Int] = [:]
 
         repeat {
             var path = "/api/v1/snapshot?kinds=run,worker,pool,docket&limit=200"
@@ -297,6 +306,7 @@ final class RunBook {
                     case let .run(r):
                         stagedRuns[r.run] = r
                         stagedRunVersions[r.run] = (runVersions[r.run] ?? 0) + 1
+                        stagedFeedRunVersions[r.run] = (feedRunVersions[r.run] ?? 0) + 1
                     case let .worker(w):
                         stagedWorkers[w.worker] = w
                     case let .pool(p):
@@ -327,6 +337,7 @@ final class RunBook {
         docketHints = stagedDockets
         subjectSeq = stagedSeq
         runVersions = stagedRunVersions
+        feedRunVersions = stagedFeedRunVersions
         cursor = snapCursor
         lastSeq = snapCursor.flatMap(Self.cursorSeq) ?? 0
         hasSnapshot = true
@@ -390,9 +401,13 @@ final class RunBook {
         case .upsert:
             switch change.object {
             case let .run(r):
+                let changed = runs[r.run] != r
                 runs[r.run] = r
-                runVersions[r.run, default: 0] += 1
-                return true
+                if changed {
+                    runVersions[r.run, default: 0] += 1
+                    feedRunVersions[r.run, default: 0] += 1
+                }
+                return changed
             case let .worker(w):
                 workers[w.worker] = w
                 return true
@@ -408,9 +423,12 @@ final class RunBook {
         case .remove:
             switch change.subject {
             case let .run(id):
-                runs.removeValue(forKey: id)
-                runVersions[id, default: 0] += 1
-                return true
+                let removed = runs.removeValue(forKey: id) != nil
+                if removed {
+                    runVersions[id, default: 0] += 1
+                    feedRunVersions[id, default: 0] += 1
+                }
+                return removed
             case let .worker(id):
                 workers.removeValue(forKey: id)
                 return true
@@ -429,9 +447,10 @@ final class RunBook {
     }
 
     /// Merge a run received from a direct GET or command response without
-    /// regressing a newer revision already held.
+    /// regressing a newer revision already held or bumping on an equal object.
     func mergeRun(_ run: RunState) {
         if let existing = runs[run.run] {
+            if existing == run { return }
             if existing.revision > run.revision { return }
             if existing.revision == run.revision, existing.permitted != nil, run.permitted == nil {
                 return
