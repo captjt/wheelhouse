@@ -1546,3 +1546,52 @@ fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
     assert!(!held(&core), "let go of once the grace is over");
     assert!(cs::held_on_block(core.store.conn(), "block:lh1").unwrap().is_empty());
 }
+
+/// R3-4 (M1-F): a pane adopted at exec and closed before the mirror ever
+/// showed it (for example, a close-cancel right after start) never gets a
+/// mirror event of its own. `tick` still judges every tracked pane by what
+/// the mirror shows now: holds under missing coverage (I07), resets if the
+/// pane appears in the mirror, and ends the attempt once its absence passes
+/// the grace.
+#[test]
+fn r3_4_a_tracked_pane_never_shown_in_the_mirror_ends_once_its_grace_passes() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let mut core = at::core();
+    signing();
+    let (acc, me, _) = at::running(&mut core, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", "block:r34");
+    assert_eq!(docket_of(&core, "block:r34").as_deref(), Some(acc.docket.as_str()), "adopted at exec");
+    assert!(!core.mirror.panes.contains_key("block:r34"), "the mirror never showed it");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping);
+
+    // Without a connected mirror (I07), ticks never release it.
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "I07: never released without a followed mirror");
+
+    // Mirror is connected and read in full, and doesn't show the pane:
+    // grace starts on the tick, not released before GRACE.
+    followed(&mut core);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "not before the grace");
+
+    // Once the grace passes, the tracker releases it and ends the run canceled.
+    pass(GRACE);
+    tick(&mut core);
+    assert!(docket_of(&core, "block:r34").is_none());
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
+    let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
+
+    // A second pane adopted before the mirror reads it that DOES appear
+    // before the grace resets its grace and stays running.
+    let (acc2, me2, _) = at::running(&mut core, "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5", "block:r34-live");
+    tick(&mut core);
+    pass(GRACE / 2);
+    shown(&mut core, "block:r34-live", &acc2.docket);
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me2).phase, AttemptPhase::Running, "appearing in the mirror resets the grace");
+}

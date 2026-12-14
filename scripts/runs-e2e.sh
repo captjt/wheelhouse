@@ -136,18 +136,15 @@ claude_in "$B2" || fail "$B2 closed, or its agent gone, though the pane was kept
 [ "$(count_kind "$d" "$D2" release)" = 1 ] && [ "$(count_run "$d" "$D2" ended)" = 1 ] || fail "$D2: releases $(count_kind "$d" "$D2" release), run ended $(count_run "$d" "$D2" ended)"
 ok "$R2 ended canceled in its own commit; $B2 still runs its agent; one release, one run ended"
 
-# M1-F's finding R3-4: after a keep-pane cancel, a later start's close-cancel
-# can leave its run stopping (the hub's mirror never shows the new pane, so
-# the tracker never sees it close). RUNS_R3_4=1 runs it.
-if [ -n "${RUNS_R3_4:-}" ]; then
-  step "R3-4: a close-cancel after a keep-pane cancel ends its run"
-  as_hub "$d" "$wh" start -C "$d/home/code/api" "After the keep" >"$t/start-r34" 2>&1 || fail "wh start: $(cat "$t/start-r34")"
-  D4=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
-  B4=$(block_of "$D4")
-  until_s "the stand-in runs in $B4" 30 claude_in "$B4" || fail "no stand-in in $B4: $(panes "$d")"
-  close_cancel "$(alias_on "$D4")" "$D4" "$B4"
-  ok "R3-4 holds"
-fi
+# R3-4: a close-cancel right after a keep-pane cancel (before the mirror has
+# seen the new pane) still ends its run once its absence passes the grace.
+step "a close-cancel right after a keep-pane cancel ends its run (R3-4)"
+as_hub "$d" "$wh" start -C "$d/home/code/api" "After the keep" >"$t/start-r34" 2>&1 || fail "wh start: $(cat "$t/start-r34")"
+D4=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
+B4=$(block_of "$D4")
+until_s "the stand-in runs in $B4" 30 claude_in "$B4" || fail "no stand-in in $B4: $(panes "$d")"
+close_cancel "$(alias_on "$D4")" "$D4" "$B4"
+ok "close-cancel right after keep-pane cancel ended its run once"
 
 step "the timeline says each run's milestones"
 as_hub "$d" "$wh" show "$D2" >"$t/show-d2" 2>&1 || fail "wh show $D2: $(cat "$t/show-d2")"

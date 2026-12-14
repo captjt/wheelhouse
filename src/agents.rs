@@ -501,10 +501,12 @@ pub fn tick(core: &mut Core) {
         }
     }
     // What the mirror shows can change with no pane changing (a runtime
-    // lost or followed again, a read that failed or landed): each grace is
-    // run or held by what it shows now.
-    let missing: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.is_some()).map(|(b, _)| b.clone()).collect();
-    for b in &missing {
+    // lost or followed again, a read that failed or landed), and a pane
+    // adopted before the mirror ever showed it (closed before its first
+    // resync, R3-4) never gets a mirror event of its own: judge every
+    // tracked pane outside the remote partition by what the mirror shows now.
+    let tracked: Vec<String> = core.agents.by_block.keys().filter(|b| served_elsewhere(core, b).is_none()).cloned().collect();
+    for b in &tracked {
         judge(core, b);
     }
     let gone: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.as_ref().is_some_and(Grace::over)).map(|(b, _)| b.clone()).collect();
