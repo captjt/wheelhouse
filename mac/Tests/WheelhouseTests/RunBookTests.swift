@@ -615,3 +615,49 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     try await book.syncStep()
     #expect(book.feedRunVersion(id) == initialFeedVersion + 1)
 }
+
+@Test @MainActor func runBookGetDoesNotOverwriteNewerFeedObjectAtSameRevision() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+    let snapBody1 = try #require((snap[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let snapBody2 = try #require((snap[1]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let ch0Body = try #require((changes[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let items = try #require(snapBody1["items"] as? [[String: Any]])
+    let olderRun = try #require(items[0]["object"] as? [String: Any])
+    let runId = try #require(olderRun["run"] as? String)
+    let olderMbp = try #require(items.first { ($0["subject"] as? [String: Any])?["kind"] as? String == "worker" && ($0["object"] as? [String: Any])?["label"] as? String == "mbp" }?["object"] as? [String: Any])
+    let studio = try #require(items.first { ($0["subject"] as? [String: Any])?["kind"] as? String == "worker" && ($0["object"] as? [String: Any])?["label"] as? String == "studio" }?["object"] as? [String: Any])
+    var staleMbp = olderMbp
+    // Same revision as the draining+unreachable feed change, but stale active+current fields.
+    staleMbp["revision"] = 7
+    var freshStudio = studio
+    freshStudio["capacity"] = ["slots_free": 2, "slots_total": 8]
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: snapBody1)
+    try mock.enqueueGet(200, body: snapBody2)
+    try mock.enqueueGet(200, body: ch0Body)
+    try mock.enqueueGet(200, body: olderRun) // stale detail GET at same revision 3 (observation: current)
+    try mock.enqueueGet(200, body: ["workers": [staleMbp, freshStudio]]) // stale mbp + fresher capacity on studio
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep() // snapshot
+    try await book.syncStep() // changes: run rev 3 -> unreachable; mbp rev 7 -> draining + unreachable
+
+    #expect(book.run(runId)?.currentAttempt?.observation.isUnreachable == true)
+    _ = try await book.fetchRunDetail(runId)
+    #expect(book.run(runId)?.currentAttempt?.observation.isUnreachable == true)
+
+    let mbpBefore = try #require(book.orderedWorkers.first { $0.label == "mbp" })
+    #expect(mbpBefore.state == .draining)
+    #expect(mbpBefore.observation.isUnreachable)
+
+    await book.refreshWorkers()
+    let mbpAfter = try #require(book.orderedWorkers.first { $0.label == "mbp" })
+    #expect(mbpAfter.state == .draining)
+    #expect(mbpAfter.observation.isUnreachable)
+    // Heartbeat-only capacity update on a matching-quality worker still applies.
+    let studioAfter = try #require(book.orderedWorkers.first { $0.label == "studio" })
+    #expect(studioAfter.capacity?.slotsFree == 2)
+}

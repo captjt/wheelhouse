@@ -1572,7 +1572,7 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
     let state: WorkerState
     let enrollment: Int
     let revision: UInt64
-    let observation: RunObservation
+    var observation: RunObservation
     var capacity: CapacityNow?
     let charged: Int
     var slots: UInt32?

@@ -447,11 +447,21 @@ final class RunBook {
     }
 
     /// Merge a run received from a direct GET or command response without
-    /// regressing a newer revision already held or bumping on an equal object.
-    func mergeRun(_ run: RunState) {
+    /// regressing a newer revision or overwriting a feed-held subject at the same revision (§21.1).
+    func mergeRun(_ run: RunState, fromCommand: Bool = false) {
         if let existing = runs[run.run] {
             if existing == run { return }
             if existing.revision > run.revision { return }
+            if !fromCommand, subjectSeq["run:\(run.run)"] != nil, existing.revision == run.revision {
+                if existing.permitted == nil, let permitted = run.permitted {
+                    var updated = existing
+                    updated.permitted = permitted
+                    runs[run.run] = updated
+                    runVersions[run.run, default: 0] += 1
+                    bumpVersion()
+                }
+                return
+            }
             if existing.revision == run.revision, existing.permitted != nil, run.permitted == nil {
                 return
             }
@@ -481,14 +491,15 @@ final class RunBook {
     /// placement `Explanation` and `allocations`.
     func fetchRunDetail(_ id: String) async throws -> RunDetailResponse {
         let gen = generation
+        let seqBefore = subjectSeq["run:\(id)"] ?? 0
         let path = "/api/v1/runs/\(Self.pathEncode(id))"
         let res = try await transport.get(path, longPoll: false)
         guard (200 ..< 300).contains(res.status) else {
             throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
         }
         let detail = try JSONDecoder().decode(RunDetailResponse.self, from: res.data)
-        if gen == generation {
-            mergeRun(detail.run)
+        if gen == generation, (subjectSeq["run:\(id)"] ?? 0) == seqBefore {
+            mergeRun(detail.run, fromCommand: false)
         }
         return detail
     }
@@ -505,9 +516,11 @@ final class RunBook {
 
     /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
     /// observation ages stay fresh while Settings › Workers is open (§21.1).
+    /// Never overwrites feed-tracked worker state or observation quality flips.
     func refreshWorkers() async {
         guard !resnapshotting else { return }
         let gen = generation
+        let seqsBefore = subjectSeq
         guard let res = try? await transport.get("/api/v1/workers", longPoll: false),
               gen == generation,
               (200 ..< 300).contains(res.status),
@@ -516,10 +529,29 @@ final class RunBook {
         else { return }
         var changed = false
         for w in list.workers {
-            if let existing = workers[w.worker], existing.revision > w.revision { continue }
-            if workers[w.worker] != w {
-                workers[w.worker] = w
-                changed = true
+            let key = "worker:\(w.worker)"
+            if (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) { continue }
+            if let existing = workers[w.worker], subjectSeq[key] != nil {
+                guard w.revision >= existing.revision else { continue }
+                var merged = existing
+                if existing.observation.quality == w.observation.quality {
+                    merged.observation = w.observation
+                    merged.capacity = w.capacity
+                    merged.link = w.link
+                    if let seen = w.lastSeenAt, existing.lastSeenAt == nil || seen > existing.lastSeenAt! {
+                        merged.lastSeenAt = seen
+                    }
+                }
+                if merged != existing {
+                    workers[w.worker] = merged
+                    changed = true
+                }
+            } else if w.state != .revoked {
+                if let existing = workers[w.worker], existing.revision > w.revision { continue }
+                if workers[w.worker] != w {
+                    workers[w.worker] = w
+                    changed = true
+                }
             }
         }
         if changed { bumpVersion() }
@@ -550,7 +582,7 @@ final class RunBook {
         }
         if (200 ..< 300).contains(res.status) {
             if let decoded = try? JSONDecoder().decode(RunCommandResponse.self, from: res.data) {
-                mergeRun(decoded.run)
+                mergeRun(decoded.run, fromCommand: true)
                 return .done(decoded.run)
             }
             return .unknown(message: "The hub's answer had no run: look at \(run.alias) again.")
