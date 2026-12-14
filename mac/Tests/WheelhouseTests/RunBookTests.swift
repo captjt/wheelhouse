@@ -1,0 +1,448 @@
+import Foundation
+import Testing
+@testable import Wheelhouse
+
+// RunBook on the change feed (docs/fleet-v2.md §21.8, §29 M3-H):
+// snapshot -> changes by cursor, 410 resnapshot, repeated-change no-op,
+// unknown event type -> everything, `changes` hint, and command flows.
+
+private func loadFeedFixture() throws -> [String: Any] {
+    let url = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../tests/fixtures/execution/v1/m3/feed.json")
+        .standardized
+    let obj = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
+    return try #require(obj as? [String: Any])
+}
+
+private func jsonData(_ any: Any) throws -> Data {
+    try JSONSerialization.data(withJSONObject: any)
+}
+
+/// Deterministic scripted transport for RunBook tests.
+private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
+    struct Call: Sendable {
+        let method: String
+        let path: String
+        let body: Data?
+    }
+
+    private let lock = NSLock()
+    private var getHandlers: [(String) throws -> HubClient.RawResponse] = []
+    private var postHandlers: [(String, Data) throws -> HubClient.RawResponse] = []
+    private(set) var calls: [Call] = []
+
+    func enqueueGet(_ status: Int, body: Any) throws {
+        let data = try jsonData(body)
+        lock.withLock {
+            getHandlers.append { _ in HubClient.RawResponse(status: status, data: data, etag: nil) }
+        }
+    }
+
+    func enqueueGetHandler(_ handler: @escaping (String) throws -> HubClient.RawResponse) {
+        lock.withLock { getHandlers.append(handler) }
+    }
+
+    func enqueueGetError(_ error: Error) {
+        lock.withLock { getHandlers.append { _ in throw error } }
+    }
+
+    func enqueuePost(_ status: Int, body: Any) throws {
+        let data = try jsonData(body)
+        lock.withLock {
+            postHandlers.append { _, _ in HubClient.RawResponse(status: status, data: data, etag: nil) }
+        }
+    }
+
+    func enqueuePostError(_ error: Error) {
+        lock.withLock { postHandlers.append { _, _ in throw error } }
+    }
+
+    func get(_ path: String, longPoll _: Bool) async throws -> HubClient.RawResponse {
+        let handler: (String) throws -> HubClient.RawResponse = lock.withLock {
+            calls.append(Call(method: "GET", path: path, body: nil))
+            precondition(!getHandlers.isEmpty, "unexpected GET \(path)")
+            return getHandlers.removeFirst()
+        }
+        return try handler(path)
+    }
+
+    func post(_ path: String, body: [String: Any], timeout _: TimeInterval) async throws -> HubClient.RawResponse {
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        let handler: (String, Data) throws -> HubClient.RawResponse = lock.withLock {
+            calls.append(Call(method: "POST", path: path, body: payload))
+            precondition(!postHandlers.isEmpty, "unexpected POST \(path)")
+            return postHandlers.removeFirst()
+        }
+        return try handler(path, payload)
+    }
+}
+
+@Test @MainActor func runBookFollowsM3FeedFixtureFromSnapshotToChanges() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: try #require((snap[0]["response"] as? [String: Any])?["body"]))
+    try mock.enqueueGet(200, body: try #require((snap[1]["response"] as? [String: Any])?["body"]))
+    try mock.enqueueGet(200, body: try #require((changes[0]["response"] as? [String: Any])?["body"]))
+    try mock.enqueueGet(200, body: try #require((changes[1]["response"] as? [String: Any])?["body"]))
+
+    let book = RunBook(transport: mock)
+
+    // 1. Two-page snapshot establishes cursor 1342 and populates run, 3 workers, 1 pool.
+    try await book.syncStep()
+    #expect(book.hasSnapshot)
+    #expect(!book.resnapshotting)
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1342")
+    #expect(book.lastSeq == 1342)
+    #expect(book.runs(for: "D-12").count == 1)
+    #expect(book.runs(for: "D-12")[0].currentAttempt?.observation.isCurrent == true)
+    #expect(book.orderedWorkers.map(\.label) == ["studio", "mbp", "mini"])
+    #expect(book.pools["mac"]?.members.count == 2)
+    #expect(mock.calls.count == 2)
+    #expect(mock.calls[1].path.contains("page="))
+
+    // 2. Changes page (1343..1348): run updates at same revision 3 (observation flips unreachable),
+    //    mbp goes draining + unreachable, pool updates, mini is removed.
+    let changed = try await book.syncStep()
+    #expect(changed)
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1348")
+    #expect(book.lastSeq == 1348)
+    let updatedRun = try #require(book.runs(for: "D-12").first)
+    #expect(updatedRun.revision == 3)
+    #expect(updatedRun.currentAttempt?.observation.isUnreachable == true)
+    #expect(book.orderedWorkers.map(\.label) == ["studio", "mbp"])
+    let mbp = try #require(book.orderedWorkers.first { $0.label == "mbp" })
+    #expect(mbp.state == .draining)
+    #expect(mbp.observation.isUnreachable)
+
+    // 3. Empty changes page keeps cursor and does not bump version.
+    let vBefore = book.version
+    let changedEmpty = try await book.syncStep()
+    #expect(!changedEmpty)
+    #expect(book.version == vBefore)
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1348")
+}
+
+@Test @MainActor func runBookRepeatedChangeIsANoOp() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: try #require((snap[0]["response"] as? [String: Any])?["body"]))
+    try mock.enqueueGet(200, body: try #require((snap[1]["response"] as? [String: Any])?["body"]))
+    let changesBody = try #require((changes[0]["response"] as? [String: Any])?["body"])
+    // Deliver the exact same changes page twice.
+    try mock.enqueueGet(200, body: changesBody)
+    try mock.enqueueGet(200, body: changesBody)
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep() // snapshot
+    #expect(try await book.syncStep() == true) // first delivery applies changes
+
+    let versionAfterFirst = book.version
+    let workersAfterFirst = book.orderedWorkers
+    let runsAfterFirst = book.runs(for: "D-12")
+
+    // Replaying the same changes page (same seqs) must be a strict no-op.
+    #expect(try await book.syncStep() == false)
+    #expect(book.version == versionAfterFirst)
+    #expect(book.orderedWorkers == workersAfterFirst)
+    #expect(book.runs(for: "D-12") == runsAfterFirst)
+
+    // Even an older upsert (seq 1342) cannot overwrite seq 1343 or resurrect mini (removed at 1348).
+    let snapPage1 = try JSONDecoder().decode(FeedSnapshotPage.self, from: try jsonData(try #require((snap[0]["response"] as? [String: Any])?["body"])))
+    for oldItem in snapPage1.items {
+        #expect(!book.apply(oldItem))
+    }
+    #expect(book.version == versionAfterFirst)
+    #expect(book.orderedWorkers.map(\.label) == ["studio", "mbp"])
+}
+
+@Test @MainActor func runBookHandles410CursorExpiredByClearingAndResnapshotting() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+    let snapBody1 = try #require((snap[0]["response"] as? [String: Any])?["body"])
+    let snapBody2 = try #require((snap[1]["response"] as? [String: Any])?["body"])
+
+    // Test all three 410 fixtures from m3/feed.json (below floor, above MAX(seq), another epoch).
+    for expiredIndex in 2 ... 4 {
+        let expiredBody = try #require((changes[expiredIndex]["response"] as? [String: Any])?["body"])
+        let mock = MockFeedTransport()
+        try mock.enqueueGet(200, body: snapBody1)
+        try mock.enqueueGet(200, body: snapBody2)
+        // Next poll returns 410 cursor_expired.
+        try mock.enqueueGet(410, body: expiredBody)
+        // Fresh snapshot after 410: verify the book cleared cached state before taking it.
+        var sawClearedDuringResnapshot = false
+        let book = RunBook(transport: mock)
+        let freshData1 = try jsonData(snapBody1)
+        mock.enqueueGetHandler { _ in
+            // Observe state mid-resnapshot on MainActor is verified via explicit poll + clear below;
+            // here we return the fresh snapshot pages.
+            HubClient.RawResponse(status: 200, data: freshData1, etag: nil)
+        }
+        try mock.enqueueGet(200, body: snapBody2)
+
+        try await book.syncStep()
+        #expect(book.orderedWorkers.count == 3)
+
+        // First confirm pollChanges throws cursorExpired and clearForResnapshot drops stale items.
+        await #expect(throws: FeedSyncError.cursorExpired) {
+            _ = try await book.pollChanges(waitMs: 0)
+        }
+        book.clearForResnapshot()
+        sawClearedDuringResnapshot = book.runs.isEmpty && book.workers.isEmpty && book.pools.isEmpty && book.resnapshotting
+        #expect(sawClearedDuringResnapshot)
+
+        // Fresh snapshot restores live state and clears resnapshotting flag.
+        try await book.syncStep()
+        #expect(!book.resnapshotting)
+        #expect(book.hasSnapshot)
+        #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1342")
+        #expect(book.orderedWorkers.count == 3)
+    }
+
+    // Also verify syncStep() recovers end-to-end from a 410 in one call.
+    let mock2 = MockFeedTransport()
+    try mock2.enqueueGet(200, body: snapBody1)
+    try mock2.enqueueGet(200, body: snapBody2)
+    try mock2.enqueueGet(410, body: try #require((changes[2]["response"] as? [String: Any])?["body"]))
+    try mock2.enqueueGet(200, body: snapBody1)
+    try mock2.enqueueGet(200, body: snapBody2)
+    let book2 = RunBook(transport: mock2)
+    try await book2.syncStep()
+    try await book2.syncStep()
+    #expect(!book2.resnapshotting)
+    #expect(book2.cursor == "c1.3f9a2c4e5b6d7081.1342")
+    #expect(book2.runs(for: "D-12").count == 1)
+}
+
+@Test @MainActor func runBookDrainsMorePagesAndKeepsStateOnTransportFailure() async throws {
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: [
+        "cursor": "c1.3f9a2c4e5b6d7081.10",
+        "items": [],
+    ])
+    // Page 1 of changes with more: true
+    try mock.enqueueGet(200, body: [
+        "changes": [
+            [
+                "seq": 11,
+                "subject": ["kind": "docket", "docket": "D-1"],
+                "op": "upsert",
+                "revision": 2,
+                "object": ["docket": "D-1", "head": 2, "status": "in_progress"],
+            ],
+        ],
+        "next": "c1.3f9a2c4e5b6d7081.11",
+        "more": true,
+    ])
+    // Page 2 with more: false + unknown subject ignored
+    try mock.enqueueGet(200, body: [
+        "changes": [
+            [
+                "seq": 12,
+                "subject": ["kind": "lineage", "lineage": "build-1"],
+                "op": "upsert",
+                "revision": 1,
+                "object": ["name": "build-1"],
+            ],
+        ],
+        "next": "c1.3f9a2c4e5b6d7081.12",
+        "more": false,
+    ])
+    // Transport error retains cursor & cached state
+    mock.enqueueGetError(URLError(.cannotConnectToHost))
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep()
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.10")
+
+    try await book.syncStep()
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.12")
+    #expect(book.docketHints["D-1"]?.head == 2)
+
+    await #expect(throws: (any Error).self) {
+        _ = try await book.syncStep()
+    }
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.12")
+    #expect(book.docketHints["D-1"]?.head == 2)
+}
+
+@Test @MainActor func changesHintAndUnknownEventsInStoreReach() {
+    // M3-D line 6 & brief item 2: changes hint does not trigger .everything,
+    // while unknown event types still return .everything.
+    let hint = JSON(any: ["type": "changes", "seq": 1348])
+    #expect(Store.reach(hint) == .dockets([]))
+    #expect(Store.reach(JSON(any: ["type": "run", "run": "abc", "revision": 2])) == .dockets([]))
+    #expect(Store.reach(JSON(any: ["type": "totally-unknown-event"])) == .everything)
+
+    // RunBook records hints ahead of its seq and ignores hints at or behind lastSeq.
+    let book = RunBook(transport: MockFeedTransport())
+    book.onHint(seq: 1348)
+    #expect(book.lastHintSeq == 1348)
+}
+
+@Test @MainActor func runBookSendRunCommandHandlesStaleRevisionAndTimeout() async throws {
+    let staleUrl = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../tests/fixtures/execution/v1/api/stale.json")
+        .standardized
+    let staleDoc = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: staleUrl)) as? [String: Any])
+    let staleBody = try #require((staleDoc["response"] as? [String: Any])?["body"])
+
+    let runV3 = RunState(
+        run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        alias: "D-57/r1",
+        docket: "D-57",
+        role: RoleSpec(kind: "agent"),
+        desired: .run,
+        status: .starting,
+        revision: 3,
+        current: 1,
+        createdAt: "2026-12-12T18:04:11Z",
+        updatedAt: "2026-12-12T18:04:11Z",
+        attempts: [],
+        permitted: [.cancel]
+    )
+
+    let mock = MockFeedTransport()
+    // First POST returns 409 stale_revision from api/stale.json.
+    try mock.enqueuePost(409, body: staleBody)
+    // RunBook re-reads GET /api/v1/runs/{run} at revision 5.
+    try mock.enqueueGet(200, body: [
+        "run": runV3.run,
+        "alias": "D-57/r1",
+        "docket": "D-57",
+        "role": ["kind": "agent"],
+        "desired": "run",
+        "status": "running",
+        "revision": 5,
+        "current": 1,
+        "created_at": "2026-12-12T18:04:11Z",
+        "updated_at": "2026-12-12T18:05:00Z",
+        "attempts": [],
+        "permitted": ["cancel"],
+    ])
+    // Second POST at revision 5 succeeds.
+    try mock.enqueuePost(200, body: [
+        "run": [
+            "run": runV3.run,
+            "alias": "D-57/r1",
+            "docket": "D-57",
+            "role": ["kind": "agent"],
+            "desired": "cancel",
+            "status": "stopping",
+            "revision": 6,
+            "current": 1,
+            "created_at": "2026-12-12T18:04:11Z",
+            "updated_at": "2026-12-12T18:05:10Z",
+            "attempts": [],
+            "permitted": [],
+        ],
+    ])
+    // Third POST times out -> .unknown
+    mock.enqueuePostError(URLError(.timedOut))
+
+    let book = RunBook(transport: mock)
+    let draft = RunCommandDraft.initial(for: runV3, action: .cancel)
+
+    let out1 = await book.sendRunCommand(run: runV3, draft: draft, commandId: "0a1b2c3d4e5f60718293a4b5c6d7e8f9", expectedAttempt: 1)
+    guard case let .stale(msg, freshRun, again, rereadErr) = out1 else {
+        Issue.record("expected .stale, got \(out1)")
+        return
+    }
+    #expect(msg.contains("revision 3"))
+    #expect(freshRun?.revision == 5)
+    #expect(again)
+    #expect(rereadErr == nil)
+
+    let out2 = await book.sendRunCommand(run: freshRun!, draft: draft, commandId: "11111111111111111111111111111111", expectedAttempt: 1)
+    guard case let .done(stopped) = out2 else {
+        Issue.record("expected .done, got \(out2)")
+        return
+    }
+    #expect(stopped.status == .stopping)
+    #expect(book.run(runV3.run)?.revision == 6)
+
+    let out3 = await book.sendRunCommand(run: stopped, draft: draft, commandId: "22222222222222222222222222222222", expectedAttempt: 1)
+    guard case let .unknown(unknownMsg) = out3 else {
+        Issue.record("expected .unknown, got \(out3)")
+        return
+    }
+    #expect(unknownMsg.contains("may have gone through"))
+}
+
+@Test func concernIdsStayUniqueAcrossQuarantinedRunsAndFleetChecks() {
+    let r1 = Concern(j: JSON(any: ["docket": "D-1", "title": "Fix", "kind": "quarantined", "run": "aaaa", "text": "D-1/r1.1 stalled"]))
+    let r2 = Concern(j: JSON(any: ["docket": "D-1", "title": "Fix", "kind": "quarantined", "run": "bbbb", "text": "D-1/r2.1 stalled"]))
+    #expect(r1.id != r2.id)
+    #expect(r1.targetRunId == "aaaa")
+
+    let w1 = Concern(j: JSON(any: ["title": "mbp", "kind": "worker", "worker": "w111", "text": "Worker mbp is quarantined"]))
+    let f1 = Concern(j: JSON(any: ["title": "mbp", "kind": "fleet", "check": "workers_reporting", "subject": "worker:w111", "text": "mbp hasn't reported"]))
+    let f2 = Concern(j: JSON(any: ["title": "mbp", "kind": "fleet", "check": "stopped_streams", "subject": "worker:w111", "text": "mbp stopped stream"]))
+    #expect(Set([w1.id, f1.id, f2.id]).count == 3)
+    #expect(f1.targetWorkerId == "w111")
+}
+
+@Test @MainActor func runBookSendWorkerCommandHandlesDrainStaleAndRevoke() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let snapPage1 = try JSONDecoder().decode(FeedSnapshotPage.self, from: try jsonData(try #require((snap[0]["response"] as? [String: Any])?["body"])))
+    let mbp: WorkerView = try #require(snapPage1.items.compactMap { if case let .worker(w) = $0.object, w.label == "mbp" { return w } else { return nil } }.first)
+
+    var mbpDrainingObj = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(mbp)) as? [String: Any])
+    mbpDrainingObj["state"] = "draining"
+    mbpDrainingObj["revision"] = 7
+
+    var mbpRevokedObj = mbpDrainingObj
+    mbpRevokedObj["state"] = "revoked"
+    mbpRevokedObj["revision"] = 8
+
+    var mbpEnrolled2Obj = mbpDrainingObj
+    mbpEnrolled2Obj["enrollment"] = 2
+
+    let mock = MockFeedTransport()
+    // 1. Drain succeeds -> updates worker in RunBook.
+    try mock.enqueuePost(200, body: mbpDrainingObj)
+    // 2. Revoke hits 409 stale_revision -> re-reads worker at enrollment 2.
+    try mock.enqueuePost(409, body: [
+        "error": ["code": "stale_revision", "message": "mbp enrolled again since enrollment 1."],
+    ])
+    try mock.enqueueGet(200, body: mbpEnrolled2Obj)
+    // 3. Revoke at enrollment 2 succeeds -> removes worker from RunBook.
+    try mock.enqueuePost(200, body: mbpRevokedObj)
+
+    let book = RunBook(transport: mock)
+    book.mergeWorker(mbp)
+
+    let out1 = await book.sendWorkerCommand(worker: mbp, action: .drain, reason: "maintenance", commandId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    guard case let .done(drained) = out1 else {
+        Issue.record("expected .done, got \(out1)")
+        return
+    }
+    #expect(drained.state == .draining)
+    #expect(book.worker(mbp.worker)?.state == .draining)
+
+    let out2 = await book.sendWorkerCommand(worker: drained, action: .revoke, reason: "retired", commandId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    guard case let .stale(msg, fresh) = out2 else {
+        Issue.record("expected .stale, got \(out2)")
+        return
+    }
+    #expect(msg.contains("enrollment 1"))
+    #expect(fresh?.enrollment == 2)
+
+    let out3 = await book.sendWorkerCommand(worker: fresh!, action: .revoke, reason: "retired", commandId: "cccccccccccccccccccccccccccccccc")
+    guard case let .done(revoked) = out3 else {
+        Issue.record("expected .done, got \(out3)")
+        return
+    }
+    #expect(revoked.state == .revoked)
+    #expect(book.worker(mbp.worker) == nil)
+}

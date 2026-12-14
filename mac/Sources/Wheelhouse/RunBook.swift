@@ -1,0 +1,616 @@
+import Foundation
+import Observation
+
+/// HTTP transport for Fleet v2 owner API reads and commands, mocked in `swift test`.
+protocol RunFeedTransport: Sendable {
+    func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse
+    func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
+}
+
+extension HubClient: RunFeedTransport {
+    func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse {
+        try await rawGet(path, longPoll: longPoll)
+    }
+
+    func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        try await rawPost(path, body, timeout: timeout)
+    }
+}
+
+/// Result of `POST /api/v1/runs/{run}/commands` (§9.2, §9.5).
+enum RunCommandOutcome: Equatable, Sendable {
+    case done(RunState)
+    case stale(message: String, run: RunState?, again: Bool, rereadError: String?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+/// Result of `POST /api/v1/workers/{worker}/commands` (§9.2).
+enum WorkerCommandOutcome: Equatable, Sendable {
+    case done(WorkerView)
+    case stale(message: String, worker: WorkerView?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+/// The Mac app's single live store of runs, workers and pools on the change
+/// feed (docs/fleet-v2.md §21.8). Starts from a paginated `/api/v1/snapshot`,
+/// then follows `/api/v1/changes` by cursor. On 410 `cursor_expired`, drops
+/// all cached objects so nothing stale appears actionable and takes a fresh
+/// snapshot. Works both with long polling (`wait_ms=25000`) and with
+/// `/api/events`'s `{"type": "changes", "seq": N}` hint once wired.
+@Observable @MainActor
+final class RunBook {
+    private let transport: any RunFeedTransport
+    private let longPollWaitMs: Int
+
+    private(set) var runs: [String: RunState] = [:]
+    private(set) var workers: [String: WorkerView] = [:]
+    private(set) var pools: [String: PoolView] = [:]
+    private(set) var docketHints: [String: DocketHint] = [:]
+
+    private(set) var cursor: String?
+    private(set) var lastSeq: UInt64 = 0
+    private(set) var hasSnapshot = false
+    /// True while recovering from 410 `cursor_expired`: nothing stale is shown as actionable.
+    private(set) var resnapshotting = false
+    private(set) var error: String?
+    /// Bumps on every state change (for views watching a run's explanation).
+    private(set) var version = 0
+
+    /// Highest applied change sequence per subject key (`run:<id>`, `worker:<id>`, ...).
+    @ObservationIgnored private var subjectSeq: [String: UInt64] = [:]
+    /// Per-run version bump so RunDetailView knows when only its own run changed.
+    @ObservationIgnored private var runVersions: [String: Int] = [:]
+    @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeContinuation: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var pendingWake = false
+    /// Highest `seq` announced by a `{"type": "changes", "seq": N}` hint.
+    @ObservationIgnored private(set) var lastHintSeq: UInt64 = 0
+
+    static let commandTimeoutSeconds: TimeInterval = 30
+
+    init(transport: any RunFeedTransport, longPollWaitMs: Int = 25_000) {
+        self.transport = transport
+        self.longPollWaitMs = longPollWaitMs
+    }
+
+    // MARK: - Queries
+
+    func run(_ id: String) -> RunState? {
+        runs[id]
+    }
+
+    func runVersion(_ id: String) -> Int {
+        _ = version
+        return runVersions[id] ?? 0
+    }
+
+    /// Runs for a docket, live first then ended, each newest first.
+    func runs(for docket: String) -> [RunState] {
+        RunState.order(runs.values.filter { $0.docket == docket })
+    }
+
+    /// All non-revoked workers ordered with embedded first, then by label.
+    var orderedWorkers: [WorkerView] {
+        workers.values
+            .filter { $0.state != .revoked }
+            .sorted { a, b in
+                if (a.kind == .embedded) != (b.kind == .embedded) {
+                    return a.kind == .embedded
+                }
+                if a.label != b.label { return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending }
+                return a.worker < b.worker
+            }
+    }
+
+    func worker(_ id: String) -> WorkerView? {
+        workers[id]
+    }
+
+    // MARK: - Feed lifecycle (§21.8)
+
+    func start() {
+        guard loopTask == nil else { return }
+        loopTask = Task { [weak self] in
+            await self?.runLoop()
+        }
+    }
+
+    func stop() {
+        loopTask?.cancel()
+        loopTask = nil
+        resumeWake()
+    }
+
+    /// Called when `/api/events` delivers `{"type": "changes", "seq": N}` (§21.4).
+    /// Wakes the feed if the announced sequence is ahead of our cursor.
+    func onHint(seq: UInt64?) {
+        if let seq {
+            if seq <= lastSeq && cursor != nil { return }
+            lastHintSeq = max(lastHintSeq, seq)
+        }
+        nudge()
+    }
+
+    /// Wake any sleeping backoff or idle wait so the feed polls immediately.
+    func nudge() {
+        pendingWake = true
+        resumeWake()
+    }
+
+    /// Drop cached state and take a fresh snapshot (e.g. hub address changed).
+    func resetAndResnapshot() {
+        clearForResnapshot()
+        nudge()
+    }
+
+    private func resumeWake() {
+        if let cont = wakeContinuation {
+            wakeContinuation = nil
+            cont.resume()
+        }
+    }
+
+    private func sleepOrWake(seconds: Double) async {
+        if pendingWake {
+            pendingWake = false
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+            group.addTask { @MainActor [weak self] in
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    guard let self else {
+                        cont.resume()
+                        return
+                    }
+                    if self.pendingWake {
+                        self.pendingWake = false
+                        cont.resume()
+                    } else {
+                        self.wakeContinuation = cont
+                    }
+                }
+            }
+            await group.next()
+            group.cancelAll()
+            resumeWake()
+            pendingWake = false
+        }
+    }
+
+    private func runLoop() async {
+        var backoff = 1.0
+        while !Task.isCancelled {
+            do {
+                if cursor == nil {
+                    try await takeSnapshot()
+                    backoff = 1.0
+                } else {
+                    let more = try await pollChanges(waitMs: longPollWaitMs)
+                    backoff = 1.0
+                    if more { continue }
+                }
+            } catch is CancellationError {
+                break
+            } catch FeedSyncError.cursorExpired {
+                clearForResnapshot()
+                backoff = 1.0
+                // Loop immediately takes a fresh snapshot.
+                continue
+            } catch {
+                self.error = Self.errorMessage(error)
+                await sleepOrWake(seconds: backoff)
+                backoff = min(backoff * 2, 10.0)
+            }
+        }
+    }
+
+    /// One deterministic sync step for tests and callers: takes a snapshot when
+    /// no cursor is held, else polls changes (draining `more: true` pages and
+    /// automatically taking a fresh snapshot on 410 `cursor_expired`).
+    @discardableResult
+    func syncStep(waitMs: Int = 0) async throws -> Bool {
+        if cursor == nil {
+            try await takeSnapshot()
+            return true
+        }
+        do {
+            var changedAny = false
+            while true {
+                let (more, applied) = try await pollChangesDetailed(waitMs: waitMs)
+                if applied { changedAny = true }
+                if !more { break }
+            }
+            return changedAny
+        } catch FeedSyncError.cursorExpired {
+            clearForResnapshot()
+            try await takeSnapshot()
+            return true
+        }
+    }
+
+    /// Drop every cached object on 410 so nothing stale shows as actionable (§21.8).
+    func clearForResnapshot() {
+        runs.removeAll()
+        workers.removeAll()
+        pools.removeAll()
+        docketHints.removeAll()
+        subjectSeq.removeAll()
+        runVersions.removeAll()
+        cursor = nil
+        lastSeq = 0
+        hasSnapshot = false
+        resnapshotting = true
+        bumpVersion()
+    }
+
+    /// Walk `/api/v1/snapshot` page by page and install the snapshot state.
+    func takeSnapshot() async throws {
+        var nextPageToken: String?
+        var snapCursor: String?
+        var stagedRuns: [String: RunState] = [:]
+        var stagedWorkers: [String: WorkerView] = [:]
+        var stagedPools: [String: PoolView] = [:]
+        var stagedDockets: [String: DocketHint] = [:]
+        var stagedSeq: [String: UInt64] = [:]
+        var stagedRunVersions: [String: Int] = [:]
+
+        repeat {
+            var path = "/api/v1/snapshot?kinds=run,worker,pool,docket&limit=200"
+            if let token = nextPageToken {
+                path += "&page=\(Self.queryEncode(token))"
+            }
+            let res = try await transport.get(path, longPoll: false)
+            if res.status == 410 {
+                throw FeedSyncError.cursorExpired
+            }
+            guard (200 ..< 300).contains(res.status) else {
+                throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+            }
+            let page = try JSONDecoder().decode(FeedSnapshotPage.self, from: res.data)
+            snapCursor = page.cursor
+            for item in page.items {
+                guard let key = item.subject.key else { continue }
+                if let prev = stagedSeq[key], item.seq < prev { continue }
+                stagedSeq[key] = item.seq
+                switch item.op {
+                case .upsert:
+                    switch item.object {
+                    case let .run(r):
+                        stagedRuns[r.run] = r
+                        stagedRunVersions[r.run] = (runVersions[r.run] ?? 0) + 1
+                    case let .worker(w):
+                        stagedWorkers[w.worker] = w
+                    case let .pool(p):
+                        stagedPools[p.name] = p
+                    case let .docket(d):
+                        stagedDockets[d.docket] = d
+                    case .ignored, nil:
+                        break
+                    }
+                case .remove:
+                    switch item.subject {
+                    case let .run(id): stagedRuns.removeValue(forKey: id)
+                    case let .worker(id): stagedWorkers.removeValue(forKey: id)
+                    case let .pool(name): stagedPools.removeValue(forKey: name)
+                    case let .docket(id): stagedDockets.removeValue(forKey: id)
+                    case .provider, .other: break
+                    }
+                case .other:
+                    break
+                }
+            }
+            nextPageToken = page.page
+        } while nextPageToken != nil
+
+        runs = stagedRuns
+        workers = stagedWorkers
+        pools = stagedPools
+        docketHints = stagedDockets
+        subjectSeq = stagedSeq
+        runVersions = stagedRunVersions
+        cursor = snapCursor
+        lastSeq = snapCursor.flatMap(Self.cursorSeq) ?? 0
+        hasSnapshot = true
+        resnapshotting = false
+        error = nil
+        bumpVersion()
+    }
+
+    /// Poll `/api/v1/changes` once from the current cursor. Returns `more`.
+    func pollChanges(waitMs: Int = 0) async throws -> Bool {
+        let (more, _) = try await pollChangesDetailed(waitMs: waitMs)
+        return more
+    }
+
+    private func pollChangesDetailed(waitMs: Int) async throws -> (more: Bool, appliedAny: Bool) {
+        guard let currentCursor = cursor else {
+            throw FeedSyncError.cursorExpired
+        }
+        var path = "/api/v1/changes?cursor=\(Self.queryEncode(currentCursor))&limit=500&kinds=run,worker,pool,docket"
+        if waitMs > 0 {
+            path += "&wait_ms=\(min(waitMs, 25_000))"
+        }
+        let res = try await transport.get(path, longPoll: waitMs > 0)
+        if res.status == 410 {
+            throw FeedSyncError.cursorExpired
+        }
+        guard (200 ..< 300).contains(res.status) else {
+            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+        }
+        let page = try JSONDecoder().decode(FeedChangesPage.self, from: res.data)
+        var appliedAny = false
+        for change in page.changes {
+            if apply(change) {
+                appliedAny = true
+            }
+        }
+        cursor = page.next
+        if let seq = Self.cursorSeq(page.next) {
+            lastSeq = max(lastSeq, seq)
+        }
+        error = nil
+        if appliedAny {
+            bumpVersion()
+        }
+        return (page.more, appliedAny)
+    }
+
+    /// Apply a single change row (§21.8). Returns true if state changed; a
+    /// repeated or older `seq` for a subject is a strict no-op.
+    @discardableResult
+    func apply(_ change: FeedChange) -> Bool {
+        guard let key = change.subject.key else { return false }
+        let held = subjectSeq[key] ?? 0
+        guard change.seq > held else { return false }
+        subjectSeq[key] = change.seq
+        lastSeq = max(lastSeq, change.seq)
+        switch change.op {
+        case .upsert:
+            switch change.object {
+            case let .run(r):
+                runs[r.run] = r
+                runVersions[r.run, default: 0] += 1
+                return true
+            case let .worker(w):
+                workers[w.worker] = w
+                return true
+            case let .pool(p):
+                pools[p.name] = p
+                return true
+            case let .docket(d):
+                docketHints[d.docket] = d
+                return true
+            case .ignored, nil:
+                return false
+            }
+        case .remove:
+            switch change.subject {
+            case let .run(id):
+                runs.removeValue(forKey: id)
+                runVersions[id, default: 0] += 1
+                return true
+            case let .worker(id):
+                workers.removeValue(forKey: id)
+                return true
+            case let .pool(name):
+                pools.removeValue(forKey: name)
+                return true
+            case let .docket(id):
+                docketHints.removeValue(forKey: id)
+                return true
+            case .provider, .other:
+                return false
+            }
+        case .other:
+            return false
+        }
+    }
+
+    /// Merge a run received from a direct GET or command response without
+    /// regressing a newer revision already held.
+    func mergeRun(_ run: RunState) {
+        if let existing = runs[run.run] {
+            if existing.revision > run.revision { return }
+            if existing.revision == run.revision, existing.permitted != nil, run.permitted == nil {
+                return
+            }
+        }
+        runs[run.run] = run
+        runVersions[run.run, default: 0] += 1
+        bumpVersion()
+    }
+
+    /// Merge a worker received from a direct GET or worker command response.
+    func mergeWorker(_ worker: WorkerView) {
+        if worker.state == .revoked {
+            workers.removeValue(forKey: worker.worker)
+            bumpVersion()
+            return
+        }
+        if let existing = workers[worker.worker], existing.revision > worker.revision {
+            return
+        }
+        workers[worker.worker] = worker
+        bumpVersion()
+    }
+
+    // MARK: - Detail reads & periodic worker refresh (§21.1, §24.1)
+
+    /// Read one run in full (`GET /api/v1/runs/{run}`), including its M3
+    /// placement `Explanation` and `allocations`.
+    func fetchRunDetail(_ id: String) async throws -> RunDetailResponse {
+        let path = "/api/v1/runs/\(Self.pathEncode(id))"
+        let res = try await transport.get(path, longPoll: false)
+        guard (200 ..< 300).contains(res.status) else {
+            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+        }
+        let detail = try JSONDecoder().decode(RunDetailResponse.self, from: res.data)
+        mergeRun(detail.run)
+        return detail
+    }
+
+    /// Read a run's live placement explanation (`GET /api/v1/runs/{run}/placement`).
+    func fetchPlacement(_ id: String) async throws -> Explanation {
+        let path = "/api/v1/runs/\(Self.pathEncode(id))/placement"
+        let res = try await transport.get(path, longPoll: false)
+        guard (200 ..< 300).contains(res.status) else {
+            throw FeedSyncError.http(status: res.status, message: Self.decodeApiError(res).message)
+        }
+        return try JSONDecoder().decode(Explanation.self, from: res.data)
+    }
+
+    /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
+    /// observation ages stay fresh while Settings › Workers is open (§21.1).
+    func refreshWorkers() async {
+        guard !resnapshotting else { return }
+        guard let res = try? await transport.get("/api/v1/workers", longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let list = try? JSONDecoder().decode(WorkersListResponse.self, from: res.data)
+        else { return }
+        var changed = false
+        for w in list.workers {
+            if let existing = workers[w.worker], existing.revision > w.revision { continue }
+            if workers[w.worker] != w {
+                workers[w.worker] = w
+                changed = true
+            }
+        }
+        if changed { bumpVersion() }
+    }
+
+    // MARK: - Owner commands (§9.2, §9.5)
+
+    /// Send a run command (`POST /api/v1/runs/{run}/commands`) with optimistic
+    /// concurrency (`expected_revision`, `expected_attempt`) and stale-revision
+    /// recovery matching `wh run` and `web/src/runs.ts`.
+    func sendRunCommand(
+        run: RunState,
+        draft: RunCommandDraft,
+        commandId: String,
+        expectedAttempt: Int?
+    ) async -> RunCommandOutcome {
+        let path = "/api/v1/runs/\(Self.pathEncode(run.run))/commands"
+        let body = draft.requestBody(expectedRevision: run.revision, commandId: commandId, expectedAttempt: expectedAttempt)
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: look at \(run.alias) again.")
+        }
+        if (200 ..< 300).contains(res.status) {
+            if let decoded = try? JSONDecoder().decode(RunCommandResponse.self, from: res.data) {
+                mergeRun(decoded.run)
+                return .done(decoded.run)
+            }
+            return .unknown(message: "The hub's answer had no run: look at \(run.alias) again.")
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        // 409 stale_revision: re-read the run so the user sees the new state and is asked again.
+        do {
+            let detail = try await fetchRunDetail(run.run)
+            let again = detail.run.permitted?.contains(draft.action) == true
+            return .stale(message: err.message, run: detail.run, again: again, rereadError: nil)
+        } catch {
+            return .stale(message: err.message, run: nil, again: false, rereadError: Self.errorMessage(error))
+        }
+    }
+
+    /// Send drain, undrain or revoke (`POST /api/v1/workers/{worker}/commands`)
+    /// checked against `expected_enrollment`.
+    func sendWorkerCommand(
+        worker: WorkerView,
+        action: WorkerAction,
+        reason: String,
+        commandId: String
+    ) async -> WorkerCommandOutcome {
+        let path = "/api/v1/workers/\(Self.pathEncode(worker.worker))/commands"
+        let body = action.requestBody(enrollment: worker.enrollment, reason: reason, commandId: commandId)
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: look at \(worker.label) again.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let updated = try? JSONDecoder().decode(WorkerView.self, from: res.data)
+        {
+            mergeWorker(updated)
+            return .done(updated)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        let rereadPath = "/api/v1/workers/\(Self.pathEncode(worker.worker))"
+        if let reread = try? await transport.get(rereadPath, longPoll: false),
+           (200 ..< 300).contains(reread.status),
+           let fresh = try? JSONDecoder().decode(WorkerView.self, from: reread.data)
+        {
+            mergeWorker(fresh)
+            return .stale(message: err.message, worker: fresh)
+        }
+        return .stale(message: err.message, worker: nil)
+    }
+
+    // MARK: - Helpers
+
+    private func bumpVersion() {
+        version += 1
+    }
+
+    static func cursorSeq(_ cursor: String) -> UInt64? {
+        let parts = cursor.split(separator: ".")
+        guard parts.count == 3, parts[0] == "c1" else { return nil }
+        return UInt64(parts[2])
+    }
+
+    static func decodeApiError(_ res: HubClient.RawResponse) -> ApiErrorBody {
+        if let env = try? JSONDecoder().decode(ApiErrorEnvelope.self, from: res.data) {
+            return env.error
+        }
+        if let j = try? JSON.parse(res.data), let msg = j["error"].text, !msg.isEmpty {
+            return ApiErrorBody(code: j["code"].text ?? "unknown", message: msg)
+        }
+        let raw = String(decoding: res.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ApiErrorBody(code: "unknown", message: raw.isEmpty ? "The hub answered \(res.status)." : raw)
+    }
+
+    private static func errorMessage(_ error: Error) -> String {
+        if case let FeedSyncError.http(_, msg) = error { return msg }
+        if let h = error as? HubError { return h.message }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain, [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorCannotFindHost].contains(ns.code) {
+            return "The hub didn't answer"
+        }
+        return error.localizedDescription
+    }
+
+    private static func pathEncode(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? s
+    }
+
+    private static func queryEncode(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? s
+    }
+}
+
+enum FeedSyncError: Error, Equatable {
+    case cursorExpired
+    case http(status: Int, message: String)
+}

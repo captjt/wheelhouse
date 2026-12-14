@@ -87,6 +87,12 @@ final class Store {
     static let shared = Store()
 
     let hub = HubClient()
+    /// Fleet v2 runs, workers and pools on the change feed (§21.8).
+    let runBook: RunBook
+
+    init() {
+        runBook = RunBook(transport: hub)
+    }
     /// The whole of /api/state. A view that reads it draws again whenever
     /// anything in it changes: a docket's page reads the pieces below, and
     /// `docket(_:)`, which change only when they do.
@@ -189,6 +195,7 @@ final class Store {
         Task { await runRefresh(now: true) }
         Task { await UiPrefs.shared.load(hub: hub) }
         Task { await follow() }
+        runBook.start()
         // Times and anything missed: every 30 seconds, as the web app does.
         Task {
             while true {
@@ -217,6 +224,7 @@ final class Store {
     /// app posts notifications did.
     func reconnect() {
         stream?.cancel()
+        runBook.resetAndResnapshot()
     }
 
     private func follow() async {
@@ -273,6 +281,10 @@ final class Store {
         case "message", "notify":
             // Messages are in /api/state; a docket page shows them from there.
             return .dockets([])
+        case "changes", "run":
+            // The change feed hint (§21.4) and M1 run hint: RunBook follows the feed,
+            // while /api/state stays up to date via delta/ETag for attention items.
+            return .dockets([])
         case "memory":
             return .memory
         case "settings":
@@ -302,6 +314,10 @@ final class Store {
     func heard(_ ev: JSON) {
         if ["needs", "notify"].contains(ev["type"].str) { hurry = true }
         if Self.movesTraffic(ev) { trafficChanges += 1 }
+        if ev["type"].str == "changes" {
+            let seq = ev["seq"].int.map { UInt64(max(0, $0)) }
+            runBook.onHint(seq: seq)
+        }
         switch Self.reach(ev) {
         case let .dockets(ids):
             named.formUnion(ids)
@@ -330,6 +346,7 @@ final class Store {
             trafficResets += 1
             memoryChanges += 1
             settingsChanges += 1
+            runBook.nudge()
             let sEv = SettingsEvent(seq: settingsChanges, version: 0, changed: [], broken: nil, isReconnect: true)
             lastSettingsEvent = sEv
             settingsEvents.append(sEv)
@@ -510,6 +527,7 @@ final class Store {
         epoch += 1
         refreshes += 1
         memoryChanges += 1
+        runBook.nudge()
         Task { await runRefresh(now: true) }
         let hub = self.hub
         Task { await UiPrefs.shared.load(hub: hub) }
