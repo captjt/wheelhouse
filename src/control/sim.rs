@@ -352,6 +352,8 @@ pub struct SimWorker {
     pending: Vec<Scripted>,
     /// Scripted fault: expire the next Offer instead of reserving it.
     pub expire_next_offer: bool,
+    /// When true, finish an attempt as Succeeded right after emitting FirstOutput.
+    pub auto_end_after_output: bool,
     /// Optional delay before register completes (for slow inventory P03).
     pub slow_inventory_ms: u64,
     pub registered_at_ms: Option<u64>,
@@ -595,6 +597,9 @@ impl SimWorker {
                 Scripted::FirstOutput { attempt, .. } => {
                     self.first_outputs.insert(attempt, now);
                     self.traces.entry(attempt).or_default().first_output_ms = Some(now);
+                    if self.auto_end_after_output {
+                        self.end_attempt(attempt, Outcome::Exited, ReasonCode::PaneClosed)?;
+                    }
                 }
             }
         }
@@ -992,6 +997,7 @@ impl SimWorld {
             spaces: BTreeMap::new(),
             pending: Vec::new(),
             expire_next_offer: false,
+            auto_end_after_output: false,
             slow_inventory_ms: 0,
             registered_at_ms: None,
             first_outputs: BTreeMap::new(),
@@ -1835,5 +1841,425 @@ mod tests {
         }
 
         eprintln!("T22 (simulated, seed 0x{seed:08x}): all 7 clauses passed");
+    }
+
+    /// P02 (§29.3, simulated): 5, 10, and 50 workers (4 slots each), 100 ready
+    /// roles across 10 projects, 3 concurrent client tasks submitting through
+    /// the loopback HTTP API, sufficient permits. Reports p95 durable acceptance
+    /// (< 250 ms), p95 eligible dispatch to reservation (< 1 s), and separately
+    /// queue wait, preparation, spawn, and first output (all simulated).
+    #[tokio::test]
+    async fn p02_simulated_placement_5_10_and_50_workers() {
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
+        let cfg_dir = SimDir(std::env::temp_dir().join(format!("wh-sim-p02-cfg-{}", random_id().short())));
+        std::fs::create_dir_all(&cfg_dir.0).unwrap();
+        let cfg_path = cfg_dir.0.join("settings.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "runtime": "rex",
+                "execution": {
+                    "slots": 4,
+                    "accounts": { "claude_code": { "max_concurrent": 256 } },
+                    "admission": { "submit_per_s": 1000, "submit_burst": 128, "queued_max": 1000, "queued_per_project": 200 }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(cfg_path.as_path())), ("WH_RUNTIME", Some(std::path::Path::new("rex")))]);
+
+        let repos: Vec<String> = (0..10).map(|i| format!("acme/p{i}")).collect();
+        let repo_refs: Vec<&str> = repos.iter().map(String::as_str).collect();
+        let head = "3".repeat(40);
+
+        for (n_workers, seed) in [(5usize, 0x9020_0005u64), (10, 0x9020_0010), (50, 0x9020_0050)] {
+            let mut w = SimWorld::new(&format!("p02-{n_workers}"), seed);
+            for i in 0..n_workers {
+                let idx = w.add_worker(&format!("w{i:02}"), 4, &repo_refs, &[], &[]).await.unwrap();
+                w.workers[idx].auto_end_after_output = true;
+            }
+            let dockets: Vec<String> = (0..10).map(|i| w.open_docket(&format!("P02 project {i}"))).collect();
+
+            // Bind real loopback HTTP API for the 3 submitting client tasks.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = crate::server::router(w.shared.clone());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let base_url = format!("http://{addr}");
+            let mut per_client: [Vec<(usize, String, String, String)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for i in 0..100usize {
+                let proj = i % 10;
+                let req_id = w.rng.req_id();
+                per_client[i % 3].push((i, req_id, dockets[proj].clone(), repos[proj].clone()));
+            }
+
+            let clock_for_clients = w.clock.clone();
+            let mut client_tasks = Vec::with_capacity(3);
+            for jobs in per_client {
+                let url = format!("{base_url}/api/v1/runs");
+                let origin = base_url.clone();
+                let head = head.clone();
+                let clk = clock_for_clients.clone();
+                client_tasks.push(tokio::spawn(async move {
+                    let client = reqwest::Client::new();
+                    let mut out = Vec::with_capacity(jobs.len());
+                    for (idx, req_id, docket, repo) in jobs {
+                        let body = json!({
+                            "v": 1,
+                            "request_id": req_id,
+                            "spec": {
+                                "v": 1,
+                                "target": { "kind": "docket", "docket": docket },
+                                "role": { "kind": "agent" },
+                                "agent": { "app": "claude" },
+                                "workspace": { "kind": "git", "repo": repo, "head": head, "mode": "isolated" },
+                                "placement": { "mode": "auto" },
+                                "priority": "normal",
+                                "prompt": { "text": format!("P02 role {idx}") }
+                            }
+                        });
+                        let t0 = std::time::Instant::now();
+                        let res = client.post(&url).header("x-wheelhouse", "1").header("origin", &origin).json(&body).send().await.unwrap();
+                        let status = res.status();
+                        let v: Value = res.json().await.unwrap();
+                        let accept_wall_ms = t0.elapsed().as_millis() as u64;
+                        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "run {idx} submit failed ({status}): {v}");
+                        let run_id = RunId::parse(v["run"]["run"].as_str().unwrap_or_else(|| panic!("no run.run in {v}"))).unwrap();
+                        out.push((run_id, accept_wall_ms, clk.mono_ms()));
+                    }
+                    out
+                }));
+            }
+
+            let mut accepted: BTreeMap<RunId, (u64, u64)> = BTreeMap::new();
+            for task in client_tasks {
+                for (run_id, wall_ms, sim_ms) in task.await.unwrap() {
+                    accepted.insert(run_id, (wall_ms, sim_ms));
+                }
+            }
+            server.abort();
+            assert_eq!(accepted.len(), 100);
+
+            // Track eligible time (first tick where a free slot exists while queued)
+            // and wall-clock dispatch-to-reserve latency across all 100 runs.
+            let total_slots = (n_workers * 4) as u32;
+            let mut eligible_sim: BTreeMap<RunId, u64> = BTreeMap::new();
+            let mut eligible_wall: BTreeMap<RunId, std::time::Instant> = BTreeMap::new();
+            let mut reserve_wall_ms: BTreeMap<RunId, u64> = BTreeMap::new();
+            let mut last_offered: BTreeSet<RunId> = BTreeSet::new();
+
+            // Capture any run already offered on the fast path during submit.
+            let start_wall = std::time::Instant::now();
+            for &run_id in accepted.keys() {
+                if !w.attempts(run_id).is_empty() {
+                    eligible_sim.insert(run_id, accepted[&run_id].1);
+                    eligible_wall.insert(run_id, start_wall);
+                    last_offered.insert(run_id);
+                }
+            }
+
+            // Step the simulated world in 10 ms simulated ticks until all 100 runs finish.
+            let mut elapsed_sim = 0u64;
+            let max_sim = 60_000u64;
+            loop {
+                let done = accepted.keys().filter(|r| w.run_row(**r).status == RunStatus::Ended).count();
+                if done == 100 {
+                    break;
+                }
+                assert!(elapsed_sim < max_sim, "P02 ({n_workers} workers): only {done}/100 finished in {max_sim} ms");
+
+                let now_sim = w.clock.mono_ms();
+                let now_wall = std::time::Instant::now();
+                let active_slots: u32 = w
+                    .workers
+                    .iter_mut()
+                    .map(|wk| {
+                        wk.journal
+                            .read(|t| {
+                                Ok(t.reservations()?
+                                    .into_iter()
+                                    .filter(|r| matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched))
+                                    .map(|r| r.slots)
+                                    .sum::<u32>())
+                            })
+                            .unwrap()
+                    })
+                    .sum();
+                let free_slots = total_slots.saturating_sub(active_slots);
+
+                // Before running the pass, note runs about to become eligible when free slots exist.
+                if free_slots > 0 {
+                    for &run_id in accepted.keys() {
+                        if !eligible_sim.contains_key(&run_id) && w.run_row(run_id).status == RunStatus::Queued {
+                            // Only mark runs that actually get offered on this pass, or all queued when
+                            // enough free slots exist for everyone queued (50-worker case).
+                            if free_slots as usize >= accepted.len() - last_offered.len() {
+                                eligible_sim.insert(run_id, now_sim);
+                                eligible_wall.insert(run_id, now_wall);
+                            }
+                        }
+                    }
+                }
+
+                let pass_t0 = std::time::Instant::now();
+                w.step(10).await.unwrap();
+                elapsed_sim += 10;
+
+                for &run_id in accepted.keys() {
+                    if !last_offered.contains(&run_id) && !w.attempts(run_id).is_empty() {
+                        last_offered.insert(run_id);
+                        eligible_sim.entry(run_id).or_insert(now_sim);
+                        eligible_wall.entry(run_id).or_insert(pass_t0);
+                    }
+                    if !reserve_wall_ms.contains_key(&run_id)
+                        && let Some(a) = w.current_attempt(run_id)
+                        && a.phase != AttemptPhase::Offered
+                    {
+                        let t0 = eligible_wall.get(&run_id).copied().unwrap_or(pass_t0);
+                        reserve_wall_ms.insert(run_id, t0.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+
+            // Aggregate per-run traces from all workers.
+            let mut traces: BTreeMap<RunId, AttemptTrace> = BTreeMap::new();
+            for wk in &w.workers {
+                for (att, tr) in &wk.traces {
+                    traces.insert(att.run, tr.clone());
+                }
+            }
+            assert_eq!(traces.len(), 100, "all 100 runs traced");
+
+            let mut accept_samples = Vec::with_capacity(100);
+            let mut elig_to_res_sim = Vec::with_capacity(100);
+            let mut elig_to_res_wall = Vec::with_capacity(100);
+            let mut queue_wait = Vec::with_capacity(100);
+            let mut prepare = Vec::with_capacity(100);
+            let mut spawn = Vec::with_capacity(100);
+            let mut first_output = Vec::with_capacity(100);
+
+            for (run_id, (accept_wall_ms, acc_sim)) in &accepted {
+                let tr = &traces[run_id];
+                let elig = eligible_sim[run_id];
+                let off = tr.offered_ms.expect("offered_ms");
+                let res = tr.reserved_ms.expect("reserved_ms");
+                let prep = tr.prepared_ms.expect("prepared_ms");
+                let start = tr.started_ms.expect("started_ms");
+                let out = tr.first_output_ms.expect("first_output_ms");
+                accept_samples.push(*accept_wall_ms);
+                elig_to_res_sim.push(res.saturating_sub(elig));
+                elig_to_res_wall.push(*reserve_wall_ms.get(run_id).unwrap_or(&0));
+                queue_wait.push(off.saturating_sub(*acc_sim));
+                prepare.push(prep.saturating_sub(res));
+                spawn.push(start.saturating_sub(prep));
+                first_output.push(out.saturating_sub(start));
+            }
+
+            let p95_accept = percentile_ms(&accept_samples, 0.95);
+            let p50_accept = percentile_ms(&accept_samples, 0.50);
+            let max_accept = *accept_samples.iter().max().unwrap();
+            let p95_elig_sim = percentile_ms(&elig_to_res_sim, 0.95);
+            let p95_elig_wall = percentile_ms(&elig_to_res_wall, 0.95);
+            let p50_queue = percentile_ms(&queue_wait, 0.50);
+            let p95_queue = percentile_ms(&queue_wait, 0.95);
+            let p50_prep = percentile_ms(&prepare, 0.50);
+            let p95_prep = percentile_ms(&prepare, 0.95);
+            let p50_spawn = percentile_ms(&spawn, 0.50);
+            let p95_spawn = percentile_ms(&spawn, 0.95);
+            let p50_out = percentile_ms(&first_output, 0.50);
+            let p95_out = percentile_ms(&first_output, 0.95);
+
+            eprintln!(
+                "P02 (simulated, workers={n_workers}, slots={}, seed=0x{seed:08x}): \
+                 accept p50={p50_accept}ms p95={p95_accept}ms max={max_accept}ms | \
+                 elig->reserved p95_sim={p95_elig_sim}ms p95_wall={p95_elig_wall}ms | \
+                 queue_wait p50={p50_queue}ms p95={p95_queue}ms | \
+                 prepare p50={p50_prep}ms p95={p95_prep}ms | \
+                 spawn p50={p50_spawn}ms p95={p95_spawn}ms | \
+                 first_output p50={p50_out}ms p95={p95_out}ms",
+                n_workers * 4,
+            );
+
+            assert!(p95_accept < 250, "P02 ({n_workers} workers) p95 durable acceptance {p95_accept} ms >= 250 ms");
+            assert!(p95_elig_sim < 1000, "P02 ({n_workers} workers) p95 eligible->reserved (sim) {p95_elig_sim} ms >= 1000 ms");
+            assert!(p95_elig_wall < 1000, "P02 ({n_workers} workers) p95 eligible->reserved (wall) {p95_elig_wall} ms >= 1000 ms");
+        }
+    }
+
+    /// P03 (§29.3, simulated): 50 workers register at once, then 10 become
+    /// unreachable. Reports p95 healthy inventory within 5 s of a register slot
+    /// opening, and 40 healthy workers placing within 1 s (no 30 s stall).
+    /// Repeats with slow inventory and clock offsets of ±4 min (accepted) and
+    /// ±6 min (refused with skew, then fixed).
+    #[tokio::test]
+    async fn p03_simulated_fifty_workers_reconnect_and_skew() {
+        let seed = 0x9030_0001u64;
+
+        // Part 1 & Part 2: standard burst (seed) and slow inventory burst (seed + 1).
+        for (label, run_seed, slow_max_ms) in [("normal", seed, 0u64), ("slow-inventory", seed + 1, 1_500u64)] {
+            let mut w = SimWorld::new(&format!("p03-{label}"), run_seed);
+            let mut links = Vec::with_capacity(50);
+            let mut regs = Vec::with_capacity(50);
+            let mut delays = Vec::with_capacity(50);
+            for i in 0..50usize {
+                let idx = w.add_worker(&format!("p03-{i:02}"), 4, &["acme/api"], &[], &[]).await.unwrap();
+                links.push((w.workers[idx].worker_id, w.workers[idx].link.clone()));
+                regs.push(w.workers[idx].build_register().unwrap());
+                delays.push(if slow_max_ms > 0 { w.rng.range(100, slow_max_ms) } else { 0 });
+            }
+            // Restart so all 50 workers perform a cold register simultaneously.
+            w.restart();
+
+            let burst_start = std::time::Instant::now();
+            let mut tasks = Vec::with_capacity(50);
+            for (((wid, link), reg), inv_delay_ms) in links.into_iter().zip(regs.into_iter()).zip(delays.into_iter()) {
+                let sh = w.shared.clone();
+                tasks.push(tokio::spawn(async move {
+                    if inv_delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(inv_delay_ms)).await;
+                    }
+                    let mut saw_429 = 0usize;
+                    loop {
+                        let attempt_t0 = std::time::Instant::now();
+                        match link.register(reg.clone()).await {
+                            Ok(welcome) => {
+                                let slot_to_healthy_ms = attempt_t0.elapsed().as_millis() as u64;
+                                let total_ms = burst_start.elapsed().as_millis() as u64;
+                                assert!(sh.lock().workers.healthy_at(wid).is_some(), "healthy_at recorded on Register");
+                                return (wid, welcome, saw_429, slot_to_healthy_ms, total_ms);
+                            }
+                            Err(e) => {
+                                let http = e.downcast_ref::<SimHttpError>().unwrap_or_else(|| panic!("p03 {label}: {e:#}"));
+                                assert_eq!(http.status, 429, "p03 {label}: unexpected {http}");
+                                let wait = http.retry_after_ms.expect("429 retry_after_ms");
+                                saw_429 += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let mut slot_to_healthy = Vec::with_capacity(50);
+            let mut total_to_healthy = Vec::with_capacity(50);
+            let mut total_429s = 0usize;
+            for (i, t) in tasks.into_iter().enumerate() {
+                let (_, welcome, n429, slot_ms, tot_ms) = t.await.unwrap();
+                w.workers[i].apply_welcome(&welcome).unwrap();
+                slot_to_healthy.push(slot_ms);
+                total_to_healthy.push(tot_ms);
+                total_429s += n429;
+            }
+            let p95_slot_ms = percentile_ms(&slot_to_healthy, 0.95);
+            let p95_total_ms = percentile_ms(&total_to_healthy, 0.95);
+            assert!(p95_slot_ms < 5_000, "P03 ({label}) p95 slot->healthy {p95_slot_ms} ms >= 5000 ms");
+            assert!(p95_total_ms < 5_000, "P03 ({label}) p95 total->healthy {p95_total_ms} ms >= 5000 ms");
+
+            // Make 10 workers unreachable immediately (before stale_after = 30 s).
+            for wk in &w.workers[0..10] {
+                wk.link.set_unreachable(true);
+            }
+            w.clock.advance(1_000);
+
+            // Submit 40 runs for the 40 healthy workers while the 10 are gone: must place within 1 s (no 30 s stall).
+            let d = w.open_docket(&format!("P03 {label} healthy 40"));
+            let place_t0 = std::time::Instant::now();
+            let mut healthy_runs = Vec::with_capacity(40);
+            for wk in &w.workers[10..50] {
+                let wid = wk.worker_id;
+                let rid = w.rng.req_id();
+                healthy_runs.push(w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, pin(wid)), &rid).unwrap());
+            }
+            w.step(10).await.unwrap();
+            w.step(10).await.unwrap();
+            let healthy_place_wall_ms = place_t0.elapsed().as_millis() as u64;
+            for r in &healthy_runs {
+                let a = w.current_attempt(*r).expect("placed on healthy worker");
+                assert!(matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running), "P03 ({label}) healthy run not reserved: {:?}", a.phase);
+            }
+            assert!(healthy_place_wall_ms < 1_000, "P03 ({label}) 40 healthy placements took {healthy_place_wall_ms} ms >= 1000 ms");
+
+            // After stale_after (30 s) sweep, auto placement routes only to the 40 healthy workers within 1 s.
+            w.clock.advance(31_000);
+            for wk in &mut w.workers[10..50] {
+                wk.exchange().await.unwrap();
+            }
+            let swept = worker_api::sweep(&w.shared).unwrap();
+            assert_eq!(swept.len(), 10, "exact 10 unreachable workers swept");
+            let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
+            let auto_t0 = std::time::Instant::now();
+            let mut auto_runs = Vec::with_capacity(40);
+            for _ in 0..40 {
+                let rid = w.rng.req_id();
+                auto_runs.push(w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
+            }
+            w.step(10).await.unwrap();
+            w.step(10).await.unwrap();
+            let auto_place_wall_ms = auto_t0.elapsed().as_millis() as u64;
+            for r in &auto_runs {
+                let a = w.current_attempt(*r).expect("auto run placed on healthy worker");
+                assert!(!dead.contains(&a.worker_id.unwrap()), "unreachable worker must never receive an offer");
+                assert!(matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running));
+            }
+            assert!(auto_place_wall_ms < 1_000, "P03 ({label}) 40 auto placements took {auto_place_wall_ms} ms >= 1000 ms");
+
+            eprintln!(
+                "P03 {label} (simulated, seed=0x{run_seed:08x}): 50 registers ({total_429s} 429s) \
+                 p95_slot_to_healthy={p95_slot_ms}ms p95_total_to_healthy={p95_total_ms}ms | \
+                 40 healthy placed in {healthy_place_wall_ms}ms (pre-sweep) and {auto_place_wall_ms}ms (post-sweep auto)"
+            );
+        }
+
+        // Part 3: clock offsets of ±4 min (accepted) and ±6 min (refused with skew, then fixed).
+        {
+            let skew_seed = seed + 2;
+            let mut w = SimWorld::new("p03-skew", skew_seed);
+            let w_plus4 = w.add_worker("skew-plus4", 2, &["acme/api"], &[], &[]).await.unwrap();
+            let w_minus4 = w.add_worker("skew-minus4", 2, &["acme/api"], &[], &[]).await.unwrap();
+            let w_plus6 = w.add_worker("skew-plus6", 2, &["acme/api"], &[], &[]).await.unwrap();
+            let w_minus6 = w.add_worker("skew-minus6", 2, &["acme/api"], &[], &[]).await.unwrap();
+            w.restart();
+
+            // ±4 min = ±240_000 ms (within WINDOW_MS = 300_000 ms): accepted.
+            w.workers[w_plus4].link.set_offset_ms(4 * 60 * 1000);
+            w.workers[w_minus4].link.set_offset_ms(-4 * 60 * 1000);
+            w.workers[w_plus4].register().await.expect("+4 min skew must be accepted");
+            w.workers[w_minus4].register().await.expect("-4 min skew must be accepted");
+            assert!(w.shared.lock().workers.registered(w.workers[w_plus4].worker_id));
+            assert!(w.shared.lock().workers.registered(w.workers[w_minus4].worker_id));
+
+            // ±6 min = ±360_000 ms (outside WINDOW_MS = 300_000 ms): refused 401 with skew, then accepted once fixed.
+            w.workers[w_plus6].link.set_offset_ms(6 * 60 * 1000);
+            w.workers[w_minus6].link.set_offset_ms(-6 * 60 * 1000);
+            let err_p6 = w.workers[w_plus6].register().await.unwrap_err();
+            let http_p6 = err_p6.downcast_ref::<SimHttpError>().expect("HTTP 401 on +6 min skew");
+            assert_eq!(http_p6.status, 401);
+            assert!(http_p6.body.contains("ahead") && http_p6.body.contains("5 minutes"), "+6 min skew message: {}", http_p6.body);
+            assert_eq!(http_p6.retry_after_ms, Some(60_000));
+
+            let err_m6 = w.workers[w_minus6].register().await.unwrap_err();
+            let http_m6 = err_m6.downcast_ref::<SimHttpError>().expect("HTTP 401 on -6 min skew");
+            assert_eq!(http_m6.status, 401);
+            assert!(http_m6.body.contains("behind") && http_m6.body.contains("5 minutes"), "-6 min skew message: {}", http_m6.body);
+            assert_eq!(http_m6.retry_after_ms, Some(60_000));
+
+            // Fix both clocks and confirm both register and accept work.
+            w.workers[w_plus6].link.set_offset_ms(0);
+            w.workers[w_minus6].link.set_offset_ms(0);
+            w.workers[w_plus6].register().await.expect("fixed +6 min worker registers");
+            w.workers[w_minus6].register().await.expect("fixed -6 min worker registers");
+            let d = w.open_docket("P03 post-skew");
+            let id_fix = w.rng.req_id();
+            let wid_fix = w.workers[w_plus6].worker_id;
+            let r_fix = w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, pin(wid_fix)), &id_fix).unwrap();
+            w.run_until(5_000, 50, |w| w.phase(r_fix) == Some(AttemptPhase::Running)).await.unwrap();
+            assert_eq!(w.current_attempt(r_fix).unwrap().worker_id, Some(wid_fix));
+
+            eprintln!("P03 clock-skew (simulated, seed=0x{skew_seed:08x}): ±4 min accepted; ±6 min refused 401 with skew then accepted after fix");
+        }
     }
 }
