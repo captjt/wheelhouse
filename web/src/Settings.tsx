@@ -77,6 +77,7 @@ import {
   SetupSection,
 } from "./settings/SetupSection";
 import "./settings/settings.css";
+import { PoolsSection } from "./PoolViews";
 import { WorkersSection } from "./Workers";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
@@ -91,6 +92,7 @@ const STATIC_SECTIONS: [string, string][] = [
   ["gates", "Gates"],
   ["runtimes", "Runtimes"],
   ["workers", "Workers"],
+  ["pools", "Pools"],
   ["agents", "Agents"],
   ["repos", "Repos"],
   ["build", "Build"],
@@ -123,7 +125,7 @@ type Ctl = RegistryCtx & {
   sectionLock: (id: string) => string | null;
 };
 
-export function SettingsView({ section }: { section?: string }) {
+export function SettingsView({ section, target }: { section?: string; target?: string }) {
   const hub = useHub();
   const toast = useToast();
   const { data, error, reload } = useData<Settings>("/api/settings", settingsViewFollow, { gap: 1000 });
@@ -492,7 +494,8 @@ export function SettingsView({ section }: { section?: string }) {
               <Orders c={ctl!} />
               <Gates c={ctl!} />
               <Runtimes c={ctl!} />
-              <WorkersSection />
+              <WorkersSection initialWorker={normalizedSection === "workers" ? target : undefined} />
+              <PoolsSection />
               <Agents c={ctl!} extraEntries={agentExtraEntries} />
               <Repos c={ctl!} />
               <RegistrySection

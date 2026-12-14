@@ -675,7 +675,62 @@
   font-size: 12.5px;
 }
 
+/* Pools (Settings › Pools, §24.2). */
+.pool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.pool-row {
+  padding: 10px 12px;
+}
+.pool-row + .pool-row {
+  border-top: 1px solid var(--line);
+}
+.pool-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pool-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.pool-desc {
+  margin: 4px 0 0;
+}
+.pool-row-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+.pool-member-link {
+  text-decoration: none;
+}
+.pool-member-link:hover {
+  filter: brightness(0.95);
+}
+.pool-provider-group {
+  margin-top: 16px;
+}
+
 @media (max-width: 760px) {
+  .pool-row-actions {
+    width: 100%;
+    margin-top: 4px;
+  }
+  .pool-row-actions .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .pool-member-link {
+    min-height: 32px;
+    padding: 4px 10px;
+  }
   .run-why-btn {
     min-height: 44px;
     padding: 0 12px;

@@ -50,7 +50,18 @@ import {
   type Explanation,
   type PlacementTargets,
 } from "../src/placement.ts";
-import { agentCapWords, parseCursorSeq, RunBook, slotsWords, workerRunsOn, type Fetcher, type Got, type WorkerView } from "../src/runs.ts";
+import {
+  deletePoolBody,
+  emptyPoolAsk,
+  mergePools,
+  poolAskFrom,
+  poolProblem,
+  providerOfferWords,
+  putPoolBody,
+  sendDeletePool,
+  sendPutPool,
+} from "../src/pools.ts";
+import { agentCapWords, parseCursorSeq, RunBook, slotsWords, workerRunsOn, type Fetcher, type Got, type PoolView, type WorkerView } from "../src/runs.ts";
 
 const m3Fixture = (name: string) =>
   JSON.parse(readFileSync(new URL(`../../tests/fixtures/execution/v1/m3/${name}.json`, import.meta.url), "utf8"));
@@ -498,4 +509,73 @@ test("invite with pools and labels, and rotation invite for a live worker (§19.
 
   const sent = await sendRotateInvite(async () => ({ status: 201, etag: null, body: rotInvited }), "mbp", 900);
   assert.equal(sent.ok, true);
+});
+
+// ---- Pools (Settings › Pools, §19.1, §19.6, §24.2) ----
+
+test("host pool validation, PUT/DELETE bodies, stale_revision and invalid_state, and provider pool offer merge", async () => {
+  const macPool: PoolView = feed.changes[0].response.body.changes[2].object;
+  assert.equal(poolProblem(emptyPoolAsk()), "Name the pool (for example, mac or gpu).");
+  assert.match(poolProblem({ ...emptyPoolAsk(), name: "Bad_Pool" }) ?? "", /lowercase letters/);
+  assert.match(poolProblem({ ...emptyPoolAsk(), name: "mac", projects: "not-a-repo" }) ?? "", /project pattern/);
+  assert.equal(poolProblem({ name: "gpu", description: "GPU hosts", projects: "acme/*", roles: ["agent", "builder"] }), null);
+
+  // Create omits expected_revision; edit includes it
+  const createBody = putPoolBody({ name: "gpu", description: "GPU hosts", projects: "acme/*", roles: ["agent"] }, "bb".repeat(16));
+  assert.equal("expected_revision" in createBody, false);
+  assert.deepEqual(createBody, { command_id: "bb".repeat(16), description: "GPU hosts", projects: ["acme/*"], roles: ["agent"] });
+
+  const editBody = putPoolBody(poolAskFrom(macPool), "cc".repeat(16), macPool.revision);
+  assert.equal(editBody.expected_revision, 1);
+  assert.deepEqual(deletePoolBody("dd".repeat(16), 1), { command_id: "dd".repeat(16), expected_revision: 1 });
+
+  // PUT and DELETE through fake hub
+  const putOk = await sendPutPool(async () => ({ status: 200, etag: null, body: { ...macPool, revision: 2 } }), "mac", poolAskFrom(macPool), "cc".repeat(16), 1);
+  assert.equal(putOk.kind, "done");
+
+  const delBlocked = await sendDeletePool(
+    async () => ({ status: 409, etag: null, body: { error: { code: "invalid_state", message: "Pool mac still has members: studio, mbp." } } }),
+    "mac",
+    1,
+    "dd".repeat(16),
+  );
+  assert.equal(delBlocked.kind, "refused");
+  if (delBlocked.kind === "refused") assert.match(delBlocked.message, /members: studio, mbp/);
+
+  // Provider pool merge + offer summary
+  const providerPool: PoolView = {
+    name: "yard:rex-claude",
+    kind: "provider",
+    generation: 1,
+    provider: "99".repeat(16),
+    description: "Elastic Claude sandboxes",
+    projects: ["acme/*"],
+    roles: ["agent", "reviewer"],
+    members: [],
+    offer: {
+      pool: "yard:rex-claude",
+      max: 12,
+      affinity: "docket",
+      capabilities: {
+        os: "linux",
+        arch: "x86_64",
+        agents: [{ app: "claude-code", hooks: true }],
+        tools: ["git", "rust"],
+        limits: { slots: 2, disk_free_mb: 20480, max_bundle_mb: 64 },
+      },
+    },
+    revision: 1,
+  };
+  const merged = mergePools([macPool], [macPool, providerPool]);
+  assert.deepEqual(
+    merged?.map((p) => `${p.kind}:${p.name}`),
+    ["host:mac", "provider:yard:rex-claude"],
+  );
+  const offerText = providerOfferWords(providerPool.offer);
+  assert.match(offerText, /max 12/);
+  assert.match(offerText, /docket affinity/);
+  assert.match(offerText, /2 slots per sandbox/);
+  assert.match(offerText, /linux\/x86_64/);
+  assert.match(offerText, /claude-code/);
+  assert.match(offerText, /tools: git, rust/);
 });

@@ -116,7 +116,7 @@ function RouteView({ route }: { route: string[] }) {
   if (page === "traffic") return <TrafficView />;
   if (page === "builds") return <BuildsView />;
   if (page === "team") return <TeamView />;
-  if (page === "settings") return <SettingsView section={route[1]} />;
+  if (page === "settings") return <SettingsView section={route[1]} target={route[2]} />;
   if (page === "share") return <ShareView staged={route[1]} />;
   if (page === "saved" && route[1]) return <SavedViewScreen id={route[1]} />;
   if (page === "session" && route[1]) {
