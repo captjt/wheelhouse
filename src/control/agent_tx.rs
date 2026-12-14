@@ -39,11 +39,14 @@ pub struct TrackerEnd<'a> {
     pub why: ReasonCode,
     /// The embedded worker's receipt signer, when there is one.
     pub receipts: Option<&'a dyn SignReceipt>,
+    /// True for a deliberate let-go (e.g. dropping a Rex host) that must not
+    /// sign an `observed_exit` or `control_observed` receipt (N1).
+    pub no_receipt: bool,
 }
 
 impl<'a> TrackerEnd<'a> {
     pub fn new(why: ReasonCode) -> Self {
-        TrackerEnd { why, receipts: None }
+        TrackerEnd { why, receipts: None, no_receipt: false }
     }
 
     /// The `ReasonCode` a release's words stand for (`agents.rs`'s reasons).
@@ -126,7 +129,7 @@ pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
                     (_, Desired::Cancel) => (Outcome::Canceled, ReasonCode::CanceledByOwner),
                     (why, Desired::Run) => (Outcome::Exited, why),
                 };
-                let receipt = receipt(tx, s, &run, &a, &b, outcome, why, end.receipts)?;
+                let receipt = if end.no_receipt { None } else { receipt(tx, s, &run, &a, &b, outcome, why, end.receipts)? };
                 let fx = Effects { end: Some(End { receipt, ..End::new(outcome, why) }), release: Some(release), ..Default::default() };
                 let applied = admit::apply(tx, s, &run, &a, step, fx)?;
                 out.ended = Some(a.attempt_ref());
@@ -351,11 +354,10 @@ pub fn join(
     tx.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
     if let Some(b) = cs::binding_by_block(tx.conn(), block)?
         && let Some(a) = cs::attempt(tx.conn(), b.attempt_ref())?
-        && a.kind != AttemptKind::Attached
-        && a.phase != AttemptPhase::Ended
+        && ((a.kind != AttemptKind::Attached && a.phase != AttemptPhase::Ended) || a.phase == AttemptPhase::Quarantined)
+        && let Some(run) = cs::run(tx.conn(), b.run_id)?
     {
-        let run = cs::run(tx.conn(), b.run_id)?.map(|r| r.alias()).unwrap_or_default();
-        return Err(Managed(format!("this pane is {run}'s")).into());
+        return Err(Managed(managed_words(&run, &a)).into());
     }
     let attached = match attach {
         Some(x) => self::attach(tx, s, x)?,
@@ -379,6 +381,16 @@ pub fn join(
 /// `wh join` from a pane a dispatched run holds: 409 `binding_managed`.
 #[derive(Debug)]
 pub struct Managed(pub String);
+
+/// What `binding_managed` says of the run holding a pane: whose it is,
+/// and for a quarantined attempt, what to do first (R5-2).
+pub fn managed_words(run: &RunRow, a: &AttemptRow) -> String {
+    if a.phase == AttemptPhase::Quarantined {
+        format!("this pane is {}'s, quarantined: resolve it or mark it lost first", run.alias())
+    } else {
+        format!("this pane is {}'s", run.alias())
+    }
+}
 
 impl std::fmt::Display for Managed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

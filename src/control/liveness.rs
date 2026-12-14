@@ -9,9 +9,9 @@
 //! it where a person sees it.
 //!
 //! The sweep runs every 60 s beside the dispatcher (`run`, supervised in
-//! `serve`). Its clock is this control plane's monotonic one, from the
-//! later of the attempt's last committed change, as the sweep saw it, and
-//! this boot.
+//! `serve`). Its clock is this control plane's monotonic one, `Core.clock`'s
+//! `mono_ms` (§18.14, r2-N6), from the later of the attempt's last
+//! committed change, as the sweep saw it, and this boot.
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -28,6 +28,25 @@ use crate::execution::ids::{AttemptRef, ControlId};
 use crate::execution::state::AttemptPhase;
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event, Evidence};
 use crate::hub::{Core, Shared, Who};
+
+/// A moment on the sweep's clock: `Clock::mono_ms` (§18.14, r2-N6). An
+/// `Instant` reads as one too, for a caller that still keeps time with it.
+pub trait At: Copy {
+    fn ms(self) -> u64;
+}
+
+impl At for u64 {
+    fn ms(self) -> u64 {
+        self
+    }
+}
+
+impl At for Instant {
+    fn ms(self) -> u64 {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        u64::try_from(self.saturating_duration_since(*ORIGIN.get_or_init(Instant::now)).as_millis()).unwrap_or(u64::MAX)
+    }
+}
 
 /// The sweep's settings (`execution.starting_stall`, `execution.unknown_stall`).
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +94,8 @@ pub fn embedded_pass() -> Pass {
 /// clocks again (from this boot).
 pub struct Sweep {
     pub settings: Settings,
-    boot: Instant,
+    /// This boot, on the clock's `mono_ms`.
+    boot: u64,
     pass: Pass,
     seen: HashMap<AttemptRef, Seen>,
     /// The Inspect each remote attempt's pass sent, at the phase and
@@ -98,8 +118,8 @@ struct Inspected {
 struct Seen {
     phase: AttemptPhase,
     revision: u64,
-    /// Since when it's been in this phase at this revision, on this clock.
-    since: Instant,
+    /// Since when it's been in this phase at this revision, on the clock's `mono_ms`.
+    since: u64,
     /// The pass ran for it at this phase and revision.
     passed: bool,
 }
@@ -138,14 +158,15 @@ pub struct Swept {
 }
 
 impl Sweep {
-    pub fn new(settings: Settings, pass: Pass, boot: Instant) -> Self {
-        Sweep { settings, boot, pass, seen: HashMap::new(), inspects: HashMap::new() }
+    pub fn new(settings: Settings, pass: Pass, boot: impl At) -> Self {
+        Sweep { settings, boot: boot.ms(), pass, seen: HashMap::new(), inspects: HashMap::new() }
     }
 
     /// Note each attempt in Starting or Unknown, and say which are stalled
     /// at `now`: one whose pass hasn't run at this revision gets it; one
     /// whose pass ran, still where it was, is quarantined.
-    pub fn due(&mut self, core: &Core, now: Instant) -> Result<Vec<Due>> {
+    pub fn due(&mut self, core: &Core, now: impl At) -> Result<Vec<Due>> {
+        let now = now.ms();
         let found = waiting(core)?;
         self.seen.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
         self.inspects.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
@@ -164,7 +185,7 @@ impl Sweep {
                 AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
                 _ => self.settings.unknown_stall,
             };
-            if now.saturating_duration_since(s.since) < stall {
+            if now.saturating_sub(s.since) < u64::try_from(stall.as_millis()).unwrap_or(u64::MAX) {
                 continue;
             }
             let act = if s.passed { Act::Quarantine } else { Act::Pass };
@@ -205,7 +226,8 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
 /// One sweep (§4.6): the stalled attempts' passes, off the hub's lock, then
 /// what they proved, then A33 for those a pass already ran for that are
 /// still where they were.
-pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
+pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
+    let now = now.ms();
     let mut out = Swept::default();
     // V13a: a cancel is a standing order. A basic or attached attempt of a
     // canceled run, in any live phase, whose binding has a block gets its
@@ -218,6 +240,13 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         Vec::new()
     });
     for (a, session, block) in closes {
+        // Each close is made off the lock, one after another: what was read
+        // is checked again under it, just before (R5-3). A pane whose
+        // binding moved since (it joined elsewhere, its attempt ended) is
+        // no longer this attempt's to close.
+        if !still_stuck(&shared.lock(), a, &block) {
+            continue;
+        }
         if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
             say!("runs: {a}'s pane {block} didn't close again: {e:#}");
         }
@@ -227,6 +256,9 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
     // turning up by its own name: closed again each pass until it's gone.
     let lost = crate::agents::lost_canceled_panes(&shared.lock());
     for (session, block) in lost {
+        if !crate::agents::lost_canceled_panes(&shared.lock()).iter().any(|(_, b)| *b == block) {
+            continue;
+        }
         if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
             say!("runs: {block}, the pane of a run canceled and then marked lost, didn't close again: {e:#}");
         }
@@ -326,7 +358,7 @@ fn remote_pass_in(core: &mut Core, st: &mut Sweep, d: &Due) -> Result<Ran> {
             _ => {}
         }
     }
-    let at = crate::time::now_ms();
+    let at = core.clock.wall();
     let (cmd_seq, _) = core.store.write(|tx| super::worker_api::inspect_seq(tx.conn(), w, d.attempt, d.revision, &at))?;
     st.inspects.insert(d.attempt, Inspected { phase: d.phase, revision: d.revision, principal: cs::worker_principal(w), cmd_seq });
     core.runs.outbox.notify_waiters();
@@ -361,6 +393,23 @@ fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
         }
     }
     Ok(out)
+}
+
+/// R5-3: whether `a` is still one [`stuck_closes`] gives, with its pane
+/// still `block`: its run at `desired = cancel`, it the run's current
+/// attempt, live, and the block's binding its own.
+fn still_stuck(core: &Core, a: AttemptRef, block: &str) -> bool {
+    let c = core.store.conn();
+    let check = || -> Result<bool> {
+        let (Some(r), Some(at)) = (cs::run(c, a.run)?, cs::attempt(c, a)?) else { return Ok(false) };
+        let live = r.desired == crate::execution::state::Desired::Cancel && r.current_n == Some(a.n) && at.phase != AttemptPhase::Ended;
+        let its = cs::binding_by_block(c, block)?.is_some_and(|b| b.attempt_ref() == a);
+        Ok(live && matches!(at.kind, AttemptKind::Basic | AttemptKind::Attached) && its)
+    };
+    check().unwrap_or_else(|e| {
+        say!("runs: {a}'s pane {block} couldn't be checked again before its close: {e:#}");
+        false
+    })
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as
@@ -431,11 +480,12 @@ pub fn quarantine(core: &mut Core, d: &Due) -> Result<bool> {
 /// `serve` beside the dispatcher.
 pub async fn run(shared: Shared) {
     // `execution.starting_stall` and `execution.unknown_stall` (§4.6).
-    let mut st = Sweep::new(crate::settings::registry::liveness_settings(), embedded_pass(), Instant::now());
+    let clock = shared.lock().clock.clone();
+    let mut st = Sweep::new(crate::settings::registry::liveness_settings(), embedded_pass(), clock.mono_ms());
     let mut t = tokio::time::interval(st.settings.every);
     loop {
         t.tick().await;
-        let swept = sweep(&shared, &mut st, Instant::now()).await;
+        let swept = sweep(&shared, &mut st, clock.mono_ms()).await;
         if !swept.quarantined.is_empty() {
             say!("runs: {} stalled attempt(s) quarantined", swept.quarantined.len());
         }

@@ -1128,16 +1128,34 @@ struct Verdict: Hashable, Identifiable {
 }
 
 /// Something worth a look that isn't an ask: a failing check, a hold, an
-/// agent working long, a quiet docket, a close on your word.
+/// agent working long, a quiet docket, a close on your word, a quarantined
+/// run or worker, or a fleet health item (M3-F).
 struct Concern: Hashable, Identifiable {
     let j: JSON
-    var id: String { "at:\(docket ?? title):\(kind)" }
+    var id: String {
+        if let run, !run.isEmpty { return "at:run:\(run):\(kind)" }
+        if let worker, !worker.isEmpty { return "at:worker:\(worker):\(kind)" }
+        if kind == "fleet" { return "at:fleet:\(check ?? title):\(subject ?? title)" }
+        return "at:\(docket ?? title):\(kind)"
+    }
     var docket: String? { j["docket"].text }
     var title: String { j["title"].str ?? "" }
-    /// build, review, failing, held, long, quiet, or word.
+    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet.
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
+    /// Quarantined run ID (`kind == "quarantined"`).
+    var run: String? { j["run"].text }
+    /// Quarantined run alias (`D-12/r1`), when provided by the hub.
+    var alias: String? { j["alias"].text }
+    /// Quarantined worker ID (`kind == "worker"`).
+    var worker: String? { j["worker"].text }
+    /// Fleet health check name (`kind == "fleet"`): `workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`.
+    var check: String? { j["check"].text }
+    /// Fleet item subject (`worker:<id>`, etc.).
+    var subject: String? { j["subject"].text }
+    /// Suggested CLI actions from the hub.
+    var actions: [String] { j["actions"].strings }
     /// Another Mac's, said by it (a build that stopped there): read only here.
     var node: String? { j["node"].text }
     /// That Mac isn't heard from.
@@ -1147,6 +1165,48 @@ struct Concern: Hashable, Identifiable {
         guard kind == "memory-conflict", let h = j["href"].str, let r = h.range(of: "/@") else { return nil }
         let id = String(h[r.upperBound...])
         return id.isEmpty ? nil : id
+    }
+
+    /// Worker ID targeted by this item (either `worker` or `subject: "worker:<id>"`).
+    var targetWorkerId: String? {
+        if let worker, !worker.isEmpty { return worker }
+        if let subject, subject.hasPrefix("worker:") {
+            let id = String(subject.dropFirst("worker:".count))
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+
+    /// Run ID targeted by this item (either `run` or `subject: "run:<id>"`).
+    var targetRunId: String? {
+        if let run, !run.isEmpty { return run }
+        if let subject, subject.hasPrefix("run:") {
+            let id = String(subject.dropFirst("run:".count))
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+
+    /// Whether this quarantined run item expects Resolve rather than Retry (V11b: stalled while stopping).
+    var prefersResolve: Bool {
+        actions.contains { $0.hasPrefix("wh run resolve ") }
+    }
+
+    /// Whether this quarantined item lives on another Mac (no local actions on this hub).
+    var remoteQuarantinedWords: String? {
+        guard kind == "quarantined", let node, !node.isEmpty else { return nil }
+        let resolvedAlias: String
+        if let alias, !alias.isEmpty {
+            resolvedAlias = alias
+        } else if let show = actions.first(where: { $0.hasPrefix("wh run show ") }) {
+            resolvedAlias = String(show.dropFirst("wh run show ".count)).trimmingCharacters(in: .whitespaces)
+        } else {
+            resolvedAlias = ""
+        }
+        let mac = macName(node)
+        return resolvedAlias.isEmpty
+            ? "It's on \(mac): settle it there."
+            : "It's on \(mac): wh run show \(resolvedAlias) there, and retry or mark it lost there."
     }
 
     var symbol: String {
@@ -1159,6 +1219,8 @@ struct Concern: Hashable, Identifiable {
         case "quiet": "moon.zzz"
         case "word": "quote.bubble"
         case "memory-conflict": "arrow.triangle.branch"
+        case "quarantined": "exclamationmark.triangle"
+        case "worker", "fleet": "server.rack"
         default: "exclamationmark.circle"
         }
     }
@@ -1172,6 +1234,9 @@ struct Concern: Hashable, Identifiable {
         case "long": "Working long"
         case "quiet": "Quiet"
         case "word": "Your word"
+        case "quarantined": "Quarantined run"
+        case "worker": "Quarantined worker"
+        case "fleet": "Fleet"
         default: kind.capitalized
         }
     }

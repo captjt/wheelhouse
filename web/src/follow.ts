@@ -28,6 +28,8 @@ export type Change = {
   settingsChanged: Set<string>;
   /** Runs `run` events named, each with its docket and the newest revision said. Only reads of runs follow them. */
   runs: Map<string, { docket: string; revision: number }>;
+  /** Highest change-feed sequence from `{"type": "changes", "seq": N}` hints (§21.4). Only RunBook follows it. */
+  changesSeq: number | null;
   /** When the burst's last event arrived (performance.now()): a read begun after it has it all already. */
   at: number;
 };
@@ -41,14 +43,14 @@ export type Change = {
  * - a function: decides for itself. */
 export type Deps = "any" | "none" | { docket: string; live?: boolean } | ((c: Change) => boolean);
 
-export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), settingsChanged: new Set(), runs: new Map(), at });
+export const emptyChange = (at = 0): Change => ({ all: false, refresh: false, anyDocket: false, live: false, dockets: new Set(), types: new Set(), settingsChanged: new Set(), runs: new Map(), changesSeq: null, at });
 
 /** Whether anything is in it. */
-export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0 && c.settingsChanged.size === 0 && c.runs.size === 0;
+export const isEmpty = (c: Change) => !c.all && !c.refresh && !c.anyDocket && !c.live && c.dockets.size === 0 && c.types.size === 0 && c.settingsChanged.size === 0 && c.runs.size === 0 && c.changesSeq === null;
 
-/** Whether it says anything but which runs moved: what every read but a run's follows. */
+/** Whether it says anything beyond run/changes hints: what every read outside RunBook follows. */
 const beyondRuns = (c: Change) =>
-  c.all || c.refresh || c.anyDocket || c.live || c.dockets.size > 0 || c.settingsChanged.size > 0 || [...c.types].some((t) => t !== "run");
+  c.all || c.refresh || c.anyDocket || c.live || c.dockets.size > 0 || c.settingsChanged.size > 0 || [...c.types].some((t) => t !== "run" && t !== "changes");
 
 /** One change from two: `a` then `b` (`a` is changed and returned). */
 export function merge(a: Change, b: Change): Change {
@@ -65,6 +67,7 @@ export function merge(a: Change, b: Change): Change {
     const had = a.runs.get(id);
     if (!had || had.revision < r.revision) a.runs.set(id, r);
   });
+  if (b.changesSeq !== null) a.changesSeq = a.changesSeq === null ? b.changesSeq : Math.max(a.changesSeq, b.changesSeq);
   return a;
 }
 
@@ -133,6 +136,13 @@ export function addEvent(c: Change, data: string, now: number, peer = false): Ch
       }
       const had = c.runs.get(run);
       if (!had || had.revision < revision) c.runs.set(run, { docket, revision });
+      break;
+    }
+    case "changes": {
+      // The change feed's hint (docs/fleet-v2.md §21.4): RunBook follows it.
+      if (peer) break;
+      const seq = typeof ev.seq === "number" ? ev.seq : 0;
+      c.changesSeq = c.changesSeq === null ? seq : Math.max(c.changesSeq, seq);
       break;
     }
     default:

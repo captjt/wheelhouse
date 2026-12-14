@@ -136,6 +136,20 @@ enum NewMode: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Target for opening a run's detail sheet (optionally straight into an action form).
+struct RunInspectTarget: Identifiable, Hashable {
+    let runId: String
+    var initialAction: RunAction? = nil
+    var id: String { "\(runId):\(initialAction?.rawValue ?? "")" }
+}
+
+/// Shared selection state for Settings › Workers when opened from an attention item.
+@Observable @MainActor
+final class WorkersNav {
+    static let shared = WorkersNav()
+    var selectedWorkerId: String?
+}
+
 /// One window's place: its section, what's selected in each list, and the
 /// sheets it has open.
 @Observable @MainActor
@@ -172,6 +186,8 @@ final class Nav {
     var closing: Closing?
     /// Adding a call's transcript to a docket, from its page.
     var addingCall: String?
+    /// Inspecting a run's detail sheet (from a docket, Workers, or Inbox attention).
+    var inspectingRun: RunInspectTarget?
     /// The docket New Docket's Call starts About on: the one you were on.
     var callOn: String?
     var inspector = true
@@ -183,6 +199,18 @@ final class Nav {
     func peek(_ id: String, block: String? = nil) {
         paneBlock = block
         pane = id
+    }
+
+    /// Open a run's detail sheet (optionally straight into an action form).
+    func openRun(_ runId: String, action: RunAction? = nil) {
+        inspectingRun = RunInspectTarget(runId: runId, initialAction: action)
+    }
+
+    /// Open Settings › Workers, optionally focusing a specific worker.
+    func openWorker(_ workerId: String? = nil) {
+        WorkersNav.shared.selectedWorkerId = workerId
+        UserDefaults.standard.set("workers", forKey: "settingsTab")
+        Windows.openSettings?()
     }
 
     func selected(_ s: Place) -> String? { selection[s] }

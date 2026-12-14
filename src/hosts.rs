@@ -127,7 +127,10 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
                 out.push(json!({ "id": format!("rex:{label}"), "kind": "rex", "name": label, "title": label, "state": if ready { "connected" } else { "unreachable" }, "ready": ready, "note": note }));
             }
         }
-        Err(e) => out.push(json!({ "id": "rex", "kind": "rex", "name": "Rex", "title": "Rex", "state": "error", "ready": false, "note": format!("{e:#}") })),
+        Err(e) if crate::runtime::rex::installed() => {
+            out.push(json!({ "id": "rex", "kind": "rex", "name": "Rex", "title": "Rex", "state": "error", "ready": false, "note": format!("{e:#}") }))
+        }
+        Err(_) => {}
     }
     out.extend(herdr_rows);
     Value::Array(out)

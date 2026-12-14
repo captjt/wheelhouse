@@ -1475,3 +1475,242 @@ fn r5_a_canceled_runs_pane_turning_up_after_it_was_marked_lost_closes() {
     on_host(&mut core, "studio", "block:lc2", &acc.docket);
     assert!(core.agents.by_block.contains_key("block:lc2"), "another host's pane is followed as M0 follows it");
 }
+
+/// M1-D1's open item (review m1-f r2): A28 keeps a lost attempt charged
+/// (`held`) until its pane is shown gone, found by its binding's block. A
+/// canceled run's pane found by its name and closed isn't followed, and
+/// its binding had no block, so nothing let go of the slot. The binding
+/// gains the pane as it closes, and the tracker lets go of the slot once
+/// the mirror shows the pane gone for the grace, not while it shows. After
+/// a restart (`load`), its absence is waited for again.
+#[test]
+fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
+    use crate::control::admit::{Effects, End, apply};
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    use crate::execution::codes::Outcome;
+    use crate::execution::transition::{self as tr, Actor, Event};
+    let mut core = at::core();
+    let (acc, me) = basic_unknown_run(&mut core, "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6", "rex:mini");
+    let c = core.store.conn();
+    let a = cs::attempt(c, me).unwrap().unwrap();
+    cs::insert_binding(
+        c,
+        &cs::NewBinding {
+            binding_id: crate::execution::ids::BindingId(cs::new_id()),
+            attempt: me,
+            generation: 1,
+            worker_id: a.worker_id.unwrap(),
+            instance: "rex-boot-1",
+            session: None,
+            window: None,
+            block: None,
+            label: &acc.docket,
+            agent_session: None,
+            activation: a.activation,
+            correlation: None,
+            state: crate::execution::binding::BindingState::Pending,
+            at: &crate::time::now_ms(),
+        },
+    )
+    .unwrap();
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+        apply(tx, s, &r, &a, step, Effects { end: Some(End::new(Outcome::Lost, ReasonCode::Lost)), hold: true, ..Default::default() })
+    })
+    .unwrap();
+    let held = |core: &Core| attempt(core, me).held;
+    assert!(held(&core), "A28 kept it charged");
+    core.mirror
+        .host_links
+        .insert("mini".into(), crate::mirror::Link { connected: true, error: None, installed: true, coverage: crate::mirror::Coverage::Complete, events_lost: false });
+    on_host(&mut core, "mini", "block:lh1", &acc.docket);
+    assert!(!core.agents.by_block.contains_key("block:lh1"), "closed, not followed");
+    let block: Option<String> = core.store.conn().query_row("SELECT block FROM exec_bindings WHERE run_id = ?1 AND n = 1", [acc.run.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(block.as_deref(), Some("block:lh1"), "its binding has the pane");
+    // While it shows, the slot stays.
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert!(held(&core), "not while the pane shows");
+    // Shown gone, for less than the grace: it stays.
+    core.mirror.panes.remove("block:lh1");
+    assert_eq!(core.mirror.seen("block:lh1"), crate::mirror::Seen::Gone);
+    tick(&mut core);
+    assert!(held(&core), "not before the grace");
+    // A restart: what waited is waited for again.
+    core.agents = Default::default();
+    load(&mut core).unwrap();
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert!(!held(&core), "let go of once the grace is over");
+    assert!(cs::held_on_block(core.store.conn(), "block:lh1").unwrap().is_empty());
+}
+
+/// B1 (review r4, P1/P2/P3/P5): a read taken before a pane was adopted
+/// never counts as proof that the pane is gone (I07). A live run adopted at
+/// `/exec` (local, on a Rex host, while the mirror still shows the wrapper,
+/// or after `EventsLost`) stays Running past `GRACE` without a mirror event.
+#[test]
+fn r5_b1_old_reads_never_end_a_newly_adopted_live_run() {
+    let mut core = at::core();
+    signing();
+    followed(&mut core);
+    shown(&mut core, "block:other", "other");
+    core.mirror.sessions.insert(
+        "session:wh-1".into(),
+        crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:wh-1".into(),
+            label: "wheelhouse".into(),
+            windows: vec![],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        },
+    );
+
+    // P1: local run adopted at /exec, pane not in mirror yet.
+    let (_a1, m1, _) = at::running(&mut core, "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "block:p1");
+    assert!(!core.mirror.panes.contains_key("block:p1"));
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m1).phase, AttemptPhase::Running, "P1: local live run stays Running");
+
+    // P2: Rex host follower connected and read in full, pane not yet in host's part.
+    crate::runtime::rex::remember("block:p2", Some("probe-host"));
+    core.mirror.set_host_link("probe-host", true, None);
+    let (_a2, m2, _) = at::running(&mut core, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "block:p2");
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m2).phase, AttemptPhase::Running, "P2: host live run stays Running");
+    crate::runtime::rex::remember("block:p2", None);
+
+    // P3: adopted at /exec while the mirror still shows the wrapper `wh`.
+    let fg = json!({ "foreground": { "name": "wh", "cwd": "/" } });
+    let recs = vec![Record { state: "working".into(), app: Some(crate::mirror::WRAPPER_APP.into()), ..Default::default() }];
+    core.mirror.apply_pane_status("session:wh-1", "block:p3", recs, Some(&fg), None);
+    let (_a3, m3, _) = at::running(&mut core, "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3", "block:p3");
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, m3).phase, AttemptPhase::Running, "P3: wrapper-still-shown run stays Running");
+
+    // P5: EventsLost on a server with no sessions in the mirror yet.
+    let mut core5 = at::core();
+    signing();
+    followed(&mut core5);
+    let (_a5, m5, _) = at::running(&mut core5, "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6", "block:p5");
+    if let Some(l) = core5.mirror.links.get_mut(&crate::runtime::Kind::Rex) {
+        l.coverage = crate::mirror::Coverage::Partial;
+    }
+    tick(&mut core5);
+    pass(GRACE);
+    tick(&mut core5);
+    assert_eq!(attempt(&core5, m5).phase, AttemptPhase::Running, "P5: EventsLost with no sessions stays Running");
+}
+
+/// B1 (review r4): a real `block_closed` that arrives before adoption (even
+/// with a tick in between, and even under partial coverage) is kept for one
+/// grace and judged at adopt, ending the attempt once its grace passes.
+#[test]
+fn r5_b1_a_block_closed_before_adopt_still_ends_the_attempt() {
+    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
+    let mut core = at::core();
+    signing();
+    followed(&mut core);
+    // Partial coverage (another session unread): only positive `block_closed`
+    // proves the pane is gone, never a missing layout read.
+    core.mirror.unread_session(crate::runtime::Kind::Rex, None, "session:other-unread");
+
+    // `block_closed` arrives before adoption, and a tick fires in between.
+    let ev = json!({ "type": "session_event", "payload": { "session_id": "session:wh-1", "event": { "type": "block_closed", "payload": { "block_id": "block:r34-early" } } } });
+    let changed = crate::runtime::rex::apply_event(&mut core.mirror, &ev).panes;
+    reconcile(&mut core, changed);
+    tick(&mut core);
+    pass(GRACE / 2);
+    tick(&mut core);
+
+    // Now `/exec` adopts the pane and a close-cancel moves it to Stopping.
+    let (acc, me, _) = at::running(&mut core, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", "block:r34-early");
+    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping);
+
+    // Not before the grace; ended canceled once the grace passes.
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Stopping, "not before the grace");
+    pass(GRACE);
+    tick(&mut core);
+    assert!(docket_of(&core, "block:r34-early").is_none());
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Canceled), Some(ReasonCode::CanceledByOwner)));
+    let run = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
+}
+
+/// SF1 (review r5, probe Q5): a full read that started before adoption and
+/// lands after it must not start a grace for a never-shown pane (I07), while a
+/// full read that starts after adoption and still finds it absent does end it.
+#[test]
+fn r7_sf1_read_started_before_adopt_never_ends_live_run() {
+    let mut core = at::core();
+    signing();
+    followed(&mut core);
+    core.mirror.sessions.insert(
+        "session:wh-1".into(),
+        crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:wh-1".into(),
+            label: "wheelhouse".into(),
+            windows: vec![],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        },
+    );
+    // Start a full read BEFORE adopt (as resync/install does before awaiting).
+    let g_before = core.mirror.begin_full_read(crate::runtime::Kind::Rex, None);
+    let (_a, me, _) = at::running(&mut core, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "block:q5");
+    // The pre-adopt read lands and reconciles tracked panes on the server.
+    core.mirror.finish_full_read(crate::runtime::Kind::Rex, None, g_before);
+    reconcile(&mut core, ["block:q5".to_string()]);
+    tick(&mut core);
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "Q5: read started before adopt must not end live run");
+
+    // A later full read starts AFTER adopt and still finds the pane absent:
+    // its grace starts and the closed pane ends once GRACE passes.
+    let g_after = core.mirror.begin_full_read(crate::runtime::Kind::Rex, None);
+    core.mirror.finish_full_read(crate::runtime::Kind::Rex, None, g_after);
+    reconcile(&mut core, ["block:q5".to_string()]);
+    tick(&mut core);
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "grace runs first");
+    pass(GRACE);
+    tick(&mut core);
+    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
+}
+
+/// N-c (review r5): when `flush_turn` fails inside `release_forgotten_host`,
+/// the error is logged and the pane is still removed and released with no
+/// receipt (never falling back to local judging).
+#[test]
+fn r7_nc_release_forgotten_host_still_releases_when_flush_turn_fails() {
+    let mut core = at::core();
+    let (acc, me, _) = at::running(&mut core, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "block:nc-turn");
+    core.store
+        .conn()
+        .execute("UPDATE exec_attempts SET kind = 'basic', activation = 'not_required', offer_id = NULL, workspace_key = NULL WHERE run_id = ?1", [acc.run.hex()])
+        .unwrap();
+    core.agents.turns.insert("block:nc-turn".into(), PendingTurn { since: Instant::now(), status: Some("done".into()), message: Some("finished".into()) });
+    core.store.conn().execute_batch("CREATE TRIGGER fail_turn BEFORE INSERT ON entries WHEN NEW.kind = 'turn' BEGIN SELECT RAISE(ABORT, 'turn write failed'); END;").unwrap();
+
+    release_forgotten_host(&mut core, "block:nc-turn", "stopped following Rex on mini: gone").unwrap();
+
+    core.store.conn().execute_batch("DROP TRIGGER fail_turn;").unwrap();
+    assert_eq!(docket_of(&core, "block:nc-turn"), None, "pane must be removed from tracker even when flush_turn fails");
+    let a = attempt(&core, me);
+    assert_eq!((a.phase, a.end_reason), (AttemptPhase::Ended, Some(ReasonCode::Left)));
+    assert!(a.receipt.is_none(), "deliberate host let-go must not sign a receipt");
+}

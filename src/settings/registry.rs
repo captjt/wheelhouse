@@ -1930,6 +1930,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_MAC_NAME"),
     },
     Setting {
+        key: "hub.fault",
+        store: Store::Env("WH_FAULT"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Fault point (tests)",
+        help: "For tests only: a build made with the faults feature aborts the hub at this named point, as a crash would (docs/fleet-v2.md §14.2, T05; scripts/t05-e2e.sh). NAME@N aborts the N-th time it gets there. Any other build has no fault points and ignores it.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_FAULT"),
+    },
+    Setting {
         key: "hub.review_session",
         store: Store::Env("WH_REVIEW_SESSION"),
         kind: Kind::Text { multiline: false },

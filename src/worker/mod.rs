@@ -35,6 +35,7 @@ pub mod remote;
 pub mod rex;
 pub mod rotate;
 pub mod signer;
+pub mod status;
 #[cfg(test)]
 mod tests;
 pub mod workspace;

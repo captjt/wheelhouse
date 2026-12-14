@@ -76,7 +76,6 @@ pub struct Pass {
 }
 
 /// Every hour for as long as the hub runs: supervised in `serve` (M3-F).
-#[allow(dead_code)] // M3-F supervises it in `serve`.
 pub async fn run(shared: Shared) {
     tokio::time::sleep(FIRST_AFTER).await;
     let mut t = tokio::time::interval(EVERY);

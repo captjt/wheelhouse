@@ -1,0 +1,2113 @@
+import Foundation
+
+// Typed Swift models for Fleet v2 runs, attempts, workers, the change feed,
+// placement explanations and attention items (docs/fleet-v2.md §3, §9, §18.10,
+// §21.2, §23.2). Unknown fields are ignored by JSONDecoder, and enums that
+// may gain cases on a newer hub carry an `.other(String)` fallback so newer
+// servers never break decoding.
+
+// MARK: - Formatting helpers
+
+private func words(_ s: String) -> String {
+    s.replacingOccurrences(of: "_", with: " ")
+}
+
+/// Visual tone for a run or worker chip, mapped to Kumo colors in views.
+enum ExecutionTone: Equatable, Hashable, Sendable {
+    case working, progress, warn, error, done, idle
+}
+
+// MARK: - Run & Attempt models (§3.3, §3.4, §3.7)
+
+enum Desired: Hashable, Sendable, Codable {
+    case run
+    case cancel
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .run: "run"
+        case .cancel: "cancel"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "run": self = .run
+        case "cancel": self = .cancel
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum RunStatus: Hashable, Sendable, Codable {
+    case queued, placing, starting, running, waiting, suspended, finishing, uncertain, stopping, ended
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .queued: "queued"
+        case .placing: "placing"
+        case .starting: "starting"
+        case .running: "running"
+        case .waiting: "waiting"
+        case .suspended: "suspended"
+        case .finishing: "finishing"
+        case .uncertain: "uncertain"
+        case .stopping: "stopping"
+        case .ended: "ended"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "queued": self = .queued
+        case "placing": self = .placing
+        case "starting": self = .starting
+        case "running": self = .running
+        case "waiting": self = .waiting
+        case "suspended": self = .suspended
+        case "finishing": self = .finishing
+        case "uncertain": self = .uncertain
+        case "stopping": self = .stopping
+        case "ended": self = .ended
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum AttemptPhase: Hashable, Sendable, Codable {
+    case offered, reserved, preparing, starting, running, waiting, suspended, finishing, stopping, unknown, quarantined, ended
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .offered: "offered"
+        case .reserved: "reserved"
+        case .preparing: "preparing"
+        case .starting: "starting"
+        case .running: "running"
+        case .waiting: "waiting"
+        case .suspended: "suspended"
+        case .finishing: "finishing"
+        case .stopping: "stopping"
+        case .unknown: "unknown"
+        case .quarantined: "quarantined"
+        case .ended: "ended"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "offered": self = .offered
+        case "reserved": self = .reserved
+        case "preparing": self = .preparing
+        case "starting": self = .starting
+        case "running": self = .running
+        case "waiting": self = .waiting
+        case "suspended": self = .suspended
+        case "finishing": self = .finishing
+        case "stopping": self = .stopping
+        case "unknown": self = .unknown
+        case "quarantined": self = .quarantined
+        case "ended": self = .ended
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum RunOutcome: Hashable, Sendable, Codable {
+    case completed, exited, failed, canceled, notStarted, lost, superseded
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .completed: "completed"
+        case .exited: "exited"
+        case .failed: "failed"
+        case .canceled: "canceled"
+        case .notStarted: "not_started"
+        case .lost: "lost"
+        case .superseded: "superseded"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "completed": self = .completed
+        case "exited": self = .exited
+        case "failed": self = .failed
+        case "canceled": self = .canceled
+        case "not_started": self = .notStarted
+        case "lost": self = .lost
+        case "superseded": self = .superseded
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum Priority: Hashable, Sendable, Codable {
+    case interactive, normal, background
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .interactive: "interactive"
+        case .normal: "normal"
+        case .background: "background"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "interactive": self = .interactive
+        case "normal": self = .normal
+        case "background": self = .background
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum ActivationMode: Hashable, Sendable, Codable {
+    case required
+    case notRequired
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .required: "required"
+        case .notRequired: "not_required"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "required": self = .required
+        case "not_required": self = .notRequired
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum WakePolicy: Hashable, Sendable, Codable {
+    case onDemand, onAction, never
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .onDemand: "on_demand"
+        case .onAction: "on_action"
+        case .never: "never"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "on_demand": self = .onDemand
+        case "on_action": self = .onAction
+        case "never": self = .never
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// How fresh the live view of an attempt or worker is (§3.4).
+enum RunObservation: Hashable, Sendable, Codable {
+    case current(ageMs: UInt64?)
+    case stale(ageMs: UInt64?, reason: String?)
+    case suspended(since: String?, wake: WakePolicy?)
+    case unreachable(since: String?)
+    case unknown(reason: String?)
+    case other(quality: String, reason: String?)
+
+    enum CodingKeys: String, CodingKey {
+        case quality, reason, since, wake
+        case ageMs = "age_ms"
+    }
+
+    var quality: String {
+        switch self {
+        case .current: "current"
+        case .stale: "stale"
+        case .suspended: "suspended"
+        case .unreachable: "unreachable"
+        case .unknown: "unknown"
+        case let .other(q, _): q
+        }
+    }
+
+    var reason: String? {
+        switch self {
+        case let .stale(_, r), let .unknown(r), let .other(_, r): r
+        default: nil
+        }
+    }
+
+    var isCurrent: Bool {
+        if case .current = self { return true }
+        return false
+    }
+
+    var isUnreachable: Bool {
+        if case .unreachable = self { return true }
+        return false
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let q = try c.decode(String.self, forKey: .quality)
+        switch q {
+        case "current":
+            self = .current(ageMs: try c.decodeIfPresent(UInt64.self, forKey: .ageMs))
+        case "stale":
+            self = .stale(
+                ageMs: try c.decodeIfPresent(UInt64.self, forKey: .ageMs),
+                reason: try c.decodeIfPresent(String.self, forKey: .reason)
+            )
+        case "suspended":
+            self = .suspended(
+                since: try c.decodeIfPresent(String.self, forKey: .since),
+                wake: try c.decodeIfPresent(WakePolicy.self, forKey: .wake)
+            )
+        case "unreachable":
+            self = .unreachable(since: try c.decodeIfPresent(String.self, forKey: .since))
+        case "unknown":
+            self = .unknown(reason: try c.decodeIfPresent(String.self, forKey: .reason))
+        default:
+            self = .other(quality: q, reason: try c.decodeIfPresent(String.self, forKey: .reason))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(quality, forKey: .quality)
+        switch self {
+        case let .current(ageMs):
+            try c.encodeIfPresent(ageMs, forKey: .ageMs)
+        case let .stale(ageMs, reason):
+            try c.encodeIfPresent(ageMs, forKey: .ageMs)
+            try c.encodeIfPresent(reason, forKey: .reason)
+        case let .suspended(since, wake):
+            try c.encodeIfPresent(since, forKey: .since)
+            try c.encodeIfPresent(wake, forKey: .wake)
+        case let .unreachable(since):
+            try c.encodeIfPresent(since, forKey: .since)
+        case let .unknown(reason):
+            try c.encodeIfPresent(reason, forKey: .reason)
+        case let .other(_, reason):
+            try c.encodeIfPresent(reason, forKey: .reason)
+        }
+    }
+}
+
+struct AttemptRef: Hashable, Sendable, Codable {
+    let run: String
+    let n: Int
+}
+
+struct RoleSpec: Hashable, Sendable, Codable {
+    let kind: String
+    var instance: String?
+    var label: String?
+    var round: Int?
+
+    var displayText: String {
+        let base = words(kind)
+        if let instance, !instance.isEmpty { return "\(base) \(instance)" }
+        return base
+    }
+}
+
+struct QueueReason: Hashable, Sendable, Codable {
+    let code: String
+    let text: String
+    let since: String
+    var stage: PlacementStage?
+}
+
+struct PlacementNote: Hashable, Sendable, Codable {
+    let codes: [String]
+    let text: String
+}
+
+enum BindingState: Hashable, Sendable, Codable {
+    case pending, live, stale, released
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .pending: "pending"
+        case .live: "live"
+        case .stale: "stale"
+        case .released: "released"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "pending": self = .pending
+        case "live": self = .live
+        case "stale": self = .stale
+        case "released": self = .released
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+struct RunBinding: Hashable, Sendable, Codable {
+    let binding: String
+    let attempt: AttemptRef
+    let generation: Int
+    let worker: String
+    let runtime: String
+    let instance: String
+    let session: String
+    var window: String?
+    let block: String
+    let label: String
+    var agentSession: String?
+    var correlation: String?
+    let state: BindingState
+
+    enum CodingKeys: String, CodingKey {
+        case binding, attempt, generation, worker, runtime, instance, session, window, block, label, correlation, state
+        case agentSession = "agent_session"
+    }
+}
+
+struct AttemptEnd: Hashable, Sendable, Codable {
+    let outcome: RunOutcome
+    let reason: String
+    let at: String
+    var exit: Int?
+    var receipt: String?
+    var late: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case outcome, reason, at, exit, receipt, late
+    }
+
+    init(outcome: RunOutcome, reason: String, at: String, exit: Int? = nil, receipt: String? = nil, late: [String] = []) {
+        self.outcome = outcome
+        self.reason = reason
+        self.at = at
+        self.exit = exit
+        self.receipt = receipt
+        self.late = late
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try c.decode(RunOutcome.self, forKey: .outcome)
+        reason = try c.decode(String.self, forKey: .reason)
+        at = try c.decode(String.self, forKey: .at)
+        exit = try c.decodeIfPresent(Int.self, forKey: .exit)
+        receipt = try c.decodeIfPresent(String.self, forKey: .receipt)
+        late = try c.decodeIfPresent([String].self, forKey: .late) ?? []
+    }
+}
+
+struct AttemptState: Hashable, Sendable, Codable, Identifiable {
+    let attempt: AttemptRef
+    let alias: String
+    var worker: String?
+    var provider: String?
+    let workerLabel: String
+    var activation: ActivationMode?
+    let phase: AttemptPhase
+    var priorPhase: AttemptPhase?
+    let observation: RunObservation
+    let revision: UInt64
+    var reason: String?
+    var placement: PlacementNote?
+    var binding: RunBinding?
+    var end: AttemptEnd?
+    let createdAt: String
+
+    var id: String { "\(attempt.run):\(attempt.n)" }
+
+    enum CodingKeys: String, CodingKey {
+        case attempt, alias, worker, provider, activation, phase, observation, revision, reason, placement, binding, end
+        case workerLabel = "worker_label"
+        case priorPhase = "prior_phase"
+        case createdAt = "created_at"
+    }
+
+    /// Short attempt label: `r1.2`.
+    var shortAlias: String {
+        if let idx = alias.firstIndex(of: "/") {
+            return String(alias[alias.index(after: idx)...])
+        }
+        return alias
+    }
+
+    /// Why an attempt is where it is, as `wh run show` says it: `create unknown (was starting)`.
+    var whyWords: String? {
+        guard let reason, !reason.isEmpty else { return nil }
+        let base = words(reason)
+        if let prior = priorPhase {
+            return "\(base) (was \(words(prior.rawValue)))"
+        }
+        return base
+    }
+
+    /// What's seen of a live attempt when it isn't current: `stale: coverage partial`, `unreachable`.
+    var seenWords: String? {
+        if observation.isCurrent || phase == .ended { return nil }
+        let why = observation.reason.map { ": \(words($0))" } ?? ""
+        return "\(words(observation.quality))\(why)"
+    }
+
+    /// What's seen of a live attempt in a compact list: stale, unreachable, or suspended only.
+    var seenNote: String? {
+        switch observation {
+        case .stale, .unreachable, .suspended: seenWords
+        default: nil
+        }
+    }
+
+    /// How an attempt ended: `canceled: canceled by owner, exit 0`.
+    var endWords: String? {
+        guard let end else { return nil }
+        let exitPart = end.exit.map { ", exit \($0)" } ?? ""
+        return "\(words(end.outcome.rawValue)): \(words(end.reason))\(exitPart)"
+    }
+
+    /// Compact summary line for a docket's run row.
+    var summaryLine: String {
+        if phase == .ended, let endWords {
+            return "\(shortAlias) \(endWords)"
+        }
+        var parts = ["\(shortAlias) \(words(phase.rawValue))"]
+        if let whyWords { parts.append(whyWords) }
+        if let seenNote { parts.append("seen: \(seenNote)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Owner commands a run can permit (§9.2).
+enum RunAction: String, Hashable, Sendable, Codable, CaseIterable, Identifiable {
+    case cancel
+    case retry
+    case resolve
+    case markLost = "mark_lost"
+
+    var id: String { rawValue }
+}
+
+/// Run state as served by `/api/v1/runs`, `/api/v1/runs/{run}`, and the change feed.
+struct RunState: Hashable, Sendable, Codable, Identifiable {
+    let run: String
+    let alias: String
+    let docket: String
+    let role: RoleSpec
+    var specDigest: String?
+    let desired: Desired
+    let status: RunStatus
+    let revision: UInt64
+    var queue: QueueReason?
+    var current: Int?
+    var outcome: RunOutcome?
+    var project: String?
+    var priority: Priority?
+    let createdAt: String
+    let updatedAt: String
+    var attempts: [AttemptState]
+    var permitted: [RunAction]?
+
+    var id: String { run }
+
+    enum CodingKeys: String, CodingKey {
+        case run, alias, docket, role, desired, status, revision, queue, current, outcome, project, priority, attempts, permitted
+        case specDigest = "spec_digest"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    init(
+        run: String,
+        alias: String,
+        docket: String,
+        role: RoleSpec,
+        specDigest: String? = nil,
+        desired: Desired,
+        status: RunStatus,
+        revision: UInt64,
+        queue: QueueReason? = nil,
+        current: Int? = nil,
+        outcome: RunOutcome? = nil,
+        project: String? = nil,
+        priority: Priority? = nil,
+        createdAt: String,
+        updatedAt: String,
+        attempts: [AttemptState] = [],
+        permitted: [RunAction]? = nil
+    ) {
+        self.run = run
+        self.alias = alias
+        self.docket = docket
+        self.role = role
+        self.specDigest = specDigest
+        self.desired = desired
+        self.status = status
+        self.revision = revision
+        self.queue = queue
+        self.current = current
+        self.outcome = outcome
+        self.project = project
+        self.priority = priority
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.attempts = attempts
+        self.permitted = permitted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        run = try c.decode(String.self, forKey: .run)
+        alias = try c.decode(String.self, forKey: .alias)
+        docket = try c.decode(String.self, forKey: .docket)
+        role = try c.decode(RoleSpec.self, forKey: .role)
+        specDigest = try c.decodeIfPresent(String.self, forKey: .specDigest)
+        desired = try c.decode(Desired.self, forKey: .desired)
+        status = try c.decode(RunStatus.self, forKey: .status)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        queue = try c.decodeIfPresent(QueueReason.self, forKey: .queue)
+        current = try c.decodeIfPresent(Int.self, forKey: .current)
+        outcome = try c.decodeIfPresent(RunOutcome.self, forKey: .outcome)
+        project = try c.decodeIfPresent(String.self, forKey: .project)
+        priority = try c.decodeIfPresent(Priority.self, forKey: .priority)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        updatedAt = try c.decode(String.self, forKey: .updatedAt)
+        attempts = try c.decodeIfPresent([AttemptState].self, forKey: .attempts) ?? []
+        if let rawPermitted = try c.decodeIfPresent([String].self, forKey: .permitted) {
+            // Keep only known actions in server order; ignore future actions gracefully.
+            permitted = rawPermitted.compactMap(RunAction.init(rawValue:))
+        } else {
+            permitted = nil
+        }
+    }
+
+    /// Status as `wh run ls` says it: `running`, `uncertain`, `ended: canceled`.
+    var statusWord: String {
+        if status == .ended {
+            return outcome.map { "ended: \(words($0.rawValue))" } ?? "ended"
+        }
+        return words(status.rawValue)
+    }
+
+    /// The attempt that counts now: `current`, else the last.
+    var currentAttempt: AttemptState? {
+        if let current, let found = attempts.first(where: { $0.attempt.n == current }) {
+            return found
+        }
+        return attempts.last
+    }
+
+    /// Short display form of `project`: `owner/name` for `repo:...`, last path
+    /// component for `folder:...`, or the raw value if neither prefix is used.
+    var shortProject: String? {
+        guard let project, !project.isEmpty else { return nil }
+        if project.hasPrefix("repo:") {
+            let rest = String(project.dropFirst("repo:".count))
+            return rest.isEmpty ? nil : rest
+        }
+        if project.hasPrefix("folder:") {
+            let path = String(project.dropFirst("folder:".count))
+            let trimmed = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+            let name = (trimmed as NSString).lastPathComponent
+            return name.isEmpty ? trimmed : name
+        }
+        return project
+    }
+
+    /// Queue explanation line for a queued run, falling back to formatted code words.
+    var queueWords: String? {
+        guard let queue else { return nil }
+        let trimmed = queue.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return "Waiting · \(words(queue.code))"
+    }
+
+    var tone: ExecutionTone {
+        let a = currentAttempt
+        if status == .ended {
+            if outcome == .exited || outcome == .completed { return .done }
+            if outcome == .failed || outcome == .lost { return .error }
+            return .idle
+        }
+        if a?.phase == .quarantined { return .error }
+        if a?.observation.isUnreachable == true { return .warn }
+        switch status {
+        case .running, .waiting, .finishing: return .working
+        case .uncertain: return .warn
+        case .suspended: return .idle
+        default: return .progress
+        }
+    }
+
+    /// Whether retrying supersedes the current attempt first (A28).
+    var uncertainNow: Bool {
+        guard status != .ended, let phase = currentAttempt?.phase else { return false }
+        return phase == .unknown || phase == .quarantined
+    }
+
+    /// Live runs first, then ended runs, each newest first (matching `orderRuns` in web/src/runs.ts).
+    static func order(_ runs: [RunState]) -> [RunState] {
+        let newest: (RunState, RunState) -> Bool = { a, b in
+            if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+            return a.run > b.run
+        }
+        let live = runs.filter { $0.status != .ended }.sorted(by: newest)
+        let ended = runs.filter { $0.status == .ended }.sorted(by: newest)
+        return live + ended
+    }
+
+    func actionView(_ action: RunAction) -> RunActionView {
+        let at = currentAttempt?.alias ?? alias
+        switch action {
+        case .cancel:
+            return RunActionView(
+                action: action,
+                label: "Cancel run",
+                ask: "Cancel it now?",
+                detail: "\(alias) stops. Its pane closes, unless you keep it.",
+                needsReason: false,
+                destructive: false
+            )
+        case .retry:
+            if uncertainNow {
+                return RunActionView(
+                    action: action,
+                    label: "Supersede and retry",
+                    ask: "Retry it now?",
+                    detail: "\(at) ends as superseded, and \(alias) is queued for a new attempt.",
+                    needsReason: false,
+                    destructive: false
+                )
+            }
+            return RunActionView(
+                action: action,
+                label: "Retry",
+                ask: "Retry it now?",
+                detail: "\(alias) is queued for a new attempt.",
+                needsReason: false,
+                destructive: false
+            )
+        case .resolve:
+            return RunActionView(
+                action: action,
+                label: "Resolve",
+                ask: "Resolve it now?",
+                detail: "\(at) ends as lost or canceled, once its pane is shown closed.",
+                needsReason: true,
+                destructive: false
+            )
+        case .markLost:
+            return RunActionView(
+                action: action,
+                label: "Mark lost",
+                ask: "Mark it lost now?",
+                detail: "\(at) ends lost, with no new attempt. Its slot stays held until its pane is shown closed.",
+                needsReason: true,
+                destructive: true
+            )
+        }
+    }
+
+    /// Permitted actions in the exact order returned by the hub.
+    var permittedActions: [RunActionView] {
+        (permitted ?? []).map { actionView($0) }
+    }
+}
+
+struct RunActionView: Hashable, Sendable, Identifiable {
+    let action: RunAction
+    let label: String
+    let ask: String
+    let detail: String
+    let needsReason: Bool
+    let destructive: Bool
+
+    var id: RunAction { action }
+}
+
+enum ResolveOutcome: String, Hashable, Sendable, CaseIterable, Identifiable {
+    case lost
+    case canceled
+
+    var id: String { rawValue }
+    var label: String { "As \(rawValue)" }
+}
+
+/// Editable command form state for a run action.
+struct RunCommandDraft: Hashable, Sendable {
+    let action: RunAction
+    var keepPane: Bool
+    var supersede: Bool
+    var resolveAs: ResolveOutcome?
+    var reason: String
+
+    static func initial(for run: RunState, action: RunAction) -> RunCommandDraft {
+        RunCommandDraft(
+            action: action,
+            keepPane: false,
+            supersede: action == .retry ? run.uncertainNow : false,
+            resolveAs: nil,
+            reason: ""
+        )
+    }
+
+    var isReady: Bool {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch action {
+        case .resolve: return resolveAs != nil && !trimmed.isEmpty
+        case .markLost: return !trimmed.isEmpty
+        case .cancel, .retry: return true
+        }
+    }
+
+    /// JSON request body for `POST /api/v1/runs/{run}/commands`.
+    func requestBody(expectedRevision: UInt64, commandId: String, expectedAttempt: Int?) -> [String: Any] {
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "action": action.rawValue,
+            "expected_revision": expectedRevision,
+        ]
+        if let expectedAttempt { body["expected_attempt"] = expectedAttempt }
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch action {
+        case .cancel:
+            body["keep_pane"] = keepPane
+            if !trimmed.isEmpty { body["reason"] = trimmed }
+        case .retry:
+            body["supersede"] = supersede
+        case .resolve:
+            if let resolveAs { body["as"] = resolveAs.rawValue }
+            body["reason"] = trimmed
+        case .markLost:
+            body["reason"] = trimmed
+        }
+        return body
+    }
+}
+
+/// Keeps one 32-hex command ID while a form's payload stays unchanged, so
+/// retrying after an uncertain response replays safely (§9.1).
+final class StableCommandId {
+    private var key: String?
+    private var current = ""
+    private let make: () -> String
+
+    init(make: @escaping () -> String = { Store.pressNonce() }) {
+        self.make = make
+    }
+
+    func id(for key: String) -> String {
+        if self.key != key {
+            self.key = key
+            current = make()
+        }
+        return current
+    }
+
+    func id(runRevision: UInt64, attempt: Int?, draft: RunCommandDraft) -> String {
+        let k = "\(runRevision)|\(attempt.map(String.init) ?? "-")|\(draft.action.rawValue)|\(draft.keepPane)|\(draft.supersede)|\(draft.resolveAs?.rawValue ?? "-")|\(draft.reason.trimmingCharacters(in: .whitespacesAndNewlines))"
+        return id(for: k)
+    }
+
+    func id(worker: String, enrollment: Int, action: WorkerAction, reason: String) -> String {
+        let k = "\(worker)|\(enrollment)|\(action.rawValue)|\(reason.trimmingCharacters(in: .whitespacesAndNewlines))"
+        return id(for: k)
+    }
+}
+
+struct RunAllocation: Hashable, Sendable, Codable {
+    let attempt: AttemptRef
+    let `class`: String
+    let amount: Int
+    let state: String
+}
+
+/// Full response from `GET /api/v1/runs/{run}` (§23.1, §23.2).
+struct RunDetailResponse: Hashable, Sendable, Codable {
+    let run: RunState
+    var allocations: [RunAllocation]
+    var placement: Explanation?
+
+    enum CodingKeys: String, CodingKey {
+        case allocations, placement
+    }
+
+    init(run: RunState, allocations: [RunAllocation] = [], placement: Explanation? = nil) {
+        self.run = run
+        self.allocations = allocations
+        self.placement = placement
+    }
+
+    init(from decoder: Decoder) throws {
+        run = try RunState(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        allocations = try c.decodeIfPresent([RunAllocation].self, forKey: .allocations) ?? []
+        placement = try c.decodeIfPresent(Explanation.self, forKey: .placement)
+    }
+}
+
+struct RunCommandResponse: Hashable, Sendable, Codable {
+    let run: RunState
+}
+
+struct RunsListResponse: Hashable, Sendable, Codable {
+    let runs: [RunState]
+    var next: String?
+}
+
+// MARK: - Placement & Explanation models (§18.10)
+
+enum PlacementStage: Hashable, Sendable, Codable {
+    case held, eligibility, capacity, permits, queue, provider, preparation, startup, placed, ended
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .held: "held"
+        case .eligibility: "eligibility"
+        case .capacity: "capacity"
+        case .permits: "permits"
+        case .queue: "queue"
+        case .provider: "provider"
+        case .preparation: "preparation"
+        case .startup: "startup"
+        case .placed: "placed"
+        case .ended: "ended"
+        case let .other(s): s
+        }
+    }
+
+    var label: String { words(rawValue) }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "held": self = .held
+        case "eligibility": self = .eligibility
+        case "capacity": self = .capacity
+        case "permits": self = .permits
+        case "queue": self = .queue
+        case "provider": self = .provider
+        case "preparation": self = .preparation
+        case "startup": self = .startup
+        case "placed": self = .placed
+        case "ended": self = .ended
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+struct SlotPair: Hashable, Sendable, Codable {
+    let used: Int
+    let total: Int
+
+    init(used: Int, total: Int) {
+        self.used = used
+        self.total = total
+    }
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        used = try c.decode(Int.self)
+        total = try c.decode(Int.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.unkeyedContainer()
+        try c.encode(used)
+        try c.encode(total)
+    }
+
+    var displayText: String { "\(used)/\(total)" }
+}
+
+struct QueueView: Hashable, Sendable, Codable {
+    let priority: Priority
+    let effective: Priority
+    let waitedMs: UInt64
+    let aheadInFlow: Int
+    let flows: Int
+
+    enum CodingKeys: String, CodingKey {
+        case priority, effective, flows
+        case waitedMs = "waited_ms"
+        case aheadInFlow = "ahead_in_flow"
+    }
+
+    var waitedText: String {
+        let secs = Int(waitedMs / 1000)
+        if secs < 60 { return "\(secs)s" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)m" }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return remMins > 0 ? "\(hrs)h \(remMins)m" : "\(hrs)h"
+    }
+}
+
+struct CandidateRank: Hashable, Sendable, Codable {
+    let affinity: Int
+    let origin: Bool
+    let freePermille: Int
+    let tie: String
+
+    enum CodingKeys: String, CodingKey {
+        case affinity, origin, tie
+        case freePermille = "free_permille"
+    }
+}
+
+struct CandidateView: Hashable, Sendable, Codable, Identifiable {
+    let kind: String
+    let label: String
+    var worker: String?
+    let eligible: Bool
+    var reasons: [String]
+    var slots: SlotPair?
+    var rank: CandidateRank?
+    let score: Int
+    let chosen: Bool
+
+    var id: String { "\(kind):\(worker ?? label)" }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, label, worker, eligible, reasons, slots, rank, score, chosen
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        label = try c.decode(String.self, forKey: .label)
+        worker = try c.decodeIfPresent(String.self, forKey: .worker)
+        eligible = try c.decode(Bool.self, forKey: .eligible)
+        reasons = try c.decodeIfPresent([String].self, forKey: .reasons) ?? []
+        slots = try c.decodeIfPresent(SlotPair.self, forKey: .slots)
+        rank = try c.decodeIfPresent(CandidateRank.self, forKey: .rank)
+        score = try c.decode(Int.self, forKey: .score)
+        chosen = try c.decode(Bool.self, forKey: .chosen)
+    }
+
+    var reasonsText: String {
+        reasons.map(words).joined(separator: ", ")
+    }
+}
+
+struct PermitView: Hashable, Sendable, Codable, Identifiable {
+    let account: String
+    let charged: Int
+    let max: Int
+
+    var id: String { account }
+    var atLimit: Bool { charged >= max }
+}
+
+struct Explanation: Hashable, Sendable, Codable {
+    var run: String?
+    var revision: UInt64?
+    var status: RunStatus?
+    let stage: PlacementStage
+    var code: String?
+    let text: String
+    var queue: QueueView?
+    var candidates: [CandidateView]
+    var permits: [PermitView]
+    let at: String
+
+    enum CodingKeys: String, CodingKey {
+        case run, revision, status, stage, code, text, queue, candidates, permits, at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        run = try c.decodeIfPresent(String.self, forKey: .run)
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision)
+        status = try c.decodeIfPresent(RunStatus.self, forKey: .status)
+        stage = try c.decode(PlacementStage.self, forKey: .stage)
+        code = try c.decodeIfPresent(String.self, forKey: .code)
+        text = try c.decode(String.self, forKey: .text)
+        queue = try c.decodeIfPresent(QueueView.self, forKey: .queue)
+        candidates = try c.decodeIfPresent([CandidateView].self, forKey: .candidates) ?? []
+        permits = try c.decodeIfPresent([PermitView].self, forKey: .permits) ?? []
+        at = try c.decode(String.self, forKey: .at)
+    }
+}
+
+enum TargetKind: Hashable, Sendable, Codable {
+    case auto, worker, pool
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .auto: "auto"
+        case .worker: "worker"
+        case .pool: "pool"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "auto": self = .auto
+        case "worker": self = .worker
+        case "pool": self = .pool
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+struct PlacementTarget: Hashable, Sendable, Codable {
+    let kind: TargetKind
+    var worker: String?
+    var pool: String?
+    let label: String
+    let reachable: Bool
+    var slots: SlotPair?
+    var members: [String]
+    let note: String
+
+    enum CodingKeys: String, CodingKey {
+        case kind, worker, pool, label, reachable, slots, members, note
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(TargetKind.self, forKey: .kind)
+        worker = try c.decodeIfPresent(String.self, forKey: .worker)
+        pool = try c.decodeIfPresent(String.self, forKey: .pool)
+        label = try c.decode(String.self, forKey: .label)
+        reachable = try c.decode(Bool.self, forKey: .reachable)
+        slots = try c.decodeIfPresent(SlotPair.self, forKey: .slots)
+        members = try c.decodeIfPresent([String].self, forKey: .members) ?? []
+        note = try c.decode(String.self, forKey: .note)
+    }
+}
+
+enum PlacementDefault: Hashable, Sendable, Codable {
+    case auto
+    case worker(String)
+    case pool(String)
+    case other(String)
+
+    enum CodingKeys: String, CodingKey { case kind, worker, pool }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "auto": self = .auto
+        case "worker": self = .worker(try c.decode(String.self, forKey: .worker))
+        case "pool": self = .pool(try c.decode(String.self, forKey: .pool))
+        default: self = .other(kind)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .auto: try c.encode("auto", forKey: .kind)
+        case let .worker(w):
+            try c.encode("worker", forKey: .kind)
+            try c.encode(w, forKey: .worker)
+        case let .pool(p):
+            try c.encode("pool", forKey: .kind)
+            try c.encode(p, forKey: .pool)
+        case let .other(k):
+            try c.encode(k, forKey: .kind)
+        }
+    }
+}
+
+struct PlacementTargets: Hashable, Sendable, Codable {
+    let targets: [PlacementTarget]
+    let `default`: PlacementDefault
+}
+
+// MARK: - Worker, Capabilities, Pool models (§3.6, §19.6, §23.2)
+
+enum WorkerKind: Hashable, Sendable, Codable {
+    case embedded, host, sandbox
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .embedded: "embedded"
+        case .host: "host"
+        case .sandbox: "sandbox"
+        case let .other(s): s
+        }
+    }
+
+    var wordsText: String {
+        switch self {
+        case .embedded: "this Mac's own"
+        case .host: "a Mac"
+        case .sandbox: "a sandbox"
+        case let .other(s): words(s)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "embedded": self = .embedded
+        case "host": self = .host
+        case "sandbox": self = .sandbox
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum WorkerState: Hashable, Sendable, Codable {
+    case active, draining, revoked, quarantined
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .active: "active"
+        case .draining: "draining"
+        case .revoked: "revoked"
+        case .quarantined: "quarantined"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "active": self = .active
+        case "draining": self = .draining
+        case "revoked": self = .revoked
+        case "quarantined": self = .quarantined
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+struct ProtocolRange: Hashable, Sendable, Codable {
+    let major: Int
+    let minorMin: Int
+    let minorMax: Int
+
+    enum CodingKeys: String, CodingKey {
+        case major
+        case minorMin = "minor_min"
+        case minorMax = "minor_max"
+    }
+}
+
+struct InputCaps: Hashable, Sendable, Codable {
+    let readiness: Bool
+    let paste: Bool
+    let keys: Bool
+    var answers: [String]
+
+    enum CodingKeys: String, CodingKey { case readiness, paste, keys, answers }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        readiness = try c.decode(Bool.self, forKey: .readiness)
+        paste = try c.decode(Bool.self, forKey: .paste)
+        keys = try c.decode(Bool.self, forKey: .keys)
+        answers = try c.decodeIfPresent([String].self, forKey: .answers) ?? []
+    }
+}
+
+struct RuntimeCap: Hashable, Sendable, Codable {
+    let kind: String
+    let version: String
+    let instance: String
+    let boot: String
+    let createIdempotency: String
+    let coverage: Bool
+    var input: InputCaps?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, version, instance, boot, coverage, input
+        case createIdempotency = "create_idempotency"
+    }
+}
+
+struct AgentCap: Hashable, Sendable, Codable {
+    let app: String
+    var version: String?
+    let hooks: Bool
+    var models: [String]
+
+    enum CodingKeys: String, CodingKey { case app, version, hooks, models }
+
+    init(app: String, version: String? = nil, hooks: Bool = true, models: [String] = []) {
+        self.app = app
+        self.version = version
+        self.hooks = hooks
+        self.models = models
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        app = try c.decode(String.self, forKey: .app)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        hooks = try c.decode(Bool.self, forKey: .hooks)
+        models = try c.decodeIfPresent([String].self, forKey: .models) ?? []
+    }
+
+    var displayText: String {
+        let name = appName(app)
+        if let version, !version.isEmpty { return "\(name) \(version)" }
+        return name
+    }
+}
+
+struct WorkspaceCaps: Hashable, Sendable, Codable {
+    let folder: Bool
+    var modes: [String]
+    let localClone: Bool
+    let bundles: Bool
+    var repos: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case folder, modes, bundles, repos
+        case localClone = "local_clone"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        folder = try c.decode(Bool.self, forKey: .folder)
+        modes = try c.decodeIfPresent([String].self, forKey: .modes) ?? []
+        localClone = try c.decode(Bool.self, forKey: .localClone)
+        bundles = try c.decode(Bool.self, forKey: .bundles)
+        repos = try c.decodeIfPresent([String].self, forKey: .repos) ?? []
+    }
+}
+
+struct WorkerLimits: Hashable, Sendable, Codable {
+    let slots: UInt32
+    let diskFreeMb: UInt64
+    let maxBundleMb: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case slots
+        case diskFreeMb = "disk_free_mb"
+        case maxBundleMb = "max_bundle_mb"
+    }
+}
+
+struct Capabilities: Hashable, Sendable, Codable {
+    let protocolRange: ProtocolRange
+    var features: [String]
+    let os: String
+    let arch: String
+    var runtimes: [RuntimeCap]
+    var agents: [AgentCap]
+    var tools: [String]
+    let workspace: WorkspaceCaps
+    let limits: WorkerLimits
+    let ephemeral: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case features, os, arch, runtimes, agents, tools, workspace, limits, ephemeral
+        case protocolRange = "protocol"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        protocolRange = try c.decode(ProtocolRange.self, forKey: .protocolRange)
+        features = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+        os = try c.decode(String.self, forKey: .os)
+        arch = try c.decode(String.self, forKey: .arch)
+        runtimes = try c.decodeIfPresent([RuntimeCap].self, forKey: .runtimes) ?? []
+        agents = try c.decodeIfPresent([AgentCap].self, forKey: .agents) ?? []
+        tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
+        workspace = try c.decode(WorkspaceCaps.self, forKey: .workspace)
+        limits = try c.decode(WorkerLimits.self, forKey: .limits)
+        ephemeral = try c.decode(Bool.self, forKey: .ephemeral)
+    }
+}
+
+struct WorkerGrant: Hashable, Sendable, Codable {
+    let revision: UInt64
+    var projects: [String]
+    var roles: [String]
+    var pools: [String]
+    let maxSlots: UInt32
+    let trust: String
+    var labels: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case revision, projects, roles, pools, trust, labels
+        case maxSlots = "max_slots"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        projects = try c.decodeIfPresent([String].self, forKey: .projects) ?? []
+        roles = try c.decodeIfPresent([String].self, forKey: .roles) ?? []
+        pools = try c.decodeIfPresent([String].self, forKey: .pools) ?? []
+        maxSlots = try c.decode(UInt32.self, forKey: .maxSlots)
+        trust = try c.decode(String.self, forKey: .trust)
+        labels = try c.decodeIfPresent([String].self, forKey: .labels) ?? []
+    }
+}
+
+struct CapacityNow: Hashable, Sendable, Codable {
+    let slotsFree: UInt32
+    let slotsTotal: UInt32
+    var unmanagedAgents: UInt32
+    var diskFreeMb: UInt64
+    var draining: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case draining
+        case slotsFree = "slots_free"
+        case slotsTotal = "slots_total"
+        case unmanagedAgents = "unmanaged_agents"
+        case diskFreeMb = "disk_free_mb"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slotsFree = try c.decode(UInt32.self, forKey: .slotsFree)
+        slotsTotal = try c.decode(UInt32.self, forKey: .slotsTotal)
+        unmanagedAgents = try c.decodeIfPresent(UInt32.self, forKey: .unmanagedAgents) ?? 0
+        diskFreeMb = try c.decodeIfPresent(UInt64.self, forKey: .diskFreeMb) ?? 0
+        draining = try c.decodeIfPresent(Bool.self, forKey: .draining) ?? false
+    }
+}
+
+enum RuntimeCoverage: Hashable, Sendable, Codable {
+    case complete
+    case partial(missing: [String])
+    case failed(why: String)
+    case other(kind: String, why: String?)
+
+    enum CodingKeys: String, CodingKey { case coverage, missing, why }
+
+    var label: String {
+        switch self {
+        case .complete: return "complete"
+        case let .partial(missing):
+            return missing.isEmpty ? "partial" : "partial: missing \(missing.joined(separator: ", "))"
+        case let .failed(why): return why.isEmpty ? "failed" : "failed: \(why)"
+        case let .other(kind, why):
+            if let why, !why.isEmpty { return "\(kind): \(why)" }
+            return kind
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .coverage)
+        switch kind {
+        case "complete": self = .complete
+        case "partial": self = .partial(missing: try c.decodeIfPresent([String].self, forKey: .missing) ?? [])
+        case "failed": self = .failed(why: try c.decodeIfPresent(String.self, forKey: .why) ?? "")
+        default: self = .other(kind: kind, why: try c.decodeIfPresent(String.self, forKey: .why))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .complete:
+            try c.encode("complete", forKey: .coverage)
+        case let .partial(missing):
+            try c.encode("partial", forKey: .coverage)
+            try c.encode(missing, forKey: .missing)
+        case let .failed(why):
+            try c.encode("failed", forKey: .coverage)
+            try c.encode(why, forKey: .why)
+        case let .other(kind, why):
+            try c.encode(kind, forKey: .coverage)
+            try c.encodeIfPresent(why, forKey: .why)
+        }
+    }
+}
+
+struct RuntimeView: Hashable, Sendable, Codable, Identifiable {
+    let instance: String
+    let boot: String
+    let backend: String
+    let coverage: RuntimeCoverage
+    let quarantined: Bool
+
+    var id: String { instance }
+}
+
+struct LinkView: Hashable, Sendable, Codable {
+    let connection: Int
+    let sessionAgeMs: UInt64
+    let minor: Int
+    var features: [String]
+    let commandsPending: Int
+    let eventsHeld: Int
+    let streamsStopped: Int
+    let inventoryRev: UInt64
+    var lastRegisterAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case connection, minor, features
+        case sessionAgeMs = "session_age_ms"
+        case commandsPending = "commands_pending"
+        case eventsHeld = "events_held"
+        case streamsStopped = "streams_stopped"
+        case inventoryRev = "inventory_rev"
+        case lastRegisterAt = "last_register_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        connection = try c.decode(Int.self, forKey: .connection)
+        sessionAgeMs = try c.decode(UInt64.self, forKey: .sessionAgeMs)
+        minor = try c.decode(Int.self, forKey: .minor)
+        features = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+        commandsPending = try c.decode(Int.self, forKey: .commandsPending)
+        eventsHeld = try c.decode(Int.self, forKey: .eventsHeld)
+        streamsStopped = try c.decode(Int.self, forKey: .streamsStopped)
+        inventoryRev = try c.decode(UInt64.self, forKey: .inventoryRev)
+        lastRegisterAt = try c.decodeIfPresent(String.self, forKey: .lastRegisterAt)
+    }
+}
+
+struct AttemptBrief: Hashable, Sendable, Codable, Identifiable {
+    let attempt: AttemptRef
+    let alias: String
+    let phase: AttemptPhase
+    let observation: RunObservation
+    let held: Bool
+
+    var id: String { "\(attempt.run):\(attempt.n)" }
+
+    var shortAlias: String {
+        if let idx = alias.firstIndex(of: "/") {
+            return String(alias[alias.index(after: idx)...])
+        }
+        return alias
+    }
+
+    var docketId: String? {
+        guard let idx = alias.firstIndex(of: "/") else { return nil }
+        return String(alias[..<idx])
+    }
+
+    var seenNote: String? {
+        switch observation {
+        case .stale, .unreachable, .suspended:
+            let why = observation.reason.map { ": \(words($0))" } ?? ""
+            return "\(words(observation.quality))\(why)"
+        default:
+            return nil
+        }
+    }
+}
+
+/// Complete worker view served by `GET /api/v1/workers`, `GET /api/v1/workers/{worker}`,
+/// and the change feed (§23.2).
+struct WorkerView: Hashable, Sendable, Codable, Identifiable {
+    let worker: String
+    let label: String
+    let kind: WorkerKind
+    let state: WorkerState
+    let enrollment: Int
+    let revision: UInt64
+    var observation: RunObservation
+    var capacity: CapacityNow?
+    let charged: Int
+    var slots: UInt32?
+    var capabilities: Capabilities?
+    let grant: WorkerGrant
+    var pools: [String]
+    var runtimes: [RuntimeView]
+    var link: LinkView?
+    var attempts: [AttemptBrief]
+    var quarantineReason: String?
+    var lastSeenAt: String?
+    /// Present only on `GET /api/v1/workers/{worker}`.
+    var live: [AttemptState]?
+
+    var id: String { worker }
+
+    enum CodingKeys: String, CodingKey {
+        case worker, label, kind, state, enrollment, revision, observation, capacity, charged, slots, capabilities, grant, pools, runtimes, link, attempts, live
+        case quarantineReason = "quarantine_reason"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        worker = try c.decode(String.self, forKey: .worker)
+        label = try c.decode(String.self, forKey: .label)
+        kind = try c.decode(WorkerKind.self, forKey: .kind)
+        state = try c.decode(WorkerState.self, forKey: .state)
+        enrollment = try c.decode(Int.self, forKey: .enrollment)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        observation = try c.decode(RunObservation.self, forKey: .observation)
+        capacity = try c.decodeIfPresent(CapacityNow.self, forKey: .capacity)
+        charged = try c.decodeIfPresent(Int.self, forKey: .charged) ?? 0
+        slots = try c.decodeIfPresent(UInt32.self, forKey: .slots)
+        capabilities = try c.decodeIfPresent(Capabilities.self, forKey: .capabilities)
+        grant = try c.decode(WorkerGrant.self, forKey: .grant)
+        pools = try c.decodeIfPresent([String].self, forKey: .pools) ?? []
+        runtimes = try c.decodeIfPresent([RuntimeView].self, forKey: .runtimes) ?? []
+        link = try c.decodeIfPresent(LinkView.self, forKey: .link)
+        attempts = try c.decodeIfPresent([AttemptBrief].self, forKey: .attempts) ?? []
+        quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
+        live = try c.decodeIfPresent([AttemptState].self, forKey: .live)
+    }
+
+    var seenWords: String {
+        let why = observation.reason.map { ": \(words($0))" } ?? ""
+        return "\(words(observation.quality))\(why)"
+    }
+
+    /// Slot availability words matching `wh workers ls` and `web/src/runs.ts`.
+    var slotsWords: String {
+        if let cap = capacity {
+            if cap.slotsTotal >= UInt32.max { return "no slot limit" }
+            let total = Int(cap.slotsTotal)
+            return "\(cap.slotsFree) of \(total) slot\(total == 1 ? "" : "s") free"
+        }
+        guard let slots, slots < UInt32.max, slots > 0 else {
+            return "no slot limit"
+        }
+        let total = Int(slots)
+        let free = max(0, total - charged)
+        return "\(free) of \(total) slot\(total == 1 ? "" : "s") free"
+    }
+
+    var tone: ExecutionTone {
+        if state == .revoked || state == .quarantined { return .error }
+        if state == .draining { return .progress }
+        switch observation {
+        case .unreachable: return .warn
+        case .current: return .working
+        default: return .idle
+        }
+    }
+
+    var allowedActions: [WorkerAction] {
+        if kind == .embedded || state == .revoked { return [] }
+        if state == .quarantined { return [.revoke] }
+        return state == .draining ? [.undrain, .revoke] : [.drain, .revoke]
+    }
+
+    func actionView(_ action: WorkerAction) -> WorkerActionView {
+        let count = attempts.count
+        let runsText: String
+        if count == 0 {
+            runsText = "No run is live on it."
+        } else if count == 1 {
+            runsText = "Its 1 live run goes uncertain until it's settled."
+        } else {
+            runsText = "Its \(count) live runs go uncertain until they're settled."
+        }
+        switch action {
+        case .drain:
+            let on = count == 0 ? "Nothing runs on it now." : "Its \(count) live run\(count == 1 ? "" : "s") go\(count == 1 ? "es" : "") on."
+            return WorkerActionView(
+                action: action,
+                label: "Drain",
+                ask: "Drain \(label)?",
+                detail: "It gets no new runs. \(on)",
+                needsReason: false,
+                destructive: false
+            )
+        case .undrain:
+            return WorkerActionView(
+                action: action,
+                label: "Undrain",
+                ask: "Let \(label) take runs again?",
+                detail: "New runs can be placed on it again.",
+                needsReason: false,
+                destructive: false
+            )
+        case .revoke:
+            return WorkerActionView(
+                action: action,
+                label: "Revoke",
+                ask: "Revoke \(label)?",
+                detail: "Its key stops working at once, and it can't come back without a new invite. \(runsText)",
+                needsReason: true,
+                destructive: true
+            )
+        }
+    }
+}
+
+enum WorkerAction: String, Hashable, Sendable, Codable, CaseIterable, Identifiable {
+    case drain
+    case undrain
+    case revoke
+
+    var id: String { rawValue }
+
+    func isReady(reason: String) -> Bool {
+        self != .revoke || !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func doneWords(label: String) -> String {
+        switch self {
+        case .drain: "\(label) is draining: it gets no new runs."
+        case .undrain: "\(label) takes runs again."
+        case .revoke: "\(label) is revoked: its key stops working, and its live runs go uncertain until they're settled."
+        }
+    }
+
+    func requestBody(enrollment: Int, reason: String, commandId: String) -> [String: Any] {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            "command_id": commandId,
+            "action": rawValue,
+            "expected_enrollment": enrollment,
+            "reason": trimmed.isEmpty ? NSNull() : trimmed,
+        ]
+    }
+}
+
+struct WorkerActionView: Hashable, Sendable, Identifiable {
+    let action: WorkerAction
+    let label: String
+    let ask: String
+    let detail: String
+    let needsReason: Bool
+    let destructive: Bool
+
+    var id: WorkerAction { action }
+}
+
+struct WorkersListResponse: Hashable, Sendable, Codable {
+    let workers: [WorkerView]
+}
+
+// MARK: - Pools & Docket hints (§19.6, §21.1)
+
+struct PoolMember: Hashable, Sendable, Codable {
+    let worker: String
+    let label: String
+    let state: WorkerState
+}
+
+struct PoolView: Hashable, Sendable, Codable, Identifiable {
+    let name: String
+    let kind: String
+    let generation: UInt64
+    var provider: String?
+    var description: String?
+    var projects: [String]
+    var roles: [String]
+    var members: [PoolMember]
+    let revision: UInt64
+
+    var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, generation, provider, description, projects, roles, members, revision
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(String.self, forKey: .kind)
+        generation = try c.decode(UInt64.self, forKey: .generation)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        projects = try c.decodeIfPresent([String].self, forKey: .projects) ?? []
+        roles = try c.decodeIfPresent([String].self, forKey: .roles) ?? []
+        members = try c.decodeIfPresent([PoolMember].self, forKey: .members) ?? []
+        revision = try c.decode(UInt64.self, forKey: .revision)
+    }
+}
+
+struct DocketHint: Hashable, Sendable, Codable {
+    let docket: String
+    let head: UInt64
+    let status: String
+}
+
+// MARK: - Change feed (§21.2)
+
+enum FeedSubject: Hashable, Sendable, Codable {
+    case run(String)
+    case worker(String)
+    case provider(String)
+    case pool(String)
+    case docket(String)
+    case other(String)
+
+    enum CodingKeys: String, CodingKey { case kind, run, worker, provider, pool, docket }
+
+    var key: String? {
+        switch self {
+        case let .run(id): "run:\(id)"
+        case let .worker(id): "worker:\(id)"
+        case let .provider(id): "provider:\(id)"
+        case let .pool(name): "pool:\(name)"
+        case let .docket(id): "docket:\(id)"
+        case .other: nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "run": self = .run(try c.decode(String.self, forKey: .run))
+        case "worker": self = .worker(try c.decode(String.self, forKey: .worker))
+        case "provider": self = .provider(try c.decode(String.self, forKey: .provider))
+        case "pool": self = .pool(try c.decode(String.self, forKey: .pool))
+        case "docket": self = .docket(try c.decode(String.self, forKey: .docket))
+        default: self = .other(kind)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .run(id):
+            try c.encode("run", forKey: .kind)
+            try c.encode(id, forKey: .run)
+        case let .worker(id):
+            try c.encode("worker", forKey: .kind)
+            try c.encode(id, forKey: .worker)
+        case let .provider(id):
+            try c.encode("provider", forKey: .kind)
+            try c.encode(id, forKey: .provider)
+        case let .pool(name):
+            try c.encode("pool", forKey: .kind)
+            try c.encode(name, forKey: .pool)
+        case let .docket(id):
+            try c.encode("docket", forKey: .kind)
+            try c.encode(id, forKey: .docket)
+        case let .other(kind):
+            try c.encode(kind, forKey: .kind)
+        }
+    }
+}
+
+enum FeedChangeOp: Hashable, Sendable, Codable {
+    case upsert
+    case remove
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .upsert: "upsert"
+        case .remove: "remove"
+        case let .other(s): s
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "upsert": self = .upsert
+        case "remove": self = .remove
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Decoded payload of a `FeedChange.object`, typed according to its `subject`.
+enum FeedObject: Hashable, Sendable {
+    case run(RunState)
+    case worker(WorkerView)
+    case pool(PoolView)
+    case docket(DocketHint)
+    case ignored
+}
+
+struct FeedChange: Hashable, Sendable, Decodable {
+    let seq: UInt64
+    let subject: FeedSubject
+    let op: FeedChangeOp
+    let revision: UInt64
+    let object: FeedObject?
+
+    enum CodingKeys: String, CodingKey { case seq, subject, op, revision, object }
+
+    init(seq: UInt64, subject: FeedSubject, op: FeedChangeOp, revision: UInt64, object: FeedObject? = nil) {
+        self.seq = seq
+        self.subject = subject
+        self.op = op
+        self.revision = revision
+        self.object = object
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try c.decode(UInt64.self, forKey: .seq)
+        subject = try c.decode(FeedSubject.self, forKey: .subject)
+        op = try c.decode(FeedChangeOp.self, forKey: .op)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        guard op == .upsert, c.contains(.object), !(try c.decodeNil(forKey: .object)) else {
+            object = nil
+            return
+        }
+        switch subject {
+        case .run:
+            object = .run(try c.decode(RunState.self, forKey: .object))
+        case .worker:
+            object = .worker(try c.decode(WorkerView.self, forKey: .object))
+        case .pool:
+            object = .pool(try c.decode(PoolView.self, forKey: .object))
+        case .docket:
+            object = .docket(try c.decode(DocketHint.self, forKey: .object))
+        case .provider, .other:
+            object = .ignored
+        }
+    }
+}
+
+struct FeedDecodeFailure: Hashable, Sendable {
+    let seq: UInt64?
+    let subject: FeedSubject?
+    let message: String
+}
+
+private struct FeedChangeStub: Decodable {
+    let seq: UInt64?
+    let subject: FeedSubject?
+
+    enum CodingKeys: String, CodingKey { case seq, subject }
+
+    init(from decoder: Decoder) {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        seq = try? c?.decodeIfPresent(UInt64.self, forKey: .seq)
+        subject = try? c?.decodeIfPresent(FeedSubject.self, forKey: .subject)
+    }
+}
+
+/// Decodes one feed element without failing its enclosing page when a single
+/// object has an unexpected shape on a newer hub.
+private enum DecodedFeedEntry: Decodable {
+    case ok(FeedChange)
+    case failed(FeedDecodeFailure)
+
+    init(from decoder: Decoder) {
+        do {
+            self = .ok(try FeedChange(from: decoder))
+        } catch {
+            let stub = FeedChangeStub(from: decoder)
+            self = .failed(FeedDecodeFailure(seq: stub.seq, subject: stub.subject, message: String(describing: error)))
+        }
+    }
+}
+
+struct FeedSnapshotPage: Hashable, Sendable, Decodable {
+    let cursor: String
+    let items: [FeedChange]
+    var page: String?
+    let failedItems: [FeedDecodeFailure]
+
+    enum CodingKeys: String, CodingKey { case cursor, items, page }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cursor = try c.decode(String.self, forKey: .cursor)
+        page = try c.decodeIfPresent(String.self, forKey: .page)
+        let entries = try c.decode([DecodedFeedEntry].self, forKey: .items)
+        var ok: [FeedChange] = []
+        var failed: [FeedDecodeFailure] = []
+        for entry in entries {
+            switch entry {
+            case let .ok(change): ok.append(change)
+            case let .failed(err): failed.append(err)
+            }
+        }
+        items = ok
+        failedItems = failed
+    }
+}
+
+struct FeedChangesPage: Hashable, Sendable, Decodable {
+    let changes: [FeedChange]
+    let next: String
+    let more: Bool
+    let failedChanges: [FeedDecodeFailure]
+
+    enum CodingKeys: String, CodingKey { case changes, next, more }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        next = try c.decode(String.self, forKey: .next)
+        more = try c.decode(Bool.self, forKey: .more)
+        let entries = try c.decode([DecodedFeedEntry].self, forKey: .changes)
+        var ok: [FeedChange] = []
+        var failed: [FeedDecodeFailure] = []
+        for entry in entries {
+            switch entry {
+            case let .ok(change): ok.append(change)
+            case let .failed(err): failed.append(err)
+            }
+        }
+        changes = ok
+        failedChanges = failed
+    }
+}
+
+// MARK: - API Errors (§3.5)
+
+struct ApiErrorBody: Hashable, Sendable, Codable {
+    let code: String
+    let message: String
+    var retry: String?
+    var correlation: String?
+    var revision: UInt64?
+    var run: String?
+    var docket: String?
+    var retryAfterMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case code, message, retry, correlation, revision, run, docket
+        case retryAfterMs = "retry_after_ms"
+    }
+}
+
+struct ApiErrorEnvelope: Hashable, Sendable, Codable {
+    let error: ApiErrorBody
+}
+
+// MARK: - Attention items (§4.6, §23.3, M3-F)
+
+/// Typed model for quarantined-run, quarantined-worker, and fleet attention items.
+struct FleetAttentionItem: Hashable, Sendable, Codable {
+    var docket: String?
+    var title: String?
+    let kind: String
+    var run: String?
+    var alias: String?
+    var worker: String?
+    var check: String?
+    var subject: String?
+    let text: String
+    var at: String?
+    var actions: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case docket, title, kind, run, alias, worker, check, subject, text, at, actions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        docket = try c.decodeIfPresent(String.self, forKey: .docket)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        kind = try c.decode(String.self, forKey: .kind)
+        run = try c.decodeIfPresent(String.self, forKey: .run)
+        alias = try c.decodeIfPresent(String.self, forKey: .alias)
+        worker = try c.decodeIfPresent(String.self, forKey: .worker)
+        check = try c.decodeIfPresent(String.self, forKey: .check)
+        subject = try c.decodeIfPresent(String.self, forKey: .subject)
+        text = try c.decode(String.self, forKey: .text)
+        at = try c.decodeIfPresent(String.self, forKey: .at)
+        actions = try c.decodeIfPresent([String].self, forKey: .actions) ?? []
+    }
+
+    var targetWorkerId: String? {
+        if let worker, !worker.isEmpty { return worker }
+        if let subject, subject.hasPrefix("worker:") {
+            let id = String(subject.dropFirst("worker:".count))
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+
+    var targetRunId: String? {
+        if let run, !run.isEmpty { return run }
+        if let subject, subject.hasPrefix("run:") {
+            let id = String(subject.dropFirst("run:".count))
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+}

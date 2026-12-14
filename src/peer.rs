@@ -1,0 +1,540 @@
+//! Who's calling on the hub's local listeners, and the rule that follows
+//! from it: an agent can't answer a permission prompt or change Settings
+//! (S-30's security follow-up, the lead's decision in M3-F).
+//!
+//! - On the Unix socket, the kernel gives each connection's peer
+//!   (`LOCAL_PEERPID` and `getpeereid` on macOS, `SO_PEERCRED` on Linux),
+//!   never anything the caller says ([`Peer`], [`serve`]). If the socket
+//!   has no peer to read, or the connecting pid is already gone from the
+//!   process table, the check fails closed (403).
+//! - On the loopback HTTP listener (`127.0.0.1`), [`TcpPeer`] records the
+//!   peer and local TCP addresses ([`serve_http`]). The peer port is mapped
+//!   to its process (`lsof` on macOS, `/proc/net/tcp` on Linux) and checked
+//!   the same way. If that mapping fails, the request is allowed and the
+//!   failure is logged once, so browsers and the Mac app are never locked
+//!   out.
+//! - Checked routes: prompt answers (a docket's approve, deny and pick,
+//!   and an answer by binding) and Settings writes (`/api/settings*`,
+//!   `/api/build/settings`, `/api/review/settings`). Any caller descending
+//!   from one of this Mac's agent panes is refused with 403.
+//! - Agent panes are the mirror's on this Mac: those the tracker follows,
+//!   those this Mac's worker holds, and any where an agent runs; each one's
+//!   foreground process and its status records' reporters (checking the
+//!   reporter's process name as well as its pid, so a reused pid doesn't
+//!   refuse an unrelated tree).
+//! - The tailnet listener can't tell which remote process is calling and
+//!   stays as it is (`server::owner_only` checks the Tailscale login).
+//! - Descent is read from the process table (`ps`), at the moment of the
+//!   call. Detached processes, fresh panes started through `rex` or `hc`,
+//!   Herdr terminals (which report no pid), and tailnet calls from a
+//!   worker Mac remain outside this check (see `docs/security.md`).
+//!
+//! `worker::local::Peer` re-exports this one, so the agent's routes (M2-C,
+//! V15) read the same peer.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::json;
+
+use crate::hub::Shared;
+
+/// A connection's peer on the socket: its process and user, from the kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: Option<i32>,
+    pub uid: Option<u32>,
+}
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        match stream.io().peer_cred() {
+            Ok(c) => Peer { pid: c.pid(), uid: Some(c.uid()) },
+            Err(_) => Peer::default(),
+        }
+    }
+}
+
+/// A connection's endpoints on the loopback HTTP listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpPeer {
+    pub peer: SocketAddr,
+    pub local: SocketAddr,
+}
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for TcpPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        let peer = *stream.remote_addr();
+        let local = stream.io().local_addr().unwrap_or(peer);
+        TcpPeer { peer, local }
+    }
+}
+
+/// Marks a request that came on the socket, apart from how it's served: a
+/// guarded request on the socket with no [`Peer`] to read is refused, so a
+/// socket served without one fails closed, never open.
+#[derive(Clone, Copy, Debug)]
+pub struct OnSocket;
+
+/// Serve `app` on the socket, each request knowing its peer.
+pub async fn serve(listener: tokio::net::UnixListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).await
+}
+
+/// Serve `app` on the loopback TCP listener, each request knowing its endpoints.
+pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app.into_make_service_with_connect_info::<TcpPeer>()).await
+}
+
+/// What a guarded route does, so its refusal says why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guarded {
+    Prompt,
+    Settings,
+}
+
+impl Guarded {
+    fn agent_message(self) -> &'static str {
+        match self {
+            Guarded::Prompt => AGENT_ANSWER,
+            Guarded::Settings => AGENT_SETTINGS,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Guarded::Prompt => "answer",
+            Guarded::Settings => "Settings change",
+        }
+    }
+}
+
+/// Whether a request answers a permission prompt: `POST` to a docket's
+/// approve, deny or pick, or to an answer by binding (§9.2, M2-D).
+pub fn answers_a_prompt(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["", "api", "dockets", _, "approve" | "deny" | "pick"] | ["", "api", "v1", "bindings", _, "answer"])
+}
+
+/// Whether a request writes Settings: `POST` to `/api/settings*` writes,
+/// `/api/build/settings` or `/api/review/settings`.
+pub fn writes_settings(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "settings"]
+            | ["", "api", "settings", "doc"]
+            | ["", "api", "settings", "doc", "reset"]
+            | ["", "api", "settings", "migrate"]
+            | ["", "api", "settings", "history", "restore"]
+            | ["", "api", "build", "settings"]
+            | ["", "api", "review", "settings"]
+    )
+}
+
+/// Whether a request must not come from an agent.
+pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
+    if answers_a_prompt(method, path) {
+        Some(Guarded::Prompt)
+    } else if writes_settings(method, path) {
+        Some(Guarded::Settings)
+    } else {
+        None
+    }
+}
+
+/// One process belonging to an agent pane on this Mac. A record's reporter
+/// carries its process name (`mirror::Owner.name`) so a reused pid doesn't
+/// refuse an unrelated tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProc {
+    pub pane: String,
+    pub name: Option<String>,
+}
+
+/// This Mac's agent panes' processes, by pid, each with its pane: what a
+/// caller mustn't descend from. Read under the hub lock, used off it.
+pub fn agent_pids(core: &crate::hub::Core) -> BTreeMap<u32, AgentProc> {
+    let held = core.runs.worker.as_ref().map(|w| w.partition.blocks()).unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for (block, pane) in &core.mirror.panes {
+        // Another machine's pane runs nothing on this one.
+        if pane.host.is_some() {
+            continue;
+        }
+        if !(core.agents.by_block.contains_key(block) || held.contains(block) || pane.is_agent()) {
+            continue;
+        }
+        let label = if pane.label.is_empty() { block.clone() } else { pane.label.clone() };
+        if let Some(pid) = pane.pid {
+            out.insert(pid, AgentProc { pane: label.clone(), name: None });
+        }
+        for r in pane.records.values() {
+            if let Some(o) = &r.owner {
+                let name = (!o.name.is_empty()).then(|| o.name.clone());
+                out.entry(o.pid).or_insert_with(|| AgentProc { pane: label.clone(), name });
+            }
+        }
+    }
+    out
+}
+
+/// One row of the process table: its parent pid and command name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub ppid: u32,
+    pub comm: String,
+}
+
+/// Run a short diagnostic command (`ps` or `lsof`), waiting at most a second.
+fn run_brief(program: &str, args: &[&str]) -> anyhow::Result<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut out = child.stdout.take().ok_or_else(|| anyhow::anyhow!("{program} gave no output"))?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let t = std::time::Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(st) if st.success() => break,
+            Some(st) => anyhow::bail!("{program} ended {st}"),
+            None if t.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(5)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("{program} took more than a second");
+            }
+        }
+    }
+    Ok(reader.join().unwrap_or_default())
+}
+
+/// The process table, pid to parent pid and command, from `ps` (a second at most).
+fn processes() -> anyhow::Result<BTreeMap<u32, Proc>> {
+    Ok(table(&run_brief("ps", &["-A", "-o", "pid=,ppid=,comm="])?))
+}
+
+/// `ps -o pid=,ppid=,comm=`'s lines as a map; a line that doesn't read is skipped.
+pub fn table(text: &str) -> BTreeMap<u32, Proc> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid_s, rest) = split_token(l)?;
+            let (ppid_s, comm) = split_token(rest)?;
+            Some((pid_s.parse().ok()?, Proc { ppid: ppid_s.parse().ok()?, comm: comm.trim().to_string() }))
+        })
+        .collect()
+}
+
+fn split_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(i) => Some((&s[..i], &s[i..])),
+        None => Some((s, "")),
+    }
+}
+
+/// The short name of a process from `ps -o comm=` (path and login `-` stripped).
+fn comm_name(comm: &str) -> &str {
+    let base = comm.rsplit('/').next().unwrap_or(comm);
+    base.strip_prefix('-').unwrap_or(base).trim()
+}
+
+fn owner_matches(expected: Option<&str>, comm: &str) -> bool {
+    match expected {
+        None => true,
+        Some(want) => !comm.is_empty() && (comm_name(comm) == want || comm == want),
+    }
+}
+
+/// What walking `pid` up the process table found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerCheck {
+    /// `pid` itself or an ancestor belongs to this agent pane.
+    Agent(String),
+    /// `pid` isn't in the process table (for example, it connected, forked, and exited).
+    NotFound,
+    /// `pid` is in the process table and walks up to pid 1 without hitting an agent.
+    Other,
+}
+
+/// Check whether `pid` descends from an agent pane (itself included): its
+/// parents walked up the table to the first process (launchd's 1). A `pid`
+/// missing from `procs` returns [`PeerCheck::NotFound`].
+pub fn descends(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> PeerCheck {
+    if pid == 0 || !procs.contains_key(&pid) {
+        return PeerCheck::NotFound;
+    }
+    let mut p = pid;
+    for _ in 0..256 {
+        if let Some(agent) = agents.get(&p) {
+            let comm = procs.get(&p).map_or("", |x| x.comm.as_str());
+            if owner_matches(agent.name.as_deref(), comm) {
+                return PeerCheck::Agent(agent.pane.clone());
+            }
+        }
+        match procs.get(&p) {
+            Some(proc) if proc.ppid > 1 && proc.ppid != p => p = proc.ppid,
+            _ => return PeerCheck::Other,
+        }
+    }
+    PeerCheck::Other
+}
+
+// ---- loopback TCP port -> pid ------------------------------------------------------------
+
+/// Parse `lsof -nP -iTCP@... -sTCP:ESTABLISHED -F pn` output for the client
+/// pids whose socket goes from `peer` to `local`.
+pub fn parse_lsof_pids(text: &str, peer: SocketAddr, local: SocketAddr) -> Vec<u32> {
+    let want = format!("{peer}->{local}");
+    let mut pid: Option<u32> = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse().ok();
+        } else if let Some(name) = line.strip_prefix('n')
+            && name == want
+            && let Some(p) = pid
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Format an IPv4 or IPv6 loopback socket address as Linux `/proc/net/tcp{,6}` does.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn proc_net_addr(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let n = u32::from_ne_bytes(v4.ip().octets());
+            format!("{n:08X}:{:04X}", v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let b = v6.ip().octets();
+            let mut hex = String::with_capacity(32);
+            for &chunk in b.as_chunks::<4>().0 {
+                let w = u32::from_ne_bytes(chunk);
+                hex.push_str(&format!("{w:08X}"));
+            }
+            format!("{hex}:{:04X}", v6.port())
+        }
+    }
+}
+
+/// Parse `/proc/net/tcp` (or `tcp6`) for the socket inode whose local address
+/// is `peer` and remote address is `local` in ESTABLISHED (`01`) state.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn parse_proc_net_inode(text: &str, peer: SocketAddr, local: SocketAddr) -> Option<u64> {
+    let want_local = proc_net_addr(peer);
+    let want_remote = proc_net_addr(local);
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 10 && cols[1].eq_ignore_ascii_case(&want_local) && cols[2].eq_ignore_ascii_case(&want_remote) && cols[3] == "01" {
+            let inode: u64 = cols[9].parse().ok()?;
+            if inode > 0 {
+                return Some(inode);
+            }
+        }
+    }
+    None
+}
+
+/// Map a loopback TCP connection's peer port to the pid(s) holding the client socket.
+#[cfg(target_os = "macos")]
+fn loopback_pids(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<Vec<u32>> {
+    let lsof = if std::path::Path::new("/usr/sbin/lsof").exists() { "/usr/sbin/lsof" } else { "lsof" };
+    let filter = match peer {
+        SocketAddr::V4(_) => format!("-iTCP@{}:{}", peer.ip(), peer.port()),
+        SocketAddr::V6(_) => format!("-iTCP@[{}]:{}", peer.ip(), peer.port()),
+    };
+    let out = run_brief(lsof, &["-nP", &filter, "-sTCP:ESTABLISHED", "-F", "pn"])?;
+    let pids = parse_lsof_pids(&out, peer, local);
+    if pids.is_empty() {
+        anyhow::bail!("lsof found no process owning {peer}->{local}");
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn loopback_pids(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<Vec<u32>> {
+    let path = if peer.is_ipv4() { "/proc/net/tcp" } else { "/proc/net/tcp6" };
+    let text = std::fs::read_to_string(path)?;
+    let inode = parse_proc_net_inode(&text, peer, local).ok_or_else(|| anyhow::anyhow!("{path} had no ESTABLISHED socket for {peer}->{local}"))?;
+    let target = format!("socket:[{inode}]");
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            if std::fs::read_link(fd.path()).ok().and_then(|p| p.to_str().map(str::to_string)).as_deref() == Some(target.as_str()) {
+                pids.push(pid);
+                break;
+            }
+        }
+    }
+    if pids.is_empty() {
+        anyhow::bail!("no /proc/<pid>/fd held {target}");
+    }
+    Ok(pids)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn loopback_pids(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<Vec<u32>> {
+    anyhow::bail!("loopback pid lookup isn't supported on this OS ({peer}->{local})")
+}
+
+/// Log a loopback mapping failure once per hub run so browsers and the Mac app
+/// aren't spammed or locked out.
+static LOOPBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_loopback_once(why: &str) {
+    if !LOOPBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        say!("prompts: couldn't map a loopback caller to its process, letting it through ({why})");
+    }
+}
+
+/// Check a loopback connection with injectable lookup functions (for tests):
+/// returns `Some((pid, pane))` if an agent owns the peer socket, or `None`
+/// (allowing the request, calling `on_fail` if mapping or `ps` failed).
+pub(crate) fn check_loopback_with(
+    peer: SocketAddr,
+    local: SocketAddr,
+    agents: &BTreeMap<u32, AgentProc>,
+    map: impl FnOnce(SocketAddr, SocketAddr) -> anyhow::Result<Vec<u32>>,
+    read_procs: impl FnOnce() -> anyhow::Result<BTreeMap<u32, Proc>>,
+    on_fail: impl FnOnce(&str),
+) -> Option<(u32, String)> {
+    let pids = match map(peer, local) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => {
+            on_fail(&format!("no process found for {peer}->{local}"));
+            return None;
+        }
+        Err(e) => {
+            on_fail(&format!("{e:#}"));
+            return None;
+        }
+    };
+    let procs = match read_procs() {
+        Ok(t) => t,
+        Err(e) => {
+            on_fail(&format!("ps failed: {e:#}"));
+            return None;
+        }
+    };
+    for pid in pids {
+        if let PeerCheck::Agent(pane) = descends(pid, &procs, agents) {
+            return Some((pid, pane));
+        }
+    }
+    None
+}
+
+/// The refusal, in the route's own shape: the owner API's `{"error":
+/// ApiError}` for `/api/v1/*`, the legacy `{"error": text, "code"}` else.
+fn refuse(path: &str, message: &str) -> Response {
+    if path.starts_with("/api/v1/") {
+        let e = crate::control::accept::api_error(crate::execution::codes::ErrorCode::Forbidden, message);
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();
+    }
+    (StatusCode::FORBIDDEN, Json(json!({ "error": message.trim_end_matches('.'), "code": "forbidden" }))).into_response()
+}
+
+/// The words for an agent's answer.
+pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you do.";
+/// The words for an agent's Settings change.
+pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
+
+/// The middleware on every listener: a prompt answer or Settings write from a
+/// process descending from an agent pane is refused on both the Unix socket
+/// (fail closed if peer or process table can't be read) and loopback HTTP
+/// (allow and log once if port-to-pid mapping fails). The tailnet listener has
+/// no local peer to read and passes.
+pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: Next) -> Response {
+    let Some(kind) = guarded(req.method(), req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_string();
+    let on_socket = req.extensions().get::<OnSocket>().is_some();
+
+    // 1. Unix socket: kernel peer credentials, fail closed.
+    if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<Peer>>().copied() {
+        let Some(pid) = peer.pid.and_then(|p| u32::try_from(p).ok()) else {
+            return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+        };
+        let agents = agent_pids(&shared.lock());
+        let found = tokio::task::spawn_blocking(move || processes().map(|t| descends(pid, &t, &agents))).await;
+        return match found {
+            Ok(Ok(PeerCheck::Other)) => next.run(req).await,
+            Ok(Ok(PeerCheck::Agent(pane))) => {
+                say!("prompts: refused a {} from process {pid}, which runs under {pane}'s agent", kind.noun());
+                refuse(&path, kind.agent_message())
+            }
+            Ok(Ok(PeerCheck::NotFound)) => {
+                say!("prompts: refused a {} from process {pid}, which is no longer in the process table", kind.noun());
+                refuse(&path, "Wheelhouse can't find the process that connected on its socket, so it doesn't take this request: try again, or use the app.")
+            }
+            Ok(Err(e)) => {
+                say!("prompts: couldn't read the processes to check who asks: {e:#}");
+                refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+            }
+            Err(e) => {
+                say!("prompts: the check of who asks stopped: {e}");
+                refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+            }
+        };
+    }
+
+    if on_socket {
+        return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+    }
+
+    // 2. Loopback HTTP: map peer TCP port to pid; allow and log once if mapping fails.
+    if let Some(ConnectInfo(tcp)) = req.extensions().get::<ConnectInfo<TcpPeer>>().copied()
+        && tcp.peer.ip().is_loopback()
+    {
+        let agents = agent_pids(&shared.lock());
+        let found = tokio::task::spawn_blocking(move || check_loopback_with(tcp.peer, tcp.local, &agents, loopback_pids, processes, log_loopback_once)).await;
+        return match found {
+            Ok(Some((pid, pane))) => {
+                say!("prompts: refused a loopback {} from process {pid}, which runs under {pane}'s agent", kind.noun());
+                refuse(&path, kind.agent_message())
+            }
+            Ok(None) => next.run(req).await,
+            Err(e) => {
+                log_loopback_once(&format!("check task stopped: {e}"));
+                next.run(req).await
+            }
+        };
+    }
+
+    // 3. Tailnet listener (or test router without ConnectInfo): passes.
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests;

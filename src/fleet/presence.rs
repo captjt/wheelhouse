@@ -64,8 +64,9 @@ pub struct Presence {
     /// When a call to it last didn't connect: asleep, or off the network.
     pub asleep_at: Option<i64>,
     /// When its `hello` was last asked again because the servers it names
-    /// as its own changed since (`servers_v`).
+    /// as its own changed since (`servers_v`), and the mark it said then.
     rehello_at: Option<i64>,
+    rehello_for: Option<String>,
 }
 
 /// How long a Mac is quiet before your phone hears it's asleep with asks
@@ -462,7 +463,9 @@ pub async fn watch(shared: Shared, node: String) {
 }
 
 /// Whether `node`'s presence says its own servers changed since the
-/// `hello` this hub holds, and it's been a minute since it was asked again.
+/// `hello` this hub holds: asked again at once for a mark it hadn't said
+/// when last asked, and at most once a minute for the same one (a peer
+/// whose `hello` and presence keep disagreeing isn't asked each poll).
 fn stale_hello(core: &mut Core, node: &str, said: Option<&str>) -> bool {
     let Some(said) = said else { return false };
     let held = super::store::peers(core.store.conn())
@@ -476,10 +479,11 @@ fn stale_hello(core: &mut Core, node: &str, said: Option<&str>) -> bool {
     }
     let now = link::now_ms();
     let p = core.link.presence.entry(node.to_string()).or_default();
-    if p.rehello_at.is_some_and(|t| now.saturating_sub(t) < 60_000) {
+    if p.rehello_for.as_deref() == Some(said) && p.rehello_at.is_some_and(|t| now.saturating_sub(t) < 60_000) {
         return false;
     }
     p.rehello_at = Some(now);
+    p.rehello_for = Some(said.to_string());
     true
 }
 
@@ -508,6 +512,23 @@ mod tests {
         assert!(!stale_hello(&mut core, "studio", Some("bb")), "once a minute");
         core.link.presence.get_mut("studio").unwrap().rehello_at = Some(link::now_ms() - 61_000);
         assert!(stale_hello(&mut core, "studio", Some("bb")));
+    }
+
+    /// Its servers changed again within the minute (its Rex read a moment
+    /// after its own names): that's asked about at once, not a minute
+    /// later, so this hub keeps off the peer's Rex as soon as it says so
+    /// (the fleet e2e's "mbp still follows the studio's Rex", M1-F).
+    #[test]
+    fn a_mark_said_since_the_last_ask_is_asked_about_at_once() {
+        let mut core = crate::hub::test_core();
+        let peer = super::super::store::Peer { node: "studio".into(), url: "http://127.0.0.1:9".into(), hello: Some(json!({ "servers_v": "aa" })), ..Default::default() };
+        super::super::store::peer_put(core.store.conn(), &peer).unwrap();
+        assert!(stale_hello(&mut core, "studio", Some("bb")));
+        // Its hello answered "bb"; then it names its Rex too: "cc".
+        let peer = super::super::store::Peer { hello: Some(json!({ "servers_v": "bb" })), ..peer };
+        super::super::store::peer_put(core.store.conn(), &peer).unwrap();
+        assert!(stale_hello(&mut core, "studio", Some("cc")), "a new mark, at once");
+        assert!(!stale_hello(&mut core, "studio", Some("cc")), "the same one again, once a minute");
     }
 
     #[test]

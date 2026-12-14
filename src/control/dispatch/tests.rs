@@ -5,6 +5,9 @@
 //! move's cancel (A20), and §7.2's grep.
 
 use super::*;
+
+/// M3-B's tests of the pass, its rechecks, the withdraw and the run edges.
+pub(crate) mod m3;
 use crate::control::admit::tests::{commands, entries, kinds, running};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -31,12 +34,26 @@ impl World {
     }
 
     pub(crate) fn edit(&self, f: impl FnOnce(&mut Value)) {
+        self.locked(|| {
+            let mut v = self.read();
+            f(&mut v);
+            v
+        });
+    }
+
+    /// The whole world, written under fake-rex's lock, as `edit` writes:
+    /// a fake-rex edit under way (its read, then its write) can't write
+    /// the world it read over this one.
+    pub(crate) fn put(&self, v: Value) {
+        self.locked(|| v);
+    }
+
+    fn locked(&self, f: impl FnOnce() -> Value) {
         let lock = PathBuf::from(format!("{}.lock", self.0.display()));
         while std::fs::create_dir(&lock).is_err() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut v = self.read();
-        f(&mut v);
+        let v = f();
         // Whole or not at all, as fake-rex writes it: a read never sees half.
         let tmp = PathBuf::from(format!("{}.edit", self.0.display()));
         std::fs::write(&tmp, v.to_string()).unwrap();
@@ -61,12 +78,51 @@ impl World {
     }
 }
 
-/// End a program a fake-rex pane runs; never a pid above 99,999 (fake-rex's shells).
-fn kill9(pid: u64) {
-    if pid > 99_999 {
+/// Whether a `ps -ww -o ucomm=,args=` line names a stand-in pane program
+/// owned by `owner` (`wh __activate`, `sleep`, `claude`, or a test `/bin/sh`
+/// running one, with `owner` in its args) and never an unrelated process or
+/// real `claude` that reused the pid (R3-2, S3, N2).
+fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
+    let line = ps_line.trim();
+    let Some((comm, args)) = line.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let args = args.trim_start();
+    let Some(owner) = owner.to_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let owned = args.contains(&format!("{owner}/")) || args.split_whitespace().any(|t| t == owner);
+    if !owned {
+        return false;
+    }
+    let base = comm.rsplit('/').next().unwrap_or("");
+    match base {
+        "sleep" | "claude" => true,
+        "wh" => args.split_whitespace().any(|a| a == "__activate"),
+        "sh" => args.contains("sleep") || args.contains("/bin/claude"),
+        _ => false,
+    }
+}
+
+/// End a program a fake-rex pane runs (R3-2, S3, N2). Never a pid above
+/// 99,999 (fake-rex's synthetic shell pids), and only when a single `ps`
+/// call (`ucomm=,args=`, avoiding macOS 16-column path truncation of `comm=`)
+/// shows it still runs a stand-in pane program owned by `owner`.
+pub(crate) fn kill_pane_pid(pid: u64, owner: &Path) {
+    if pid == 0 || pid > 99_999 {
         return;
     }
-    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    let id = pid.to_string();
+    let Ok(out) = std::process::Command::new("ps").args(["-ww", "-o", "ucomm=,args=", "-p", &id]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    if !is_pane_program(&String::from_utf8_lossy(&out.stdout), owner) {
+        return;
+    }
+    let _ = std::process::Command::new("kill").arg("-9").arg(id).status();
 }
 
 /// A scratch hub with its embedded worker, as `wh serve` runs them: its own
@@ -91,7 +147,7 @@ impl Drop for Scratch {
         }
         for b in self.world.blocks(None) {
             if let Some(pid) = b["pid"].as_u64() {
-                kill9(pid);
+                kill_pane_pid(pid, &self.dir.0);
             }
         }
         // What opened on a Rex host is remembered process-wide as that
@@ -129,8 +185,14 @@ impl Scratch {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         // The agent: says where it ran and with what, then waits as one does.
+        let sleep_bin = bin.join("sleep");
+        std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
         let agent = bin.join("claude");
-        std::fs::write(&agent, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec sleep 600\n", dir.0.join("ran").display())).unwrap();
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{}'\nexec '{}' 600\n", dir.0.join("ran").display(), sleep_bin.display()),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let world_path = dir.0.join("world.json");
@@ -653,8 +715,19 @@ fn submit_refuses_what_m1_cant_run() {
     let mut r = raw(json!({ "mode": "auto" }));
     r.requires.insert("gpu".into());
     assert_eq!(submit(&shared, &Submitter::Owner, r, Origin::Api, PolicyInput::start()).unwrap_err().code, ErrorCode::UnsupportedFeature);
+    // A folder is on one Mac (§18.5); a pool nobody defined is refused before accept.
     let e = submit(&shared, &Submitter::Owner, raw(json!({ "mode": "pool", "pool": "yard:rex-claude" })), Origin::Api, PolicyInput::start()).unwrap_err();
-    assert!(e.code == ErrorCode::InvalidSpec && e.message.contains("no pools yet"), "{e:?}");
+    assert!(e.code == ErrorCode::InvalidSpec && e.message.contains("A folder is on one Mac"), "{e:?}");
+    let mut git = raw(json!({ "mode": "pool", "pool": "gpu" }));
+    git.spec.workspace = WorkspaceSpec::Git {
+        repo: "acme/api".into(),
+        base: None,
+        head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+        mode: IsolationMode::Isolated,
+        lineage: None,
+    };
+    let e = submit(&shared, &Submitter::Owner, git, Origin::Api, PolicyInput::start()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (ErrorCode::InvalidSpec, "There's no pool `gpu`."));
     assert_eq!(cs::runs_on(shared.lock().store.conn(), "D-1").unwrap().len(), 0);
 }
 
@@ -1189,6 +1262,230 @@ fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
     core.runs.set_uncertain(acc.run);
     cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "R2: ended in the queue");
-    let _ = pass(&mut core);
+    let shared = Shared::new(core);
+    let _ = pass(&shared);
+    let mut core = shared.lock();
     assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
+}
+
+// ==== M1-F: T12, a cancel at every phase ====
+
+/// The phases T12 cancels at (M1-F's brief, item 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum T12 {
+    Queued,
+    Offered,
+    Reserved,
+    Preparing,
+    /// Starting, the wrapper registered and waiting: its Activate withheld
+    /// while the docket is held (A10).
+    Waiting,
+    /// Starting after its Activate was issued, before the exec.
+    Activated,
+    Running,
+    /// Unknown: the create's outcome uncertain (A9).
+    Unknown,
+    Quarantined,
+}
+
+/// T12 (§14.2): a cancel at every phase, with `keep_pane` and `close_pane`,
+/// against the control plane, the embedded worker's answers played as §8
+/// gives them. Each run ends exactly once, `canceled`, and the pane is
+/// asked for as §7.3 says:
+/// - queued: R2, at once, with no runtime call;
+/// - offered to activated, and unknown: A20, then the worker's
+///   `Stopped {never_started}` (A21). An agent that never ran has nothing
+///   to keep, so its Cancel says `close_pane` either way, but for an
+///   unknown one, whose agent may run;
+/// - running, `keep_pane`: ended in the cancel's own commit (A19t, N3),
+///   the worker told to settle, never to close; `close_pane`: the worker
+///   closes it, and the tracker ends it as it goes (A19t);
+/// - quarantined: refused (A27 and A28 resolve it), and the owner's
+///   mark-lost then ends it once, `lost`.
+///
+/// A second cancel of the ended run is `already_ended`. Only an agent that
+/// ran has a claim and a release, one each.
+#[test]
+fn t12_a_cancel_at_every_phase_ends_once() {
+    use crate::control::admit::tests::{bound, core, offer, registered, reserved_and_prepared, send, spec_a, submission};
+    use crate::execution::wire::{EventBody, WorkspaceDisposition};
+    let phases = [T12::Queued, T12::Offered, T12::Reserved, T12::Preparing, T12::Waiting, T12::Activated, T12::Running, T12::Unknown, T12::Quarantined];
+    let mut i = 0;
+    for at in phases {
+        for pane in [Pane::Keep, Pane::Close] {
+            i += 1;
+            let what = format!("T12 {at:?}, {pane:?}");
+            let req = format!("{:032x}", 0x7120_0000_u64 + i);
+            let block = format!("block:t12-{i}");
+            let mut core = core();
+            let (acc, me) = match at {
+                T12::Queued => (accept::submit_in(&mut core, &submission(spec_a(), &req)).unwrap(), None),
+                T12::Offered | T12::Reserved | T12::Preparing => {
+                    let acc = accept::submit_in(&mut core, &submission(spec_a(), &req)).unwrap();
+                    let a = offer(&mut core, acc.run);
+                    let me = a.attempt_ref();
+                    if at != T12::Offered {
+                        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }]);
+                    }
+                    if at == T12::Preparing {
+                        send(&mut core, me, &[EventBody::Preparing { lease_ms: 60_000 }]);
+                    }
+                    (acc, Some(me))
+                }
+                T12::Waiting => {
+                    let (acc, me, bind) = reserved_and_prepared(&mut core, &req);
+                    core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "T12" })).unwrap();
+                    send(&mut core, me, &[bound(&bind, &block), EventBody::Registered { binding: bind.binding, block: block.clone() }]);
+                    assert!(!commands(&core).iter().any(|c| matches!(c.body, Command::Activate(_))), "{what}: withheld");
+                    (acc, Some(me))
+                }
+                T12::Activated => {
+                    let (acc, me, _, _) = registered(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+                T12::Running => {
+                    let (acc, me, _) = running(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+                T12::Unknown => {
+                    let (acc, me, bind) = reserved_and_prepared(&mut core, &req);
+                    send(&mut core, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "the reply was lost".into() }]);
+                    (acc, Some(me))
+                }
+                T12::Quarantined => {
+                    let (acc, me) = crate::control::api::tests::quarantined(&mut core, &req, &block);
+                    (acc, Some(me))
+                }
+            };
+            let want = match (at, me) {
+                (T12::Queued, _) => AttemptPhase::Ended,
+                (_, Some(me)) => cs::attempt(core.store.conn(), me).unwrap().unwrap().phase,
+                _ => unreachable!(),
+            };
+            let expected = match at {
+                T12::Queued => AttemptPhase::Ended,
+                T12::Offered => AttemptPhase::Offered,
+                T12::Reserved => AttemptPhase::Reserved,
+                T12::Preparing => AttemptPhase::Preparing,
+                T12::Waiting | T12::Activated => AttemptPhase::Starting,
+                T12::Running => AttemptPhase::Running,
+                T12::Unknown => AttemptPhase::Unknown,
+                T12::Quarantined => AttemptPhase::Quarantined,
+            };
+            assert_eq!(want, expected, "{what}: at its phase");
+            let before = commands(&core).len();
+            let res = cancel_locked(&mut core, &Submitter::Owner, acc.run, cancel_req(None, pane));
+            let sent: Vec<Command> = commands(&core).into_iter().skip(before).map(|c| c.body).collect();
+            let cancels: Vec<&wire::Cancel> = sent.iter().filter_map(|c| if let Command::Cancel(x) = c { Some(x) } else { None }).collect();
+            let mut outcome = Outcome::Canceled;
+            match at {
+                T12::Queued => {
+                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: R2");
+                    assert!(sent.is_empty(), "{what}: no runtime call");
+                }
+                T12::Running if pane == Pane::Keep => {
+                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: ended in its commit (N3)");
+                    assert!(cancels.is_empty(), "{what}: the worker isn't asked to stop it");
+                    assert!(sent.iter().any(|c| matches!(c, Command::Settle(s) if s.outcome == Outcome::Canceled)), "{what}: Settle");
+                    assert!(!core.agents.by_block.contains_key(&block), "{what}: the tracker let it go, the pane kept");
+                }
+                T12::Running => {
+                    assert_eq!(res.unwrap().status, RunStatus::Stopping, "{what}: A20");
+                    assert!(cancels.len() == 1 && cancels[0].close_pane, "{what}: {cancels:?}");
+                    // The worker closes it; the tracker ends it as it goes.
+                    crate::agents::gone_for_good(&mut core, &block);
+                }
+                T12::Quarantined => {
+                    let e = res.unwrap_err();
+                    assert_eq!(e.code, ErrorCode::InvalidState, "{what}: {e:?}");
+                    assert!(sent.is_empty(), "{what}");
+                    assert_ne!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Ended, "{what}: not by a cancel");
+                    // The owner marks it lost (A28), as the refusal says.
+                    let me = me.unwrap();
+                    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                        let (r, a) = (cs::run(tx.conn(), acc.run)?.unwrap(), cs::attempt(tx.conn(), me)?.unwrap());
+                        let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).unwrap();
+                        let fx = Effects {
+                            end: Some(admit::End::new(Outcome::Lost, ReasonCode::Lost)),
+                            by: Some(s.owner().to_string()),
+                            hold: true,
+                            release: Some(json!({ "reason": "marked lost", "block": block })),
+                            ..Default::default()
+                        };
+                        admit::apply(tx, s, &r, &a, step, fx)
+                    })
+                    .unwrap();
+                    outcome = Outcome::Lost;
+                }
+                _ => {
+                    assert_eq!(res.unwrap().status, RunStatus::Stopping, "{what}: A20");
+                    let close = pane == Pane::Close || at != T12::Unknown;
+                    assert!(cancels.len() == 1 && cancels[0].close_pane == close, "{what}: close_pane {close}: {cancels:?}");
+                    send(&mut core, me.unwrap(), &[EventBody::Stopped { never_started: true, process_gone: false, workspace: WorkspaceDisposition::Released }]);
+                }
+            }
+            let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+            assert_eq!((r.status, r.outcome), (RunStatus::Ended, Some(outcome)), "{what}: the run");
+            if let Some(me) = me {
+                let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
+                assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(outcome)), "{what}: the attempt");
+            }
+            let e = entries(&core, &acc.docket);
+            assert_eq!(e.iter().filter(|x| x.kind == "observed" && x.data["event"] == "ended").count(), 1, "{what}: one run ended");
+            let ran = at == T12::Running || at == T12::Quarantined;
+            let n = |k: &str| e.iter().filter(|x| x.kind == k).count();
+            assert_eq!((n("claim"), n("release")), if ran { (1, 1) } else { (0, 0) }, "{what}: claims and releases");
+            let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, cancel_req(None, pane)).unwrap_err();
+            assert_eq!(again.code, ErrorCode::AlreadyEnded, "{what}: ended once");
+        }
+    }
+}
+
+/// R3-2, S3, N2 (M1-F): `kill_pane_pid` checks both the pid's command and
+/// test ownership in one `ps` call before signaling it, so a reused pid never
+/// kills an unrelated process, a real `claude`, or another test's stand-in.
+#[test]
+fn r3_2_kill_pane_pid_checks_the_command_before_killing() {
+    let owner = Path::new("/tmp/wh-test-own");
+    assert!(is_pane_program("sleep /tmp/wh-test-own/bin/sleep 600", owner));
+    assert!(is_pane_program("sleep /tmp/wh-test-own/real/claude 3600", owner));
+    assert!(is_pane_program("wh /tmp/wh __activate --correlation c1 --socket /tmp/wh-test-own/w.sock", owner));
+    assert!(is_pane_program("sh /bin/sh -c exec /tmp/wh-test-own/bin/sleep 30", owner));
+    assert!(is_pane_program("sh /bin/sh /tmp/wh-test-own/bin/claude --arg", owner));
+    assert!(!is_pane_program("sleep /bin/sleep 600", owner), "unowned sleep");
+    assert!(!is_pane_program("claude /usr/local/bin/claude --resume x", owner), "real claude");
+    assert!(!is_pane_program("wh /tmp/wh __activate --correlation c1 --socket /tmp/wh-other/w.sock", owner), "other test wrapper");
+    assert!(!is_pane_program("sleep /tmp/wh-test-owner/bin/sleep 600", owner), "prefix collision");
+    assert!(!is_pane_program("bash /bin/bash scripts/fake-rex run /tmp/wh-test-own/world.json", owner));
+    assert!(!is_pane_program("jq jq -c . /tmp/wh-test-own/world.json", owner));
+    assert!(!is_pane_program("wh /tmp/wh serve /tmp/wh-test-own", owner));
+    assert!(!is_pane_program("cat /bin/cat /tmp/wh-test-own/f", owner));
+
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-killown-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    // An unrelated live process isn't killed.
+    let mut unrelated = std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    kill_pane_pid(u64::from(unrelated.id()), &dir.0);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(unrelated.try_wait().unwrap().is_none(), "unrelated process must not be killed");
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    // Even a bare `/bin/sleep` outside this test's dir isn't killed (S3).
+    let mut outsider = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    kill_pane_pid(u64::from(outsider.id()), &dir.0);
+    std::thread::sleep(Duration::from_millis(50));
+    let alive = outsider.try_wait().unwrap().is_none();
+    let _ = outsider.kill();
+    let _ = outsider.wait();
+    assert!(alive, "unowned /bin/sleep must not be killed");
+
+    // A stand-in pane program owned by this test dir IS killed.
+    let owned_sleep = dir.0.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &owned_sleep).unwrap();
+    let mut standin = std::process::Command::new(&owned_sleep).arg("60").spawn().unwrap();
+    kill_pane_pid(u64::from(standin.id()), &dir.0);
+    let status = standin.wait().unwrap();
+    assert!(!status.success(), "owned stand-in sleep should be killed");
 }

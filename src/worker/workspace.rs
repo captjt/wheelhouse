@@ -1175,7 +1175,6 @@ pub async fn run(w: Worker) {
 
 /// One worktree under `ws/`, for `wh worker status --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(not(test), allow(dead_code))] // M3-F's `wh worker status` (§23.4).
 pub struct WorkspaceStatus {
     /// Its reservation's workspace key (`git:<repo>:isolated:<run>.<n>`), if one names it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1199,7 +1198,6 @@ pub struct WorkspaceStatus {
 /// Every entry under `ws/`, read-only: the journal, the mirror and the
 /// folder, never a control plane (§23.4). Walks each one for its size, so
 /// it's blocking.
-#[cfg_attr(not(test), allow(dead_code))] // M3-F's `worker::status::status()` calls it (§23.4).
 pub fn list(w: &Worker) -> Result<Vec<WorkspaceStatus>> {
     let found = entries(&w.ws_root());
     let attempts: HashSet<AttemptRef> = found.iter().filter_map(|(n, _)| parse_attempt(n)).collect();

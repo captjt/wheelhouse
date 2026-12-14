@@ -37,6 +37,10 @@ suites=(
   "shared|7654|0|scripts/shared-e2e.sh"
   "hosts|7644|0|scripts/hosts-e2e.sh"
   "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
+  # T05's kill matrix: a scratch hub per fault point, a few at a time.
+  "t05|7750|0 1 2 3 4 5 6 7 8 9 10 11 12 13|scripts/t05-e2e.sh"
+  # Fleet v2's runs through the owner API and the CLI (T04 first).
+  "runs|7770|0 1 2|scripts/runs-e2e.sh"
   # Fleet v2's worker transport: a second hub's worker enrolls with the first (M2-A).
   "workers|7790|0 1|scripts/workers-e2e.sh"
 )
@@ -112,6 +116,15 @@ fi
 logs=$(mktemp -d "${TMPDIR:-/tmp}"/wh-e2e.XXXXXX)
 logs=${logs//\/\//\/}
 # Built once, here; the suites skip their own build when WH_E2E_BUILT is set.
+# The kill matrix (t05) also takes a build with fault points, kept as
+# target/release/faults/wh; then the plain build is put back (cargo keeps
+# both, so that's only a copy).
+for s in "${chosen[@]}"; do
+  [ "$(field "$s" 1)" = t05 ] || continue
+  cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
+  mkdir -p "$root/target/release/faults"
+  cp "$root/target/release/wh" "$root/target/release/faults/wh"
+done
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 export WH_E2E_BUILT=1
 
@@ -154,7 +167,9 @@ start() { # suite
   # set -m gives the suite its own process group, so stop_all can end all of it.
   set -m
   # shellcheck disable=SC2046 # the table's command, split into its words
-  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) >"$logs/$name.log" 2>&1 &
+  # No suite reads the terminal: a stray read stops its whole process group
+  # (SIGTTIN) and the run never ends.
+  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) <"/dev/null" >"$logs/$name.log" 2>&1 &
   set +m
   pids+=("$!")
   names+=("$name")

@@ -32,7 +32,7 @@ impl Clock for SystemClock {
 
 /// Both clocks moved by [`FakeClock::advance`] only: a test's or the
 /// simulator's (§29.3).
-#[cfg(test)]
+#[cfg(any(test, feature = "faults"))]
 pub struct FakeClock {
     /// Milliseconds since the clock was made.
     elapsed: std::sync::atomic::AtomicU64,
@@ -40,7 +40,7 @@ pub struct FakeClock {
     wall_start_ms: i64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "faults"))]
 impl FakeClock {
     /// A clock whose wall reads `wall_start` (RFC 3339) and whose monotonic
     /// clock reads 0, until it's advanced.
@@ -55,7 +55,7 @@ impl FakeClock {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "faults"))]
 impl Clock for FakeClock {
     fn mono_ms(&self) -> u64 {
         self.elapsed.load(std::sync::atomic::Ordering::SeqCst)

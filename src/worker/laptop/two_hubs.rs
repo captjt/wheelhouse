@@ -165,7 +165,7 @@ impl Laptop {
     pub(crate) fn quit(&self, block: &str) {
         let pid = self.panes().into_iter().find(|b| b["block_id"] == block).and_then(|b| b["pid"].as_u64()).expect("the pane runs a process");
         assert!(pid <= 99_999, "a real process");
-        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        crate::control::dispatch::tests::kill_pane_pid(pid, &self.s.dir.0);
     }
 }
 
@@ -422,7 +422,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     let own = v["block"].as_str().unwrap().to_string();
 
     // An ordinary unmanaged pane: an agent started by hand in B's Rex.
-    let pid = std::process::Command::new("sleep").arg("600").spawn().unwrap().id();
+    let pid = std::process::Command::new(b.s.dir.0.join("bin/sleep")).arg("600").spawn().unwrap().id();
     b.s.world.edit(|w| {
         let pane = json!({ "block_id": "block:hand", "label": "scratch", "process": "claude", "pid": pid, "cwd": work, "records": [] });
         let s = w["sessions"].as_array_mut().unwrap();
@@ -473,7 +473,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "session fork: {v}");
     h.until_a_phase(run, AttemptPhase::Ended).await;
     assert_eq!(a.attempt(run, 1).end_reason, Some(crate::execution::codes::ReasonCode::NewSession));
-    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    crate::control::dispatch::tests::kill_pane_pid(u64::from(pid), &b.s.dir.0);
 }
 
 /// T02 (remote), §15.2's M2-B row: a failed read on the laptop never
@@ -525,4 +525,27 @@ async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
     h.until_a_phase(run, AttemptPhase::Ended).await;
     assert_eq!(h.a_events(run, 1, "ended").iter().filter(|e| e["disposition"] == "admitted").count(), 1);
     assert_eq!(b.dockets(), dockets);
+}
+
+/// §20.3 (M3-F): a start on the laptop for a docket that's the Studio's
+/// goes there with its request ID; the Studio's admission answers 429, and
+/// the laptop's legacy route passes on that 429 and its wait, so `wh start`
+/// sends the same request again. Nothing starts on either Mac.
+#[tokio::test(flavor = "multi_thread")]
+async fn m3f_the_studios_429_reaches_the_laptops_start() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let h = TwoHubs::new("adm", json!({})).await;
+    let (a, b) = (&h.a, &h.b);
+    let off = crate::settings::registry::AdmissionSetting { submit_per_s: 1, submit_burst: 1, queued_max: 0, queued_per_project: 0 };
+    a.shared.admission().pin(off);
+    let _ = a.shared.admission().take("owner", 1, 1);
+    let panes = b.panes().len();
+    let work = b.s.work.to_string_lossy().into_owned();
+    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Ship the release notes" }), Some(&cs::new_id().hex())).await;
+    assert_eq!(status, 429, "{v}");
+    assert_eq!(v["code"], "admission_pressure");
+    assert!(v["error"].as_str().unwrap().contains("faster than Wheelhouse takes them"), "{v}");
+    let ms = v["retry_after_ms"].as_u64().unwrap();
+    assert!((1..=1250).contains(&ms), "{ms}");
+    assert_eq!((b.panes().len(), b.runs()), (panes, 0), "nothing started");
 }

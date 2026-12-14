@@ -23,7 +23,7 @@ import { useToast } from "./ui";
 // its permission prompt answered from here, by its binding, once per tap;
 // and the block on typing to it while a message may have gone in (T11).
 
-const followRuns = (c: Change) => c.runs.size > 0;
+const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 
 /**
  * A docket's agents that another Mac's worker drives: its live runs bound

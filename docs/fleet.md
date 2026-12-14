@@ -1144,6 +1144,7 @@ moving work, "Working state off the record"):
 | `exec_deliveries` | Node-local | Input sent to bindings, and how it went |
 | `exec_tokens` | Node-local | Run-scoped `wh` credentials, by hash only |
 | `exec_audit` | Node-local | Owner actions on workers, providers and invites |
+| `exec_canceled_lost` | Node-local | Attempts marked lost while their run was canceled: their panes still close (R5-1) |
 | `exec_record_outbox` | Node-local | Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet |
 | `exec_worker_keys` | Node-local | Every key a worker held, by enrollment: the control plane's own |
 | `exec_pools` | Node-local | Host pools the owner defined |

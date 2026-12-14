@@ -34,17 +34,41 @@ pub enum RunCmd {
         pi: bool,
         #[arg(long, add = complete::dockets())]
         docket: Option<String>,
-        #[arg(short = 'C', long, default_value = ".", value_hint = clap::ValueHint::DirPath)]
-        dir: String,
+        #[arg(short = 'C', long, value_hint = clap::ValueHint::DirPath)]
+        dir: Option<String>,
         #[arg(long)]
         title: Option<String>,
         /// The worker to run it on, by label or ID (wh workers ls).
-        #[arg(long, add = complete::workers(), conflicts_with = "auto")]
+        #[arg(long, add = complete::workers(), conflicts_with_all = ["auto", "pool"])]
         on: Option<String>,
-        /// Let the control plane place it. Without --on or --auto, it runs
-        /// on this Mac, where its folder is.
-        #[arg(long)]
+        /// Let the control plane place it. Without --on, --auto or --pool, a
+        /// folder runs on this Mac, where it is, and a Git workspace (--repo)
+        /// goes wherever it fits.
+        #[arg(long, conflicts_with = "pool")]
         auto: bool,
+        /// A pool to place it in (wh pools ls): a Git workspace only.
+        #[arg(long, add = complete::all_pools())]
+        pool: Option<String>,
+        /// A label the worker must have, or a feature it must offer (repeat it).
+        #[arg(long)]
+        requires: Vec<String>,
+        /// How soon it goes, against other work waiting: interactive (the
+        /// default), normal or background.
+        #[arg(long, value_parser = ["interactive", "normal", "background"])]
+        priority: Option<String>,
+        /// An isolated Git workspace in place of a folder: the repo
+        /// (owner/name), checked out at --head on the worker that takes it.
+        #[arg(long, requires = "head", conflicts_with = "dir")]
+        repo: Option<String>,
+        /// The commit to check out (a full SHA).
+        #[arg(long, requires = "repo")]
+        head: Option<String>,
+        /// The commit the work is measured from (a full SHA).
+        #[arg(long, requires = "repo")]
+        base: Option<String>,
+        /// Say where it would start, or why it would wait, and start nothing.
+        #[arg(long, conflicts_with_all = ["wait", "request_id"])]
+        preview: bool,
         /// The request's ID (32 hex): the same ID again answers the same
         /// run, never a second one. A new one by default.
         #[arg(long)]
@@ -56,10 +80,20 @@ pub enum RunCmd {
         /// The task, or - to read it from stdin.
         prompt: Option<String>,
     },
-    /// Runs: the live ones (--all: every one), newest first.
+    /// Runs: the live ones (--all: every one), newest first. A queued run
+    /// says why it waits.
     Ls {
         #[arg(long, add = complete::dockets())]
         docket: Option<String>,
+        /// A project: owner/name for a repo's runs, or a folder.
+        #[arg(long)]
+        project: Option<String>,
+        /// The runs whose current attempt is on this worker.
+        #[arg(long, add = complete::workers())]
+        worker: Option<String>,
+        /// Only the runs waiting to be placed.
+        #[arg(long, value_parser = ["queued"], conflicts_with = "all")]
+        status: Option<String>,
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -68,6 +102,15 @@ pub enum RunCmd {
     /// One run and its attempts. RUN is its alias (D-57/r1), its ID, or an
     /// 8-character prefix of it.
     Show {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Why a run waits, or where it went: each worker and pool it could go
+    /// to, eligible or why not, with its slots and score; the accounts'
+    /// permits; its place in the queue.
+    Why {
         #[arg(add = complete::runs())]
         run: String,
         #[arg(long)]
@@ -154,15 +197,48 @@ pub enum WorkersCmd {
         /// How many runs it takes at once (4 unless set).
         #[arg(long)]
         slots: Option<u32>,
-        /// A provider's pool (after M5).
-        #[arg(long)]
-        pool: Option<String>,
+        /// A host pool it joins (wh pools ls); repeat it for more.
+        #[arg(long = "pool", add = complete::pools())]
+        pools: Vec<String>,
+        /// A label it carries, which --requires matches; repeat it for more.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// A new key for a worker enrolled here already, proven by its old
+        /// one: on it, wh worker rotate takes the code (§19.4).
+        #[arg(long, conflicts_with = "provider")]
+        rotate: bool,
         /// Invite a provider instead of a host (after M5).
         #[arg(long)]
         provider: bool,
         /// How long the code lasts: `15m`, `90s`, `1h`.
         #[arg(long, default_value = "15m")]
         ttl: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change what a worker takes (§19.2): each option given replaces the
+    /// worker's own, and the rest is kept. A list option with nothing after
+    /// it clears that list.
+    Grant {
+        #[arg(add = complete::workers())]
+        worker: String,
+        /// Its host pools, comma-separated.
+        #[arg(long, value_delimiter = ',', num_args = 0.., add = complete::pools())]
+        pools: Option<Vec<String>>,
+        /// Its labels, which --requires matches, comma-separated.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        labels: Option<Vec<String>>,
+        /// Repos it takes runs for (`acme/*`), comma-separated; none: folders only.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        projects: Option<Vec<String>>,
+        /// The roles it takes (`agent,reviewer`), comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        roles: Option<Vec<String>>,
+        /// How many runs it takes at once.
+        #[arg(long)]
+        slots: Option<u32>,
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -196,6 +272,47 @@ pub enum WorkersCmd {
     },
 }
 
+/// `wh pools` (§19.6): host pools, the groups of workers a run can name.
+#[derive(Subcommand)]
+pub enum PoolsCmd {
+    /// The pools, with their members.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One pool: what it allows and who's in it.
+    Show {
+        #[arg(add = complete::all_pools())]
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a host pool, or change one: what's given replaces its own, the
+    /// rest is kept. Workers join it by a grant (wh workers grant --pools).
+    Set {
+        #[arg(add = complete::pools())]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Repos its runs may be for (`acme/*`), comma-separated; none: any.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        projects: Option<Vec<String>>,
+        /// The roles it takes (`agent,reviewer`), comma-separated; none: any.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        roles: Option<Vec<String>>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a host pool: refused while a worker, an unused invite or a
+    /// live run names it.
+    Rm {
+        #[arg(add = complete::pools())]
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// `wh worker` (§9.5): this Mac's worker, as another control plane's.
 #[derive(Subcommand)]
 pub enum WorkerCmd {
@@ -215,8 +332,22 @@ pub enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// What this Mac's worker is enrolled with, and how each link is.
+    /// This Mac's worker, from its own journal: each link, its Rex backend
+    /// and why, what it holds and runs, its isolated worktrees.
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give this worker a new key, proven by its old one, with a code from
+    /// `wh workers invite NAME --rotate` there (§19.4). It asks for the
+    /// code; `--code -` reads it from stdin.
+    Rotate {
+        /// Which control plane, by its ID (when there's more than one).
+        #[arg(long)]
+        control: Option<String>,
+        /// Only `-`: read the code from stdin. Without it, it's asked for.
+        #[arg(long)]
+        code: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -254,6 +385,7 @@ fn exit(code: i32, msg: Option<String>) -> anyhow::Error {
 }
 
 /// A hub's answer: its status and body.
+#[derive(Debug)]
 struct Answer {
     status: u16,
     body: Value,
@@ -331,7 +463,7 @@ pub fn new_id() -> String {
 
 pub fn run(cmd: RunCmd) -> Result<()> {
     match cmd {
-        RunCmd::Start { codex, agy, pi, docket, dir, title, on, auto, request_id, wait, json: json_out, prompt } => {
+        RunCmd::Start { codex, agy, pi, docket, dir, title, on, auto, pool, requires, priority, repo, head, base, preview, request_id, wait, json: json_out, prompt } => {
             let app = if codex {
                 "codex"
             } else if agy {
@@ -345,29 +477,52 @@ pub fn run(cmd: RunCmd) -> Result<()> {
                 Some("-") => crate::text_or_stdin(prompt.clone())?,
                 _ => prompt.unwrap_or_default(),
             };
-            let path = std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir);
-            let placement = match (on, auto) {
-                (Some(w), _) => json!({ "mode": "pin", "worker": worker_id(&w, json_out)? }),
-                (None, true) => json!({ "mode": "auto" }),
-                (None, false) => json!({ "mode": "this_device" }),
+            let workspace = match (&repo, &head) {
+                (Some(r), Some(h)) => {
+                    let mut w = json!({ "kind": "git", "repo": r.trim(), "head": h.trim(), "mode": "isolated" });
+                    if let Some(b) = &base {
+                        w["base"] = json!(b.trim());
+                    }
+                    w
+                }
+                _ => {
+                    let dir = dir.unwrap_or_else(|| ".".into());
+                    json!({ "kind": "folder", "path": std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) })
+                }
             };
+            let pin = match &on {
+                Some(w) => Some(worker_id(w, json_out)?),
+                None => None,
+            };
+            let placement = placement_of(pin.as_deref(), auto, pool.as_deref(), repo.is_some(), &requires);
             let target = match docket {
                 Some(d) => json!({ "kind": "docket", "docket": crate::normalize(&d) }),
                 None => json!({ "kind": "new_docket" }),
             };
-            let mut spec =
-                json!({ "v": 1, "target": target, "role": { "kind": "agent" }, "agent": { "app": app }, "workspace": { "kind": "folder", "path": path }, "placement": placement });
+            let mut spec = json!({ "v": 1, "target": target, "role": { "kind": "agent" }, "agent": { "app": app }, "workspace": workspace, "placement": placement });
             if !prompt.trim().is_empty() {
                 spec["prompt"] = json!({ "text": prompt });
             }
             if let Some(t) = title {
                 spec["title"] = json!(t);
             }
+            if let Some(p) = priority {
+                spec["priority"] = json!(p);
+            }
+            if preview {
+                return preview_run(&spec, json_out);
+            }
             let id = request_id.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_else(new_id);
             let body = json!({ "v": 1, "request_id": id, "spec": spec });
             // Its first 8 characters, whatever was typed (review r1, E7).
             let short: String = id.chars().take(8).collect();
-            let a = ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs"))?;
+            let a = busy_retry(
+                || ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs")),
+                &id,
+                true,
+                json_out,
+                |ms| std::thread::sleep(Duration::from_millis(ms)),
+            )?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }
@@ -387,7 +542,19 @@ pub fn run(cmd: RunCmd) -> Result<()> {
             }
             Ok(())
         }
-        RunCmd::Ls { docket, all, json: json_out } => ls(docket, all, json_out),
+        RunCmd::Ls { docket, project, worker, status, all, json: json_out } => ls(&Listing { docket, project, worker, queued: status.is_some(), all }, json_out),
+        RunCmd::Why { run, json: json_out } => {
+            let a = ask("GET", &format!("/api/v1/runs/{}/placement", seg(&run)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", why_text(&a.body));
+            }
+            Ok(())
+        }
         RunCmd::Show { run, json: json_out } => {
             let a = ask("GET", &format!("/api/v1/runs/{}", seg(&run)), &[], None, json_out, "")?;
             if !a.ok() {
@@ -410,6 +577,46 @@ pub fn run(cmd: RunCmd) -> Result<()> {
     }
 }
 
+/// How long `wh run start` and `wh start` keep sending a request that
+/// was answered 429 (§20.3).
+pub const BUSY_FOR: Duration = Duration::from_secs(30);
+
+/// How long a 429 asks to wait: `retry_after_ms` in the owner API's
+/// error, or in the legacy route's body.
+fn retry_ms(body: &Value) -> Option<u64> {
+    body["error"]["retry_after_ms"].as_u64().or_else(|| body["retry_after_ms"].as_u64())
+}
+
+/// §20.3: on a 429, wait what it asks and send the same request again (the
+/// same request ID), for up to [`BUSY_FOR`] in all, saying `Wheelhouse is
+/// busy: trying again in 6 s`. Still busy: exit 2 with the request ID.
+/// `has_request_id` is true for `wh run start` (which accepts `--request-id`)
+/// and false for `wh start` (which does not). Any other answer is the
+/// caller's. `wait` sleeps (a test's doesn't).
+fn busy_retry(mut send: impl FnMut() -> Result<Answer>, request: &str, has_request_id: bool, json_out: bool, mut wait: impl FnMut(u64)) -> Result<Answer> {
+    let mut waited = 0u64;
+    loop {
+        let a = send()?;
+        if a.status != 429 {
+            return Ok(a);
+        }
+        let ms = retry_ms(&a.body).unwrap_or(1000).max(1);
+        if Duration::from_millis(waited + ms) > BUSY_FOR {
+            if json_out {
+                println!("{}", a.body);
+            }
+            let short: String = request.chars().take(8).collect();
+            let next = if has_request_id { format!("Try again later with --request-id {request}") } else { "Run the same wh start command again later.".into() };
+            return Err(exit(2, (!json_out).then(|| format!("{}\nWheelhouse was busy for {} s: request {short} wasn't taken. {next}", a.message(), BUSY_FOR.as_secs()))));
+        }
+        if !json_out {
+            eprintln!("Wheelhouse is busy: trying again in {} s", ms.div_ceil(1000));
+        }
+        wait(ms);
+        waited += ms;
+    }
+}
+
 /// A worker's ID, from its label or ID.
 fn worker_id(w: &str, json_out: bool) -> Result<String> {
     let a = ask("GET", &format!("/api/v1/workers/{}", seg(w)), &[], None, json_out, "")?;
@@ -419,10 +626,46 @@ fn worker_id(w: &str, json_out: bool) -> Result<String> {
     Ok(a.body["worker"].as_str().unwrap_or_default().to_string())
 }
 
-fn ls(docket: Option<String>, all: bool, json_out: bool) -> Result<()> {
-    let mut q = format!("status={}&limit=200", if all { "all" } else { "live" });
-    if let Some(d) = &docket {
+/// What `wh run ls` asks for.
+pub struct Listing {
+    pub docket: Option<String>,
+    pub project: Option<String>,
+    pub worker: Option<String>,
+    pub queued: bool,
+    pub all: bool,
+}
+
+/// A project as `--project` takes it: a key as it is (`repo:…`,
+/// `folder:…`), a folder that's here as its path, else `owner/name`.
+pub fn project_arg(p: &str) -> String {
+    let p = p.trim();
+    if p.starts_with("repo:") || p.starts_with("folder:") {
+        return p.to_string();
+    }
+    let path = crate::paths::expand(p);
+    if p.starts_with(['/', '~', '.']) || path.is_dir() {
+        return format!("folder:{}", std::fs::canonicalize(&path).unwrap_or(path).to_string_lossy());
+    }
+    format!("repo:{p}")
+}
+
+fn ls(l: &Listing, json_out: bool) -> Result<()> {
+    let status = if l.queued {
+        "queued"
+    } else if l.all {
+        "all"
+    } else {
+        "live"
+    };
+    let mut q = format!("status={status}&limit=200");
+    if let Some(d) = &l.docket {
         q.push_str(&format!("&docket={}", seg(&crate::normalize(d))));
+    }
+    if let Some(p) = &l.project {
+        q.push_str(&format!("&project={}", seg(&project_arg(p))));
+    }
+    if let Some(w) = &l.worker {
+        q.push_str(&format!("&worker={}", seg(w)));
     }
     let mut runs: Vec<Value> = Vec::new();
     let mut elsewhere: Vec<Value> = Vec::new();
@@ -453,7 +696,16 @@ fn ls(docket: Option<String>, all: bool, json_out: bool) -> Result<()> {
         return Ok(());
     }
     if runs.is_empty() && elsewhere.is_empty() {
-        println!("{}", if all { "No runs yet." } else { "No live runs. wh run ls --all shows every one." });
+        println!(
+            "{}",
+            if l.queued {
+                "No runs waiting."
+            } else if l.all {
+                "No runs yet."
+            } else {
+                "No live runs. wh run ls --all shows every one."
+            }
+        );
     }
     for r in &runs {
         println!("{}", ls_line(r));
@@ -488,7 +740,12 @@ pub fn ls_line(r: &Value) -> String {
     };
     let at = r["updated_at"].as_str().unwrap_or_default();
     let when = at.get(..16).map(|t| t.replace('T', " ")).unwrap_or_default();
-    format!("{:<10} {:<18} {:<8} {:<8} {}", r["alias"].as_str().unwrap_or("?"), status, r["role"]["kind"].as_str().unwrap_or("?"), worker, when)
+    let line = format!("{:<10} {:<18} {:<8} {:<8} {}", r["alias"].as_str().unwrap_or("?"), status, r["role"]["kind"].as_str().unwrap_or("?"), worker, when);
+    // A queued run's WHY: its queue code's words (§23.1).
+    match r["queue"]["text"].as_str().filter(|_| r["status"] == "queued") {
+        Some(why) => format!("{line:<64} {why}"),
+        None => line,
+    }
 }
 
 fn current_attempt(r: &Value) -> Option<&Value> {
@@ -515,8 +772,12 @@ pub fn show_text(r: &Value) -> String {
     if r["desired"] == "cancel" && r["status"] != "ended" {
         out.push_str("    canceling\n");
     }
-    if let Some(t) = r["queue"]["text"].as_str() {
-        out.push_str(&format!("    waiting: {t}\n"));
+    // §23.1: the placement's one line and its stage (M3-B's `placement`);
+    // a run that has none says what its queue says.
+    match (r["placement"]["text"].as_str(), r["queue"]["text"].as_str()) {
+        (Some(t), _) => out.push_str(&format!("    {t} ({})\n", r["placement"]["stage"].as_str().unwrap_or("?").replace('_', " "))),
+        (None, Some(t)) => out.push_str(&format!("    waiting: {t}\n")),
+        (None, None) => {}
     }
     for a in r["attempts"].as_array().into_iter().flatten() {
         let mut line = format!("  {}  {}", s(&a["alias"]), words(&a["phase"]));
@@ -605,44 +866,174 @@ fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()
     }
 }
 
+/// `wh run start`'s placement (§3.2's `RawPlacement`): a pin (`--on`), a
+/// pool, `auto`; else `auto` for a Git workspace and this device for a
+/// folder (§24.1's default). `--requires` goes with any of them.
+pub fn placement_of(pin: Option<&str>, auto: bool, pool: Option<&str>, git: bool, requires: &[String]) -> Value {
+    let mut p = match (pin, pool) {
+        (Some(w), _) => json!({ "mode": "pin", "worker": w }),
+        (None, Some(pool)) => json!({ "mode": "pool", "pool": pool.trim() }),
+        (None, None) if auto || git => json!({ "mode": "auto" }),
+        (None, None) => json!({ "mode": "this_device" }),
+    };
+    let requires: Vec<&str> = requires.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+    if !requires.is_empty() {
+        p["requires"] = json!(requires);
+    }
+    p
+}
+
+/// `wh run start --preview` (§23.1): where the run would start, or why it
+/// would wait, from `POST /api/v1/placement/preview`; nothing is accepted.
+fn preview_run(spec: &Value, json_out: bool) -> Result<()> {
+    let a = ask("POST", "/api/v1/placement/preview", &[], Some(&json!({ "spec": spec })), json_out, "")?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    if json_out {
+        println!("{}", a.body);
+    } else {
+        print!("{}", why_text(&a.body));
+    }
+    Ok(())
+}
+
+/// An `Explanation` (§18.10) as `wh run why` and `--preview` print it: its
+/// one line and stage, each candidate (eligible or its reasons, slots,
+/// score, chosen), the accounts' permits, and its place in the queue.
+pub fn why_text(e: &Value) -> String {
+    let words = |v: &Value| v.as_str().unwrap_or_default().replace('_', " ");
+    let mut out = format!("{} ({})\n", e["text"].as_str().unwrap_or("?"), words(&e["stage"]));
+    for c in e["candidates"].as_array().into_iter().flatten() {
+        let mark = if c["chosen"] == true { "→" } else { " " };
+        let slots = match c["slots"].as_array() {
+            Some(s) if s.len() == 2 => format!("{} of {} slots used", s[0], s[1]),
+            _ => "no slot limit".into(),
+        };
+        let fit = if c["eligible"] == true {
+            format!("eligible · {slots} · score {}", c["score"])
+        } else {
+            let why: Vec<String> = c["reasons"].as_array().into_iter().flatten().map(words).collect();
+            format!("not eligible: {}", if why.is_empty() { "?".into() } else { why.join(", ") })
+        };
+        out.push_str(&format!("  {mark} {:<12} {:<6} {fit}\n", c["label"].as_str().unwrap_or("?"), c["kind"].as_str().unwrap_or("?")));
+    }
+    for p in e["permits"].as_array().into_iter().flatten() {
+        out.push_str(&format!("  account {}: {} of {} in use\n", p["account"].as_str().unwrap_or("?"), p["charged"], p["max"]));
+    }
+    if let Some(q) = e["queue"].as_object() {
+        let waited = q.get("waited_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
+        let ahead = q.get("ahead_in_flow").and_then(Value::as_u64).unwrap_or(0);
+        let (asked, now) = (q.get("priority").and_then(Value::as_str).unwrap_or("?"), q.get("effective").and_then(Value::as_str).unwrap_or("?"));
+        let aged = if asked == now { String::new() } else { format!(", aged to {now}") };
+        out.push_str(&format!("  queued {waited} s as {asked}{aged} · {ahead} ahead of it in its flow\n"));
+    }
+    out
+}
+
+/// Where a run is, as `follow` compares it: its status, its current
+/// attempt's phase, its outcome.
+fn follow_state(r: &Value) -> String {
+    let phase = current_attempt(r).and_then(|x| x["phase"].as_str()).unwrap_or("");
+    format!("{} {phase} {}", r["status"].as_str().unwrap_or(""), r["outcome"].as_str().unwrap_or(""))
+}
+
+/// What `follow` does with a run as it is now: go on, or end with an exit
+/// (none: done).
+fn follow_end(r: &Value, until_bound: bool, json_out: bool, run: &str) -> Option<Result<()>> {
+    let status = r["status"].as_str().unwrap_or("");
+    if status == "ended" {
+        return Some(match r["outcome"].as_str() {
+            Some("exited" | "completed") => Ok(()),
+            _ => Err(exit(4, None)),
+        });
+    }
+    if until_bound && matches!(status, "running" | "waiting" | "suspended" | "finishing") {
+        return Some(Ok(()));
+    }
+    if until_bound && status == "uncertain" {
+        let alias = r["alias"].as_str().unwrap_or(run);
+        return Some(Err(exit(3, (!json_out).then(|| format!("{alias}'s start is uncertain: wh run show {alias} says what Wheelhouse finds")))));
+    }
+    None
+}
+
+/// A cursor into the change feed for one docket's runs: a fresh
+/// snapshot's (§21.3), from its first page.
+fn feed_cursor(docket: &str, json_out: bool) -> Result<Option<String>> {
+    let a = ask("GET", &format!("/api/v1/snapshot?kinds=run&docket={}&limit=1", seg(docket)), &[], None, json_out, "")?;
+    Ok(a.ok().then(|| a.body["cursor"].as_str().map(str::to_string)).flatten())
+}
+
 /// Follow a run (§9.5): a line for each change, until it ends; with
-/// `until_bound`, until its agent runs (`--wait`).
+/// `until_bound`, until its agent runs (`--wait`). It reads the change
+/// feed (§21.8): a cursor from a fresh snapshot of its docket's runs, the
+/// run read once, then long polls of `kinds=run&docket=…`; a cursor that
+/// expired (410) takes a fresh snapshot. A hub without the feed is read
+/// every half second, as before.
 fn follow(run: &str, json_out: bool, until_bound: bool) -> Result<()> {
     let path = format!("/api/v1/runs/{}", seg(run));
-    let mut last = String::new();
-    loop {
-        let a = ask("GET", &path, &[], None, json_out, "")?;
-        if !a.ok() {
-            return Err(refused(&a, json_out));
-        }
-        let r = &a.body;
-        let phase = current_attempt(r).and_then(|x| x["phase"].as_str()).unwrap_or("");
-        let now = format!("{} {phase} {}", r["status"].as_str().unwrap_or(""), r["outcome"].as_str().unwrap_or(""));
-        if now != last {
-            if json_out {
-                println!("{r}");
-            } else {
-                println!("{}", ls_line(r));
-            }
-            last = now;
-        }
-        let status = r["status"].as_str().unwrap_or("");
-        let bound = matches!(status, "running" | "waiting" | "suspended" | "finishing");
-        if status == "ended" {
-            return match r["outcome"].as_str() {
-                Some("exited" | "completed") => Ok(()),
-                _ => Err(exit(4, None)),
-            };
-        }
-        if until_bound && bound {
-            return Ok(());
-        }
-        if until_bound && status == "uncertain" {
-            let alias = r["alias"].as_str().unwrap_or(run);
-            return Err(exit(3, (!json_out).then(|| format!("{alias}'s start is uncertain: wh run show {alias} says what Wheelhouse finds"))));
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    let first = ask("GET", &path, &[], None, json_out, "")?;
+    if !first.ok() {
+        return Err(refused(&first, json_out));
     }
+    let id = first.body["run"].as_str().unwrap_or(run).to_string();
+    let docket = first.body["docket"].as_str().unwrap_or_default().to_string();
+    let mut last = String::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        // (Re)start: a cursor, then the run as it is at or after it.
+        if cursor.is_none() {
+            cursor = feed_cursor(&docket, json_out)?;
+            let a = ask("GET", &path, &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if let Some(end) = follow_shown(&a.body, &mut last, until_bound, json_out, run) {
+                return end;
+            }
+            if cursor.is_none() {
+                // No feed here: read it again in a moment.
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        }
+        let c = cursor.clone().unwrap_or_default();
+        let a = ask("GET", &format!("/api/v1/changes?cursor={}&kinds=run&docket={}&wait_ms=25000", seg(&c), seg(&docket)), &[], None, json_out, "")?;
+        if a.status == 410 || !a.ok() {
+            // Expired (or the hub restarted on a copy): a fresh snapshot.
+            if !a.ok() && a.status != 410 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            cursor = None;
+            continue;
+        }
+        for ch in a.body["changes"].as_array().into_iter().flatten() {
+            let Some(obj) = ch["object"].as_object() else { continue };
+            if obj.get("run").and_then(Value::as_str) != Some(id.as_str()) {
+                continue;
+            }
+            if let Some(end) = follow_shown(&ch["object"], &mut last, until_bound, json_out, run) {
+                return end;
+            }
+        }
+        cursor = a.body["next"].as_str().map(str::to_string).or(Some(c));
+    }
+}
+
+/// One reading of the run in `follow`: printed when it moved, then
+/// whether that's the end.
+fn follow_shown(r: &Value, last: &mut String, until_bound: bool, json_out: bool, run: &str) -> Option<Result<()>> {
+    let now = follow_state(r);
+    if now != *last {
+        if json_out {
+            println!("{r}");
+        } else {
+            println!("{}", ls_line(r));
+        }
+        *last = now;
+    }
+    follow_end(r, until_bound, json_out, run)
 }
 
 pub fn workers(cmd: WorkersCmd) -> Result<()> {
@@ -662,7 +1053,9 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
             let ws = a.body["workers"].as_array().cloned().unwrap_or_default();
             if ws.is_empty() {
                 println!("No workers yet: this hub's own starts when it does.");
+                return Ok(());
             }
+            println!("{}", worker_header());
             for w in &ws {
                 println!("{}", worker_line(w));
             }
@@ -677,20 +1070,7 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
                 println!("{}", a.body);
                 return Ok(());
             }
-            let w = &a.body;
-            println!("{}", worker_line(w));
-            println!("    {} · trust {}", w["worker"].as_str().unwrap_or_default(), w["grant"]["trust"].as_str().unwrap_or("?"));
-            if let Some(c) = w["capabilities"].as_object() {
-                let agents: Vec<&str> = c.get("agents").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-                println!("    {} · {}", c.get("os").and_then(Value::as_str).unwrap_or("?"), agents.join(", "));
-            }
-            if let Some(at) = w["last_seen_at"].as_str() {
-                println!("    last heard {}", at.replace('T', " "));
-            }
-            for x in w["live"].as_array().into_iter().flatten() {
-                let pane = x["binding"]["block"].as_str().map(|b| format!(" · pane {b}")).unwrap_or_default();
-                println!("  {}  {}{pane}", x["alias"].as_str().unwrap_or("?"), x["phase"].as_str().unwrap_or("?").replace('_', " "));
-            }
+            print!("{}", worker_text(&a.body));
             Ok(())
         }
         _ => unreachable!("handled by workers_m2"),
@@ -700,7 +1080,7 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
 /// `wh workers invite|drain|undrain|revoke` (§9.5, M2).
 fn workers_m2(cmd: WorkersCmd) -> Result<()> {
     match cmd {
-        WorkersCmd::Invite { name, projects, roles, slots, pool, provider, ttl, json: json_out } => {
+        WorkersCmd::Invite { name, projects, roles, slots, pools, labels, rotate, provider, ttl, json: json_out } => {
             let ttl_s = duration_s(&ttl).ok_or_else(|| exit(2, Some(format!("{ttl} isn't a duration: say 15m, 90s or 1h"))))?;
             let mut grant = json!({});
             if !projects.is_empty() {
@@ -712,10 +1092,20 @@ fn workers_m2(cmd: WorkersCmd) -> Result<()> {
             if let Some(n) = slots {
                 grant["max_slots"] = json!(n);
             }
-            if let Some(p) = pool {
-                grant["pools"] = json!([p]);
+            if !pools.is_empty() {
+                grant["pools"] = json!(pools);
             }
-            let body = json!({ "label": name, "kind": if provider { "provider" } else { "host" }, "grant": grant, "ttl_s": ttl_s });
+            if !labels.is_empty() {
+                grant["labels"] = json!(labels);
+            }
+            let mut body = json!({ "label": name, "kind": if provider { "provider" } else { "host" }, "grant": grant, "ttl_s": ttl_s });
+            if rotate {
+                body["rotate"] = json!(true);
+                // A rotation keeps the worker's grant unless one is given (§19.4).
+                if body["grant"].as_object().is_some_and(|g| g.is_empty()) {
+                    body.as_object_mut().map(|b| b.remove("grant"));
+                }
+            }
             let a = ask("POST", "/api/v1/workers/invites", &[], Some(&body), json_out, "wh workers ls shows the workers")?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
@@ -726,6 +1116,21 @@ fn workers_m2(cmd: WorkersCmd) -> Result<()> {
             }
             print!("{}", invite_text(&name, &a.body));
             Ok(())
+        }
+        WorkersCmd::Grant { worker, pools, labels, projects, roles, slots, reason, json: json_out } => {
+            let mut grant = json!({});
+            for (k, v) in [("pools", pools), ("labels", labels), ("projects", projects), ("roles", roles)] {
+                if let Some(v) = v {
+                    grant[k] = json!(v.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+                }
+            }
+            if let Some(n) = slots {
+                grant["max_slots"] = json!(n);
+            }
+            if grant.as_object().is_some_and(|g| g.is_empty()) {
+                return Err(exit(2, Some("Say what to change: --pools, --labels, --projects, --roles or --slots.".into())));
+            }
+            worker_command_with(&worker, "grant", reason, Some(grant), json_out)
         }
         WorkersCmd::Drain { worker, reason, json: json_out } => worker_command(&worker, "drain", reason, json_out),
         WorkersCmd::Undrain { worker, reason, json: json_out } => worker_command(&worker, "undrain", reason, json_out),
@@ -740,6 +1145,11 @@ pub fn invite_text(name: &str, v: &Value) -> String {
     let until = v["expires_at"].as_str().map(|t| t.replace('T', " ")).unwrap_or_default();
     let server = v["control"]["endpoint"].as_str().filter(|e| !e.is_empty()).unwrap_or("https://<this Mac>.<tailnet>.ts.net:7500");
     let fp = v["control"]["fingerprint"].as_str().unwrap_or("?");
+    if v["rotates"].is_string() {
+        return format!(
+            "A new key for {name}, good until {until}:\n  {code}\nOn {name}: wh worker rotate\nIt asks for the code (or give --code - and pipe it in), and proves the new key with its old one. Its runs keep going. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
+        );
+    }
     format!(
         "Invite for {name}, good until {until}:\n  {code}\nOn {name}: wh worker enroll --server {server}\nIt asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is {fp}. The code is shown once: Wheelhouse keeps only its hash.\n"
     )
@@ -759,13 +1169,21 @@ pub fn duration_s(s: &str) -> Option<u64> {
 
 /// Drain, undrain or revoke, checked against the enrollment just read.
 fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: bool) -> Result<()> {
+    worker_command_with(worker, action, reason, None, json_out)
+}
+
+/// A worker command, with a grant's change when it's one (§19.2).
+fn worker_command_with(worker: &str, action: &str, reason: Option<String>, grant: Option<Value>, json_out: bool) -> Result<()> {
     let a = ask("GET", &format!("/api/v1/workers/{}", seg(worker)), &[], None, json_out, "")?;
     if !a.ok() {
         return Err(refused(&a, json_out));
     }
     let id = a.body["worker"].as_str().unwrap_or(worker).to_string();
     let enrollment = a.body["enrollment"].as_u64().unwrap_or(1);
-    let body = json!({ "command_id": new_id(), "action": action, "expected_enrollment": enrollment, "reason": reason });
+    let mut body = json!({ "command_id": new_id(), "action": action, "expected_enrollment": enrollment, "reason": reason });
+    if let Some(g) = grant {
+        body["grant"] = g;
+    }
     let a = ask("POST", &format!("/api/v1/workers/{}/commands", seg(&id)), &[], Some(&body), json_out, &format!("wh workers show {worker} shows it"))?;
     if !a.ok() {
         return Err(refused(&a, json_out));
@@ -774,9 +1192,10 @@ fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: 
         println!("{}", a.body);
     } else {
         let done = match action {
-            "drain" => "is draining: it gets no new runs",
-            "undrain" => "takes runs again",
-            _ => "is revoked: its key stops working, and its live runs go uncertain until they're settled",
+            "drain" => "is draining: it gets no new runs".to_string(),
+            "undrain" => "takes runs again".to_string(),
+            "grant" => format!("takes, from now: {}", grant_words(&a.body["grant"])),
+            _ => "is revoked: its key stops working, and its live runs go uncertain until they're settled".to_string(),
         };
         println!("{} {done}.", a.body["label"].as_str().unwrap_or(worker));
     }
@@ -812,8 +1231,37 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
             }
             Ok(())
         }
+        WorkerCmd::Rotate { control, code, json: json_out } => {
+            // V14b: the code never goes in argv, where `ps` shows it.
+            let code = match code.as_deref() {
+                Some("-") => crate::text_or_stdin(Some("-".into()))?.trim().to_string(),
+                Some(_) => return Err(exit(2, Some("The code never goes on the command line: leave --code out to be asked for it, or give --code - and pipe it in.".into()))),
+                None => rpassword::prompt_password("Rotation code (from wh workers invite NAME --rotate): ")?.trim().to_string(),
+            };
+            let body = json!({ "code": code, "control": control });
+            let a = ask("POST", "/api/v1/worker/rotate", &[], Some(&body), json_out, "wh worker status shows the rotation")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else if a.status == 202 {
+                eprintln!(
+                    "Sent; no answer yet ({}). The worker sends it again until the control plane answers: wh worker status shows it.",
+                    a.body["why"].as_str().unwrap_or("no answer")
+                );
+            } else {
+                let k = a.body["key"].as_str().unwrap_or("?");
+                println!("This worker has a new key ({}), proven by its old one: its runs go on under it.", &k[..k.len().min(24)]);
+            }
+            // Sent and not answered yet: uncertain (§9.5).
+            if a.status == 202 {
+                return Err(exit(3, None));
+            }
+            Ok(())
+        }
         WorkerCmd::Status { json: json_out } => {
-            let a = ask("GET", "/api/v1/worker", &[], None, json_out, "")?;
+            let a = ask("GET", "/api/v1/worker/status", &[], None, json_out, "")?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }
@@ -845,14 +1293,27 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
     }
 }
 
-/// What `wh worker status` prints.
+/// What `wh worker status` prints (§23.4): the worker, its Rex backend and
+/// why, each link, a rotation under way, what it holds, its worktrees.
 pub fn worker_status_text(v: &Value) -> String {
-    let mut out = format!("Worker {} · {} live\n", v["worker"].as_str().map(|w| &w[..8.min(w.len())]).unwrap_or("?"), v["live"].as_u64().unwrap_or(0));
-    let cs = v["controls"].as_array().cloned().unwrap_or_default();
-    if cs.is_empty() {
+    let short = |v: &Value| v.as_str().map(|w| w[..8.min(w.len())].to_string()).unwrap_or_else(|| "?".into());
+    let mut out = format!("Worker {} · {} live\n", short(&v["worker"]), v["live"].as_u64().unwrap_or(0));
+    if let Some(why) = v["backend"].as_str() {
+        out.push_str(&format!("  Rex: {why}"));
+        if let Some(i) = v["rex"]["instance"].as_str().filter(|i| !i.is_empty()) {
+            out.push_str(&format!(" · host {}", &i[..i.len().min(12)]));
+        }
+        out.push('\n');
+    }
+    if v["journal"]["ok"] == false {
+        out.push_str(&format!("  journal: {}\n", v["journal"]["fault"].as_str().unwrap_or("it doesn't read")));
+    }
+    let links = v["links"].as_array().cloned().unwrap_or_default();
+    let controls = v["controls"].as_array().cloned().unwrap_or_default();
+    if links.is_empty() && controls.is_empty() {
         out.push_str("  Not enrolled with another control plane (wh worker enroll).\n");
     }
-    for c in cs {
+    for c in controls {
         let l = &c["link"];
         let state = l["state"].as_str().filter(|s| !s.is_empty()).unwrap_or(if c["stopped"].is_string() { "stopped" } else { "starting" });
         let ago = l["last_exchange_ms"].as_u64().map(|ms| format!(" · last exchange {} s ago", ms / 1000)).unwrap_or_default();
@@ -870,22 +1331,258 @@ pub fn worker_status_text(v: &Value) -> String {
             out.push_str(&format!("    {} events to send\n", o["unacked"]));
         }
     }
+    if let Some(p) = v["rotation"]["pending"].as_str() {
+        out.push_str(&format!("  A new key is waiting for {p} to answer: it's sent again until it does\n"));
+    }
+    if let Some(why) = v["rotation"]["stopped"].as_str() {
+        out.push_str(&format!("  The rotation stopped: {why}\n"));
+    }
+    let n = v["partition"].as_u64().unwrap_or(0);
+    if n > 0 {
+        out.push_str(&format!("  {n} pane{} held for other control planes\n", if n == 1 { "" } else { "s" }));
+    }
+    for w in v["workspaces"].as_array().into_iter().flatten() {
+        let mb = w["bytes"].as_u64().unwrap_or(0) / 1_000_000;
+        out.push_str(&format!("  worktree {} · {} · {mb} MB\n", w["path"].as_str().unwrap_or("?"), w["state"].as_str().unwrap_or("?").replace('_', " ")));
+    }
     out
 }
 
-/// One worker in `wh workers ls`: label, kind, state, what's seen of it,
-/// its live attempts and its slots.
+/// `wh workers ls`'s header, over [`worker_line`]'s columns.
+pub fn worker_header() -> String {
+    format!("{:<10} {:<9} {:<11} {:<14} {:<12} {:<7} {:<8} LIVE", "WORKER", "KIND", "STATE", "SEEN", "POOLS", "SLOTS", "BACKEND")
+}
+
+/// How a worker was last seen (§3.4's observation): `current`, `stale 40s`,
+/// `unreachable 5m`.
+pub fn seen_words(w: &Value) -> String {
+    let o = &w["observation"];
+    let ago = |ms: u64| match ms / 1000 {
+        s if s < 90 => format!("{s}s"),
+        s if s < 90 * 60 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    };
+    match o["quality"].as_str().unwrap_or("?") {
+        "stale" => format!("stale {}", ago(o["age_ms"].as_u64().unwrap_or(0))),
+        "unreachable" => {
+            let since = o["since"].as_str().and_then(crate::time::parse).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64);
+            match since {
+                Some(ms) => format!("unreachable {}", ago(ms)),
+                None => "unreachable".into(),
+            }
+        }
+        q => q.to_string(),
+    }
+}
+
+/// One worker in `wh workers ls` (§23.1): label, kind, state, seen, pools,
+/// slots used of total, Rex backend, live attempts.
 pub fn worker_line(w: &Value) -> String {
-    let total = w["capacity"]["slots_total"].as_u64().unwrap_or(0);
-    let slots = if total >= u32::MAX as u64 { "no slot limit".to_string() } else { format!("{} of {total} slots free", w["capacity"]["slots_free"].as_u64().unwrap_or(0)) };
+    let pools: Vec<&str> = w["pools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let pools = if pools.is_empty() { "-".to_string() } else { pools.join(",") };
+    let slots = match w["slots"].as_u64() {
+        Some(n) => format!("{}/{n}", w["charged"].as_u64().unwrap_or(0)),
+        None => format!("{}/-", w["charged"].as_u64().unwrap_or(0)),
+    };
+    let mut backends: Vec<&str> = w["runtimes"].as_array().into_iter().flatten().filter_map(|r| r["backend"].as_str()).collect();
+    backends.dedup();
+    let backend = if backends.is_empty() { "-".to_string() } else { backends.join(",") };
     let n = w["attempts"].as_array().map_or(0, Vec::len);
     format!(
-        "{:<8} {:<9} {:<9} {:<12} {n} live · {slots}",
+        "{:<10} {:<9} {:<11} {:<14} {:<12} {:<7} {:<8} {n}",
         w["label"].as_str().unwrap_or("?"),
         w["kind"].as_str().unwrap_or("?"),
         w["state"].as_str().unwrap_or("?"),
-        w["observation"]["quality"].as_str().unwrap_or("?")
+        seen_words(w),
+        pools,
+        slots,
+        backend
     )
+}
+
+/// What a grant allows, in a line: its pools, labels, projects, roles and slots.
+pub fn grant_words(g: &Value) -> String {
+    let list = |k: &str| -> Vec<String> { g[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+    let mut out = Vec::new();
+    let roles = list("roles");
+    out.push(if roles.is_empty() { "agents".to_string() } else { roles.join(", ") });
+    let projects = list("projects");
+    out.push(if projects.is_empty() { "folders only".to_string() } else { format!("for {}", projects.join(", ")) });
+    let pools = list("pools");
+    if !pools.is_empty() {
+        out.push(format!("in {}", pools.join(", ")));
+    }
+    let labels = list("labels");
+    if !labels.is_empty() {
+        out.push(format!("labeled {}", labels.join(", ")));
+    }
+    match g["max_slots"].as_u64() {
+        Some(n) if n > 0 && n < u64::from(u32::MAX) => out.push(format!("{n} at once")),
+        _ => out.push("no slot limit".into()),
+    }
+    out.join(" · ")
+}
+
+/// `wh workers show`'s text (§23.2): the worker in full, then its live
+/// attempts.
+pub fn worker_text(w: &Value) -> String {
+    let mut out = format!("{}\n{}\n", worker_header(), worker_line(w));
+    let id = w["worker"].as_str().unwrap_or_default();
+    out.push_str(&format!("    {id} · enrollment {} · revision {}\n", w["enrollment"], w["revision"]));
+    out.push_str(&format!("    takes {} · trust {}\n", grant_words(&w["grant"]), w["grant"]["trust"].as_str().unwrap_or("?")));
+    if let Some(why) = w["quarantine_reason"].as_str() {
+        out.push_str(&format!("    quarantined: {why}\n"));
+    }
+    if let Some(c) = w["capabilities"].as_object() {
+        let os = c
+            .get("os")
+            .map(|o| o.as_str().map(str::to_string).unwrap_or_else(|| [o["family"].as_str(), o["version"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" ")));
+        let agents: Vec<String> = c.get("agents").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a["app"].as_str().or(a.as_str()).map(str::to_string)).collect();
+        out.push_str(&format!("    {} · {}\n", os.unwrap_or_else(|| "?".into()), agents.join(", ")));
+    }
+    for r in w["runtimes"].as_array().into_iter().flatten() {
+        let inst = r["instance"].as_str().unwrap_or("?");
+        let cov = r["coverage"]["coverage"].as_str().unwrap_or("?");
+        out.push_str(&format!(
+            "    Rex {} · {} · coverage {cov}{}\n",
+            &inst[..inst.len().min(12)],
+            r["backend"].as_str().unwrap_or("?"),
+            if r["quarantined"] == true { " · quarantined" } else { "" }
+        ));
+    }
+    if let Some(l) = w["link"].as_object() {
+        out.push_str(&format!(
+            "    link: connection {} · protocol 1.{} · {} commands pending · {} events held · {} streams stopped\n",
+            l.get("connection").cloned().unwrap_or(Value::Null),
+            l.get("minor").cloned().unwrap_or(Value::Null),
+            l.get("commands_pending").cloned().unwrap_or(json!(0)),
+            l.get("events_held").cloned().unwrap_or(json!(0)),
+            l.get("streams_stopped").cloned().unwrap_or(json!(0))
+        ));
+    }
+    if let Some(mb) = w["capacity"]["disk_free_mb"].as_u64().filter(|mb| *mb > 0) {
+        out.push_str(&format!("    {} GB free\n", mb / 1024));
+    }
+    if let Some(at) = w["last_seen_at"].as_str() {
+        out.push_str(&format!("    last heard {}\n", at.replace('T', " ")));
+    }
+    for x in w["live"].as_array().into_iter().flatten() {
+        let pane = x["binding"]["block"].as_str().map(|b| format!(" · pane {b}")).unwrap_or_default();
+        out.push_str(&format!("  {}  {}{pane}\n", x["alias"].as_str().unwrap_or("?"), x["phase"].as_str().unwrap_or("?").replace('_', " ")));
+    }
+    out
+}
+
+/// `wh pools` (§19.6).
+pub fn pools(cmd: PoolsCmd) -> Result<()> {
+    let list = |json_out: bool| -> Result<Vec<Value>> {
+        let a = ask("GET", "/api/v1/pools", &[], None, json_out, "")?;
+        if !a.ok() {
+            return Err(refused(&a, json_out));
+        }
+        Ok(a.body["pools"].as_array().cloned().unwrap_or_default())
+    };
+    let find = |name: &str, json_out: bool| -> Result<Option<Value>> { Ok(list(json_out)?.into_iter().find(|p| p["name"] == name.trim())) };
+    match cmd {
+        PoolsCmd::Ls { json: json_out } => {
+            let ps = list(json_out)?;
+            if json_out {
+                println!("{}", json!({ "pools": ps }));
+                return Ok(());
+            }
+            if ps.is_empty() {
+                println!("No pools yet: wh pools set NAME makes one, and wh workers grant W --pools NAME puts a worker in it.");
+            }
+            for p in &ps {
+                println!("{}", pool_line(p));
+            }
+            Ok(())
+        }
+        PoolsCmd::Show { name, json: json_out } => {
+            let Some(p) = find(&name, json_out)? else {
+                let e = json!({ "error": { "code": "not_found", "message": format!("There's no pool {name}."), "retry": "never", "correlation": "local" } });
+                if json_out {
+                    println!("{e}");
+                }
+                return Err(exit(2, (!json_out).then(|| format!("There's no pool {name}: wh pools ls lists them"))));
+            };
+            if json_out {
+                println!("{p}");
+            } else {
+                print!("{}", pool_text(&p));
+            }
+            Ok(())
+        }
+        PoolsCmd::Set { name, description, projects, roles, json: json_out } => {
+            let had = find(&name, json_out)?;
+            let mut body = json!({ "command_id": new_id() });
+            if let Some(d) = description {
+                body["description"] = json!(d);
+            }
+            if let Some(p) = projects {
+                body["projects"] = json!(p.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+            }
+            if let Some(r) = roles {
+                body["roles"] = json!(r.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+            }
+            if let Some(p) = &had {
+                body["expected_revision"] = p["revision"].clone();
+            }
+            let a = ask("PUT", &format!("/api/v1/pools/{}", seg(&name)), &[], Some(&body), json_out, &format!("wh pools show {name} shows it"))?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                println!("{} {}.", if had.is_some() { "Changed" } else { "Made" }, pool_line(&a.body).trim_end());
+            }
+            Ok(())
+        }
+        PoolsCmd::Rm { name, json: json_out } => {
+            let Some(p) = find(&name, json_out)? else {
+                if json_out {
+                    println!("{}", json!({ "error": { "code": "not_found", "message": format!("There's no pool {name}."), "retry": "never", "correlation": "local" } }));
+                }
+                return Err(exit(2, (!json_out).then(|| format!("There's no pool {name}"))));
+            };
+            let body = json!({ "command_id": new_id(), "expected_revision": p["revision"] });
+            let a = ask("DELETE", &format!("/api/v1/pools/{}", seg(&name)), &[], Some(&body), json_out, &format!("wh pools show {name}"))?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                println!("Pool {name} is removed.");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// One pool in `wh pools ls`: name, kind, members, what it allows.
+pub fn pool_line(p: &Value) -> String {
+    let members: Vec<&str> = p["members"].as_array().into_iter().flatten().filter_map(|m| m["label"].as_str()).collect();
+    let members = if members.is_empty() { "no workers".to_string() } else { members.join(", ") };
+    let list = |k: &str, none: &str| {
+        let v: Vec<&str> = p[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if v.is_empty() { none.to_string() } else { v.join(", ") }
+    };
+    format!("{:<14} {:<9} {:<24} {} · {}", p["name"].as_str().unwrap_or("?"), p["kind"].as_str().unwrap_or("?"), members, list("projects", "any repo"), list("roles", "any role"))
+}
+
+/// `wh pools show`'s text.
+pub fn pool_text(p: &Value) -> String {
+    let mut out = format!("{}\n", pool_line(p));
+    if let Some(d) = p["description"].as_str() {
+        out.push_str(&format!("    {d}\n"));
+    }
+    out.push_str(&format!("    generation {} · revision {}\n", p["generation"], p["revision"]));
+    for m in p["members"].as_array().into_iter().flatten() {
+        out.push_str(&format!("  {} · {}\n", m["label"].as_str().unwrap_or("?"), m["state"].as_str().unwrap_or("?")));
+    }
+    out
 }
 
 /// `wh start` (§7.2): the legacy route, with a request ID made for this
@@ -897,16 +1594,17 @@ pub fn start(body: &Value, label: &str) -> Result<()> {
     let id = new_id();
     let short = id[..8].to_string();
     // Longer than Rex may take to open the pane (30 s), so its outcome is
-    // said here, not a timeout.
-    let res = client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50));
-    let (status, bytes) = match res {
-        Ok(x) => x,
-        Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => {
-            return Err(exit(3, Some(format!("{e}. The agent may have started: request {short}; wh run ls shows the runs"))));
+    // said here, not a timeout. A 429 is sent again with the same request
+    // ID (§20.3).
+    let send = || -> Result<Answer> {
+        match client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50)) {
+            Ok((status, bytes)) => Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())) }),
+            Err(e) if e.downcast_ref::<client::AfterSend>().is_some() => Err(exit(3, Some(format!("{e}. The agent may have started: request {short}; wh run ls shows the runs")))),
+            Err(e) => Err(e),
         }
-        Err(e) => return Err(e),
     };
-    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    let a = busy_retry(send, &id, false, false, |ms| std::thread::sleep(Duration::from_millis(ms)))?;
+    let (status, v) = (a.status, a.body);
     if (200..300).contains(&status) {
         println!("{}", started_line(&v, label));
         return Ok(());
@@ -950,6 +1648,9 @@ fn alias_of(run: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod t16;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -971,6 +1672,117 @@ mod tests {
         ] {
             assert_eq!(exit_code(status, code), want, "{status} {code}");
         }
+    }
+
+    /// §20.3's callers: a 429 is sent again after its wait with the same
+    /// request, until it's taken or 30 s have gone; then exit 2 naming the
+    /// request. Both routes' shapes give the wait.
+    #[test]
+    fn a_busy_hub_is_asked_again_for_up_to_30_s() {
+        let busy = |ms: u64| Answer {
+            status: 429,
+            body: json!({ "error": { "code": "admission_pressure", "message": "Wheelhouse has 1000 runs waiting: try again in a few seconds.", "retry_after_ms": ms } }),
+        };
+        let legacy = |ms: u64| Answer {
+            status: 429,
+            body: json!({ "error": "acme/api has 200 runs waiting: try again in a few seconds", "code": "admission_pressure", "retry_after_ms": ms }),
+        };
+        let mut answers = vec![busy(5412), legacy(5088), busy(162), Answer { status: 202, body: json!({ "run": {} }) }].into_iter();
+        let mut waits = Vec::new();
+        let a = busy_retry(|| Ok(answers.next().unwrap()), "6029fe570537de3c5d8c36888c560915", true, true, |ms| waits.push(ms)).unwrap();
+        assert_eq!((a.status, waits), (202, vec![5412, 5088, 162]));
+
+        let mut sent = 0;
+        let mut waits = Vec::new();
+        let e = busy_retry(
+            || {
+                sent += 1;
+                Ok(busy(6000))
+            },
+            "6029fe570537de3c5d8c36888c560915",
+            true,
+            false,
+            |ms| waits.push(ms),
+        )
+        .unwrap_err();
+        let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
+        assert_eq!((*code, waits.iter().sum::<u64>(), sent), (2, 30_000, 6));
+        assert!(msg.as_deref().unwrap().ends_with("request 6029fe57 wasn't taken. Try again later with --request-id 6029fe570537de3c5d8c36888c560915"), "{msg:?}");
+
+        // Review r1 SF5: `wh start` has no `--request-id` flag.
+        let e = busy_retry(|| Ok(legacy(31_000)), "6029fe570537de3c5d8c36888c560915", false, false, |_| {}).unwrap_err();
+        let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
+        let msg = msg.as_deref().unwrap();
+        assert_eq!(*code, 2);
+        assert!(msg.contains("request 6029fe57 wasn't taken. Run the same wh start command again later."), "{msg}");
+        assert!(!msg.contains("--request-id"), "{msg}");
+    }
+
+    fn m3(name: &str) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/fixtures/execution/v1/m3/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    }
+
+    /// §23.1: `wh run why` (and `--preview`) prints the explanation's line
+    /// and stage, each candidate with its reasons and slots, the permits and
+    /// the queue: `m3/placement.json`'s explanation.
+    #[test]
+    fn why_says_the_explanation() {
+        let e = &m3("placement")["explanation"];
+        assert_eq!(
+            why_text(e),
+            "Waiting · other runs took the free slots first this pass (queue)\n    studio       worker not eligible: no capacity, permit exhausted\n    mbp          worker not eligible: missing tool, no source, permit exhausted\n    mini         worker not eligible: worker unreachable, permit exhausted\n  account claude: 6 of 6 in use\n  account codex: 2 of 2 in use\n  queued 660 s as normal, aged to interactive · 0 ahead of it in its flow\n"
+        );
+        let mut chosen = e.clone();
+        chosen["candidates"][0] = json!({ "kind": "worker", "label": "studio", "eligible": true, "slots": [2, 8], "score": 61, "chosen": true });
+        assert!(why_text(&chosen).contains("  → studio       worker eligible · 2 of 8 slots used · score 61\n"), "{}", why_text(&chosen));
+    }
+
+    /// `wh run start`'s placement (§24.1's default): a pin, a pool, auto;
+    /// else auto for a Git workspace and this device for a folder; and a
+    /// project as `--project` takes it.
+    #[test]
+    fn a_start_places_as_asked() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(placement_of(Some("a3c5"), false, None, true, &none), json!({ "mode": "pin", "worker": "a3c5" }));
+        assert_eq!(placement_of(None, false, Some("mac"), true, &["gpu".into()]), json!({ "mode": "pool", "pool": "mac", "requires": ["gpu"] }));
+        assert_eq!(placement_of(None, false, None, true, &none), json!({ "mode": "auto" }));
+        assert_eq!(placement_of(None, true, None, false, &none), json!({ "mode": "auto" }));
+        assert_eq!(placement_of(None, false, None, false, &[" ".into()]), json!({ "mode": "this_device" }));
+        assert_eq!(project_arg("acme/api"), "repo:acme/api");
+        assert_eq!(project_arg("repo:acme/api"), "repo:acme/api");
+        assert_eq!(project_arg("/no/such/folder"), "folder:/no/such/folder");
+    }
+
+    /// §23.1's `wh workers ls` columns (POOLS, SLOTS used/total, SEEN,
+    /// BACKEND) and `show`, for `m3/feed.json`'s mbp.
+    #[test]
+    fn workers_read_in_full() {
+        let f = m3("feed");
+        let items = f["snapshot"].as_array().into_iter().flatten().flat_map(|p| p["response"]["body"]["items"].as_array().cloned().unwrap_or_default());
+        let mbp = items.map(|i| i["object"].clone()).find(|o| o["label"] == "mbp").expect("mbp in feed.json's snapshot");
+        assert_eq!(worker_line(&mbp), "mbp        host      active      current        mac          1/4     api      1");
+        assert_eq!(worker_header().split_whitespace().collect::<Vec<_>>(), ["WORKER", "KIND", "STATE", "SEEN", "POOLS", "SLOTS", "BACKEND", "LIVE"]);
+        let text = worker_text(&mbp);
+        assert!(text.contains("    takes agent, reviewer · for acme/* · in mac · 4 at once · trust owner\n"), "{text}");
+        assert!(text.contains("    macos · claude-code, codex\n"), "{text}");
+        assert!(text.contains("    Rex 3f1c2b7a-5d4 · api · coverage complete\n"), "{text}");
+        assert!(text.contains("    link: connection 3 · protocol 1.0 · 0 commands pending · 0 events held · 0 streams stopped\n"), "{text}");
+        let unlimited = json!({ "label": "studio", "kind": "embedded", "state": "active", "observation": { "quality": "current", "age_ms": 0 }, "pools": [], "slots": null, "charged": 3, "runtimes": [], "attempts": [1, 2, 3] });
+        assert_eq!(worker_line(&unlimited), "studio     embedded  active      current        -            3/-     -        3");
+        let stale = json!({ "observation": { "quality": "stale", "age_ms": 40_000 } });
+        assert_eq!(seen_words(&stale), "stale 40s");
+        assert_eq!(
+            grant_words(&json!({ "roles": ["agent"], "projects": ["acme/*"], "pools": ["mac"], "labels": ["gpu"], "max_slots": 4 })),
+            "agent · for acme/* · in mac · labeled gpu · 4 at once"
+        );
+    }
+
+    /// `wh workers invite --rotate` says to run `wh worker rotate` there.
+    #[test]
+    fn a_rotation_invite_says_to_rotate() {
+        let v = json!({ "code": "whinv1_abc.ff", "expires_at": "2026-12-12T18:19:11.120Z", "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3", "control": { "fingerprint": "ff" } });
+        let t = invite_text("mbp", &v);
+        assert!(t.starts_with("A new key for mbp, good until 2026-12-12 18:19:11.120Z:\n  whinv1_abc.ff\nOn mbp: wh worker rotate\n"), "{t}");
     }
 
     /// §7.2: a 502 `outcome_unknown` says the hub's words, the request ID
@@ -1052,5 +1864,8 @@ mod tests {
             "D-61/r1  uncertain  (run 6f8a0c2e, revision 9)\n    agent on D-61, requested 2026-12-12 20:00:00.000Z\n  D-61/r1.1  quarantined on mbp\n      why: stalled\n      seen: unknown: coverage failed\n  can: retry, resolve, mark-lost\n"
         );
         assert_eq!(ls_line(&r), "D-61/r1    uncertain          agent    mbp      2026-12-12 20:00");
+        // With M3's placement: its line and stage.
+        r["placement"] = m3("placement")["explanation"].clone();
+        assert!(show_text(&r).contains("\n    Waiting · other runs took the free slots first this pass (queue)\n"), "{}", show_text(&r));
     }
 }

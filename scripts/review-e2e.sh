@@ -45,7 +45,8 @@ step() { printf '\n== %s\n' "$*"; }
 ok() { printf '   ok: %s\n' "$*"; }
 fail() {
   printf '\nFAIL: %s\n' "$*" >&2
-  printf '\nthe PR: %s\n' "$(pr 2>/dev/null)" >&2
+  # `pr` is defined below; failing before it, this mustn't run /usr/bin/pr.
+  if declare -F pr >/dev/null; then printf '\nthe PR: %s\n' "$(pr 2>/dev/null)" >&2; fi
   printf '\nReview: %s\n' "$(api "$base/api/review" 2>/dev/null | jq -c 'del(.prs)')" >&2
   printf '\nthe record:\n%s\n' "$(record 2>/dev/null | tail -15)" >&2
   printf '\nthe hub log:\n' >&2

@@ -142,13 +142,20 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::changes::routes())
+        .merge(crate::control::pools::routes())
+        .merge(crate::control::placement::routes())
+        .merge(crate::control::health::routes())
         .merge(crate::control::bindings::routes())
         .merge(crate::control::enroll::routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::control::agent_api::routes(shared.clone()))
         .merge(crate::worker::remote::routes())
+        .merge(crate::worker::status::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
+        // An agent never answers its own permission prompt (crate::peer).
+        .layer(middleware::from_fn_with_state(shared.clone(), crate::peer::no_agent_answers))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
         .with_state(shared)
 }
@@ -213,12 +220,15 @@ pub async fn serve(shared: Shared) -> Result<()> {
         Some(w) => crate::worker::local::with_agents(app.clone().merge(crate::worker::local::router(w.clone())), w, Some(shared.clone())),
         None => app.clone(),
     };
-    let on_unix = async { crate::worker::local::serve(unix, unix_app).await.context("socket") };
+    // Each request on the socket knows its peer (crate::peer), and is
+    // marked as the socket's, so one served without a peer fails closed.
+    let unix_app = unix_app.layer(axum::Extension(crate::peer::OnSocket));
+    let on_unix = async { crate::peer::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("Wheelhouse on http://{addr}");
-        axum::serve(tcp, app.clone()).await.context("http")
+        crate::peer::serve_http(tcp, app.clone()).await.context("http")
     };
     let on_tailnet = async {
         let Some(addr) = crate::tailnet::listen_addr() else { return std::future::pending::<Result<()>>().await };
@@ -2275,15 +2285,29 @@ async fn whoami(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
 /// caller's `x-wh-request-id` replays one start; without it, each request
 /// is its own. 200 as today, plus `run`, `attempt` and `request_id`; 400
 /// `{error, code}`; 502 `outcome_unknown`.
-async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> ApiResult {
+async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> Response {
     let request = match headers.get("x-wh-request-id") {
         None => None,
         Some(v) => match v.to_str().ok().map(str::trim).and_then(|s| crate::execution::ids::RequestId::parse(s).ok()) {
             Some(id) => Some(id),
-            None => return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" })))),
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" }))).into_response();
+            }
         },
     };
-    crate::start::request(&shared, &req, request).await.map(Json).map_err(|a| (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(a.body)))
+    match crate::start::request(&shared, &req, request).await {
+        Ok(v) => Json(v).into_response(),
+        Err(a) => {
+            let mut res = (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(&a.body)).into_response();
+            // Admission's 429 says when to try again (§20.3).
+            if let Some(ms) = a.body["retry_after_ms"].as_u64()
+                && let Ok(v) = header::HeaderValue::from_str(&crate::control::admission::retry_after_secs(ms).to_string())
+            {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -61,7 +61,6 @@ pub struct Core {
     pub live: crate::control::live::Bindings,
     /// The clock Fleet v2's timers read (docs/fleet-v2.md §18.14): the
     /// system's in `serve`, a `FakeClock` in a test or the simulator.
-    #[allow(dead_code)] // Read from M3-B and M3-E (§18.1, §18.14).
     pub clock: Arc<dyn crate::clock::Clock>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
@@ -130,11 +129,22 @@ impl Drop for TestDir {
 }
 
 #[derive(Clone)]
-pub struct Shared(Arc<Mutex<Core>>);
+pub struct Shared {
+    core: Arc<Mutex<Core>>,
+    /// Run admission's token buckets (docs/fleet-v2.md §20.1): behind their
+    /// own leaf lock, never taken under the hub lock (S6).
+    admission: Arc<crate::control::admission::Admission>,
+}
 
 impl Shared {
     pub fn new(core: Core) -> Self {
-        Shared(Arc::new(Mutex::new(core)))
+        let admission = Arc::new(crate::control::admission::Admission::new(core.clock.clone()));
+        Shared { core: Arc::new(Mutex::new(core)), admission }
+    }
+
+    /// Run admission's limits and buckets (§20.1), taken without the hub lock.
+    pub fn admission(&self) -> &crate::control::admission::Admission {
+        &self.admission
     }
 
     /// The hub, to itself. Everything waits while it's held (an agent's
@@ -144,7 +154,7 @@ impl Shared {
     pub fn lock(&self) -> CoreGuard<'_> {
         let at = std::panic::Location::caller();
         let asked = std::time::Instant::now();
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let waited = asked.elapsed();
         if waited >= slow_lock() {
             say!("waited {} ms for the hub's lock at {at}", waited.as_millis());
@@ -216,6 +226,8 @@ impl Core {
     /// time, so a later start under another one is refused.
     pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::fleet::Identity) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
+        // One clock for every Fleet v2 timer (§18.14): the links read it too.
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
         let mut core = Core {
             store,
             keys,
@@ -234,9 +246,9 @@ impl Core {
             work_tries: Default::default(),
             starting: Default::default(),
             runs: Default::default(),
-            workers: Default::default(),
+            workers: crate::control::worker_api::Links::with_clock(clock.clone()),
             live: Default::default(),
-            clock: Arc::new(crate::clock::SystemClock),
+            clock,
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),

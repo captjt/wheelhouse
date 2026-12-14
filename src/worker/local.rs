@@ -159,6 +159,7 @@ impl Worker {
         if !first {
             return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
         }
+        crate::fault::point("wrapper.registered");
         // Held for its control plane at once (M2-B r1, N5).
         self.hold_block(l.control, l.attempt, &b.block);
         self.made(&b.block);
@@ -219,7 +220,8 @@ impl Worker {
         // Cancel's fence can't slip in between a read and the consume.
         let at = Some((self.boot, self.mono_ms()));
         match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
-            Consumed::Now | Consumed::Already => {}
+            Consumed::Now => crate::fault::point("activate.consumed"),
+            Consumed::Already => {}
             Consumed::Missing => return Ok(None),
             Consumed::Void => return Ok(Some(error(ErrorCode::Gone, GONE))),
             Consumed::Fenced => return Ok(Some(error(ErrorCode::AlreadyEnded, CANCELED))),
@@ -329,9 +331,11 @@ impl Worker {
             return Ok(error(ErrorCode::Unavailable, "Wheelhouse can't start agents here yet: try again."));
         };
         self.tx(|t| t.set_exec(l.binding, &ExecReport::Admitting))?;
+        crate::fault::point("exec.admitting");
         // No journal lock from here: admission takes the hub's (§5.4).
         match admit.started(&start) {
             Admission::Admitted => {
+                crate::fault::point("exec.admitted");
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Started))?;
                 if let Some(block) = l.block() {
                     self.hold_block(l.control, l.attempt, block);
@@ -388,25 +392,14 @@ pub const TOKEN_FILE: &str = "WH_RUN_TOKEN_FILE";
 
 /// A connection's peer on the socket: its process and user, from the
 /// kernel (`LOCAL_PEEREPID` and `getpeereid` on macOS, `SO_PEERCRED` on
-/// Linux), never from anything the caller says.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Peer {
-    pub pid: Option<i32>,
-    pub uid: Option<u32>,
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Peer {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
-        match stream.io().peer_cred() {
-            Ok(c) => Peer { pid: c.pid(), uid: Some(c.uid()) },
-            Err(_) => Peer::default(),
-        }
-    }
-}
+/// Linux), never from anything the caller says. One type with
+/// `crate::peer`'s, so the agent's routes (V15) and the agent-answer check
+/// (M3-F) read the same `ConnectInfo`.
+pub use crate::peer::Peer;
 
 /// Serve `app` on the socket, each request knowing its peer ([`Peer`]).
 pub async fn serve(listener: tokio::net::UnixListener, app: Router) -> std::io::Result<()> {
-    axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).await
+    crate::peer::serve(listener, app).await
 }
 
 /// What the agent routes need: the worker, and the hub it runs in (for a

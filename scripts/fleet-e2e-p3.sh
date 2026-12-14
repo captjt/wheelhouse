@@ -82,6 +82,13 @@ code=$(try -X POST "$(base studio)/fleet/v1/pair/keys" -d '{}')
 ok "the code and the words checked; studio is on the fleet log with its keys"
 
 step "the studio's Rex is the studio's: mbp lets go of it, and stays off it after a restart"
+# Each link of the chain, in turn, so a slow one is named: the studio names
+# its Rex as its own once it's in the fleet (it reads its Rex); mbp hears it
+# (its presence poll sees the studio's servers changed, and asks hello
+# again); then mbp's hosts loop lets go.
+rex_of() { db "$1" "SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'"; }
+until_ "the studio doesn't name its Rex as its own" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'\")\" = studio ]"
+until_ "mbp doesn't hear the studio's Rex is the studio's (studio's own: $(rex_of studio))" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'\")\" = studio ]"
 until_ "mbp still follows the studio's Rex" sh -c "! curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/hosts | jq -e '.[] | select(.id == \"rex:studio\")'"
 grep -q "stopped following Rex on studio: it's another Mac's in the fleet" "$t/mbp/hub.log" || fail "no reason said for letting go of the studio's Rex"
 db mbp "SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'" | grep -qx studio || fail "fleet_servers: $(db mbp 'SELECT * FROM fleet_servers')"

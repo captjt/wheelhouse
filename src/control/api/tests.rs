@@ -118,7 +118,7 @@ impl Dispatch for StandIn {
         res.map(|(v, _)| v).map_err(|e| api_error(ErrorCode::StaleRevision, format!("{e:#}")))
     }
 
-    fn wake(&self, _: &Shared, run: RunId, _: crate::control::dispatch::Placed) {
+    fn wake(&self, _: &Shared, run: RunId) {
         self.wakes.lock().unwrap().push(run);
     }
 }
@@ -425,23 +425,28 @@ fn a_racing_duplicate_cancel_gets_the_stored_bytes() {
     assert_eq!(rows(&shared.lock(), "exec_owner_commands"), 1);
 }
 
-/// A28 then A1 in one commit: a retry with `supersede` ends the quarantined
-/// attempt and places attempt 2 in the same transaction, through M1-D1's
-/// placement, so its 200 already shows attempt 2 offered.
+/// A retry is never placed inline (M3r1-S1): A28 and R5 commit with the
+/// command, so its 200 shows the run queued again with attempt 1
+/// superseded; the dispatcher then places it, here on its fast path, as
+/// nothing else waits, so attempt 2 is offered right after.
 #[tokio::test]
-async fn a_retry_places_its_next_attempt_in_its_own_commit() {
+async fn a_retry_is_queued_in_its_commit_and_placed_after_it() {
     let mut c = core();
     let (acc, _) = quarantined(&mut c, REQ, "block:133");
     let shared = Shared::new(c);
-    let rev = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap().revision;
+    let before = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap();
     let app = routes().with_state(shared.clone());
-    let body = json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": rev, "supersede": true });
+    let body = json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": before.revision, "supersede": true });
     let (st, _, b) = call(app, "POST", &format!("/api/v1/runs/{}/commands", acc.run.hex()), &body.to_string(), &[]).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["run"]["attempts"][0]["end"]["outcome"], "superseded");
-    let next = &v["run"]["attempts"][1];
-    assert_eq!((v["run"]["status"].as_str(), next["attempt"]["n"].as_u64(), next["phase"].as_str()), (Some("placing"), Some(2), Some("offered")), "{v}");
+    assert_eq!((v["run"]["status"].as_str(), v["run"]["attempts"].as_array().unwrap().len()), (Some("queued"), 1), "{v}");
+    // R5 enters the queue last: a new place, and aging from now (§27.2).
+    let after = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap();
+    assert!(after.queue_seq > before.queue_seq, "{:?} after {:?}", after.queue_seq, before.queue_seq);
+    let a2 = cs::attempt(shared.lock().store.conn(), AttemptRef { run: acc.run, n: 2 }).unwrap().expect("placed after the commit");
+    assert_eq!((after.status, a2.phase), (RunStatus::Placing, AttemptPhase::Offered));
 }
 
 // ---- GET /api/v1/runs/{run} and the list -------------------------------------------------
@@ -483,6 +488,7 @@ async fn a_run_reads_with_its_attempts_binding_and_what_it_permits() {
 #[tokio::test]
 async fn a_get_has_an_etag_and_honors_if_none_match() {
     let mut c = core();
+    c.clock = Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
     let acc = accept::submit_in(&mut c, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
     let shared = Shared::new(c);
     let app = crate::server::router(shared.clone());
@@ -542,7 +548,7 @@ fn what_a_run_permits_follows_its_state() {
     let get = |c: &Core| {
         let r = cs::run(c.store.conn(), acc.run).unwrap().unwrap();
         let a = cs::attempt(c.store.conn(), me).unwrap();
-        permitted(&r, a.as_ref())
+        crate::control::views::permitted(&r, a.as_ref())
     };
     assert_eq!(get(&c), ["cancel"]);
     to_phase(&mut c, me, Event::Reconcile(Evidence::Doubt), Actor::Observer, ReasonCode::CoverageFailed);
@@ -987,9 +993,10 @@ async fn the_embedded_worker_is_listed_with_its_live_attempts() {
         (w["worker"].as_str(), w["label"].as_str(), w["kind"].as_str(), w["state"].as_str()),
         (Some(worker().hex().as_str()), Some("mbp"), Some("embedded"), Some("active"))
     );
-    assert_eq!(w["attempts"], json!([{ "run": me.run.hex(), "n": 1 }]));
-    assert_eq!((w["capacity"]["slots_total"].as_u64(), w["capacity"]["slots_free"].as_u64()), (Some(u32::MAX as u64), Some(u32::MAX as u64 - 1)), "one slot charged");
-    assert_eq!(w["observation"]["quality"], "unknown", "no worker runs in this test");
+    // M3: §23.2's view, in full (control::views).
+    assert_eq!(w["attempts"][0]["attempt"], json!({ "run": me.run.hex(), "n": 1 }));
+    assert_eq!((w["charged"].as_u64(), &w["slots"]), (Some(1), &Value::Null), "one slot charged, of no limit");
+    assert_eq!(w["observation"]["quality"], "current", "the hub's own worker");
     assert_eq!(w["grant"]["trust"], "owner");
     for name in ["mbp", WORKER_HEX] {
         let (st, one) = hub.get(&format!("/api/v1/workers/{name}")).await;

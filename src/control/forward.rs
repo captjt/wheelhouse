@@ -427,10 +427,13 @@ pub async fn start(shared: &Shared, s: &Studio, b: &super::normalize::Legacy, re
         let e = &v["error"];
         let code = e["code"].as_str().unwrap_or("unavailable");
         let msg = e["message"].as_str().unwrap_or("the Studio refused the start").trim_end_matches('.').to_string();
-        return Err(Answer {
-            status: if status == 502 { 502 } else { 400 },
-            body: ids(json!({ "error": format!("{}: {msg}", s.name), "code": code }), e["docket"].as_str(), e["run"].as_str()),
-        });
+        let mut body = ids(json!({ "error": format!("{}: {msg}", s.name), "code": code }), e["docket"].as_str(), e["run"].as_str());
+        // The Studio's admission (§20.3, M3-F): its 429 and wait pass on,
+        // so `wh start` sends the same request again after it.
+        if let Some(ms) = e["retry_after_ms"].as_u64().filter(|_| status == 429) {
+            body["retry_after_ms"] = json!(ms);
+        }
+        return Err(Answer { status: if matches!(status, 429 | 502) { status } else { 400 }, body });
     }
     let run = v["run"]["run"].as_str().unwrap_or_default().to_string();
     let docket = v["run"]["docket"].as_str().unwrap_or_default().to_string();
