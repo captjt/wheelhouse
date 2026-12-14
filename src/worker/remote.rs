@@ -1106,6 +1106,13 @@ impl Worker {
     /// `end_remote`, for `reason`: also a new session in the pane, which
     /// ends the attempt as `/clear` ends a local one (B3, `new_session`).
     pub(super) fn end_remote_as(&self, l: &Launch, reason: ReasonCode) -> Result<()> {
+        self.end_remote_with(l, Outcome::Exited, reason)
+    }
+
+    /// End a remote attempt with a worker-signed receipt naming `outcome`
+    /// and `reason` (A19): `Exited` on exit/close/new session, `Failed` on
+    /// post-admission `ExecFailed` (r5-S-B, §8.3 step 5).
+    pub(super) fn end_remote_with(&self, l: &Launch, outcome: Outcome, reason: ReasonCode) -> Result<()> {
         let stream = Stream::Attempt { attempt: l.attempt };
         let workspace = WorkspaceDisposition::Kept;
         // The pin read and the receipt signed under one journal lock: a
@@ -1138,7 +1145,7 @@ impl Worker {
                     boot: self.boot,
                     attempt: l.attempt,
                     binding: Some((l.binding, l.generation)),
-                    outcome: Outcome::Exited,
+                    outcome,
                     reason,
                     exit: None,
                     events_through: t.next_seq(l.control, &stream)?,

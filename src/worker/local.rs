@@ -168,6 +168,20 @@ impl Worker {
     }
 }
 
+/// Check that a socket peer calling `/activate` or `/exec` is the launch's
+/// live registered wrapper or a process under it (M2-C r2, r5-S-B).
+async fn check_wrapper_peer(w: &Worker, peer: Option<i32>, correlation: CorrelationId, message: &str) -> Option<Response> {
+    if let Some(p) = peer
+        && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(correlation))
+        && let Some(r) = &l.registered
+        && p != r.pid as i32
+        && !may_activate(&ancestry().await, p, r.pid as i32)
+    {
+        return Some(error(ErrorCode::Forbidden, message));
+    }
+    None
+}
+
 /// §8.3 steps 3 and 4: the same `Launch` to the same registered wrapper,
 /// consumed once (V6: never for a void launch).
 async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ActivateBody>) -> Response {
@@ -181,13 +195,8 @@ async fn activate(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json
     // sweep takes it as gone (`WrapperGone`). With no peer credentials (an
     // older unit-test harness's socket) there's nothing to check; `serve`
     // always has them.
-    if let Some(p) = peer
-        && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
-        && let Some(r) = &l.registered
-        && p != r.pid as i32
-        && !may_activate(&ancestry().await, p, r.pid as i32)
-    {
-        return error(ErrorCode::Forbidden, "This launch's Launch goes to its own live wrapper.");
+    if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "This launch's Launch goes to its own live wrapper.").await {
+        return resp;
     }
     let until = tokio::time::Instant::now() + w.settings.activate_hold;
     loop {
@@ -272,7 +281,10 @@ impl Worker {
 /// §8.3 step 5 (B2, N1, N10). Embedded: journal `admitting`, let go of the
 /// journal, admit (A11, or A23a), then journal `started` and answer 200.
 /// The wrapper execs only after that 200.
-async fn exec(State(w): State<Worker>, Json(b): Json<ExecBody>) -> Response {
+async fn exec(State(w): State<Worker>, PeerPid(peer): PeerPid, Json(b): Json<ExecBody>) -> Response {
+    if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "Only a launch's own live wrapper reports its exec.").await {
+        return resp;
+    }
     match w.exec(&b).await {
         Ok(r) => r,
         Err(e) => failed(e),
@@ -302,9 +314,15 @@ impl Worker {
         if !b.ok {
             let why = b.why.clone().unwrap_or_else(|| "the agent didn't start".into());
             if l.ran() {
-                // N10: after its admission, the tracker ends it (A19t, failed).
+                // N10: after its admission, the embedded tracker ends it
+                // (A19t, failed). On a remote worker, emit `ExecFailed` and
+                // `Ended` with a failed receipt so the control plane ends it
+                // (§8.3 step 5, r5-S-B).
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
-                if let Some(admit) = self.admit() {
+                if self.is_remote(l.control) {
+                    self.emit(l.control, l.attempt, Lane::Run, EventBody::ExecFailed { binding: l.binding, why })?;
+                    self.end_remote_with(&l, crate::execution::codes::Outcome::Failed, ReasonCode::ExecFailed)?;
+                } else if let Some(admit) = self.admit() {
                     admit.exec_failed(&start, &why);
                 }
             } else {
@@ -848,7 +866,7 @@ impl Agents {
                 && let (Some(hub), Some(pid)) = (&self.hub, peer.pid)
                 && let Ok(bytes) = axum::body::to_bytes(body, limit).await
             {
-                return legacy_hook(hub, pid, &anc, &bytes);
+                return legacy_hook(&self.w, hub, pid, &anc, &bytes);
             }
             return agent_error(ErrorCode::Forbidden, "This process isn't in a Wheelhouse run's pane: a run's token works only from its own pane.");
         };
@@ -1157,10 +1175,15 @@ fn check_state(run: &str) -> Response {
 
 /// A hook from a pane that holds no run now: as `/api/hook` takes one, only
 /// from a process in the pane it names, under its foreground process (S3):
-/// a body's block alone is never enough.
-fn legacy_hook(hub: &crate::hub::Shared, peer: i32, anc: &Ancestry, body: &[u8]) -> Response {
+/// a body's block alone is never enough. While a remote launch still holds
+/// the block in this worker's partition, refuse rather than falling through
+/// to the local tracker (r5-S-B).
+fn legacy_hook(w: &Worker, hub: &crate::hub::Shared, peer: i32, anc: &Ancestry, body: &[u8]) -> Response {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else { return (StatusCode::OK, Json(json!({}))).into_response() };
+    if w.partition.remote(block).is_some() {
+        return agent_error(ErrorCode::Forbidden, "This pane is held by a remote Wheelhouse run.");
+    }
     let fg = hub.lock().mirror.panes.get(block).and_then(|p| p.pid);
     if !fg.is_some_and(|f| descends(anc, peer, f as i32)) {
         return agent_error(ErrorCode::Forbidden, "This process isn't in that pane: a hook for a pane comes from that pane.");
