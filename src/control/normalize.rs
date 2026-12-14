@@ -270,6 +270,17 @@ pub fn checkouts() -> Vec<(String, std::path::PathBuf)> {
     CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
+/// A config error is said when it first appears or changes, not on every
+/// pass that retries it (the pass runs every few seconds).
+fn say_once(msg: String) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(msg.as_str()) {
+        say!("{msg}");
+        *last = Some(msg);
+    }
+}
+
 /// What `refresh_checkouts` read last, and when (`Clock::mono_ms`).
 type Checkouts = Vec<(String, std::path::PathBuf)>;
 static CHECKOUTS: std::sync::Mutex<Option<(u64, Checkouts)>> = std::sync::Mutex::new(None);
@@ -289,7 +300,7 @@ pub fn refresh_checkouts(now_ms: u64) {
     match crate::build::config::load() {
         Ok(c) => out.extend(c.repos.into_iter().map(|(slug, r)| (slug, r.checkout))),
         Err(e) => {
-            say!("runs: Build's config doesn't load ({e:#}): project keys use the checkouts read before");
+            say_once(format!("runs: Build's config doesn't load ({e:#}): project keys use the checkouts read before"));
             return;
         }
     }
@@ -301,8 +312,11 @@ pub fn refresh_checkouts(now_ms: u64) {
                 }
             }
         }
+        // Review isn't set up on this hub (no file, no repos in Settings):
+        // that's no checkouts, not an error, and it's cached like any list.
+        Err(_) if !crate::review::config::path().exists() => {}
         Err(e) => {
-            say!("runs: Review's config doesn't load ({e:#}): project keys use the checkouts read before");
+            say_once(format!("runs: Review's config doesn't load ({e:#}): project keys use the checkouts read before"));
             return;
         }
     }
