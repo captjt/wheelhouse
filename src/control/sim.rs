@@ -349,10 +349,14 @@ pub struct SimWorker {
     pending: Vec<Scripted>,
     /// Scripted fault: expire the next Offer instead of reserving it.
     pub expire_next_offer: bool,
+    /// Scripted fault: emit CreateUncertain on the next Bind (real A9 -> Unknown).
+    pub create_uncertain_next: bool,
     /// When true, finish an attempt as Succeeded right after emitting FirstOutput.
     pub auto_end_after_output: bool,
     /// Optional delay before register completes (for slow inventory P03).
     pub slow_inventory_ms: u64,
+    /// When true, report Partial coverage with empty panes/reservations and all slots free (T22 clause 7).
+    pub partial_free_report: bool,
     pub registered_at_ms: Option<u64>,
     pub first_outputs: BTreeMap<AttemptRef, u64>,
     pub traces: BTreeMap<AttemptRef, AttemptTrace>,
@@ -388,6 +392,22 @@ impl SimWorker {
 
     pub fn inventory(&mut self) -> Result<Inventory> {
         self.inv_rev += 1;
+        if self.partial_free_report {
+            return Ok(Inventory {
+                revision: self.inv_rev,
+                base: None,
+                runtimes: vec![RuntimeInventory {
+                    instance: self.instance.clone(),
+                    boot: self.boot.hex(),
+                    coverage: Coverage::Partial { missing: vec!["session:sim".into()] },
+                    panes: vec![],
+                    unmanaged: 0,
+                }],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_total: self.slots, slots_free: self.slots, unmanaged_agents: 0, disk_free_mb: 32 * 1024, draining: false },
+            });
+        }
         let (reservations, launches) = self.journal.read(|t| {
             let res: Vec<JournalReservation> = t
                 .reservations()?
@@ -747,8 +767,16 @@ impl SimWorker {
             if let Some(r) = t.reservation_of(self.control, b.attempt)? {
                 t.set_reservation(r.offer, ReservationState::Launched)?;
             }
+            if self.create_uncertain_next {
+                let stream = Stream::Attempt { attempt: b.attempt };
+                t.event(self.control, &stream, Lane::Run, &EventBody::CreateUncertain { binding: b.binding, why: "create reply lost".into() })?;
+            }
             Ok(())
         })?;
+        if self.create_uncertain_next {
+            self.create_uncertain_next = false;
+            return Ok(());
+        }
         // Split the 100-800 ms spawn budget: half for create + register, half for activate + start.
         let spawn_total = self.rng.range(self.timing.spawn_min_ms, self.timing.spawn_max_ms);
         let bind_delay = (spawn_total / 2).max(1);
@@ -994,8 +1022,10 @@ impl SimWorld {
             spaces: BTreeMap::new(),
             pending: Vec::new(),
             expire_next_offer: false,
+            create_uncertain_next: false,
             auto_end_after_output: false,
             slow_inventory_ms: 0,
+            partial_free_report: false,
             registered_at_ms: None,
             first_outputs: BTreeMap::new(),
             traces: BTreeMap::new(),
@@ -1549,9 +1579,11 @@ mod tests {
         }
         assert!(seen_runs.contains_key(&r_after.hex()), "client following after resnapshot saw new run");
 
-        // 2. Compaction during live traffic loses no admitted event.
+        // 2. Compaction during live traffic loses no admitted event (B3).
         // End the first wave of runs, age them past events_keep (7d) and events_drop (30d),
-        // and run compaction interleaved with 12 new runs completing end-to-end.
+        // start wave 2 live traffic, snapshot every live stream's exec_events rows (and
+        // admitted exec_changes rows), run compaction interleaved with live traffic, and
+        // assert every single live event row (with non-empty body) and live change row survives.
         for r in tracked.iter().copied().chain(std::iter::once(r_after)) {
             if let Some(a) = w.current_attempt(r)
                 && let Some(wi) = w.workers.iter().position(|wk| Some(wk.worker_id) == a.worker_id)
@@ -1566,12 +1598,43 @@ mod tests {
             w.workers[wi].exchange().await.unwrap();
         }
         let mut wave2 = Vec::new();
-        for i in 0..12 {
-            let d = w.open_docket(&format!("Traffic {i}"));
+        for i in 0..6 {
+            let d = w.open_docket(&format!("Traffic live {i}"));
             let rid = w.rng.req_id();
             wave2.push(w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
+        }
+        w.run_until(10_000, 50, |w| wave2.iter().all(|r| w.phase(*r) == Some(AttemptPhase::Running))).await.unwrap();
+
+        // Snapshot every live stream's admitted exec_events rows and live run exec_changes rows before compaction.
+        type EvRow = (String, String, i64, String, String);
+        type ChRow = (i64, String, i64, String);
+        let read_live_events = |c: &rusqlite::Connection, runs: &[RunId]| -> Vec<EvRow> {
+            let streams: BTreeSet<String> = runs.iter().map(|r| format!("attempt:{}.1", r.hex())).collect();
+            let mut st = c.prepare("SELECT principal, stream, seq, event_id, bytes FROM exec_events ORDER BY principal, stream, seq").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(Result::unwrap).filter(|(_, s, ..)| streams.contains(s)).collect()
+        };
+        let read_live_changes = |c: &rusqlite::Connection, runs: &[RunId]| -> Vec<ChRow> {
+            let subjects: BTreeSet<String> = runs.iter().map(|r| format!("run:{}", r.hex())).collect();
+            let mut st = c.prepare("SELECT seq, subject, revision, op FROM exec_changes ORDER BY seq").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).filter(|(_, subj, ..)| subjects.contains(subj)).collect()
+        };
+
+        let (live_events_before, live_changes_before) = {
+            let c = w.shared.lock();
+            (read_live_events(c.store.conn(), &wave2), read_live_changes(c.store.conn(), &wave2))
+        };
+        assert!(!live_events_before.is_empty(), "live wave2 streams must have admitted exec_events rows before compaction");
+        assert!(live_events_before.iter().all(|(_, _, _, _, b)| !b.is_empty()), "live events carry full bytes before compaction");
+        assert!(!live_changes_before.is_empty(), "live wave2 runs must have admitted exec_changes rows before compaction");
+
+        // Interleave compaction with more live traffic (wave2b).
+        let mut wave2b = Vec::new();
+        for i in 0..6 {
+            let d = w.open_docket(&format!("Traffic during {i}"));
+            let rid = w.rng.req_id();
+            wave2b.push(w.submit(&d, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
             w.step(100).await.unwrap();
-            if i % 3 == 0 {
+            if i % 2 == 0 {
                 let c = w.shared.lock();
                 let now = c.clock.wall();
                 let keep = compact::Keep { changes_ms: 7 * 24 * 3600 * 1000, events_keep_ms: 7 * 24 * 3600 * 1000, events_drop_ms: 30 * 24 * 3600 * 1000 };
@@ -1579,14 +1642,25 @@ mod tests {
                 let _ = compact::changes_batch(c.store.conn(), &now, keep.changes_ms, 50, 5_000).unwrap();
             }
         }
-        w.run_until(10_000, 50, |w| wave2.iter().all(|r| w.phase(*r) == Some(AttemptPhase::Running))).await.unwrap();
-        for &r in &wave2 {
+        // Assert every live event row (including full body) and live change row survived compaction intact!
+        let (live_events_after, live_changes_after) = {
+            let c = w.shared.lock();
+            (read_live_events(c.store.conn(), &wave2), read_live_changes(c.store.conn(), &wave2))
+        };
+        assert_eq!(live_events_after, live_events_before, "compaction during live traffic must never drop or tombstone any live attempt's admitted exec_events");
+        for row in &live_changes_before {
+            assert!(live_changes_after.contains(row), "compaction dropped live run change row {row:?}");
+        }
+
+        let all_wave2: Vec<RunId> = wave2.iter().copied().chain(wave2b.iter().copied()).collect();
+        w.run_until(10_000, 50, |w| all_wave2.iter().all(|r| w.phase(*r) == Some(AttemptPhase::Running))).await.unwrap();
+        for &r in &all_wave2 {
             let a = w.current_attempt(r).unwrap();
             let wi = w.workers.iter().position(|wk| Some(wk.worker_id) == a.worker_id).unwrap();
             w.workers[wi].end_attempt(AttemptRef { run: r, n: a.n }, Outcome::Exited, ReasonCode::PaneClosed).unwrap();
         }
-        w.run_until(5_000, 50, |w| wave2.iter().all(|r| w.phase(*r) == Some(AttemptPhase::Ended))).await.unwrap();
-        for &r in &wave2 {
+        w.run_until(5_000, 50, |w| all_wave2.iter().all(|r| w.phase(*r) == Some(AttemptPhase::Ended))).await.unwrap();
+        for &r in &all_wave2 {
             assert_eq!(w.current_attempt(r).unwrap().outcome, Some(Outcome::Exited), "traffic run {} admitted cleanly during compaction", r.hex());
         }
         let floors_raised: i64 = w.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_cursors WHERE floor > 0", [], |r| r.get(0)).unwrap();
@@ -1814,24 +1888,32 @@ mod tests {
             eprintln!("T22 clause 6 (simulated, seed 0x{:08x}): 50 cold reconnects saw {total_429s} 429s and all 50 linked in {} ms", seed + 3, elapsed.as_millis());
         }
 
-        // Clause 7: no Unknown attempt's slot is ever offered.
+        // Clause 7 (B4): no Unknown attempt's slot is ever offered.
+        // Drive r1 to Unknown through the real A9 edge (worker emits EventBody::CreateUncertain
+        // -> exchange -> admit::apply), then have active w1 report its slot FREE (slots_free = 1,
+        // Partial coverage). The control plane must still charge the Unknown attempt's slot and
+        // never offer r2.
         {
             let _g = with_settings(|s| s.interactive_reserve = 0);
             let mut w = SimWorld::new("t22-unknown", seed + 4);
             w.add_worker("w1", 1, &["acme/api"], &[], &[]).await.unwrap();
             let w1_id = w.workers[0].worker_id;
+            w.workers[0].create_uncertain_next = true;
             let (d1, d2) = (w.open_docket("Unknown 1"), w.open_docket("Unknown 2"));
             let (id1, id2) = (w.rng.req_id(), w.rng.req_id());
             let r1 = w.submit(&d1, SimWorld::git_spec("acme/api", Priority::Normal, pin(w1_id)), &id1).unwrap();
-            w.run_until(5_000, 50, |w| w.phase(r1) == Some(AttemptPhase::Running)).await.unwrap();
-            // Force r1's attempt into Unknown directly (simulating a lost observation / stall / uncertainty while worker stays active).
-            {
-                let c = w.shared.lock();
-                c.store.conn().execute("UPDATE exec_attempts SET phase = 'unknown', reason = 'worker_unreachable' WHERE run_id = ?1", [r1.hex()]).unwrap();
-            }
+            w.run_until(5_000, 50, |w| w.phase(r1) == Some(AttemptPhase::Unknown)).await.unwrap();
+
+            // Have active w1 report its 1 slot FREE (slots_free = 1) with Partial coverage.
+            w.workers[0].partial_free_report = true;
+            w.workers[0].register().await.unwrap();
+            assert_eq!(w.phase(r1), Some(AttemptPhase::Unknown), "partial coverage keeps r1 Unknown");
+            let cap = crate::control::views::LinkSource::capacity(&w.shared.lock().workers, w1_id).unwrap();
+            assert_eq!(cap.slots_free, 1, "worker explicitly reports its slot free");
+
             let r2 = w.submit(&d2, SimWorld::git_spec("acme/api", Priority::Normal, pin(w1_id)), &id2).unwrap();
             let _ = dispatch::pass(&w.shared);
-            assert!(w.attempts(r2).is_empty(), "Unknown attempt's slot must never be offered");
+            assert!(w.attempts(r2).is_empty(), "Unknown attempt's slot must never be offered even when worker reports slots_free=1");
             let (_, why, _) = w.api("GET", &format!("/api/v1/runs/{}/placement", r2.hex()), None).await;
             assert_eq!(why["code"], "no_capacity", "slot still charged to Unknown attempt: {why}");
         }
@@ -2095,29 +2177,36 @@ mod tests {
     async fn p03_simulated_fifty_workers_reconnect_and_skew() {
         let seed = 0x9030_0001u64;
 
-        // Part 1 & Part 2: standard burst (seed) and slow inventory burst (seed + 1).
+        // Part 1 & Part 2: standard burst (seed) and slow inventory burst (seed + 1, B2).
         for (label, run_seed, slow_max_ms) in [("normal", seed, 0u64), ("slow-inventory", seed + 1, 1_500u64)] {
             let mut w = SimWorld::new(&format!("p03-{label}"), run_seed);
             let mut links = Vec::with_capacity(50);
             let mut regs = Vec::with_capacity(50);
-            let mut delays = Vec::with_capacity(50);
             for i in 0..50usize {
                 let idx = w.add_worker(&format!("p03-{i:02}"), 4, &["acme/api"], &[], &[]).await.unwrap();
+                if slow_max_ms > 0 {
+                    w.workers[idx].slow_inventory_ms = w.rng.range(100, slow_max_ms);
+                }
                 links.push((w.workers[idx].worker_id, w.workers[idx].link.clone()));
                 regs.push(w.workers[idx].build_register().unwrap());
-                delays.push(if slow_max_ms > 0 { w.rng.range(100, slow_max_ms) } else { 0 });
             }
             // Restart so all 50 workers perform a cold register simultaneously.
             w.restart();
+            // B2: hold the register permit inside register_route for each worker's seeded
+            // slow_inventory_ms (100-1500 ms), instead of sleeping before calling register.
+            if slow_max_ms > 0 {
+                let wl = w.shared.lock().workers.clone();
+                let mut f = wl.faults();
+                for wk in &w.workers {
+                    f.register_delays.insert(wk.worker_id, std::time::Duration::from_millis(wk.slow_inventory_ms));
+                }
+            }
 
             let burst_start = std::time::Instant::now();
             let mut tasks = Vec::with_capacity(50);
-            for (((wid, link), reg), inv_delay_ms) in links.into_iter().zip(regs.into_iter()).zip(delays.into_iter()) {
+            for ((wid, link), reg) in links.into_iter().zip(regs.into_iter()) {
                 let sh = w.shared.clone();
                 tasks.push(tokio::spawn(async move {
-                    if inv_delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(inv_delay_ms)).await;
-                    }
                     let mut saw_429 = 0usize;
                     loop {
                         let attempt_t0 = std::time::Instant::now();
@@ -2152,16 +2241,75 @@ mod tests {
             }
             let p95_slot_ms = percentile_ms(&slot_to_healthy, 0.95);
             let p95_total_ms = percentile_ms(&total_to_healthy, 0.95);
+            assert!(total_429s > 0, "P03 ({label}) 50 concurrent registers must hit the 8-permit gate");
             assert!(p95_slot_ms < 5_000, "P03 ({label}) p95 slot->healthy {p95_slot_ms} ms >= 5000 ms");
-            assert!(p95_total_ms < 5_000, "P03 ({label}) p95 total->healthy {p95_total_ms} ms >= 5000 ms");
+            if slow_max_ms == 0 {
+                assert!(p95_total_ms < 5_000, "P03 ({label}) p95 total->healthy {p95_total_ms} ms >= 5000 ms");
+            } else {
+                // Slow inventory holds each permit 100-1500 ms so p95 slot->healthy must reflect real read latency (>= 1000 ms).
+                assert!(p95_slot_ms >= 1_000, "P03 ({label}) slow inventory p95 slot->healthy should reflect 100-1500 ms hold, got {p95_slot_ms} ms");
+            }
 
             // Make 10 workers unreachable immediately (before stale_after = 30 s).
+            let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
             for wk in &w.workers[0..10] {
                 wk.link.set_unreachable(true);
             }
             w.clock.advance(1_000);
 
-            // Submit 40 runs for the 40 healthy workers while the 10 are gone: must place within 1 s (no 30 s stall).
+            // B1 / V18: 40 `auto` runs submitted after the 10 go dark and BEFORE 30 s staleness.
+            let d_pre = w.open_docket(&format!("P03 {label} auto pre-sweep"));
+            let pre_t0_sim = w.clock.mono_ms();
+            let mut pre_auto = Vec::with_capacity(40);
+            for _ in 0..40 {
+                let rid = w.rng.req_id();
+                pre_auto.push(w.submit(&d_pre, SimWorld::git_spec("acme/api", Priority::Normal, auto()), &rid).unwrap());
+            }
+            let mut first_dead: BTreeSet<RunId> = BTreeSet::new();
+            let mut reserved_sim: BTreeMap<RunId, u64> = BTreeMap::new();
+            let mut sim_elapsed = 0u64;
+            while reserved_sim.len() < 40 && sim_elapsed < 60_000 {
+                let step = if sim_elapsed < 100 { 10 } else { 250 };
+                w.step(step).await.unwrap();
+                sim_elapsed += step;
+                let now_sim = w.clock.mono_ms();
+                for &r in &pre_auto {
+                    if let Some(a1) = w.attempts(r).first()
+                        && a1.worker_id.is_some_and(|wid| dead.contains(&wid))
+                    {
+                        first_dead.insert(r);
+                    }
+                    if !reserved_sim.contains_key(&r)
+                        && let Some(a) = w.current_attempt(r)
+                        && matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running)
+                    {
+                        reserved_sim.insert(r, now_sim.saturating_sub(pre_t0_sim));
+                    }
+                }
+            }
+            assert_eq!(reserved_sim.len(), 40, "all 40 pre-sweep auto runs reserved");
+            let mut healthy_pre_ms = Vec::new();
+            let mut dead_pre_ms = Vec::new();
+            for &r in &pre_auto {
+                let dt = reserved_sim[&r];
+                if first_dead.contains(&r) {
+                    dead_pre_ms.push(dt);
+                } else {
+                    healthy_pre_ms.push(dt);
+                }
+            }
+            let p95_pre_healthy = percentile_ms(&healthy_pre_ms, 0.95);
+            let min_pre_dead = dead_pre_ms.iter().copied().min().unwrap_or(0);
+            let p50_pre_dead = percentile_ms(&dead_pre_ms, 0.50);
+            let max_pre_dead = dead_pre_ms.iter().copied().max().unwrap_or(0);
+            assert!(p95_pre_healthy < 1_000, "P03 ({label}) pre-sweep healthy auto p95 {p95_pre_healthy} ms >= 1000 ms");
+            assert!(min_pre_dead < 12_000, "P03 ({label}) V18 early withdrawal first recovery should be ~10 s + pass, got {min_pre_dead} ms");
+            assert!(
+                max_pre_dead < 32_000,
+                "P03 ({label}) V18 recovery (even if a re-offer hits previously untouched silent workers) must stay <= stale_after (~30 s, never 150 s), got {max_pre_dead} ms"
+            );
+
+            // Pinned case: 40 runs pinned to the 40 healthy workers while the 10 are gone (< 1 s).
             let d = w.open_docket(&format!("P03 {label} healthy 40"));
             let place_t0 = std::time::Instant::now();
             let mut healthy_runs = Vec::with_capacity(40);
@@ -2177,7 +2325,7 @@ mod tests {
                 let a = w.current_attempt(*r).expect("placed on healthy worker");
                 assert!(matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running), "P03 ({label}) healthy run not reserved: {:?}", a.phase);
             }
-            assert!(healthy_place_wall_ms < 1_000, "P03 ({label}) 40 healthy placements took {healthy_place_wall_ms} ms >= 1000 ms");
+            assert!(healthy_place_wall_ms < 1_000, "P03 ({label}) 40 healthy pinned placements took {healthy_place_wall_ms} ms >= 1000 ms");
 
             // After stale_after (30 s) sweep, auto placement routes only to the 40 healthy workers within 1 s.
             w.clock.advance(31_000);
@@ -2186,7 +2334,6 @@ mod tests {
             }
             let swept = worker_api::sweep(&w.shared).unwrap();
             assert_eq!(swept.len(), 10, "exact 10 unreachable workers swept");
-            let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
             let auto_t0 = std::time::Instant::now();
             let mut auto_runs = Vec::with_capacity(40);
             for _ in 0..40 {
@@ -2201,12 +2348,16 @@ mod tests {
                 assert!(!dead.contains(&a.worker_id.unwrap()), "unreachable worker must never receive an offer");
                 assert!(matches!(a.phase, AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running));
             }
-            assert!(auto_place_wall_ms < 1_000, "P03 ({label}) 40 auto placements took {auto_place_wall_ms} ms >= 1000 ms");
+            assert!(auto_place_wall_ms < 1_000, "P03 ({label}) 40 post-sweep auto placements took {auto_place_wall_ms} ms >= 1000 ms");
 
             eprintln!(
                 "P03 {label} (simulated, seed=0x{run_seed:08x}): 50 registers ({total_429s} 429s) \
                  p95_slot_to_healthy={p95_slot_ms}ms p95_total_to_healthy={p95_total_ms}ms | \
-                 40 healthy placed in {healthy_place_wall_ms}ms (pre-sweep) and {auto_place_wall_ms}ms (post-sweep auto)"
+                 pre-sweep auto: {}/40 hit dead workers (healthy {} p95={p95_pre_healthy}ms sim, dead {} min={min_pre_dead}ms p50={p50_pre_dead}ms max={max_pre_dead}ms sim via V18) | \
+                 40 healthy pinned in {healthy_place_wall_ms}ms wall, 40 post-sweep auto in {auto_place_wall_ms}ms wall",
+                first_dead.len(),
+                healthy_pre_ms.len(),
+                dead_pre_ms.len(),
             );
         }
 

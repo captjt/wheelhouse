@@ -489,7 +489,9 @@ struct Waiter {
     notify: Arc<tokio::sync::Notify>,
 }
 
-/// T08's fault injection on the control plane's side of an exchange.
+/// T08's fault injection on the control plane's side of an exchange,
+/// plus P03's slow-inventory delay inside `register_route` while the register
+/// permit is held.
 #[cfg(test)]
 #[derive(Default)]
 pub struct Faults {
@@ -497,6 +499,8 @@ pub struct Faults {
     pub drop_replies: usize,
     /// Hold each reply this long before it's sent (a slow client's read).
     pub delay: Option<Duration>,
+    /// Per-worker slow inventory delay held while a register permit is acquired (P03).
+    pub register_delays: HashMap<WorkerId, Duration>,
 }
 
 impl Default for Links {
@@ -1041,6 +1045,13 @@ async fn register_route(State(shared): State<Shared>, Extension(who): Extension<
         }
         return res;
     };
+    #[cfg(test)]
+    {
+        let delay = links.faults().register_delays.get(&who.worker).copied();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+    }
     let r: Register = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a Register: {e}."))),
