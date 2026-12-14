@@ -159,7 +159,8 @@ impl Worker {
         if !first {
             return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
         }
-        self.partition.insert(&b.block);
+        // Held for its control plane at once (M2-B r1, N5).
+        self.hold_block(l.control, l.attempt, &b.block);
         self.made(&b.block);
         self.events.notify_waiters();
         Ok(wait())
@@ -333,7 +334,7 @@ impl Worker {
             Admission::Admitted => {
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Started))?;
                 if let Some(block) = l.block() {
-                    self.partition.insert(block);
+                    self.hold_block(l.control, l.attempt, block);
                 }
                 if let Some(d) = a.activate.as_ref().and_then(|x| x.launch.then_deliver.clone()) {
                     let w = self.clone();

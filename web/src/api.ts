@@ -469,6 +469,16 @@ export type Attention = {
   away?: boolean;
   /** A quarantined run's (kind `quarantined`, docs/fleet-v2.md §4.6): its ID. One item per attempt. */
   run?: string | null;
+  /**
+   * A remote agent's permission prompt (kind `prompt`, proposed for M2-C's
+   * `control::live`: see M2-E's report). Its run's alias, binding and
+   * generation, its worker's label, and the prompt as seen with its digest.
+   */
+  alias?: string | null;
+  binding?: string | null;
+  generation?: number | null;
+  worker?: string | null;
+  prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string } | null;
   /** The commands that settle it, as `wh attention` prints them. */
   actions?: string[] | null;
 };

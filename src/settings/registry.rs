@@ -100,6 +100,15 @@ pub enum Kind {
     Secret,
     LuaFile,
     SavedViews,
+    /// `execution.accounts` (docs/fleet-v2.md §18.9): a list of `{name,
+    /// apps, workers, max}`.
+    Accounts,
+    /// `execution.aging` (§18.6): `{normal, background}`, each a duration
+    /// (`10m`, `2h`, or seconds).
+    Aging,
+    /// `execution.admission` (§20.1, r2-A3): `{submit_per_s, submit_burst,
+    /// queued_max, queued_per_project}`, each a whole number, 0 for off.
+    Admission,
 }
 
 static KIND_AGENT: Kind = Kind::Agent;
@@ -174,10 +183,193 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Choice(REX_BACKENDS),
         default: Some("\"cli\""),
         label: "Worker drives Rex by",
-        help: "How this Mac's worker drives Rex: cli, the rex command. auto and api (Rex's own API) come in a later build; until then they use the command too (docs/fleet-v2.md §8.8).",
+        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. cli (the default) runs the rex command for each. api uses Rex's own API, with no fallback. auto uses the API when Rex answers on it and the command otherwise, or when WH_REX is set (docs/fleet-v2.md §22.3).",
         section: "Agents",
         access: Access::Edit,
         restart: true,
+        env: None,
+    },
+    // ---- Fleet v2's placement (docs/fleet-v2.md §18.13): this Mac's worker ----
+    Setting {
+        key: "execution.slots",
+        store: Store::Settings,
+        kind: Kind::Int { min: 0, max: 10_000 },
+        default: Some("0"),
+        label: "Runs at once on this Mac",
+        help: "How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects (docs/fleet-v2.md §18.7).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: true,
+        env: None,
+    },
+    // ---- Fleet v2's placement (§18.13): the control plane ----
+    Setting {
+        key: "execution.accounts",
+        store: Store::Settings,
+        kind: Kind::Accounts,
+        default: Some("[]"),
+        label: "Agent accounts",
+        help: "Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits (docs/fleet-v2.md §18.9).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.interactive_reserve",
+        store: Store::Settings,
+        kind: Kind::Int { min: 0, max: 64 },
+        default: Some("1"),
+        label: "Slots kept for interactive work",
+        help: "How many of each worker's slots other work leaves free for interactive runs (docs/fleet-v2.md §18.6). A worker with no slot limit keeps none.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.max_preparing",
+        store: Store::Settings,
+        kind: Kind::Int { min: 1, max: 256 },
+        default: Some("4"),
+        label: "Runs preparing at once per worker",
+        help: "How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation (docs/fleet-v2.md §18.3).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.max_offers_per_pass",
+        store: Store::Settings,
+        kind: Kind::Int { min: 1, max: 10_000 },
+        default: Some("64"),
+        label: "Runs placed per pass",
+        help: "The most runs one pass of the dispatcher offers to workers (docs/fleet-v2.md §18.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.aging",
+        store: Store::Settings,
+        kind: Kind::Aging,
+        default: Some("{\"normal\": \"10m\", \"background\": \"30m\"}"),
+        label: "Waiting runs move up after",
+        help: "How long a normal run waits before it counts as interactive, and a background run before it counts as normal (and interactive after both). Durations such as 10m or 2h (docs/fleet-v2.md §18.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.project_max_active",
+        store: Store::Settings,
+        kind: Kind::Int { min: 1, max: 100_000 },
+        default: None,
+        label: "Live runs per project",
+        help: "The most runs one project has live at once. Unset, the default, is no limit (docs/fleet-v2.md §18.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.min_disk",
+        store: Store::Settings,
+        kind: Kind::Int { min: 0, max: 1_048_576 },
+        default: Some("2048"),
+        label: "Free disk a worker needs, in MB",
+        help: "A worker that reports less free disk than this, in MB, takes no new run. One that reports none passes (docs/fleet-v2.md §18.3).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.withdraw_after",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 30, max_s: 3600 },
+        default: Some("120"),
+        label: "Take back an offer after",
+        help: "How long past the 30 s a worker may go quiet before Wheelhouse takes back a run it offered and never started there, in seconds (docs/fleet-v2.md §18.8).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.declined_for",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 60, max_s: 86_400 },
+        default: Some("600"),
+        label: "Skip a worker that turned a run down for",
+        help: "How long a run isn't offered again to a worker that turned it down or couldn't prepare it, in seconds (docs/fleet-v2.md §18.3).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.admission",
+        store: Store::Settings,
+        kind: Kind::Admission,
+        default: Some("{\"submit_per_s\": 20, \"submit_burst\": 100, \"queued_max\": 1000, \"queued_per_project\": 200}"),
+        label: "New run limits",
+        help: "How many new runs each submitter may send per second and in a burst, and how many may wait, in all and per project. 0 turns a limit off. Past one, a new run is told to try again shortly (docs/fleet-v2.md §20).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.events_keep",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
+        default: Some("604800"),
+        label: "Keep worker events whole for",
+        help: "How long a worker's events keep their bytes once their run's attempt ended, in seconds. After it, only what proves them is kept (docs/fleet-v2.md §21.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.events_drop",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
+        default: Some("2592000"),
+        label: "Drop worker events after",
+        help: "How long a worker's events are kept at all once their run's attempt ended, in seconds. Never less than the time they keep their bytes (docs/fleet-v2.md §21.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.changes_keep",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
+        default: Some("604800"),
+        label: "Keep the change feed for",
+        help: "How long the apps' change feed keeps each change, in seconds; the newest 100,000 always stay. An app away longer reads everything again (docs/fleet-v2.md §21.5).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    // ---- Fleet v2: a second control plane for this Mac's worker (docs/fleet-v2.md §11, S9) ----
+    Setting {
+        key: "execution.control",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Studio control plane",
+        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
         env: None,
     },
     Setting {
@@ -2325,6 +2517,9 @@ impl Kind {
             Kind::Secret => json!({ "kind": "secret" }),
             Kind::LuaFile => json!({ "kind": "lua_file" }),
             Kind::SavedViews => json!({ "kind": "saved_views" }),
+            Kind::Accounts => json!({ "kind": "accounts" }),
+            Kind::Aging => json!({ "kind": "aging", "keys": AGING_KEYS }),
+            Kind::Admission => json!({ "kind": "admission", "keys": ADMISSION_KEYS }),
         }
     }
 
@@ -2509,9 +2704,183 @@ impl Kind {
             Kind::SavedViews => {
                 crate::views::validate_saved_views(key, v)?;
             }
+            Kind::Accounts => {
+                let accounts: Vec<AccountSetting> = serde_json::from_value(v.clone()).map_err(|e| err(format!("{key} is a list of {{name, apps, workers, max}}: {e}")))?;
+                let mut names = std::collections::BTreeSet::new();
+                for a in &accounts {
+                    if !name_ok(&a.name) {
+                        return Err(err(format!("{key}: {:?} isn't an account name (a-z, 0-9 and -, up to 32)", a.name)));
+                    }
+                    if !names.insert(a.name.as_str()) {
+                        return Err(err(format!("{key} names {} twice", a.name)));
+                    }
+                    if a.apps.is_empty() || a.workers.is_empty() {
+                        return Err(err(format!("{key}: {} needs at least one app and one worker (a label, or *)", a.name)));
+                    }
+                }
+            }
+            Kind::Aging => {
+                let Some(o) = v.as_object() else {
+                    return Err(err(format!("{key} is {{normal, background}}, each a duration, not {v}")));
+                };
+                for (k, d) in o {
+                    if !AGING_KEYS.contains(&k.as_str()) {
+                        return Err(err(format!("{key}.{k} isn't a priority that ages (normal, background)")));
+                    }
+                    if duration_secs(d).is_none_or(|n| n == 0) {
+                        return Err(err(format!("{key}.{k} is a duration such as 10m or 2h, not {d}")));
+                    }
+                }
+            }
+            Kind::Admission => {
+                let Some(o) = v.as_object() else {
+                    return Err(err(format!("{key} is {{{}}}, not {v}", ADMISSION_KEYS.join(", "))));
+                };
+                for (k, n) in o {
+                    if !ADMISSION_KEYS.contains(&k.as_str()) {
+                        return Err(err(format!("{key}.{k} isn't a limit ({})", ADMISSION_KEYS.join(", "))));
+                    }
+                    if n.as_u64().is_none() {
+                        return Err(err(format!("{key}.{k} is a whole number, 0 for no limit, not {n}")));
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// `execution.aging`'s keys (§18.6).
+pub const AGING_KEYS: &[&str] = &["normal", "background"];
+
+/// `execution.admission`'s keys (§20.1, r2-A3).
+pub const ADMISSION_KEYS: &[&str] = &["submit_per_s", "submit_burst", "queued_max", "queued_per_project"];
+
+/// An account name, as a pool name: `^[a-z0-9][a-z0-9-]{0,31}$` (§19.1).
+fn name_ok(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=32).contains(&b.len()) && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// A duration a setting writes as words (`90s`, `10m`, `2h`, `7d`) or as
+/// whole seconds; none for anything else.
+pub fn duration_secs(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    n.checked_mul(per)
+}
+
+/// An account whose concurrent agents are limited (docs/fleet-v2.md §18.9),
+/// as `execution.accounts` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSetting {
+    pub name: String,
+    pub apps: std::collections::BTreeSet<crate::execution::spec::AgentApp>,
+    /// Worker labels, or `*` for every worker.
+    pub workers: std::collections::BTreeSet<String>,
+    pub max: u32,
+}
+
+/// `execution.admission` (§20.1): the run limits; 0 turns one off.
+#[allow(dead_code)] // M3-F's admission reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionSetting {
+    pub submit_per_s: u64,
+    pub submit_burst: u64,
+    pub queued_max: u64,
+    pub queued_per_project: u64,
+}
+
+/// §18.13's settings, as the control plane and this Mac's worker read
+/// them: each its default when unset, or when what's set isn't one this
+/// build takes (a key missing from an object takes its default too).
+#[allow(dead_code)] // As `execution_settings_from`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutionSettings {
+    /// This worker's slots (`Limits.slots`, §3.6): 0 is unlimited.
+    pub slots: u32,
+    pub accounts: Vec<AccountSetting>,
+    pub interactive_reserve: u32,
+    pub max_preparing: u32,
+    pub max_offers_per_pass: u32,
+    pub normal_ages_ms: u64,
+    pub background_ages_ms: u64,
+    pub project_max_active: Option<u32>,
+    pub min_disk_mb: u64,
+    pub withdraw_after_ms: u64,
+    pub declined_for_ms: u64,
+    pub admission: AdmissionSetting,
+    pub events_keep_ms: u64,
+    /// Never less than `events_keep_ms`.
+    pub events_drop_ms: u64,
+    pub changes_keep_ms: u64,
+}
+
+/// `ExecutionSettings` from what Settings set.
+#[allow(dead_code)] // The scheduler, the feed and admission read it (M3-B, M3-D, M3-F).
+pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
+    let value = |key: &str| -> Value {
+        let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
+        let mut cur = Some(set);
+        for seg in key.split('.') {
+            cur = cur.and_then(|c| c.get(seg));
+        }
+        cur.filter(|v| !v.is_null() && s.kind.validate(key, v).is_ok()).cloned().or_else(|| s.default_value()).unwrap_or(Value::Null)
+    };
+    let default = |key: &str| REGISTRY.iter().find(|s| s.key == key).and_then(|s| s.default_value()).unwrap_or(Value::Null);
+    let int = |key: &str| value(key).as_u64().unwrap_or(0);
+    let u32_of = |key: &str| int(key).min(u64::from(u32::MAX)) as u32;
+    let ms = |key: &str| int(key).saturating_mul(1000);
+    let object_key = |key: &str, k: &str| -> Value {
+        let set = value(key);
+        match set.get(k) {
+            Some(v) => v.clone(),
+            None => default(key).get(k).cloned().unwrap_or(Value::Null),
+        }
+    };
+    let aging = |k: &str| duration_secs(&object_key("execution.aging", k)).unwrap_or(0).saturating_mul(1000);
+    let admission = |k: &str| object_key("execution.admission", k).as_u64().unwrap_or(0);
+    let events_keep_ms = ms("execution.events_keep");
+    ExecutionSettings {
+        slots: u32_of("execution.slots"),
+        accounts: serde_json::from_value(value("execution.accounts")).unwrap_or_default(),
+        interactive_reserve: u32_of("execution.interactive_reserve"),
+        max_preparing: u32_of("execution.max_preparing"),
+        max_offers_per_pass: u32_of("execution.max_offers_per_pass"),
+        normal_ages_ms: aging("normal"),
+        background_ages_ms: aging("background"),
+        project_max_active: value("execution.project_max_active").as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32),
+        min_disk_mb: int("execution.min_disk"),
+        withdraw_after_ms: ms("execution.withdraw_after"),
+        declined_for_ms: ms("execution.declined_for"),
+        admission: AdmissionSetting {
+            submit_per_s: admission("submit_per_s"),
+            submit_burst: admission("submit_burst"),
+            queued_max: admission("queued_max"),
+            queued_per_project: admission("queued_per_project"),
+        },
+        events_keep_ms,
+        events_drop_ms: ms("execution.events_drop").max(events_keep_ms),
+        changes_keep_ms: ms("execution.changes_keep"),
+    }
+}
+
+/// `execution_settings_from` what Settings set now.
+#[allow(dead_code)] // As `execution_settings_from`.
+pub fn execution_settings() -> ExecutionSettings {
+    execution_settings_from(&super::load().unwrap_or_default())
 }
 
 fn is_review_guide_slot(key: &str) -> bool {
@@ -2798,12 +3167,30 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
             None => Ok(()),
         },
+        ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
+            bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
+        }
         ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },
         _ => Ok(()),
     }
+}
+
+/// `execution.control` as it's compared with a worker's pins: an http or
+/// https URL with a host, without a trailing slash; None for anything else.
+pub fn control_url(u: &str) -> Option<String> {
+    let u = u.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let ok = !rest.is_empty() && !rest.contains(['/', '?', '#', '@']) && !rest.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| u.to_string())
+}
+
+/// `execution.control` from what Settings set: the Studio's URL, when one is
+/// set and reads as one (S9).
+pub fn control_from(set: &Value) -> Option<String> {
+    set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
 
 pub fn validate_patch(patch: &serde_json::Map<String, Value>) -> Result<ValidatedPatch, SettingsError> {
@@ -2987,6 +3374,13 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
+    // M3 (§18.13, §18.11): its slots (0, the default, is no limit: the
+    // worker's `u32::MAX`), and the repos Build and Review configure here.
+    settings.slots = match execution_settings_from(set).slots {
+        0 => u32::MAX,
+        n => n,
+    };
+    settings.repos = Some(crate::worker::link::configured_repos);
     (settings, rex)
 }
 
@@ -3028,9 +3422,15 @@ mod tests {
         assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
+        // §18.13: `cli` stays the default until the Api backend is qualified
+        // on real hardware (the lead's decision, M3-C r1, amending X18).
         assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
         assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
-        assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })), (Duration::from_secs(60), RexSetting::Cli), "out of bounds");
+        assert_eq!(
+            worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })),
+            (Duration::from_secs(60), RexSetting::Cli),
+            "out of bounds: the defaults"
+        );
         assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
         for (key, v) in [("execution.register_deadline", json!(600)), ("execution.rex", json!("api"))] {
             assert!(validate_patch(json!({ key.split('.').next().unwrap(): { key.split('.').nth(1).unwrap(): v } }).as_object().unwrap()).is_ok(), "{key}");
@@ -3160,6 +3560,103 @@ mod tests {
         let (s, cap) = find("review.repos.acme/my.service.guides.review").expect("must match dotted slug guide");
         assert_eq!(s.key, "review.repos.*.guides.review");
         assert_eq!(cap.as_deref(), Some("acme/my.service"));
+    }
+
+    /// §18.13's object settings: accounts, aging and admission refuse what
+    /// isn't theirs, keyed; and the reader gives each default, takes a set
+    /// value, and fills a key an object leaves out (r2-A3).
+    #[test]
+    fn fleet_placement_settings_validate_and_read_with_their_defaults() {
+        let bad = |kind: Kind, key: &str, val: Value, needle: &str| match kind.validate(key, &val) {
+            Err(SettingsError::Bad { error, key: k }) => {
+                assert_eq!(k.as_deref(), Some(key));
+                assert!(error.contains(needle), "expected {needle:?} in {error:?}");
+            }
+            other => panic!("{key} {val}: {other:?}"),
+        };
+        let accounts = json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6}, {"name": "codex", "apps": ["codex"], "workers": ["studio"], "max": 2}]);
+        assert!(Kind::Accounts.validate("execution.accounts", &accounts).is_ok(), "§18.9's example");
+        bad(Kind::Accounts, "execution.accounts", json!({"claude": 6}), "list of {name, apps, workers, max}");
+        bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6, "extra": 1}]), "unknown field");
+        bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["vim"], "workers": ["*"], "max": 6}]), "list of");
+        bad(Kind::Accounts, "execution.accounts", json!([{"name": "Claude", "apps": ["codex"], "workers": ["*"], "max": 1}]), "isn't an account name");
+        bad(
+            Kind::Accounts,
+            "execution.accounts",
+            json!([{"name": "a", "apps": ["codex"], "workers": ["*"], "max": 1}, {"name": "a", "apps": ["codex"], "workers": ["*"], "max": 1}]),
+            "twice",
+        );
+        bad(Kind::Accounts, "execution.accounts", json!([{"name": "a", "apps": [], "workers": ["*"], "max": 1}]), "at least one app");
+        assert!(Kind::Aging.validate("execution.aging", &json!({"normal": "15m", "background": 3600})).is_ok());
+        assert!(Kind::Aging.validate("execution.aging", &json!({"background": "1h"})).is_ok(), "a key left out takes its default");
+        bad(Kind::Aging, "execution.aging", json!({"interactive": "1m"}), "isn't a priority that ages");
+        bad(Kind::Aging, "execution.aging", json!({"normal": "soon"}), "a duration such as 10m");
+        bad(Kind::Aging, "execution.aging", json!({"normal": "0m"}), "a duration such as 10m");
+        bad(Kind::Aging, "execution.aging", json!("10m"), "{normal, background}");
+        assert!(Kind::Admission.validate("execution.admission", &json!({"queued_max": 0})).is_ok(), "0 turns a limit off");
+        bad(Kind::Admission, "execution.admission", json!({"queued_total": 5}), "isn't a limit");
+        bad(Kind::Admission, "execution.admission", json!({"submit_per_s": -1}), "whole number");
+        bad(Kind::Admission, "execution.admission", json!({"submit_per_s": 2.5}), "whole number");
+        bad(Kind::Admission, "execution.admission", json!([]), "submit_per_s");
+        assert_eq!(
+            (duration_secs(&json!("90s")), duration_secs(&json!("2h")), duration_secs(&json!("7d")), duration_secs(&json!(45))),
+            (Some(90), Some(7200), Some(604_800), Some(45))
+        );
+        assert_eq!((duration_secs(&json!("m")), duration_secs(&json!("10 m")), duration_secs(&json!("-1m"))), (None, None, None));
+
+        let d = execution_settings_from(&json!({}));
+        assert_eq!(
+            d,
+            ExecutionSettings {
+                slots: 0,
+                accounts: vec![],
+                interactive_reserve: 1,
+                max_preparing: 4,
+                max_offers_per_pass: 64,
+                normal_ages_ms: 600_000,
+                background_ages_ms: 1_800_000,
+                project_max_active: None,
+                min_disk_mb: 2048,
+                withdraw_after_ms: 120_000,
+                declined_for_ms: 600_000,
+                admission: AdmissionSetting { submit_per_s: 20, submit_burst: 100, queued_max: 1000, queued_per_project: 200 },
+                events_keep_ms: 604_800_000,
+                events_drop_ms: 2_592_000_000,
+                changes_keep_ms: 604_800_000,
+            },
+            "§18.13's defaults; §18.2's Tuning and §20.1 read the same numbers"
+        );
+        let set = json!({"execution": {
+            "slots": 6, "accounts": accounts, "aging": {"background": "1h"}, "project_max_active": 3,
+            "admission": {"queued_max": 0}, "events_keep": 86_400, "events_drop": 3600, "max_preparing": 0
+        }});
+        let x = execution_settings_from(&set);
+        assert_eq!((x.slots, x.accounts.len(), x.accounts[0].max, x.project_max_active), (6, 2, 6, Some(3)));
+        assert_eq!((x.normal_ages_ms, x.background_ages_ms), (600_000, 3_600_000), "the key left out takes its default");
+        assert_eq!(x.admission, AdmissionSetting { submit_per_s: 20, submit_burst: 100, queued_max: 0, queued_per_project: 200 });
+        assert_eq!((x.events_keep_ms, x.events_drop_ms), (86_400_000, 86_400_000), "events are dropped no sooner than they're kept");
+        assert_eq!(x.max_preparing, 4, "out of bounds: its default");
+        // Every §18.13 key is registered, and the worker's own two are each Mac's.
+        for key in [
+            "execution.slots",
+            "execution.accounts",
+            "execution.interactive_reserve",
+            "execution.max_preparing",
+            "execution.max_offers_per_pass",
+            "execution.aging",
+            "execution.project_max_active",
+            "execution.min_disk",
+            "execution.withdraw_after",
+            "execution.declined_for",
+            "execution.rex",
+            "execution.admission",
+            "execution.events_keep",
+            "execution.events_drop",
+            "execution.changes_keep",
+        ] {
+            assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
+        }
+        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"cli\""), "§22.3: cli until the hardware qualification (M3-C r1)");
     }
 
     #[test]

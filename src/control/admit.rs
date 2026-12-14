@@ -150,12 +150,18 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if run.current_n == Some(a.n) {
         if ended {
             let end = fx.end.as_ref().expect("checked above");
-            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues };
+            // Every requeue here counts until M3-B tells them apart (§27.2).
+            let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues, counted: true };
             let rs = tr::run_step(&tr::Run { status: run.status, desired: run.desired, outcome: run.outcome }, &ev, Actor::Control).map_err(|e| anyhow!("{}: {e}", run.alias()))?;
             if rs.edge == tr::RunEdge::R4 {
                 r.status = RunStatus::Queued;
                 r.requeues += 1;
-                r.queue = Some(Queue { code: end.reason, text: format!("attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason)), since: at.clone() });
+                r.queue = Some(Queue {
+                    code: end.reason,
+                    text: format!("attempt {} ended before it started ({}): queued again", a.n, cs::word(&end.reason)),
+                    since: at.clone(),
+                    stage: None,
+                });
                 r.outcome = None;
             } else {
                 r.status = RunStatus::Ended;
@@ -298,7 +304,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             && a.kind.dispatched()
             && let Some(w) = a.worker_id
         {
-            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason });
+            let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace: None });
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(me), Some(next.revision), body, &at)?;
         }
     }
@@ -724,16 +730,19 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     let on = match tr::classify(&body) {
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {
-            // §4.2's events beside the table: a refused command is void.
-            // A remote agent's hook writes what `agents::hook` would, by
-            // its binding (§10.7 step 3, B6). Deliveries and a provider's
-            // come later.
+            // §4.2's events beside the table: a refused command is void;
+            // a delivery's or answer's disposition settles its row (M2-D);
+            // a remote agent's hook writes what `agents::hook` would, by
+            // its binding (§10.7 step 3, B6). A provider's come later.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
             }
             if let (EventBody::Hook { event, session, data }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
                 let entry = super::live::hook(tx, s, live, *attempt, event, session.as_deref(), data)?;
                 return Ok((Disposition::Admitted, None, entry));
+            }
+            if let EventBody::Delivered { delivery, disposition } = &body {
+                crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
             }
             return Ok((Disposition::Admitted, None, None));
         }

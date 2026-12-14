@@ -29,7 +29,7 @@
       }
     },
     "status": 202,
-    "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}"
+    "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}"
   },
   "replay_same": {
     "request": {
@@ -63,7 +63,7 @@
     "headers": {
       "x-wh-replayed": "true"
     },
-    "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}",
+    "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}",
     "then": {
       "runtime_create_calls": 0,
       "new_rows": 0,

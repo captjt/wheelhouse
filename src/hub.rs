@@ -59,6 +59,10 @@ pub struct Core {
     /// Remote bindings' views, fed by their workers' events (B6,
     /// `control::live`); a remote block never enters `agents.by_block`.
     pub live: crate::control::live::Bindings,
+    /// The clock Fleet v2's timers read (docs/fleet-v2.md §18.14): the
+    /// system's in `serve`, a `FakeClock` in a test or the simulator.
+    #[allow(dead_code)] // Read from M3-B and M3-E (§18.1, §18.14).
+    pub clock: Arc<dyn crate::clock::Clock>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -232,6 +236,7 @@ impl Core {
             runs: Default::default(),
             workers: Default::default(),
             live: Default::default(),
+            clock: Arc::new(crate::clock::SystemClock),
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),

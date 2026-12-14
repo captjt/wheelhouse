@@ -38,22 +38,25 @@ use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest as _;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::accept::api_error;
 use super::admit::{self, Effects, End};
 use super::enroll::{self, Enroll, NotEnrolled, error};
 use super::store as cs;
+use super::views::{LinkSource, RuntimeSeen};
+use crate::clock::Clock;
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, BootId, ControlId, Digest, EnrollmentGen, SessionId, WorkerId};
 use crate::execution::state::AttemptPhase;
 use crate::execution::transition::{self as tr, Actor, Event, Evidence};
+use crate::execution::views::LinkView;
 use crate::execution::wire::{
-    self, Command, Coverage, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, Principal, Register, ResumeVerdict, Stream, StreamCursor, Tuning, Verdict, Welcome,
-    WireCommand, WireEvent,
+    self, CapacityNow, Command, Coverage, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, Principal, Register, ResumeVerdict, Stream, StreamCursor, Tuning, Verdict,
+    Welcome, WireCommand, WireEvent,
 };
 use crate::fleet::wire::{Refusal, Seen, WINDOW_MS, skew_words};
 use crate::hub::{Shared, Who};
@@ -137,7 +140,7 @@ fn unauthenticated(msg: impl Into<String>) -> ApiError {
 }
 
 /// The boots one worker and enrollment registered with, and when.
-type Boots = Vec<(BootId, Instant)>;
+type Boots = Vec<(BootId, u64)>;
 
 /// What an exchange's admission gives back: the acks, the holes to fill,
 /// whether a snapshot is wanted. `None` when its session is over.
@@ -374,15 +377,20 @@ fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
 
 /// The worker transport's memory: requests seen, registers under way,
 /// each principal's waiting exchange, events held past a hole, and when
-/// each worker last exchanged (this control plane's monotonic clock).
+/// each worker last exchanged, on the hub's clock (§18.14).
 #[derive(Clone)]
 pub struct Links(Arc<Inner>);
 
 pub struct Inner {
+    /// What every time here is read from: `Core.clock` (§18.14).
+    clock: Arc<dyn Clock>,
     /// Each worker's own memory of its requests, and its rate (Sec-2): one
     /// worker's flood fills only its own.
     seen: Mutex<HashMap<WorkerId, Remembered>>,
     registers: Arc<tokio::sync::Semaphore>,
+    /// The registers refused lately, by when (`mono_ms`): what a refusal's
+    /// wait grows with (§20.1, M3r1-S18).
+    refused: Mutex<VecDeque<u64>>,
     /// Blob uploads under way: 8 in all, 2 per worker (Sec-7).
     uploads: Arc<tokio::sync::Semaphore>,
     worker_uploads: Mutex<HashMap<WorkerId, Arc<tokio::sync::Semaphore>>>,
@@ -397,19 +405,56 @@ pub struct Inner {
     /// a restart is over (M2-A r4).
     sessions: Mutex<HashMap<WorkerId, SessionId>>,
     held: Mutex<HashMap<(String, String), BTreeMap<u64, WireEvent>>>,
-    last: Mutex<HashMap<WorkerId, Instant>>,
+    /// When each worker last exchanged (`mono_ms`).
+    last: Mutex<HashMap<WorkerId, u64>>,
     /// Workers whose attempts are marked unreachable now.
     unreachable: Mutex<BTreeSet<WorkerId>>,
-    /// When each worker's last complete inventory came (P03).
-    healthy: Mutex<HashMap<WorkerId, Instant>>,
+    /// When each worker's last complete inventory came (P03), `mono_ms`.
+    healthy: Mutex<HashMap<WorkerId, u64>>,
     /// Each worker's latest inventory, and when it came: what A27's stop
     /// proof reads for a remote pane (M2-A r1, Proto-B2).
-    inventories: Mutex<HashMap<WorkerId, (Instant, Inventory)>>,
-    boot: Instant,
+    inventories: Mutex<HashMap<WorkerId, (u64, Inventory)>>,
+    /// What the views show of each worker's link (§23.2, `LinkSource`).
+    facts: Mutex<HashMap<WorkerId, Facts>>,
+    /// This control plane's boot, `mono_ms`.
+    boot: u64,
     ticket: AtomicU64,
     /// Test seam: what an exchange's reply does before it goes (T08).
     #[cfg(test)]
     pub faults: Mutex<Faults>,
+}
+
+/// One worker as its link last showed it: what `LinkSource` answers.
+#[derive(Clone, Default)]
+struct Facts {
+    /// Its session this boot; none for the embedded worker, after a
+    /// rotation or a revoke, or before its first Register.
+    link: Option<LinkFacts>,
+    /// Its last report of capacity: the Register's inventory, then each
+    /// exchange's.
+    capacity: Option<CapacityNow>,
+    /// Its runtimes as its last Register's capabilities named them.
+    runtimes: Option<Vec<crate::execution::worker::RuntimeCap>>,
+    /// The coverage each runtime instance last reported.
+    coverage: BTreeMap<String, Coverage>,
+    /// The grant revision its last Register's Welcome carried, and the
+    /// newest any reply since did (§19.2).
+    grant_welcomed: Option<u64>,
+    grant_sent: Option<u64>,
+}
+
+#[derive(Clone)]
+struct LinkFacts {
+    connection: u64,
+    session_at: u64,
+    minor: u16,
+    features: BTreeSet<String>,
+    commands_pending: u32,
+    streams_stopped: u32,
+    /// When `streams_stopped` was read (`mono_ms`).
+    stopped_at: u64,
+    inventory_rev: u64,
+    registered_at: String,
 }
 
 /// One worker's requests remembered, and its rate: a bucket of `RATE_BURST`
@@ -417,7 +462,8 @@ pub struct Inner {
 struct Remembered {
     seen: Seen,
     tokens: f64,
-    at: Instant,
+    /// When the bucket was last filled, `mono_ms`.
+    at: u64,
 }
 
 /// A worker's requests at most this fast, beyond a burst.
@@ -451,9 +497,24 @@ pub struct Faults {
 
 impl Default for Links {
     fn default() -> Self {
+        Links::with_clock(Arc::new(crate::clock::SystemClock))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Links {
+    /// Links on `clock`, `Core.clock` (§18.14): every last exchange,
+    /// inventory, boot and rate here is read from it.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Links {
+        let boot = clock.mono_ms();
         Links(Arc::new(Inner {
+            clock,
             seen: Mutex::new(HashMap::new()),
             registers: Arc::new(tokio::sync::Semaphore::new(MAX_REGISTERS)),
+            refused: Mutex::new(VecDeque::new()),
             uploads: Arc::new(tokio::sync::Semaphore::new(8)),
             worker_uploads: Mutex::new(HashMap::new()),
             put: Mutex::new(HashMap::new()),
@@ -466,28 +527,28 @@ impl Default for Links {
             unreachable: Mutex::new(BTreeSet::new()),
             healthy: Mutex::new(HashMap::new()),
             inventories: Mutex::new(HashMap::new()),
-            boot: Instant::now(),
+            facts: Mutex::new(HashMap::new()),
+            boot,
             ticket: AtomicU64::new(0),
             #[cfg(test)]
             faults: Mutex::new(Faults::default()),
         }))
     }
-}
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+    fn now(&self) -> u64 {
+        self.0.clock.mono_ms()
+    }
 
-impl Links {
     /// Remember a request of `worker`'s that checked: a second time, it's
     /// refused (401). Past its rate, or with its memory full, it waits
     /// (429 with `retry_after_ms`): its own requests only, never another
     /// worker's (Sec-2).
     fn remember(&self, worker: WorkerId, what: &str, now: i64) -> std::result::Result<(), Deny> {
+        let mono = self.now();
         let mut all = lock(&self.0.seen);
-        let r = all.entry(worker).or_insert_with(|| Remembered { seen: Seen::default(), tokens: RATE_BURST, at: Instant::now() });
-        r.tokens = (r.tokens + r.at.elapsed().as_secs_f64() * RATE_PER_S).min(RATE_BURST);
-        r.at = Instant::now();
+        let r = all.entry(worker).or_insert_with(|| Remembered { seen: Seen::default(), tokens: RATE_BURST, at: mono });
+        r.tokens = (r.tokens + mono.saturating_sub(r.at) as f64 / 1000.0 * RATE_PER_S).min(RATE_BURST);
+        r.at = mono;
         let slow = |msg: &str| {
             let mut e = api_error(ErrorCode::AdmissionPressure, msg);
             e.retry_after_ms = Some(1000 + jitter(1000));
@@ -502,6 +563,19 @@ impl Links {
             Err(e) if e.to_string().contains("too many") => Err(slow("This worker's recent requests fill its memory: it waits a moment.")),
             Err(_) => Err(unauthenticated("This request was sent before: a request is taken once.").into()),
         }
+    }
+
+    /// A register refused for the limit (§20.1): how many were refused in
+    /// the second before this one, which is then counted too.
+    fn refuse_register(&self) -> u64 {
+        let now = self.now();
+        let mut r = lock(&self.0.refused);
+        while r.front().is_some_and(|t| now.saturating_sub(*t) >= 1000) {
+            r.pop_front();
+        }
+        let before = r.len() as u64;
+        r.push_back(now);
+        before
     }
 
     /// One of the control plane's upload slots and one of `worker`'s, if
@@ -529,11 +603,13 @@ impl Links {
     /// taking turns within `CLONE_WINDOW` (A, then B, then A again). A
     /// single restart (A, then B) never is (Proto-S8).
     fn note_boot(&self, worker: WorkerId, enrollment: EnrollmentGen, boot: BootId) -> bool {
+        let now = self.now();
+        let window = CLONE_WINDOW.as_millis() as u64;
         let mut boots = lock(&self.0.boots);
         let seen = boots.entry((worker, enrollment)).or_default();
-        seen.retain(|(_, t)| t.elapsed() < CLONE_WINDOW);
+        seen.retain(|(_, t)| now.saturating_sub(*t) < window);
         let cloned = seen.iter().any(|(b, _)| *b == boot) && seen.last().is_some_and(|(b, _)| *b != boot);
-        seen.push((boot, Instant::now()));
+        seen.push((boot, now));
         if cloned {
             lock(&self.0.cloned).insert(worker);
         }
@@ -559,12 +635,35 @@ impl Links {
         lock(&self.0.sessions).get(&worker).copied()
     }
 
+    /// Whether `worker` registered with this control plane this boot (M2-D:
+    /// live input goes only to a worker that's linked now).
+    pub fn registered(&self, worker: WorkerId) -> bool {
+        lock(&self.0.sessions).contains_key(&worker)
+    }
+
     /// An owner revoked `worker`: whatever was found of it is forgotten.
     pub fn forget(&self, worker: WorkerId) {
         lock(&self.0.sessions).remove(&worker);
         lock(&self.0.cloned).remove(&worker);
         lock(&self.0.boots).retain(|(w, _), _| *w != worker);
         lock(&self.0.seen).remove(&worker);
+        lock(&self.0.facts).remove(&worker);
+    }
+
+    /// `worker` rotated its key (§19.4): its session is over, and so is
+    /// what the views showed of its link, until its new enrollment
+    /// registers. A clone found stays found: rotation isn't its remedy
+    /// (M3r1-S10).
+    pub fn rotated(&self, worker: WorkerId) {
+        lock(&self.0.sessions).remove(&worker);
+        if let Some(f) = lock(&self.0.facts).get_mut(&worker) {
+            f.link = None;
+        }
+        let principal = cs::worker_principal(worker);
+        let gone = lock(&self.0.waiters).remove(principal.as_str());
+        if let Some(w) = gone {
+            w.notify.notify_waiters();
+        }
     }
 
     /// Wake `principal`'s waiting exchange, if one waits: it looks again
@@ -605,32 +704,101 @@ impl Links {
     }
 
     fn seen_now(&self, w: WorkerId) {
-        lock(&self.0.last).insert(w, Instant::now());
+        let now = self.now();
+        lock(&self.0.last).insert(w, now);
     }
 
     /// How long since `w` last exchanged, on this control plane's clock
     /// (since this boot, for one not heard from since).
     pub fn since(&self, w: WorkerId) -> Duration {
-        lock(&self.0.last).get(&w).copied().unwrap_or(self.0.boot).elapsed()
+        let at = lock(&self.0.last).get(&w).copied().unwrap_or(self.0.boot);
+        Duration::from_millis(self.now().saturating_sub(at))
     }
 
-    /// When `w`'s last complete inventory came, if one has this boot.
-    pub fn healthy_at(&self, w: WorkerId) -> Option<Instant> {
+    /// When `w`'s last complete inventory came (`mono_ms` on the hub's
+    /// clock), if one has this boot.
+    pub fn healthy_at(&self, w: WorkerId) -> Option<u64> {
         lock(&self.0.healthy).get(&w).copied()
     }
 
-    /// Keep `w`'s inventory as its latest.
+    /// Keep `w`'s inventory as its latest: its capacity, and each
+    /// runtime's coverage, for the views too.
     fn took_inventory(&self, w: WorkerId, inv: &Inventory) {
+        let now = self.now();
         if complete(inv) {
-            lock(&self.0.healthy).insert(w, Instant::now());
+            lock(&self.0.healthy).insert(w, now);
         }
-        lock(&self.0.inventories).insert(w, (Instant::now(), inv.clone()));
+        lock(&self.0.inventories).insert(w, (now, inv.clone()));
+        let mut facts = lock(&self.0.facts);
+        let f = facts.entry(w).or_default();
+        f.capacity = Some(inv.capacity.clone());
+        for rt in &inv.runtimes {
+            f.coverage.insert(rt.instance.clone(), rt.coverage.clone());
+        }
+        if let Some(l) = f.link.as_mut() {
+            l.inventory_rev = inv.revision;
+        }
+    }
+
+    /// The embedded worker registered: its capacity is its inventory's
+    /// (§23.2). Its link isn't one (`link` stays none).
+    pub fn embedded_registered(&self, w: WorkerId, r: &Register) {
+        let mut facts = lock(&self.0.facts);
+        let f = facts.entry(w).or_default();
+        f.capacity = Some(r.inventory.capacity.clone());
+        f.runtimes = r.capabilities.as_ref().map(|c| c.runtimes.clone());
+        for rt in &r.inventory.runtimes {
+            f.coverage.insert(rt.instance.clone(), rt.coverage.clone());
+        }
     }
 
     /// `w`'s latest inventory, if it's fresh (within `stale_after`).
     pub fn fresh_inventory(&self, w: WorkerId) -> Option<Inventory> {
-        let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
-        lock(&self.0.inventories).get(&w).filter(|(t, _)| t.elapsed() < stale).map(|(_, i)| i.clone())
+        let stale = u64::from(Tuning::default().stale_after_ms);
+        let now = self.now();
+        lock(&self.0.inventories).get(&w).filter(|(t, _)| now.saturating_sub(*t) < stale).map(|(_, i)| i.clone())
+    }
+
+    /// The grant revision to send `w` now (§19.2): its grant changed since
+    /// the Welcome said `grant_welcomed`. None when it hasn't, or before
+    /// its first Register this boot.
+    pub(crate) fn grant_due(&self, w: WorkerId, revision: u64) -> bool {
+        lock(&self.0.facts).get(&w).and_then(|f| f.grant_welcomed).is_some_and(|r| r != revision)
+    }
+
+    /// Whether a waiting exchange of `w`'s should answer now for a grant:
+    /// one no reply carried yet.
+    pub(crate) fn grant_unsent(&self, w: WorkerId, revision: u64) -> bool {
+        lock(&self.0.facts).get(&w).is_some_and(|f| f.grant_welcomed.is_some_and(|r| r != revision) && f.grant_sent != Some(revision))
+    }
+
+    pub(crate) fn grant_went(&self, w: WorkerId, revision: u64, welcome: bool) {
+        let mut facts = lock(&self.0.facts);
+        let f = facts.entry(w).or_default();
+        if welcome {
+            f.grant_welcomed = Some(revision);
+        }
+        f.grant_sent = Some(revision);
+    }
+
+    /// The counts a link's view shows: its pending commands as of its last
+    /// exchange, and its stopped streams when they were read again.
+    fn counted(&self, w: WorkerId, pending: u32, stopped: Option<u32>) {
+        let now = self.now();
+        if let Some(l) = lock(&self.0.facts).get_mut(&w).and_then(|f| f.link.as_mut()) {
+            l.commands_pending = pending;
+            if let Some(n) = stopped {
+                l.streams_stopped = n;
+                l.stopped_at = now;
+            }
+        }
+    }
+
+    /// Whether `w`'s stopped streams are due a read: at most every
+    /// `STOPPED_EVERY` on an exchange, not on every one (review r1 N4).
+    fn stopped_due(&self, w: WorkerId) -> bool {
+        let now = self.now();
+        lock(&self.0.facts).get(&w).and_then(|f| f.link.as_ref()).is_some_and(|l| now.saturating_sub(l.stopped_at) >= STOPPED_EVERY.as_millis() as u64)
     }
 
     #[cfg(test)]
@@ -680,6 +848,72 @@ impl Links {
     }
 }
 
+/// The link's facts the views show (§23.2, r2-N6): from this control
+/// plane's memory of each worker's Register and exchanges, this boot.
+impl LinkSource for Links {
+    fn capacity(&self, w: WorkerId) -> Option<CapacityNow> {
+        lock(&self.0.facts).get(&w).and_then(|f| f.capacity.clone())
+    }
+
+    fn link(&self, w: WorkerId) -> Option<LinkView> {
+        let l = lock(&self.0.facts).get(&w).and_then(|f| f.link.clone())?;
+        let held = self.held_count(&cs::worker_principal(w));
+        Some(LinkView {
+            connection: l.connection,
+            session_age_ms: self.now().saturating_sub(l.session_at),
+            minor: l.minor,
+            features: l.features,
+            commands_pending: l.commands_pending,
+            events_held: held.min(u32::MAX as usize) as u32,
+            streams_stopped: l.streams_stopped,
+            inventory_rev: l.inventory_rev,
+            last_register_at: Some(l.registered_at),
+        })
+    }
+
+    /// Each runtime its last Register named, with the coverage its newest
+    /// inventory reported for that instance (one it hasn't reported on:
+    /// failed, saying so).
+    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>> {
+        let facts = lock(&self.0.facts);
+        let f = facts.get(&w)?;
+        let caps = f.runtimes.as_ref()?;
+        Some(
+            caps.iter()
+                .map(|cap| RuntimeSeen {
+                    cap: cap.clone(),
+                    coverage: f.coverage.get(&cap.instance).cloned().unwrap_or_else(|| Coverage::Failed { why: "its inventory didn't report this runtime".into() }),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// How often an exchange reads a worker's stopped streams again (review r1 N4).
+pub const STOPPED_EVERY: Duration = Duration::from_secs(10);
+
+/// What a worker's link view counts, read under the lock at its Register:
+/// its commands not acknowledged, and its streams a conflict stopped.
+fn link_counts(c: &rusqlite::Connection, w: WorkerId) -> Result<(u32, u32)> {
+    let principal = cs::worker_principal(w);
+    let pending: i64 = c.query_row("SELECT COUNT(*) FROM exec_outbox WHERE principal = ?1 AND state = 'pending'", [&principal], |r| r.get(0))?;
+    Ok((pending.clamp(0, u32::MAX as i64) as u32, stopped_streams(c, w)?))
+}
+
+/// The streams a conflict stopped on `w`: their markers in `exec_events`
+/// (a scan of its events, so not on every exchange: `stopped_due`).
+fn stopped_streams(c: &rusqlite::Connection, w: WorkerId) -> Result<u32> {
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM exec_events WHERE principal = ?1 AND stream LIKE '%!conflict'", [cs::worker_principal(w)], |r| r.get(0))?;
+    Ok(n.clamp(0, u32::MAX as i64) as u32)
+}
+
+/// §20.1: a refused register waits `500 + 250 × min(6, refused)` ms, where
+/// `refused` is how many were refused in the second before it, plus
+/// `jitter` (0 to 500 ms).
+pub fn register_wait(refused: u64, jitter: u64) -> u64 {
+    500 + 250 * refused.min(6) + jitter
+}
+
 // ---- routes -----------------------------------------------------------------------------
 
 pub fn routes(shared: Shared) -> Router<Shared> {
@@ -692,8 +926,13 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/tokens/claim", post(tokens_claim_route).layer(DefaultBodyLimit::max(4096)))
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
         // Outside the check: its refusals are signed too (V14e).
-        .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
-    Router::new().route("/worker/v1/enroll", post(enroll_route)).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), sign_refusals));
+    // A rotation's Enroll carries its old key's signing headers, so its
+    // refusal is signed and bound to it: what tells the worker it never
+    // committed (§19.4, r2-call5). A first enrollment's carries none, and
+    // nothing changes for it.
+    let enroll = post(enroll_route).route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
+    Router::new().route("/worker/v1/enroll", enroll).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
 }
 
 /// Whether `path` is one of the worker transport's routes, exactly
@@ -815,9 +1054,16 @@ async fn register_route(State(shared): State<Shared>, Extension(who): Extension<
     let links = shared.lock().workers.clone();
     // At most 8 at once, once authenticated; the ninth waits, with jitter (§10.4).
     let Ok(_permit) = links.0.registers.clone().try_acquire_owned() else {
-        let mut e = api_error(ErrorCode::AdmissionPressure, "The control plane is taking other workers' registers: try again shortly.");
-        e.retry_after_ms = Some(500 + jitter(1500));
-        return error(e);
+        // §20.1: the wait grows with the refusals in the last second, since
+        // a `try_acquire` has no queue to measure (M3r1-S18).
+        let mut e = api_error(ErrorCode::AdmissionPressure, "Eight workers are registering: try again shortly.");
+        let wait = register_wait(links.refuse_register(), jitter(501));
+        e.retry_after_ms = Some(wait);
+        let mut res = error(e);
+        if let Ok(v) = HeaderValue::from_str(&wait.div_ceil(1000).to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
     };
     let r: Register = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -938,10 +1184,12 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if enrollment != i64::from(who.enrollment) {
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
+        // Its observation is current from its Register on, and its minor
+        // the negotiated one (§18.12): each written only when it changes.
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
-               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7 WHERE worker_id = ?1",
-            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at],
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8 WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor)],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
         // One driver per Rex (I06): a Rex another live worker drives is a
@@ -1006,9 +1254,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             void_unused(tx, s, w, &r)?;
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
-        Ok(Ok((connection as u64, acks, resume, grant)))
+        let counts = link_counts(tx.conn(), w)?;
+        Ok(Ok((connection as u64, acks, resume, grant, counts)))
     });
-    let (connection, acks, resume, grant) = match res {
+    let (connection, acks, resume, grant, (pending, stopped)) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -1016,10 +1265,33 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.runs.outbox.notify_waiters();
     core.runs.wake();
     core.live_changed();
+    // The host follower looks again: the Rex this worker drives is its
+    // worker's, never followed here as a basic host (§11; M2-B r1, S2).
+    core.link.foreign_changed.notify_one();
     drop(core);
     links.new_session(who.worker, session);
     links.seen_now(who.worker);
     lock(&links.0.unreachable).remove(&who.worker);
+    {
+        let link = LinkFacts {
+            connection,
+            session_at: links.now(),
+            minor,
+            features: features.clone(),
+            commands_pending: pending,
+            streams_stopped: stopped,
+            stopped_at: links.now(),
+            inventory_rev: r.inventory.revision,
+            registered_at: at.clone(),
+        };
+        let mut facts = lock(&links.0.facts);
+        let f = facts.entry(who.worker).or_default();
+        f.link = Some(link);
+        f.runtimes = r.capabilities.as_ref().map(|c| c.runtimes.clone());
+        // The Welcome carries the grant: replies carry it again only once it changes (§19.2).
+        f.grant_welcomed = grant.as_ref().map(|g| g.revision);
+        f.grant_sent = f.grant_welcomed;
+    }
     links.took_inventory(who.worker, &r.inventory);
     let mut w = Welcome {
         header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal, session, connection, boot: r.boot },
@@ -1290,6 +1562,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let wait = Duration::from_millis(u64::from(req.wait_ms.min(tuning.max_wait_ms)));
     let deadline = tokio::time::Instant::now() + wait;
     let outbox = shared.lock().runs.outbox.clone();
+    let mut grant: Option<crate::execution::worker::Grant>;
     let commands = loop {
         let woken = outbox.notified();
         let poked = notify.notified();
@@ -1297,12 +1570,17 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             let core = shared.lock();
             let c = core.store.conn();
             let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
-            let st: Option<(Option<String>, String)> = c
-                .query_row("SELECT session_id, state FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?)))
+            let st: Option<(Option<String>, String, String)> = c
+                .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
                 .optional()
                 .map_err(|e| Deny::from(unavailable("reading a worker", &e.into())))?;
-            let revoked = st.as_ref().is_some_and(|(_, state)| state == "revoked");
-            let gone = st.is_none_or(|(s, state)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
+            grant = st.as_ref().and_then(|(_, _, g)| serde_json::from_str(g).ok());
+            // The pending count is the list just read; the stopped streams
+            // are read again at most every STOPPED_EVERY (review r1 N4).
+            let stopped = if links.stopped_due(who.worker) { stopped_streams(c, who.worker).ok() } else { None };
+            links.counted(who.worker, pending.len().min(u32::MAX as usize) as u32, stopped);
+            let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
+            let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)
         };
         // Revoked as it waits: answered 200, signed, with the Revoke that
@@ -1320,7 +1598,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             return Err(unauthenticated("This session is over: the worker registers again.").into());
         }
         let superseded = !links.current(&principal, ticket);
-        if !commands.is_empty() || had_events || superseded || tokio::time::Instant::now() >= deadline {
+        // A grant no reply carried yet answers now: the worker judges its
+        // next Offer by it (§19.2).
+        let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(who.worker, g.revision));
+        if !commands.is_empty() || had_events || superseded || granted || tokio::time::Instant::now() >= deadline {
             // A superseded exchange is answered empty but for acks (S4).
             break if superseded { Vec::new() } else { commands };
         }
@@ -1331,7 +1612,14 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         }
     };
     links.seen_now(who.worker);
-    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted };
+    // §19.2: from the first reply after the grant changed until the next
+    // Register, every reply carries it; the worker applies it before the
+    // reply's commands.
+    let grant = grant.filter(|g| links.grant_due(who.worker, g.revision));
+    if let Some(g) = &grant {
+        links.grant_went(who.worker, g.revision, false);
+    }
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
     Ok((key, who.control, h.session, bytes))
 }
@@ -1361,11 +1649,13 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1", params![w.hex(), at, req.ack_commands as i64])?;
-        // Seen again: its attempts are current (§10.8's freshness).
+        // Seen again: its attempts are current (§10.8's freshness), and so
+        // is the worker, written only on the transition (§18.12).
         c.execute(
             "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'unreachable'",
             params![w.hex(), at],
         )?;
+        c.execute("UPDATE exec_workers SET obs_quality = 'current', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'current'", params![w.hex(), at])?;
         Ok(c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?)
     })?;
     lock(&links.0.unreachable).remove(&w);
@@ -1388,8 +1678,8 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     // says what changed, so a quiet exchange is "nothing changed". Past
     // `stale_after` with none, they age to unknown in the API's view, as an
     // embedded one does once the tracker's read is old (M1-D1 r3a).
-    let stale = Duration::from_millis(u64::from(Tuning::default().stale_after_ms));
-    if links.healthy_at(w).is_some_and(|t| t.elapsed() < stale) {
+    let stale = u64::from(Tuning::default().stale_after_ms);
+    if links.healthy_at(w).is_some_and(|t| links.now().saturating_sub(t) < stale) {
         core.store.write(|tx| {
             tx.conn().execute("UPDATE exec_attempts SET obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'current'", params![w.hex(), at])?;
             Ok(())
@@ -1608,7 +1898,9 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
         }
         let at = crate::time::now_ms();
         let n = core.store.write(|tx| {
-            Ok(tx.conn().execute(
+            let c = tx.conn();
+            c.execute("UPDATE exec_workers SET obs_quality = 'unreachable', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'unreachable'", params![w.hex(), at])?;
+            Ok(c.execute(
                 "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_reason = 'unreachable', obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality <> 'unreachable'",
                 params![w.hex(), at],
             )?)
@@ -1665,6 +1957,8 @@ pub fn boot_of(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<BootId>> 
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod m3;
 #[cfg(test)]
 mod p03;
 #[cfg(test)]

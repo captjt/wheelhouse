@@ -12,7 +12,7 @@ use super::ids::{
     ActivationId, AttemptRef, AuthorityGen, BindingGen, BindingId, BootId, CommandId, ConnectionGen, ControlId, CorrelationId, DeliveryId, Digest, EnrollmentGen, EventId, GitOid,
     OfferId, ProviderId, Revision, SessionId, WorkerId,
 };
-use super::input::{Delivery, DeliveryDisposition, InputReadiness};
+use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
@@ -216,6 +216,9 @@ pub struct ExchangeResponse {
     pub need: Vec<Need>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_wanted: bool, // inventory gap: send a full snapshot next
+    /// (M3) The worker's grant, from the first reply after it changed until its next Register (§19.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 /// Served in this order.
@@ -275,6 +278,7 @@ pub enum Command {
     Bind(Bind),
     Activate(Activate),
     Deliver(Delivery), // §3.9
+    Answer(Answer),    // §3.9 (M2-D)
     Inspect(Inspect),
     Cancel(Cancel),
     ReleaseOffer(ReleaseOffer),
@@ -654,6 +658,9 @@ pub struct Settle {
     pub attempt: AttemptRef,
     pub outcome: Outcome,
     pub reason: ReasonCode,
+    /// (M3) What becomes of its workspace (§18.11, M3r1-S15); none: `released`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceDisposition>,
 }
 
 #[cfg(test)]

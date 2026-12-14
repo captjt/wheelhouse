@@ -67,25 +67,68 @@ pub struct Pin {
     /// Why it stopped: revoked, or enrolled again elsewhere (a 401 to its Register).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
+    /// The control plane's fleet node id (`studio`), as its `/api/fleet`
+    /// said at enrollment, when it said one (M2-B r1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 impl Pin {
-    fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
-        let p = format!("{META}{}.", self.control);
-        j.forget_meta(&p)?;
-        j.set_meta(&format!("{p}key"), &self.key)?;
-        j.set_meta(&format!("{p}worker_id"), &self.worker.hex())?;
-        j.set_meta(&format!("{p}enrollment"), &self.enrollment.to_string())?;
-        j.set_meta(&format!("{p}endpoint"), &self.endpoint)?;
-        j.set_meta(&format!("{p}label"), &self.label)?;
-        j.set_meta(&format!("{p}authority"), &self.authority.to_string())?;
+    /// The pin, written whole in one journal transaction: none of its
+    /// keys is ever left half written (M3-E review r1 S1).
+    pub(super) fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
+        j.tx(|t| self.put_in(t))
+    }
+
+    /// Its `control.<id>.` keys, forgotten, then written again, in the
+    /// caller's transaction.
+    pub(super) fn put_in(&self, t: &super::journal::Tx<'_>) -> Result<()> {
+        t.forget_meta(&self.prefix())?;
+        #[cfg(test)]
+        super::rotate::crash_point("pin.forgotten")?;
+        self.write_in(t)
+    }
+
+    fn prefix(&self) -> String {
+        format!("{META}{}.", self.control)
+    }
+
+    fn write_in(&self, t: &super::journal::Tx<'_>) -> Result<()> {
+        let p = self.prefix();
+        t.set_meta(&format!("{p}key"), &self.key)?;
+        t.set_meta(&format!("{p}worker_id"), &self.worker.hex())?;
+        t.set_meta(&format!("{p}enrollment"), &self.enrollment.to_string())?;
+        t.set_meta(&format!("{p}endpoint"), &self.endpoint)?;
+        t.set_meta(&format!("{p}label"), &self.label)?;
+        t.set_meta(&format!("{p}authority"), &self.authority.to_string())?;
         if let Some(s) = &self.stopped {
-            j.set_meta(&format!("{p}stopped"), s)?;
+            t.set_meta(&format!("{p}stopped"), s)?;
+        }
+        if let Some(n) = &self.node {
+            t.set_meta(&format!("{p}node"), n)?;
         }
         Ok(())
     }
 
-    fn all(j: &super::journal::Journal) -> Result<Vec<Pin>> {
+    /// The control plane's name, as the laptop's clients label its runs
+    /// (S9): its fleet node id when it said one at enrollment, else its
+    /// endpoint's first host label (`studio` of
+    /// `https://studio.<tailnet>.ts.net:7500`), or the host and port for
+    /// an address.
+    pub fn name(&self) -> String {
+        if let Some(n) = self.node.as_deref().filter(|n| crate::fleet::node_ok(n)) {
+            return n.to_string();
+        }
+        let rest = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |(_, r)| r);
+        let host = rest.split(['/', '?']).next().unwrap_or(rest);
+        let bare = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+        if bare.parse::<std::net::IpAddr>().is_ok() || bare.starts_with('[') || bare == "localhost" || bare.is_empty() {
+            return host.to_string();
+        }
+        bare.split('.').next().unwrap_or(bare).to_string()
+    }
+
+    pub(super) fn all(j: &super::journal::Journal) -> Result<Vec<Pin>> {
         let mut by: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
         for (k, v) in j.metas(META)? {
             let Some((control, field)) = k[META.len()..].split_once('.') else { continue };
@@ -107,9 +150,27 @@ impl Pin {
                 label: f.get("label").cloned().unwrap_or_default(),
                 authority: f.get("authority").and_then(|e| e.parse().ok()).unwrap_or(1),
                 stopped: f.get("stopped").cloned(),
+                node: f.get("node").cloned(),
             });
         }
         Ok(out)
+    }
+}
+
+/// Whether `control` is pinned in this journal.
+pub(super) fn pinned(j: &super::journal::Journal, control: ControlId) -> bool {
+    j.meta(&format!("{META}{control}.endpoint")).ok().flatten().is_some()
+}
+
+/// The `wj_meta` key naming the control plane this worker is embedded in.
+const OWN: &str = "own_control";
+
+/// Whether `control` is remote as this journal knows: not its own control
+/// plane, once it knows that one; else pinned (M2-B r1, S3).
+pub(super) fn remote_in(j: &super::journal::Journal, control: ControlId) -> bool {
+    match j.meta(OWN).ok().flatten() {
+        Some(own) => own != control.hex(),
+        None => pinned(j, control),
     }
 }
 
@@ -117,6 +178,19 @@ impl Pin {
 #[derive(Default)]
 pub struct Remotes {
     links: Mutex<HashMap<ControlId, LinkState>>,
+    /// Each control plane's grant to this worker, as its last Welcome or
+    /// reply carried it (§19.2): what an Offer is judged by.
+    grants: Mutex<HashMap<ControlId, (EnrollmentGen, crate::execution::worker::Grant)>>,
+    /// One rotation finisher at a time: the run loop's and the owner's
+    /// route take turns (§19.4; review r1 S2).
+    pub(super) rotating: tokio::sync::Mutex<()>,
+    /// Why the rotation's finisher stopped, for `wh worker status` (review r1 N1).
+    pub(super) rotation_note: Mutex<Option<String>>,
+    /// Signed refusals other than 403 and 429 in a row (review r1 N1).
+    pub(super) rejected: std::sync::atomic::AtomicU32,
+    /// The hub's own control plane taking a new key before the signer swaps
+    /// to it (`run_installed` sets it; review r1 N3).
+    pub(super) rekey_hook: Mutex<Option<super::rotate::Rekeyed>>,
     /// Whether each control plane is remote, as the journal says.
     known: Mutex<HashMap<ControlId, bool>>,
     /// Pins changed (an enrollment, a leave): `run` looks again.
@@ -161,20 +235,80 @@ impl Worker {
         self.journal(|j| Pin::all(j))
     }
 
-    /// Whether `control` is a remote control plane of this worker's (its
-    /// pin is in the journal), not the one it's embedded in.
+    /// Whether `control` is a remote control plane of this worker's: any but
+    /// the one it's embedded in (M2-B r1, S3), whether it's pinned now or
+    /// was left. A worker that hasn't met its own control plane yet (none
+    /// installed it) knows a remote one by its pin.
     pub fn is_remote(&self, control: ControlId) -> bool {
         if let Some(r) = lock(&self.remote.known).get(&control) {
             return *r;
         }
-        let r = self.journal(|j| j.meta(&format!("{META}{control}.endpoint"))).ok().flatten().is_some();
+        let r = self.journal(|j| Ok(remote_in(j, control))).unwrap_or(false);
         lock(&self.remote.known).insert(control, r);
         r
+    }
+
+    /// The control plane this worker is embedded in (`control::embedded::
+    /// install`): every other is remote. Kept in the journal, so a boot
+    /// knows it before the install (the partition's rebuild, N8).
+    pub fn set_own_control(&self, control: ControlId) -> Result<()> {
+        self.journal(|j| if j.meta(OWN)?.as_deref() == Some(control.hex().as_str()) { Ok(()) } else { j.set_meta(OWN, &control.hex()) })?;
+        lock(&self.remote.known).clear();
+        Ok(())
+    }
+
+    /// `control`'s grant to this worker, as it last said (§19.2).
+    pub fn grant(&self, control: ControlId) -> Option<crate::execution::worker::Grant> {
+        lock(&self.remote.grants).get(&control).map(|(_, g)| g.clone())
+    }
+
+    /// Keep `control`'s grant to this worker at `enrollment`: a Welcome's,
+    /// or a reply's before any of its commands is applied (§19.2,
+    /// M3r1-S12). Kept by enrollment (review r1 S3): a new enrollment
+    /// starts afresh, whatever revision it starts at (an enrollment again
+    /// restarts at 1); within one, an older revision is never taken back;
+    /// an older enrollment's is never taken at all.
+    pub fn set_grant(&self, control: ControlId, enrollment: EnrollmentGen, grant: crate::execution::worker::Grant) {
+        let mut g = lock(&self.remote.grants);
+        let take = match g.get(&control) {
+            None => true,
+            Some((had, _)) if enrollment > *had => true,
+            Some((had, kept)) => enrollment == *had && kept.revision <= grant.revision,
+        };
+        if take {
+            g.insert(control, (enrollment, grant));
+        }
+    }
+
+    /// Why `control`'s grant refuses an Offer, if it does (§10.6, §19.2):
+    /// its role isn't granted (`grant_role`), or its repo matches none of
+    /// the grant's patterns, or a folder for a worker without the owner's
+    /// trust (`grant_project`), as §18.3 rows 4 and 5 judge them. A grant
+    /// decline is never permanent: the next pass settles the race. An
+    /// Offer doesn't say its pool, so `not_in_pool` stays the scheduler's.
+    pub fn grant_refuses(&self, control: ControlId, o: &wire::Offer) -> Option<ReasonCode> {
+        let g = self.grant(control)?;
+        if !g.roles.contains(&o.role.kind) {
+            return Some(ReasonCode::GrantRole);
+        }
+        let allowed = match &o.workspace {
+            crate::execution::spec::WorkspaceSpec::Git { repo, .. } => crate::control::pools::repo_allowed(&g.projects, repo),
+            crate::execution::spec::WorkspaceSpec::Folder { .. } => g.trust == crate::execution::worker::TrustClass::Owner,
+        };
+        (!allowed).then_some(ReasonCode::GrantProject)
     }
 
     /// One link's state, as `wh worker status` shows it.
     pub fn link(&self, control: ControlId) -> LinkState {
         lock(&self.remote.links).get(&control).cloned().unwrap_or_default()
+    }
+
+    /// `control`'s pin changed (a rotation, §19.4): its link starts again
+    /// on the new one.
+    pub(super) fn links_changed(&self, control: ControlId) {
+        lock(&self.remote.known).insert(control, true);
+        lock(&self.remote.links).remove(&control);
+        self.remote.changed.notify_waiters();
     }
 
     /// Note a stream refused here as too large to send (Proto-S5).
@@ -266,6 +400,8 @@ pub struct Refused {
     pub error: Option<ApiError>,
     pub refusal: Option<String>,
     pub verified: bool,
+    /// It carried an `x-wh-control-sig`, whether or not it checked.
+    pub signed: bool,
 }
 
 /// The longest a refusal's `retry_after_ms` makes a worker wait (V14e).
@@ -273,11 +409,15 @@ pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 impl Refused {
     /// A refusal as its body says, not yet checked.
+    pub(super) fn unsigned(status: u16, body: &[u8]) -> Refused {
+        Refused::of(status, body)
+    }
+
     fn of(status: u16, body: &[u8]) -> Refused {
         let v: Option<Value> = serde_json::from_slice(body).ok();
         let error = v.as_ref().and_then(|v| serde_json::from_value(v["error"].clone()).ok());
         let refusal = v.as_ref().and_then(|v| v["refusal"].as_str().map(str::to_string));
-        Refused { status, error, refusal, verified: false }
+        Refused { status, error, refusal, verified: false, signed: false }
     }
 
     /// The control plane says this worker is done there: revoked, or not
@@ -322,6 +462,22 @@ fn client() -> Result<reqwest::Client> {
 pub struct Own {
     pub control: Option<ControlId>,
     pub fingerprint: Option<String>,
+    /// This hub's docket prefix (`D`): a control plane with the same one
+    /// would make the same `D-12` mean two dockets (M2-B r1, N6).
+    pub prefix: Option<String>,
+}
+
+/// Who a control plane says it is (`GET /api/fleet`, as the owner): its
+/// node id and docket prefix. None when it can't be read; enrolling goes
+/// on then, and the enrollment itself says what's wrong.
+async fn fleet_of(endpoint: &str) -> Option<(Option<String>, String)> {
+    let res = client().ok()?.get(format!("{endpoint}/api/fleet")).header("x-wheelhouse", "1").timeout(Duration::from_secs(10)).send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let v: Value = res.json().await.ok()?;
+    let prefix = v["prefix"].as_str()?.to_string();
+    Some((v["node"].as_str().map(str::to_string), prefix))
 }
 
 /// The worker's own name, unless one is given: this Mac's short host name.
@@ -337,6 +493,11 @@ impl Worker {
     /// to 4). A link starts for it at once.
     pub async fn enroll(&self, server: &str, code: &str, name: Option<&str>, own: Option<&Own>) -> Result<Pin> {
         let (_, fp) = enroll::check_code(code)?;
+        // A rotation finishing names this worker's next key: an enrollment
+        // now would pin the key that's about to go (review r1 S5).
+        if let Some(p) = self.rotation_pending() {
+            bail!("a key rotation with {} is finishing: enroll once it's done (wh worker status shows it). Nothing was sent, and the code is still good", p.endpoint);
+        }
         // V14h: a code for this hub's own control plane is refused here,
         // before it's sent, so it isn't spent.
         if own.and_then(|o| o.fingerprint.as_deref()) == Some(fp.as_str()) {
@@ -345,9 +506,21 @@ impl Worker {
         let code = code.trim();
         let endpoint = server.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(endpoint.starts_with("https://") || endpoint.starts_with("http://"), "the server is a URL: https://studio.<tailnet>.ts.net:7500");
+        // N6 (M2-B r1): a control plane whose dockets have this hub's
+        // prefix would make one name mean two dockets, and a start could go
+        // to the wrong one. Refused before the code is sent, so it isn't spent.
+        let theirs = fleet_of(&endpoint).await;
+        if let (Some((node, p)), Some(mine)) = (&theirs, own.and_then(|o| o.prefix.as_deref()))
+            && p == mine
+        {
+            let who = node.as_deref().unwrap_or(&endpoint);
+            bail!(
+                "{who} names its dockets {p}-, as this hub does: one name would mean two dockets. Give one hub another prefix first (on the Studio, as a new fleet node: fleet.prefix S). Nothing was sent, and the code is still good"
+            );
+        }
         let key = self.signer.keyid();
         let label = name.map(str::to_string).unwrap_or_else(default_label);
-        let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()) };
+        let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()), prior: None };
         let res = client()?.post(format!("{endpoint}/worker/v1/enroll")).json(&req).send().await.with_context(|| format!("reaching {endpoint}"))?;
         let status = res.status();
         let body = res.bytes().await?;
@@ -393,10 +566,13 @@ impl Worker {
             );
         }
         let retired = had.as_ref().map_or(e.enrollment.saturating_sub(1), |p| p.enrollment);
-        let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None };
+        let node = theirs.and_then(|(n, _)| n);
+        let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None, node };
         self.journal(|j| {
-            j.retire(pin.control, retired)?;
-            pin.put(j)
+            j.tx(|t| {
+                t.retire(pin.control, retired)?;
+                pin.put_in(t)
+            })
         })?;
         lock(&self.remote.known).insert(pin.control, true);
         lock(&self.remote.links).remove(&pin.control);
@@ -449,9 +625,15 @@ impl Worker {
     }
 
     /// A new key for this worker, in `worker.seed`, signing from now on.
+    /// The hub's own control plane takes it before the signer swaps to it
+    /// (review r1 N3).
     fn new_key(&self) -> Result<String> {
         let key = self.journal(|j| j.new_key())?;
         let id = key.keyid();
+        let hook = lock(&self.remote.rekey_hook).clone();
+        if let Some(h) = hook {
+            h(self, &id);
+        }
         self.signer.replace(key);
         say!("worker: made a new key ({id}): enroll it as a machine of its own");
         Ok(id)
@@ -459,18 +641,25 @@ impl Worker {
 
     fn leave_pin(&self, pin: &Pin) -> Result<()> {
         let live: Vec<AttemptRef> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter(|l| l.control == pin.control).map(|l| l.attempt).collect()))?;
-        // A control plane that stopped this worker (revoked it) can't be
-        // waited on: its runs here are reconciled if it's enrolled again.
-        if !live.is_empty() && pin.stopped.is_none() {
-            bail!(
-                "{} attempt(s) from {} haven't ended here ({}): finish or cancel them first",
-                live.len(),
-                pin.endpoint,
-                live.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-            );
+        // Never while its attempts are live here, even when it revoked this
+        // worker (M2-B r1, S3): their panes stay the worker's until their
+        // agents end, so this hub never takes a running agent as its own,
+        // and their end is said (spooled, for an enrollment again) rather
+        // than assumed.
+        if !live.is_empty() {
+            let list = live.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            match &pin.stopped {
+                None => bail!("{} attempt(s) from {} haven't ended here ({list}): finish or cancel them first", live.len(), pin.endpoint),
+                Some(why) => bail!(
+                    "{} attempt(s) from {} are still running here ({list}), and it stopped this worker ({why}), so it can't cancel them: quit their agents or close their panes (wh run ls lists them), then leave",
+                    live.len(),
+                    pin.endpoint
+                ),
+            }
         }
         self.journal(|j| j.forget_meta(&format!("{META}{}.", pin.control)))?;
-        lock(&self.remote.known).insert(pin.control, false);
+        // Still another control plane's, pinned or not (S3).
+        lock(&self.remote.known).remove(&pin.control);
         lock(&self.remote.links).remove(&pin.control);
         self.remote.changed.notify_waiters();
         say!("worker: left {}", pin.endpoint);
@@ -495,7 +684,12 @@ impl Worker {
             out.push(v);
         }
         let live = self.read(|t| Ok(super::open_launches(t)?.len()))?;
-        Ok(json!({ "worker": self.worker, "key": self.signer.keyid(), "boot": self.boot, "live": live, "controls": out }))
+        // A rotation under way, and why its finisher stopped (review r1 N1).
+        let rotation = json!({
+            "pending": self.rotation_pending().map(|p| p.endpoint),
+            "stopped": lock(&self.remote.rotation_note).clone(),
+        });
+        Ok(json!({ "worker": self.worker, "key": self.signer.keyid(), "boot": self.boot, "live": live, "controls": out, "rotation": rotation }))
     }
 }
 
@@ -532,6 +726,7 @@ impl RemoteLink {
         let bytes = res.bytes().await?;
         if !status.is_success() {
             let mut r = Refused::of(status.as_u16(), &bytes);
+            r.signed = headers.contains_key("x-wh-control-sig");
             r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(status.as_u16(), &bytes, &request_sig, sig));
             return Err(r.into());
         }
@@ -586,6 +781,9 @@ impl ControlLink for RemoteLink {
             anyhow::ensure!(w.header.authority >= self.pin.authority, "a Welcome from an older authority ({} < {}): refused", w.header.authority, self.pin.authority);
             anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
             *lock(&self.session) = Some(w.header.session);
+            if let Some(g) = &w.grant {
+                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
+            }
             self.w.link_state(self.pin.control, |l| {
                 l.state = "linked".into();
                 l.error = None;
@@ -612,26 +810,51 @@ impl ControlLink for RemoteLink {
             );
             let reply: ExchangeResponse = serde_json::from_slice(&body).context("the control plane's reply isn't an exchange")?;
             anyhow::ensure!(reply.header.session == session && reply.header.control == self.pin.control, "an exchange reply for another session: refused");
+            // The grant first: the pump applies the reply's commands only
+            // once this returns, so an Offer in it is judged by this grant
+            // (§19.2, M3r1-S12).
+            if let Some(g) = &reply.grant {
+                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
+            }
             self.w.link_state(self.pin.control, |l| l.last = Some(Instant::now()));
             Ok(reply)
         })
     }
 }
 
-/// `run` for the worker `wh serve` booted, if it booted one.
-pub async fn run_installed(_shared: crate::hub::Shared) {
+/// `run` for the worker `wh serve` booted, if it booted one. A new key it
+/// takes (a rotation, or `leave --new-key`) is this hub's own control
+/// plane's too, taken before the signer swaps to it (r2-N1, review r1 N3).
+pub async fn run_installed(shared: crate::hub::Shared) {
     if let Some(w) = super::installed() {
+        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker, key: &str| {
+            if let Err(e) = crate::control::embedded::rekeyed_to(&shared, w, key) {
+                say!("worker: this hub's control plane didn't take the new key: {e:#}");
+            }
+        });
+        *lock(&w.remote.rekey_hook) = Some(rekeyed);
         run(w).await
     }
 }
 
 /// The worker's remote links, supervised in `serve`: one per pin, started
 /// when it's pinned and stopped when it's left. A link whose Register is
-/// refused 401 (revoked, or the worker enrolled again elsewhere) stops.
+/// refused 401 (revoked, or the worker enrolled again elsewhere) stops. A
+/// rotation sent and not answered (at boot, or after a failure) is sent
+/// again until it is, by its own task (§19.4, r2-call5); a next key never
+/// sent goes at boot (review r1 N2).
 pub async fn run(w: Worker) {
+    hint_routing(&w);
+    w.clean_rotation().await;
     let mut running = Running::default();
+    // Stopped with the links when this is (a task aborted drops it).
+    let mut finisher = Finisher(None);
     let running = &mut running.0;
     loop {
+        let stopped = lock(&w.remote.rotation_note).is_some();
+        if !stopped && w.rotation_pending().is_some() && finisher.0.as_ref().is_none_or(|h| h.is_finished()) {
+            finisher.0 = Some(tokio::spawn(super::rotate::finish(w.clone())));
+        }
         let changed = w.remote.changed.notified();
         let pins = match w.pins() {
             Ok(p) => p,
@@ -660,10 +883,41 @@ pub async fn run(w: Worker) {
     }
 }
 
+/// Once, as the links start: a worker enrolled with a control plane (under
+/// M2-A, before `wh worker enroll` set it) while `execution.control` names
+/// none keeps every start on this Mac. Said, with how to turn routing on
+/// (M2-B r1, N8).
+fn hint_routing(w: &Worker) {
+    let set = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
+    if set.is_some() {
+        return;
+    }
+    for p in w.pins().unwrap_or_default().into_iter().filter(|p| p.stopped.is_none()) {
+        say!(
+            "worker: enrolled with {} ({}), and execution.control isn't set, so new dockets and starts stay on this Mac. To make them {}'s: wh settings set execution.control {}",
+            p.name(),
+            p.endpoint,
+            p.name(),
+            p.endpoint
+        );
+    }
+}
+
 /// The links `run` keeps, each with the pin it started on: stopped with it
 /// (a task aborted drops this).
 #[derive(Default)]
 struct Running(HashMap<ControlId, (Pin, tokio::task::JoinHandle<()>)>);
+
+/// The task finishing a pending rotation, stopped with `run`.
+struct Finisher(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Finisher {
+    fn drop(&mut self) {
+        if let Some(h) = &self.0 {
+            h.abort();
+        }
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -719,7 +973,10 @@ pub async fn link_loop(w: Worker, pin: Pin) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let registered = Instant::now();
-        let r = w.pump(link.clone()).await;
+        // A switch of Rex's backend changes RuntimeCap: register again
+        // (§22.3), counted before the pump's register reads it (M3-C r1 N3).
+        let seen = w.rex.switch_count();
+        let r = w.rex.until_switched_from(seen, w.pump(link.clone())).await;
         let Err(e) = r else { continue };
         if w.remote_stopped(control) && lock(&w.remote.links).get(&control).is_some_and(|l| l.revoked) {
             say!("worker: {} revoked this worker: its link stops", pin.endpoint);
@@ -781,8 +1038,10 @@ impl Worker {
             )?;
             Ok(())
         })?;
+        // Held for its control plane before the wrapper hears and execs the
+        // agent: the legacy hub never sees it as an agent of its own (B6).
         if let Some(block) = l.block() {
-            self.partition.insert(block);
+            self.hold_block(l.control, l.attempt, block);
         }
         self.events.notify_waiters();
         if let Some(d) = a.activate.as_ref().and_then(|x| x.launch.then_deliver.clone()) {
@@ -847,48 +1106,53 @@ impl Worker {
     /// `end_remote`, for `reason`: also a new session in the pane, which
     /// ends the attempt as `/clear` ends a local one (B3, `new_session`).
     pub(super) fn end_remote_as(&self, l: &Launch, reason: ReasonCode) -> Result<()> {
-        let pin = self.pins()?.into_iter().find(|p| p.control == l.control);
-        let Some(pin) = pin else { bail!("{}'s control plane isn't pinned here", l.attempt) };
         let stream = Stream::Attempt { attempt: l.attempt };
         let workspace = WorkspaceDisposition::Kept;
-        let said = self.tx(|t| {
-            let open = match t.reservation_of(l.control, l.attempt)? {
-                Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched) => {
-                    t.set_reservation(r.offer, ReservationState::Released)?;
-                    true
+        // The pin read and the receipt signed under one journal lock: a
+        // rotation (§19.4) swaps the key and raises the pin under it too, so
+        // a receipt never names one enrollment with the other's key.
+        let said = self.journal(|j| {
+            let Some(pin) = Pin::all(j)?.into_iter().find(|p| p.control == l.control) else { bail!("{}'s control plane isn't pinned here", l.attempt) };
+            j.tx(|t| {
+                let open = match t.reservation_of(l.control, l.attempt)? {
+                    Some(r) if matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched) => {
+                        t.set_reservation(r.offer, ReservationState::Released)?;
+                        true
+                    }
+                    _ => false,
+                };
+                let fenced = t.fenced(l.control, l.attempt)?;
+                if fenced {
+                    t.event(l.control, &stream, Lane::Control, &EventBody::Stopped { never_started: false, process_gone: true, workspace })?;
+                    return Ok(true);
                 }
-                _ => false,
-            };
-            let fenced = t.fenced(l.control, l.attempt)?;
-            if fenced {
-                t.event(l.control, &stream, Lane::Control, &EventBody::Stopped { never_started: false, process_gone: true, workspace })?;
-                return Ok(true);
-            }
-            if !open {
-                return Ok(false);
-            }
-            let receipt = Receipt {
-                v: 1,
-                class: ReceiptClass::Worker,
-                control: l.control,
-                worker: pin.worker,
-                enrollment: pin.enrollment,
-                boot: self.boot,
-                attempt: l.attempt,
-                binding: Some((l.binding, l.generation)),
-                outcome: Outcome::Exited,
-                reason,
-                exit: None,
-                events_through: t.next_seq(l.control, &stream)?,
-                workspace,
-                outputs: vec![],
-                at: crate::time::now_ms(),
-            };
-            t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
-            Ok(true)
+                if !open {
+                    return Ok(false);
+                }
+                let receipt = Receipt {
+                    v: 1,
+                    class: ReceiptClass::Worker,
+                    control: l.control,
+                    worker: pin.worker,
+                    enrollment: pin.enrollment,
+                    boot: self.boot,
+                    attempt: l.attempt,
+                    binding: Some((l.binding, l.generation)),
+                    outcome: Outcome::Exited,
+                    reason,
+                    exit: None,
+                    events_through: t.next_seq(l.control, &stream)?,
+                    workspace,
+                    outputs: vec![],
+                    at: crate::time::now_ms(),
+                };
+                t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
+                Ok(true)
+            })
         })?;
+        // Kept until its end is acknowledged (S9 note): the sweep lets it go.
         if let Some(b) = l.block() {
-            self.partition.remove(b);
+            self.release_block(l.control, b);
         }
         self.mem(|m| {
             m.remote_gone.remove(&(l.binding, l.spawn));
@@ -939,7 +1203,43 @@ impl Worker {
 // ---- the owner's routes on this hub (§9.5's `wh worker`) -------------------------------
 
 pub fn routes() -> Router<crate::hub::Shared> {
-    Router::new().route("/api/v1/worker", get(status_route)).route("/api/v1/worker/enroll", post(enroll_route)).route("/api/v1/worker/leave", post(leave_route))
+    Router::new()
+        .route("/api/v1/worker", get(status_route))
+        .route("/api/v1/worker/enroll", post(enroll_route))
+        .route("/api/v1/worker/leave", post(leave_route))
+        .route("/api/v1/worker/rotate", post(rotate_route))
+}
+
+#[derive(Deserialize)]
+struct RotateBody {
+    code: String,
+    #[serde(default)]
+    control: Option<ControlId>,
+}
+
+/// `wh worker rotate` (§19.4): this worker's new key, proven by the old
+/// one. Applied: this hub's own control plane takes the new key too (its
+/// rekey, r2-N1). Sent with no answer yet: 202, and the worker sends it
+/// again until one comes.
+async fn rotate_route(State(shared): State<crate::hub::Shared>, axum::Json(b): axum::Json<RotateBody>) -> Response {
+    let Some(w) = this_worker(&shared) else { return fail(StatusCode::NOT_FOUND, "This hub runs no worker") };
+    match w.rotate(b.control, &b.code).await {
+        Ok(super::rotate::Sent::Rotated(pin)) => {
+            if let Err(e) = crate::control::embedded::rekeyed(&shared, &w) {
+                say!("worker: this hub's control plane didn't take the new key: {e:#}");
+            }
+            axum::Json(json!({ "rotated": true, "pin": pin, "key": w.signer.keyid() })).into_response()
+        }
+        Ok(super::rotate::Sent::Refused(why)) => fail(StatusCode::FORBIDDEN, format!("The control plane refused the rotation ({why}): this worker keeps its key")),
+        Ok(super::rotate::Sent::Stopped(why)) => fail(StatusCode::CONFLICT, format!("The rotation stopped: {why}")),
+        Ok(super::rotate::Sent::Idle) => fail(StatusCode::CONFLICT, "No rotation is under way"),
+        Ok(super::rotate::Sent::Later(why) | super::rotate::Sent::Rejected(_, why)) => {
+            // The run loop's finisher sends it again until it's answered.
+            w.remote.changed.notify_waiters();
+            (StatusCode::ACCEPTED, axum::Json(json!({ "rotated": false, "pending": true, "why": crate::runtime::redact_secrets(&why) }))).into_response()
+        }
+        Err(e) => fail(StatusCode::CONFLICT, format!("{e:#}")),
+    }
 }
 
 fn this_worker(shared: &crate::hub::Shared) -> Option<Worker> {
@@ -993,10 +1293,19 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
                 .and_then(|c| ControlId::parse(&c).ok()),
             // Read, never made: a hub with no control key has none to match.
             fingerprint: core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).and_then(|k| enroll::fingerprint(&k.keyid())),
+            prefix: Some(core.fleet.prefix().to_string()),
         }
     };
     match w.enroll(&b.server, &b.code, b.name.as_deref(), Some(&own)).await {
-        Ok(p) => axum::Json(json!({ "pin": p })).into_response(),
+        Ok(p) => {
+            // S9 (§11): `execution.control` names it, beside this hub's own
+            // control plane: the starts that are its go there from now on.
+            let set = crate::control::forward::set_control(&shared, Some(&p.endpoint));
+            if let Err(e) = &set {
+                say!("worker: enrolled, but execution.control wasn't set: {e:#}");
+            }
+            axum::Json(json!({ "pin": p, "control_set": set.is_ok() })).into_response()
+        }
         Err(e) => {
             let status = match e.downcast_ref::<Refused>() {
                 Some(r) => StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -1022,6 +1331,15 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
     let b: LeaveBody = if body.is_empty() { LeaveBody::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
     match w.leave_with(b.control, b.new_key) {
         Ok((p, key)) => {
+            // `execution.control` named the control plane left: cleared.
+            let named = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
+            if let Some(left) = &p
+                && named.is_some()
+                && named == crate::settings::registry::control_url(&left.endpoint)
+                && let Err(e) = crate::control::forward::set_control(&shared, None)
+            {
+                say!("worker: left {}, but execution.control still names it: {e:#}", left.endpoint);
+            }
             // This hub's own control plane checks its worker's receipts by
             // the key it enrolled: the new one, from now on.
             if key.is_some()
@@ -1035,6 +1353,8 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
     }
 }
 
+#[cfg(test)]
+mod m3;
 #[cfg(test)]
 mod r2;
 #[cfg(test)]

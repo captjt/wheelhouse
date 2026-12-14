@@ -11,13 +11,16 @@
 pub mod binding;
 pub mod codes;
 pub mod digest;
+pub mod feed;
 pub mod ids;
 pub mod input;
 pub mod journal;
+pub mod placement;
 pub mod receipt;
 pub mod spec;
 pub mod state;
 pub mod transition;
+pub mod views;
 pub mod wire;
 pub mod worker;
 pub mod workspace;
@@ -290,6 +293,73 @@ mod tests {
         for sig in &want_sigs {
             if !joined.contains(&format!(" {} ", sig.join(" "))) {
                 wrong.push(format!("signature missing: {}", sig.join(" ")));
+            }
+        }
+        assert!(wrong.is_empty(), "{} differences from docs/fleet-v2.md:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The Rust blocks between two headings, with every line a later
+    /// milestone's package adds (`M4-A adds it`) left out.
+    fn blocks(doc: &str, from: &str, to: &str) -> String {
+        let (a, b) = (doc.find(from).unwrap_or_else(|| panic!("{from}")), doc.find(to).unwrap_or_else(|| panic!("{to}")));
+        let mut out = String::new();
+        for block in doc[a..b].split("```rust").skip(1) {
+            for line in block.split("```").next().unwrap().lines().filter(|l| !l.contains("M4-A adds it")) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// An item's tokens without the attributes before it.
+    fn without_attributes(item: &[String]) -> Vec<String> {
+        let start = item.iter().position(|t| t == "pub").unwrap_or(0);
+        item[start..].to_vec()
+    }
+
+    /// M3's types in `src/execution/` (§18.10's `placement.rs`, §21.2's
+    /// `feed.rs`, §23.2's `views.rs`) are the doc's, item for item. §23.2
+    /// gives `RuntimeView`, `LinkView` and `AttemptBrief` without their
+    /// derives, so their members are compared, not their attributes.
+    #[test]
+    fn m3_types_match_sections_18_10_21_2_and_23_2() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let doc = std::fs::read_to_string(root.join("docs/fleet-v2.md")).unwrap();
+        // (file, from heading, to heading, items compared whole, items compared by members)
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: &[Case] = &[
+            (
+                "src/execution/placement.rs",
+                "### 18.10 Explain",
+                "### 18.11 ",
+                &["Explanation", "Stage", "QueueView", "CandidateView", "PermitView", "Rank", "PlacementTarget", "TargetKind", "PlacementTargets", "PlacementDefault"],
+                &[],
+            ),
+            ("src/execution/feed.rs", "### 21.2 Types", "### 21.3 ", &["Cursor", "Subject", "ChangeOp", "Change", "SnapshotPage", "ChangesPage"], &[]),
+            ("src/execution/views.rs", "### 23.2 `WorkerView`, complete", "### 23.3 ", &["WorkerView"], &["RuntimeView", "LinkView", "AttemptBrief"]),
+        ];
+        let mut wrong = Vec::new();
+        for (file, from, to, whole, members) in cases {
+            let (want, want_sigs) = items(&tokens(&strip_comments(&blocks(&doc, from, to))));
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let ours = tokens(&strip_comments(non_test(&text)));
+            let (have, _) = items(&ours);
+            for name in whole.iter().chain(members.iter()) {
+                let (Some(d), Some(h)) = (want.get(*name), have.get(*name)) else {
+                    wrong.push(format!("{file}: {name} missing (doc {}, code {})", want.contains_key(*name), have.contains_key(*name)));
+                    continue;
+                };
+                let (d, h) = if members.contains(name) { (without_attributes(d), without_attributes(h)) } else { (d.clone(), h.clone()) };
+                if d != h {
+                    wrong.push(format!("{file}: {name}:\n  doc:  {}\n  code: {}", d.join(" "), h.join(" ")));
+                }
+            }
+            let joined = format!(" {} ", ours.join(" "));
+            for sig in &want_sigs {
+                if !joined.contains(&format!(" {} ", sig.join(" "))) {
+                    wrong.push(format!("{file}: signature missing: {}", sig.join(" ")));
+                }
             }
         }
         assert!(wrong.is_empty(), "{} differences from docs/fleet-v2.md:\n{}", wrong.len(), wrong.join("\n"));

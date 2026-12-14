@@ -820,7 +820,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                 if !sent_events && pending.is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false })
+                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
             })
         }
     }
@@ -853,7 +853,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
         lane: Lane::Control,
         attempt: Some(a),
         expected_revision: None,
-        body: Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed }),
+        body: Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::PaneClosed, workspace: None }),
     };
     let link = Arc::new(FakeLink { control: h.control, commands: Mutex::new(vec![offer, settle]), seen: Mutex::new(vec![]) });
     h.w.sweep(Pass::Boot).await;
@@ -1247,7 +1247,7 @@ impl super::link::ControlLink for R2Link {
             if idle {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false })
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
         })
     }
 }
@@ -1760,10 +1760,19 @@ async fn r2_c13_a_quick_rex_restart_is_caught() {
             break;
         }
     }
-    run.abort();
     assert!(caught, "the restart's reconciliation ran within 3 s");
-    let ev = w.journal(|j| j.unacked(c)).unwrap();
-    assert!(ev.iter().any(|e| e.bytes.contains("\"wrapper_gone\"")));
+    // The fence comes first, then the pane's close through Rex, then
+    // `WrapperGone`: under load the close takes a while (M2-B).
+    let mut said = false;
+    for _ in 0..30 {
+        if w.journal(|j| j.unacked(c)).unwrap().iter().any(|e| e.bytes.contains("\"wrapper_gone\"")) {
+            said = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run.abort();
+    assert!(said, "WrapperGone follows the fence");
 }
 
 // ==== end of round 2 regressions ====
@@ -2146,4 +2155,112 @@ fn r5_v13c_a_name_two_panes_carry_moves_nothing() {
     one.label = "D-84".into();
     let f = Facts { ambiguous: false, labelled: Some(one.clone()), ..facts(Seen::Unknown, None, true, boot) };
     assert_eq!(judge(&l, &f, Pass::Tick), Step::Created(one), "one pane by its name: its own");
+}
+
+/// M3's capabilities (docs/fleet-v2.md §18.11, §18.13, r2 notes): its
+/// slots from `execution.slots` (0 sent as `u32::MAX`, unlimited), the
+/// repos it has clones of with `isolated` and `local_clone`, and the free
+/// disk of the volume holding `WH_STATE`, in its Register and inventory.
+#[tokio::test]
+async fn capabilities_report_slots_repos_and_disk() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    fn two() -> std::collections::BTreeSet<String> {
+        ["acme/api".to_string(), "acme/web".to_string()].into()
+    }
+    let h = Harness::new("caps", json!({}), |s| {
+        s.slots = 6;
+        s.repos = Some(two);
+    })
+    .await;
+    // Read off the async threads, as the link does before it registers.
+    crate::worker::link::refresh_disk(crate::paths::state_dir()).await;
+    let caps = h.w.capabilities();
+    assert_eq!(caps.limits.slots, 6);
+    assert_eq!(caps.workspace.repos, two());
+    assert!(caps.workspace.local_clone && caps.workspace.modes == [crate::execution::spec::IsolationMode::Isolated].into());
+    assert!(caps.workspace.folder, "registered folders, as M1");
+    assert!(caps.limits.disk_free_mb > 0, "this Mac's disk reads");
+    let inv = h.w.inventory(h.control).unwrap();
+    assert_eq!((inv.capacity.slots_total, inv.capacity.slots_free), (6, 6));
+    // Whole GiB in Limits, 256 MiB steps in capacity (review r1, item 2).
+    let (gib, live) = (caps.limits.disk_free_mb, inv.capacity.disk_free_mb);
+    assert!(gib % 1024 == 0 && live % 256 == 0 && live >= gib && live - gib < 1024, "{gib} {live}");
+
+    // The defaults: unlimited, no clones, as M1 and M2 sent.
+    let plain = Harness::new("caps-plain", json!({}), |_| {}).await;
+    let caps = plain.w.capabilities();
+    assert_eq!(caps.limits.slots, u32::MAX);
+    assert!(caps.workspace.repos.is_empty() && !caps.workspace.local_clone && caps.workspace.modes.is_empty());
+    let wire = serde_json::to_value(&caps.workspace).unwrap();
+    assert!(wire.get("repos").is_none(), "an older control plane reads the same bytes");
+}
+
+/// §18.11, T09's clean Git, end to end: an isolated workspace prepared
+/// from the configured clone (a scratch one), its pane made in the
+/// worktree, and the real wrapper running the agent there, though the
+/// Activate's Launch named no folder. The tracker's `Settle` ends it with
+/// the pane still open, so the worktree stays; once the pane closes, it
+/// goes, from the clone's list too.
+#[tokio::test]
+async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
+    use crate::execution::spec::IsolationMode;
+    use crate::execution::workspace::CodeSource;
+    use crate::worker::workspace::tests::{HERMETIC, Scratch, real_git};
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let root = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wgit-{}", random_id().short())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let scratch = Scratch::new(&root.0);
+    let clone = scratch.clone.clone();
+    let git_dir = Path::new(&real_git()).parent().unwrap().to_string_lossy().into_owned();
+    let h = Harness::new("git", json!({}), move |s| {
+        s.path = Some(format!("{git_dir}:/usr/bin:/bin:/usr/sbin:/sbin"));
+        s.repos = Some(|| ["acme/api".to_string()].into());
+        s.workspace.clones = Some([("acme/api".to_string(), clone)].into());
+        s.workspace.env = HERMETIC.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    })
+    .await;
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let (offer, binding, correlation) = (OfferId(random_id()), BindingId(random_id()), CorrelationId(random_id()));
+    h.apply(Command::Offer(Offer {
+        offer,
+        attempt: a,
+        spec_digest: crate::execution::ids::Digest::of(b"spec"),
+        docket: "D-31".into(),
+        role: RoleSpec { kind: crate::execution::spec::RoleKind::Agent, instance: None, label: None, round: None },
+        agent: AgentProfile { app: crate::execution::spec::AgentApp::ClaudeCode, model: None, effort: None },
+        workspace: WorkspaceSpec::Git { repo: "acme/api".into(), base: None, head: scratch.first.clone(), mode: IsolationMode::Isolated, lineage: None },
+        workspace_key: WorkspaceKey(format!("git:acme/api:isolated:{a}")),
+        resources: Resources { slots: 1 },
+        ttl_ms: 30_000,
+    }))
+    .await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000 })).await;
+    h.until("the worktree is prepared", || h.kinds(a).iter().any(|k| k == "prepared" || k == "prepare_failed")).await;
+    let wt = h.w.ws_path(a);
+    let prepared = h.events(a).into_iter().find(|e| e["type"] == "prepared").expect("prepared");
+    assert_eq!((prepared["cwd"].as_str(), prepared["head"].as_str()), (Some(wt.to_string_lossy().as_ref()), Some(scratch.first.as_str())));
+    h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-31".into(), place: Place::Tab })).await;
+    let s = Started { a, binding, correlation };
+    h.registered(&s).await;
+    let out = root.0.join("agent.out");
+    let launch = Launch { argv: agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
+    h.apply(Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch })).await;
+    h.until("the agent runs", || out.is_file()).await;
+    let line = std::fs::read_to_string(&out).unwrap();
+    let real = wt.canonicalize().unwrap();
+    assert!(line.contains(&format!("pwd={} ", real.display())) || line.contains(&format!("pwd={} ", wt.display())), "{line}");
+    assert_eq!(std::fs::read_to_string(wt.join("README.md")).unwrap(), "acme/api\n");
+
+    // The tracker's end with the pane still open (`/clear`, say): kept.
+    h.apply(Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason: ReasonCode::NewSession, workspace: None })).await;
+    assert!(crate::worker::workspace::release(&h.w).await.unwrap().is_empty(), "its pane is open");
+    assert!(wt.join("README.md").is_file());
+    // Once the pane closes, it goes.
+    let l = h.launch(binding);
+    let block = l.block().unwrap().to_string();
+    h.w.rex.close(l.session().unwrap(), &block).await.unwrap();
+    h.until("the mirror shows the pane closed", || matches!(h.w.observe.pane(&block), Seen::Gone) && !h.w.fresh(&block)).await;
+    assert_eq!(crate::worker::workspace::release(&h.w).await.unwrap(), std::slice::from_ref(&wt));
+    assert!(!wt.exists());
+    assert_eq!(scratch.worktrees().len(), 1, "{:?}", scratch.worktrees());
 }

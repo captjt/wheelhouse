@@ -190,10 +190,10 @@ fn refused(msg: &str) -> ApiError {
     api_error(ErrorCode::Unauthenticated, msg)
 }
 
-/// When `worker` was last enrolled: a token claimed before it is the old
-/// enrollment's (B2).
+/// When `worker` was last enrolled or rotated: a token claimed before it is
+/// the old enrollment's (B2, V15).
 fn enrolled_at(c: &Connection, worker: WorkerId) -> Result<Option<String>> {
-    Ok(c.query_row("SELECT MAX(at) FROM exec_audit WHERE action = 'enroll' AND subject = ?1", [cs::worker_principal(worker)], |r| r.get(0)).optional()?.flatten())
+    Ok(c.query_row("SELECT MAX(at) FROM exec_audit WHERE action IN ('enroll', 'rotate') AND subject = ?1", [cs::worker_principal(worker)], |r| r.get(0)).optional()?.flatten())
 }
 
 /// §10.2's managed-agent row: `exec_tokens` by hash, not revoked, not

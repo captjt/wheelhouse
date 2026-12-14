@@ -33,6 +33,9 @@ fn kind_words(kind: &Kind) -> String {
         Kind::Secret => "write-only secret (Keychain)".into(),
         Kind::LuaFile => "Lua file".into(),
         Kind::SavedViews => "list of saved views".into(),
+        Kind::Accounts => "list of accounts (`name`, `apps`, `workers`, `max`)".into(),
+        Kind::Aging => "aging map (`normal`, `background`: a duration)".into(),
+        Kind::Admission => "limit map (`submit_per_s`, `submit_burst`, `queued_max`, `queued_per_project`; 0 is off)".into(),
     }
 }
 

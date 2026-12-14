@@ -490,9 +490,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
       ),
     fileMessage: (id) => post(`/api/messages/${id}/done`).then(reload, fail),
     create: async (title, note) => {
-      const r = await post<{ docket: string }>("/api/dockets", { title }).catch(fail);
+      const r = await post<{ docket: string; control?: string }>("/api/dockets", { title }).catch(fail);
       if (note?.trim()) await post(`/api/dockets/${r.docket}/note`, { body: note }).catch(fail);
-      toast(`${r.docket} created`);
+      // Made on the Studio when this Mac's worker serves one (fleet v2 §11).
+      toast(r.control ? `${r.docket} created on ${r.control}` : `${r.docket} created`);
       reload();
       return r.docket;
     },

@@ -85,12 +85,12 @@ async fn r3_v14e_an_unsigned_wait_is_never_taken() {
 fn r3_v14e_a_signed_wait_is_at_most_a_minute() {
     let e: ApiError =
         serde_json::from_value(json!({ "code": "admission_pressure", "message": "wait", "retry": "later", "retry_after_ms": 3_600_000u64, "correlation": "00000000" })).unwrap();
-    let signed = Refused { status: 429, error: Some(e.clone()), refusal: None, verified: true };
+    let signed = Refused { status: 429, error: Some(e.clone()), refusal: None, verified: true, signed: true };
     assert_eq!(signed.retry_after(), Some(RETRY_AFTER_MAX));
     assert_eq!(RETRY_AFTER_MAX, Duration::from_secs(60));
-    let unsigned = Refused { status: 429, error: Some(e), refusal: None, verified: false };
+    let unsigned = Refused { status: 429, error: Some(e), refusal: None, verified: false, signed: false };
     assert_eq!(unsigned.retry_after(), None);
-    let final_unsigned = Refused { status: 401, error: None, refusal: Some("revoked".into()), verified: false };
+    let final_unsigned = Refused { status: 401, error: None, refusal: Some("revoked".into()), verified: false, signed: false };
     assert!(!final_unsigned.is_final());
 }
 
@@ -148,6 +148,7 @@ async fn r3_v14h_a_replayed_enrolled_never_takes_a_pin() {
             key: b.w.signer.keyid(),
             label: "mbp".into(),
             capabilities: None,
+            prior: None,
         },
     )
     .unwrap();
@@ -199,7 +200,7 @@ async fn r3_v14h_a_code_for_its_own_hub_is_refused_before_it_is_sent() {
     let b = Mac::new("r3-own").await;
     let code = a.invite("mbp");
     let key = crate::control::enroll::control_key(&mut a.shared.lock()).unwrap().keyid();
-    let own = Own { control: None, fingerprint: crate::control::enroll::fingerprint(&key) };
+    let own = Own { control: None, fingerprint: crate::control::enroll::fingerprint(&key), prefix: None };
     let e = b.w.enroll(&a.url(), &code, Some("mbp"), Some(&own)).await.unwrap_err();
     assert!(e.to_string().contains("own control plane"), "{e:#}");
     assert!(b.w.pins().unwrap().is_empty());
@@ -220,6 +221,12 @@ async fn r3_n1_dropped_events_are_acked_and_never_sent_again() {
     b.until("its link stops", || b.w.link(pin.control).state == "stopped").await;
     let me = AttemptRef { run, n: 1 };
     b.w.emit(pin.control, me, Lane::Telemetry, EventBody::Preparing { lease_ms: 1000 }).unwrap();
+    // M2-B r1, S3: a revoked control plane is left only once its runs here
+    // have ended: its agent quits, and the worker ends it (spooled).
+    let block = cs::binding_of(a.shared.lock().store.conn(), me).unwrap().unwrap().block.unwrap();
+    assert!(b.w.leave(Some(pin.control)).is_err(), "left with its run live here");
+    b.quit(&block);
+    b.until("its run ends here", || b.w.read(crate::worker::open_launches).unwrap().is_empty()).await;
     b.w.leave(Some(pin.control)).unwrap();
     let pin2 = b.w.enroll(&a.url(), &a.invite("mbp2"), Some("mbp2"), None).await.unwrap();
     assert_ne!(pin2.worker, pin.worker);

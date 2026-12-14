@@ -663,15 +663,16 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect((keyOv?["build.max_tasks"] as? Int) == 4 || (keyOv?["build.max_tasks"] as? Double) == 4)
 }
 
-@Test func supportedSchemaKindsCoverAllNineteenKinds() {
+@Test func supportedSchemaKindsCoverAllTwentyTwoKinds() {
     let expected: Set<String> = [
         "bool", "int", "float", "choice", "text", "list",
         "agent", "agent_cfg", "path", "duration",
         "post_rule", "effort_rule", "gates", "checks", "prices",
         "doc", "secret", "lua_file", "saved_views",
+        "accounts", "aging", "admission",
     ]
     #expect(SettingsLive.supportedSchemaKinds == expected)
-    #expect(SettingsLive.supportedSchemaKinds.count == 19)
+    #expect(SettingsLive.supportedSchemaKinds.count == 22)
 
     for kind in expected {
         let entry = JSON(any: ["key": "test.\(kind)", "type": ["kind": kind]])

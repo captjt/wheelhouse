@@ -132,6 +132,12 @@ pub(crate) fn gone_for_good(core: &mut Core, block: &str) {
 }
 
 impl Tracked {
+    /// A pane tracked on `docket`, for a test.
+    #[cfg(test)]
+    pub(crate) fn on_for_test(docket: &str, app: &str) -> Self {
+        Self::on(docket, app, None)
+    }
+
     fn on(docket: &str, app: &str, session: Option<String>) -> Self {
         Tracked {
             docket: docket.to_string(),
@@ -187,6 +193,10 @@ pub fn load(core: &mut Core) -> Result<()> {
     // On a shared docket, only this hub's own agents are its to follow: a
     // teammate's are on their Mac.
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
+    // Claims on panes this Mac's worker holds for another control plane: a
+    // hub that ran before the partition was checked (M2-A) may have adopted
+    // them. Released below, once, with a note naming the run (M2-B r1).
+    let mut theirs: Vec<(String, String, crate::worker::partition::Held)> = Vec::new();
     for st in core.store.states()? {
         if !st.is_open() || matches!(st.protocol.as_str(), "review" | "build") || core.store.build_task(&st.id)?.is_some() {
             continue;
@@ -196,8 +206,14 @@ pub fn load(core: &mut Core) -> Result<()> {
                 continue;
             }
             // A remote worker's pane is never this tracker's: its worker
-            // reports its end (B1, B6; M2-A r1).
+            // reports its end (B1, B6; M2-A r1). Nor is one this Mac's
+            // worker holds for another control plane (B6, §11): the
+            // partition is rebuilt before this runs (N8).
             if remote_bound(core, &st.id, &a.agent.block) {
+                continue;
+            }
+            if let Some(h) = served_elsewhere(core, &a.agent.block) {
+                theirs.push((st.id.clone(), a.agent.block.clone(), h));
                 continue;
             }
             if core.agents.by_block.get(&a.agent.block).is_some_and(|cur| cur.session.is_some() || a.session.is_none()) {
@@ -206,6 +222,21 @@ pub fn load(core: &mut Core) -> Result<()> {
             // An agent on a Rex host stays that host's, even before its follower connects.
             crate::runtime::note_host(&a.agent.block, &a.agent.host);
             core.agents.by_block.insert(a.agent.block.clone(), Tracked::on(&st.id, &a.agent.app, a.session.clone()));
+        }
+    }
+    for (docket, block, h) in theirs {
+        if !core.writable(&docket) {
+            continue;
+        }
+        let name = elsewhere_name(core, &h);
+        let reason = format!("its pane runs {name}'s run {}", h.attempt);
+        let res = let_go(core, &docket, &block, &reason, ReasonCode::JoinedElsewhere, None).and_then(|_| {
+            let body = format!("{block} runs {name}'s run {} ({}). It's {name}'s, not this docket's: it left here.", h.attempt, h.attempt.run.short());
+            core.append(&docket, "note", &Who::Hub, Some(body), json!({ "block": block, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n })).map(|_| ())
+        });
+        match res {
+            Ok(()) => say!("agents: {docket}: {block} is {name}'s run {}, not this docket's: let go", h.attempt),
+            Err(e) => say!("agents: {docket}: {block} is {name}'s run, and its claim here couldn't be let go: {e:#}"),
         }
     }
     Ok(())
@@ -342,8 +373,12 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             // 1. Its binding: on its run's docket, whose claim is on the
             //    record already (A11, A31, A31a, A32). A pending one's
             //    wrapper isn't an agent: it waits for its activation.
-            if let Some((b, run, _)) = binding_of(core, block) {
-                if b.state != crate::execution::binding::BindingState::Pending {
+            //    A remote attempt's pane is its worker's, never this
+            //    tracker's, even when this hub can see it (it follows that
+            //    Rex as a basic host, before the skip or after a revoke):
+            //    `control::live` keeps it (B6; M2-B r1, S2).
+            if let Some((b, run, at)) = binding_of(core, block) {
+                if b.state != crate::execution::binding::BindingState::Pending && at.kind.tracker_owned() {
                     adopt(core, &run.docket, &a, None);
                     return status(core, &p);
                 }
@@ -351,8 +386,8 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             }
             // 2. The worker's partition: a pane this Mac's worker runs for
             //    another control plane (the laptop in M2, B6) isn't this
-            //    tracker's at all. M2-B fills this in; in M1 none is.
-            if served_elsewhere(core, block) {
+            //    tracker's at all.
+            if served_elsewhere(core, block).is_some() {
                 return Ok(());
             }
             // 3. As M0.
@@ -366,6 +401,9 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             }
             status(core, &p)
         }
+        // Tracked from before the worker placed it: the partition wins, and
+        // the tracker neither judges nor writes for it (B6).
+        (_, true) if served_elsewhere(core, block).is_some() => Ok(()),
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
                 t.missing = None;
@@ -386,11 +424,34 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
 }
 
 /// §7.3's step 2 (B6, §11): a pane this Mac's worker runs for a remote
-/// control plane, which the local tracker never adopts. M1's embedded
-/// worker serves only this control plane, so none is. M2-B: `true` when
-/// `worker::Partition` holds `block` for another control plane's link.
-fn served_elsewhere(_core: &Core, _block: &str) -> bool {
-    false
+/// control plane, which the local tracker never adopts: whom
+/// `worker::Partition` holds `block` for, when that's another control
+/// plane's link. Read from the partition's memory, never the journal, so
+/// it's safe under the hub lock (its lock is a leaf).
+///
+/// The partition is the booted worker's (`core.runs.partition`, set by
+/// `worker::boot_into` before `agents::load`), or the installed worker's
+/// (M2-B r1, S1).
+pub fn served_elsewhere(core: &Core, block: &str) -> Option<crate::worker::partition::Held> {
+    partition_of(core)?.remote(block)
+}
+
+fn partition_of(core: &Core) -> Option<&crate::worker::Partition> {
+    core.runs.partition.as_ref().or_else(|| core.runs.worker.as_ref().map(|w| &w.partition))
+}
+
+/// The control plane's name a pane is held for, as its pin gives it.
+pub fn elsewhere_name(core: &Core, h: &crate::worker::partition::Held) -> String {
+    partition_of(core).and_then(|p| p.name(h.control)).unwrap_or_else(|| h.control.short())
+}
+
+/// Why a pane-keyed legacy route leaves `block` alone (B6, §11): the
+/// worker holds it for another control plane, whose it is to drive. Its
+/// input comes only through that control plane's `Deliver`.
+pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
+    let h = served_elsewhere(core, block)?;
+    let name = elsewhere_name(core, &h);
+    Some(format!("this pane runs {} for {name}, and it's {name}'s to drive: wh run show {} says how it's doing", h.attempt, h.attempt.run.short()))
 }
 
 /// Start, run or hold the grace of the tracked agent in `block` by what the
@@ -1266,6 +1327,10 @@ pub fn valid_role(role: &str) -> std::result::Result<String, String> {
 }
 
 pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> Result<Value> {
+    // A pane held for another control plane is its run's (B6).
+    if let Some(why) = elsewhere_refusal(core, block) {
+        return Err(crate::control::agent_tx::Managed(why).into());
+    }
     let role = role.map(valid_role).transpose().map_err(|e| anyhow::anyhow!(e))?;
     let role = role.as_deref();
     let p = core.mirror.panes.get(block).filter(|p| p.is_agent()).cloned().ok_or_else(|| anyhow::anyhow!("wh join runs in an agent's pane"))?;
@@ -1515,6 +1580,9 @@ fn rex_instance(block: &str) -> String {
 /// The pane leaves its docket, which stays as it is: held by the agents
 /// still on it. The pane gets a docket of its own again.
 pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value> {
+    if let Some(why) = elsewhere_refusal(core, block) {
+        return Err(crate::control::agent_tx::Managed(why).into());
+    }
     let t = core.agents.by_block.get(block).cloned().ok_or_else(|| anyhow::anyhow!("this pane isn't on a docket"))?;
     if let Some(p) = protocols(core, &t.docket)? {
         anyhow::bail!("this pane is {p}'s, on {}: {p} ends it", t.docket);
@@ -1652,6 +1720,13 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
 
 /// One call from an agent's hook: `event` is the agent's name for it.
 pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> Result<Value> {
+    // First (B6, §11): a pane this Mac's worker holds for another control
+    // plane is never a docket's here. The hook route hands it to the
+    // worker (`worker::Worker::remote_hook`) before it takes this lock;
+    // here, nothing is written for it.
+    if let Some(h) = served_elsewhere(core, block) {
+        return Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }));
+    }
     let session = p["session_id"].as_str().or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
     let cwd = p["cwd"].as_str();
     // Antigravity doesn't say it resumed (`agy --conversation`, `-c`): a
@@ -1676,8 +1751,9 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
         // A pane bound to a run is on its run's docket, never one of its
         // own (B2, §7.3). One whose wrapper isn't activated yet is the
         // run's admission's to track: nothing is written for it before.
-        if let Some((b, run, _)) = binding_of(core, block) {
-            if b.state == crate::execution::binding::BindingState::Pending {
+        if let Some((b, run, at)) = binding_of(core, block) {
+            // A remote attempt's hooks reach its worker (B6): never this tracker.
+            if b.state == crate::execution::binding::BindingState::Pending || !at.kind.tracker_owned() {
                 return Ok(json!({ "docket": run.docket }));
             }
             adopt(core, &run.docket, &a, None);
@@ -2129,10 +2205,15 @@ pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<
     if let Some(home) = core.pen_away(&st.id) {
         return Err(peer_refusal(core, &home, &st.id));
     }
+    // A pane the worker holds for another control plane is never one to
+    // answer, pick in or type into from here (B6, §11).
     let ours = |b: &str| match docket_of(core, b) {
         Some(d) => d == st.id,
-        None => core.mirror.panes.contains_key(b) && st.agents.iter().any(|a| a.agent.block == b),
+        None => core.mirror.panes.contains_key(b) && st.agents.iter().any(|a| a.agent.block == b) && served_elsewhere(core, b).is_none(),
     };
+    if let Some(why) = want.and_then(|w| elsewhere_refusal(core, w)) {
+        return Err(why);
+    }
     match want.filter(|w| !w.is_empty()) {
         Some(w) if ours(w) => Ok(w.to_string()),
         Some(w) => Err(format!("{w} isn't an agent on {}", st.id)),
@@ -2159,8 +2240,12 @@ pub fn peer_refusal(core: &Core, home: &str, docket: &str) -> String {
     )
 }
 
-/// The docket a pane is on, if any.
+/// The docket a pane is on, if any: never one of this hub's for a pane
+/// the worker holds for another control plane (B6).
 pub fn docket_of(core: &Core, block: &str) -> Option<String> {
+    if served_elsewhere(core, block).is_some() {
+        return None;
+    }
     core.agents.by_block.get(block).map(|t| t.docket.clone())
 }
 

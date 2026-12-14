@@ -97,11 +97,12 @@ CREATE TABLE IF NOT EXISTS wj_activations (
 );
 CREATE TABLE IF NOT EXISTS wj_deliveries (
   control TEXT NOT NULL,
-  delivery_id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL,
   binding_id TEXT NOT NULL,
   generation INTEGER NOT NULL,
   intent_at TEXT NOT NULL,
-  disposition TEXT
+  disposition TEXT,
+  PRIMARY KEY (control, delivery_id)
 );
 CREATE TABLE IF NOT EXISTS wj_events (
   control TEXT NOT NULL,
@@ -334,6 +335,21 @@ impl Journal {
         if !labeled {
             conn.execute_batch("ALTER TABLE wj_launches ADD COLUMN label TEXT").context("adding the launch's label")?;
         }
+        // A journal from before deliveries were per control plane (M2-D r1):
+        // its rows keep their control plane, now part of the key.
+        let per_control: bool = conn.query_row("SELECT pk > 0 FROM pragma_table_info('wj_deliveries') WHERE name = 'control'", [], |r| r.get(0))?;
+        if !per_control {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE wj_deliveries_keyed (control TEXT NOT NULL, delivery_id TEXT NOT NULL, binding_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                   intent_at TEXT NOT NULL, disposition TEXT, PRIMARY KEY (control, delivery_id));
+                 INSERT INTO wj_deliveries_keyed SELECT control, delivery_id, binding_id, generation, intent_at, disposition FROM wj_deliveries;
+                 DROP TABLE wj_deliveries;
+                 ALTER TABLE wj_deliveries_keyed RENAME TO wj_deliveries;
+                 COMMIT;",
+            )
+            .context("keying deliveries by their control plane")?;
+        }
         // A journal from before a fence kept its close (V13a): add it.
         let closes: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('wj_fences') WHERE name = 'close_pane')", [], |r| r.get(0))?;
         if !closes {
@@ -397,14 +413,7 @@ impl Journal {
     /// the new enrollment's start at cmd_seq 1 and principal seq 1. Attempt
     /// streams go on.
     pub fn retire(&mut self, control: ControlId, enrollment: u32) -> Result<()> {
-        let old = format!("{control}#{enrollment}");
-        self.tx(|t| {
-            t.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
-            for table in ["wj_events", "wj_cursors"] {
-                t.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
-            }
-            Ok(())
-        })
+        self.tx(|t| t.retire(control, enrollment))
     }
 
     /// A new boot: its ID in `wj_meta` (§8.6 step 1).
@@ -648,6 +657,31 @@ pub enum NotReserved {
 }
 
 impl Tx<'_> {
+    /// `Journal::retire` inside a transaction of the caller's (a rotation
+    /// raises its pin in the same one, M3-E review r1 S1).
+    pub fn retire(&self, control: ControlId, enrollment: u32) -> Result<()> {
+        let old = format!("{control}#{enrollment}");
+        self.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
+        for table in ["wj_events", "wj_cursors"] {
+            self.tx.execute(&format!("UPDATE {table} SET control = ?2 WHERE control = ?1 AND stream = 'principal'"), params![control.hex(), old])?;
+        }
+        Ok(())
+    }
+
+    /// `wj_meta` read, written and forgotten inside a transaction.
+    pub fn meta(&self, k: &str) -> Result<Option<String>> {
+        Ok(self.tx.query_row("SELECT v FROM wj_meta WHERE k = ?1", [k], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, k: &str, v: &str) -> Result<()> {
+        self.tx.execute("INSERT INTO wj_meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [k, v])?;
+        Ok(())
+    }
+
+    pub fn forget_meta(&self, prefix: &str) -> Result<usize> {
+        Ok(self.tx.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
+    }
+
     // ---- commands and fences (§10.5, S4) ----
 
     /// The disposition a command got the first time, if it was seen.
@@ -655,6 +689,21 @@ impl Tx<'_> {
         Ok(self
             .tx
             .query_row("SELECT disposition FROM wj_commands WHERE control = ?1 AND command_id = ?2", params![control.hex(), command.command.hex()], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A command journaled under one of `control`'s retired enrollments
+    /// (`<control>#<n>`, V14c), by its ID: its disposition. A rotation
+    /// moves a live command to the new enrollment with its ID kept (§19.4),
+    /// and it's applied at most once.
+    pub fn retired_command(&self, control: ControlId, command: &WireCommand) -> Result<Option<String>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT disposition FROM wj_commands WHERE substr(control, 1, length(?1) + 1) = ?1 || '#' AND command_id = ?2 ORDER BY at DESC LIMIT 1",
+                params![control.hex(), command.command.hex()],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 
@@ -722,6 +771,12 @@ impl Tx<'_> {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Slots held now across every control plane (S9): the reservations
+    /// held, preparing or launched, whichever link took them.
+    pub fn slots_held(&self) -> Result<u64> {
+        Ok(self.tx.query_row("SELECT COALESCE(SUM(slots), 0) FROM wj_reservations WHERE state IN ('held', 'preparing', 'launched')", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
     }
 
     pub fn reservation(&self, offer: OfferId) -> Result<Option<Reservation>> {
@@ -930,7 +985,8 @@ impl Tx<'_> {
 
     // ---- deliveries (§8.5) ----
 
-    /// A delivery's intent, before typing. False when the ID was seen.
+    /// A delivery's intent, before typing. False when `control` used the ID
+    /// before; another control plane's IDs are its own (M2-D r1).
     pub fn put_delivery(&self, control: ControlId, d: crate::execution::ids::DeliveryId, binding: BindingId, generation: BindingGen) -> Result<bool> {
         let n = self.tx.execute(
             "INSERT OR IGNORE INTO wj_deliveries (control, delivery_id, binding_id, generation, intent_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -941,28 +997,30 @@ impl Tx<'_> {
 
     /// A delivery's disposition: `Some(None)` when its intent is journaled
     /// with no disposition yet; `None` when it was never seen.
-    pub fn delivery(&self, d: crate::execution::ids::DeliveryId) -> Result<Option<Option<DeliveryDisposition>>> {
-        let v: Option<Option<String>> = self.tx.query_row("SELECT disposition FROM wj_deliveries WHERE delivery_id = ?1", [d.hex()], |r| r.get(0)).optional()?;
+    pub fn delivery(&self, control: ControlId, d: crate::execution::ids::DeliveryId) -> Result<Option<Option<DeliveryDisposition>>> {
+        let v: Option<Option<String>> =
+            self.tx.query_row("SELECT disposition FROM wj_deliveries WHERE control = ?1 AND delivery_id = ?2", [control.hex(), d.hex()], |r| r.get(0)).optional()?;
         v.map(|d| d.map(|s| serde_json::from_str(&s)).transpose().map_err(anyhow::Error::from)).transpose()
     }
 
-    pub fn set_delivery(&self, d: crate::execution::ids::DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
-        self.tx.execute("UPDATE wj_deliveries SET disposition = ?2 WHERE delivery_id = ?1", params![d.hex(), serde_json::to_string(disp)?])?;
+    pub fn set_delivery(&self, control: ControlId, d: crate::execution::ids::DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
+        self.tx.execute("UPDATE wj_deliveries SET disposition = ?3 WHERE control = ?1 AND delivery_id = ?2", params![control.hex(), d.hex(), serde_json::to_string(disp)?])?;
         Ok(())
     }
 
-    /// §8.6 step 4: deliveries with intent and no disposition are uncertain now.
-    pub fn settle_deliveries(&self) -> Result<Vec<crate::execution::ids::DeliveryId>> {
-        let ids: Vec<String> = {
-            let mut st = self.tx.prepare("SELECT delivery_id FROM wj_deliveries WHERE disposition IS NULL")?;
-            st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    /// §8.6 step 4: deliveries with intent and no disposition are uncertain
+    /// now. Each one's control plane, ID and binding, so it can be told.
+    pub fn settle_deliveries(&self) -> Result<Vec<(ControlId, crate::execution::ids::DeliveryId, BindingId, DeliveryDisposition)>> {
+        let rows: Vec<(String, String, String)> = {
+            let mut st = self.tx.prepare("SELECT control, delivery_id, binding_id FROM wj_deliveries WHERE disposition IS NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
         };
         let disp = DeliveryDisposition::Uncertain { why: "the worker restarted while typing it".into() };
         let mut out = Vec::new();
-        for id in ids {
-            let d = crate::execution::ids::DeliveryId::parse(&id)?;
-            self.set_delivery(d, &disp)?;
-            out.push(d);
+        for (c, id, b) in rows {
+            let (c, d, b) = (ControlId::parse(&c)?, crate::execution::ids::DeliveryId::parse(&id)?, BindingId::parse(&b)?);
+            self.set_delivery(c, d, &disp)?;
+            out.push((c, d, b, disp.clone()));
         }
         Ok(out)
     }
@@ -974,6 +1032,14 @@ impl Tx<'_> {
         let next: Option<i64> =
             self.tx.query_row("SELECT next_seq FROM wj_cursors WHERE control = ?1 AND stream = ?2", params![control.hex(), stream_name(stream)], |r| r.get(0)).optional()?;
         Ok(next.unwrap_or(1) as u64)
+    }
+
+    /// How many of `stream`'s events wait for `control`'s ack.
+    pub fn unacked_on(&self, control: ControlId, stream: &Stream) -> Result<u64> {
+        Ok(self
+            .tx
+            .query_row("SELECT count(*) FROM wj_events WHERE control = ?1 AND stream = ?2 AND acked = 0", params![control.hex(), stream_name(stream)], |r| r.get::<_, i64>(0))?
+            as u64)
     }
 
     /// How many events wait for `control`'s ack: the outbox's fill (§10.8's backpressure).

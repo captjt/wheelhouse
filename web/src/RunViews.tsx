@@ -1,18 +1,17 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
+import { fetchV1, runBook, since, useDocketRuns, useRun } from "./book";
 import type { Docket } from "./api";
 import { docketFrom } from "./hubs";
-import { ago, go, useChanges, useClock, useHub, useRoute } from "./live";
+import { ago, go, useClock, useHub, useRoute } from "./live";
 import {
   actionsFor,
   actionView,
   attemptShort,
-  COMMAND_TIMEOUT_MS,
   CommandIds,
   commandFor,
   commandReady,
   currentAttempt,
   endWords,
-  RunBook,
   runTone,
   seenNote,
   seenWords,
@@ -22,99 +21,16 @@ import {
   type Action,
   type AttemptState,
   type Command,
-  type Fetcher,
   type RunState,
   type Sent,
 } from "./runs";
 import { Modal, useToast } from "./ui";
+import { promptOf, type PromptAsk } from "./bindings";
+import { PromptCard } from "./Remote";
 
 // A docket's runs (docs/fleet-v2.md §3, §9): what `wh run ls --docket` and
 // `wh run show` say, with the commands a run permits. The runs come from the
 // owner API and follow its `run` event: only the run it names is read again.
-
-/** The owner API from the browser: JSON both ways, `If-None-Match` when an ETag is held. */
-export const fetchV1: Fetcher = async (path, init = {}) => {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (init.etag) headers["If-None-Match"] = init.etag;
-  if (init.method === "POST") {
-    headers["Content-Type"] = "application/json";
-    headers["X-Wheelhouse"] = "web";
-  }
-  const res = await fetch(path, {
-    method: init.method ?? "GET",
-    headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    // A command that doesn't come back in time has an unknown outcome (sendCommand says so).
-    signal: init.method === "POST" ? AbortSignal.timeout(COMMAND_TIMEOUT_MS) : undefined,
-  });
-  const text = res.status === 304 ? "" : await res.text();
-  let body: unknown = text;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    /* plain text */
-  }
-  return { status: res.status, etag: res.headers.get("ETag"), body };
-};
-
-/** How long ago, as a phrase: `4m ago`, or `just now`. */
-export const since = (iso?: string | null) => {
-  const a = ago(iso);
-  return a === "now" ? "just now" : a ? `${a} ago` : "";
-};
-
-/** Every view of runs reads through this one book. */
-export const runBook = new RunBook(fetchV1);
-
-const subscribe = (fn: () => void) => runBook.subscribe(fn);
-const version = () => runBook.version;
-
-/** Renders again when the book changes, and gives each burst of the hub's events to it. */
-function useBook(): number {
-  useChanges((c) => void runBook.follow(c));
-  return useSyncExternalStore(subscribe, version);
-}
-
-/** A docket's runs, live ones first, read once and then as `run` events name them. Null: none to read here. */
-export function useDocketRuns(docket: string | null): { runs: RunState[] | undefined; more: boolean; error: string | null } {
-  useBook();
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!docket) return;
-    const hide = runBook.showList(docket);
-    runBook.readList(docket).then(
-      () => setError(null),
-      (e: Error) => setError(e.message),
-    );
-    return hide;
-  }, [docket]);
-  if (!docket) return { runs: undefined, more: false, error: null };
-  return { runs: runBook.list(docket), more: runBook.more(docket), error };
-}
-
-/**
- * One run with what it permits. It's read once as it's shown (a 304 when
- * what's held is current), and again whenever what's held doesn't say what
- * it permits (a command's answer).
- */
-export function useRun(id: string | null): { run: RunState | undefined; error: string | null } {
-  useBook();
-  const [error, setError] = useState<string | null>(null);
-  const run = id ? runBook.run(id) : undefined;
-  const needs = !!id && !run?.permitted;
-  const rev = run?.revision;
-  const readFor = useRef<string | null>(null);
-  useEffect(() => (id ? runBook.showRun(id) : undefined), [id]);
-  useEffect(() => {
-    if (!id || (readFor.current === id && !needs)) return;
-    readFor.current = id;
-    runBook.readRun(id).then(
-      () => setError(null),
-      (e: Error) => setError(e.message),
-    );
-  }, [id, needs, rev]);
-  return { run, error };
-}
 
 /** A run's status as a chip, in the CLI's words and the app's colors. */
 export function RunChip({ r }: { r: RunState }) {
@@ -268,6 +184,9 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   useClock();
   const { run: r, error } = useRun(id);
   const [asking, setAsking] = useState<Action | null>(action ?? null);
+  const hub = useHub();
+  // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
+  const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
   return (
     <Modal onClose={onClose} className="ask-modal run-modal">
       <div className="nd-head run-head">
@@ -289,6 +208,9 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
             </p>
             {r.desired === "cancel" && r.status !== "ended" && <p className="run-note">Canceling: it stops once its pane is shown closed.</p>}
             {r.queue?.text && <p className="run-note">Waiting: {r.queue.text}</p>}
+            {prompts.map((p) => (
+              <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
+            ))}
             <ul className="run-attempts">
               {(r.attempts ?? []).map((a) => (
                 <AttemptRow key={a.alias} a={a} current={a.attempt.n === r.current && r.status !== "ended"} />

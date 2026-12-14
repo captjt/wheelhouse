@@ -99,6 +99,41 @@ async fn r2_b2_a_token_from_before_its_workers_enrollment_is_refused() {
     assert!(refused.is_err(), "a token of the old enrollment");
 }
 
+/// V15 + M3-E (§19.4, B2): rotating a worker to a new enrollment revokes
+/// every run token of its earlier enrollment immediately in the rotation
+/// transaction, and `check` / `sweep` treat a `rotate` audit entry as a new
+/// enrollment too.
+#[tokio::test]
+async fn r4_m3e_rotation_revokes_earlier_enrollments_tokens() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r4rot").await;
+    driver(&b);
+    let run = a.submit(pin.worker, &b.work, "Before rotation");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let token = token_of(&b, run).trim().to_string();
+    assert!(check(a.shared.lock().store.conn(), &token, Some(pin.worker)).unwrap().is_ok());
+    let mut p = Pane::of(&b, run);
+    p.ok("brief").await;
+    // Rotate mbp from enrollment 1 to enrollment 2 through M3-E's flow.
+    let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": "mbp", "rotate": true })).unwrap();
+    let code = crate::control::enroll::invite(&a.shared, req).unwrap().code;
+    let sent = b.w.rotate(None, &code).await.unwrap();
+    let crate::worker::rotate::Sent::Rotated(p2) = sent else { panic!("{sent:?}") };
+    assert_eq!(p2.enrollment, 2);
+    // The earlier enrollment's token was revoked in the rotation transaction.
+    let revoked_at: Option<String> = a.shared.lock().store.conn().query_row("SELECT revoked_at FROM exec_tokens WHERE hash = ?1", [hash(&token)], |r| r.get(0)).unwrap();
+    assert!(revoked_at.is_some(), "revoked immediately on rotation");
+    assert!(check(a.shared.lock().store.conn(), &token, Some(pin.worker)).unwrap().is_err(), "old enrollment token refused");
+    let (rc, out, err) = p.wh("brief").await;
+    assert_ne!(rc, 0, "pane can't use pre-rotation token: {out}{err}");
+    // Defense in depth: even with revoked_at cleared, `enrolled_at` sees `rotate` in `exec_audit`.
+    let earlier = crate::time::ms_ago(60);
+    a.shared.lock().store.conn().execute("UPDATE exec_tokens SET revoked_at = NULL, claimed_at = ?1 WHERE hash = ?2", params![earlier, hash(&token)]).unwrap();
+    assert!(check(a.shared.lock().store.conn(), &token, Some(pin.worker)).unwrap().is_err(), "check catches rotate audit");
+    a.shared.lock().store.conn().execute("UPDATE exec_tokens SET revoked_at = NULL WHERE hash = ?1", [hash(&token)]).unwrap();
+    assert_eq!(sweep(a.shared.lock().store.conn()).unwrap(), 1, "sweep catches rotate audit");
+}
+
 /// B3 (probe 2, messages): a run's `wh send` reaches you, its own docket and
 /// the agents on it; never another docket (`@S-n`) nor a pane on one.
 #[tokio::test]

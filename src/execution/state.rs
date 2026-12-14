@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::binding::Binding;
 use super::codes::{Outcome, ReasonCode};
 use super::ids::{AttemptRef, Digest, ProviderId, Revision, RunId, WorkerId};
-use super::spec::RoleSpec;
+use super::placement::Stage;
+use super::spec::{Priority, RoleSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +48,10 @@ pub struct RunState {
     pub current: Option<u32>, // the attempt that counts now
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>, // once Ended
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>, // (M3) `exec_runs.project` (§18.2): who it competes with for its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>, // (M3) `exec_runs.priority`
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -58,6 +63,8 @@ pub struct QueueReason {
     pub code: ReasonCode,
     pub text: String, // display-safe: no other project's names
     pub since: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>, // (M3) the stored reason's stage (§18.10), `exec_runs.queue_stage`
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

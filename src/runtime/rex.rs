@@ -615,8 +615,91 @@ fn listing_of(v: &Value) -> Result<crate::hosts::Listing> {
 }
 
 /// The records in a `program_status` answer.
-fn records_of(v: &Value) -> Vec<Record> {
+pub(crate) fn records_of(v: &Value) -> Vec<Record> {
     v["records"].as_array().map(|a| a.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Rex's API through rex-rs (docs/fleet-v2.md §22)
+
+/// How long a call on rex-rs may take: as long as a CLI call.
+const API_WAIT: Duration = Duration::from_secs(30);
+
+/// A method on rex-rs's connection `c`, by name, with its JSON arguments:
+/// its JSON result, as `rex api call` prints it. Given up after 30 s, as a
+/// CLI call is.
+pub(crate) async fn api_call(c: &::rex::Client, method: &str, payload: Value) -> Result<Value> {
+    match tokio::time::timeout(API_WAIT, c.call_raw(method, payload)).await {
+        Ok(Ok(r)) => Ok(r.payload),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!("rex-rs {method}"))),
+        Err(_) => Err(anyhow::Error::new(::rex::Error::Timeout(API_WAIT)).context(format!("rex-rs {method}"))),
+    }
+}
+
+/// A terminal block's method by its short name (`program_status`,
+/// `process`, `pwd`, `format`, `write`): what `rex block call` prints.
+pub(crate) async fn api_block(c: &::rex::Client, session: &str, block: &str, method: &str, args: Value) -> Result<Value> {
+    api_call(c, &format!("{TERMINAL}.{method}"), json!({ "session_id": session, "block_id": block, "args": args })).await
+}
+
+/// Where a follower reads a Rex server: the CLI (the local server or a
+/// host's), or rex-rs on the local server's socket (§22.4). Both answer
+/// in the same JSON, so the snapshot and its reads are one code.
+#[derive(Clone)]
+pub(crate) enum Src {
+    Cli(Rex),
+    Api(::rex::Client),
+}
+
+impl From<&Rex> for Src {
+    fn from(r: &Rex) -> Src {
+        Src::Cli(r.clone())
+    }
+}
+
+impl From<&Src> for Src {
+    fn from(s: &Src) -> Src {
+        s.clone()
+    }
+}
+
+impl Src {
+    /// The host this reads (`None`: the local server).
+    fn server(&self) -> Option<&str> {
+        match self {
+            Src::Cli(r) => r.server.as_deref(),
+            Src::Api(_) => None,
+        }
+    }
+
+    async fn session_list(&self) -> Result<Value> {
+        match self {
+            Src::Cli(r) => r.session_list().await,
+            Src::Api(c) => api_call(c, "session.list", json!({})).await,
+        }
+    }
+
+    /// A session method (`session.view`, `session.list_blocks`).
+    async fn session_call(&self, sid: &str, method: &str) -> Result<Value> {
+        match self {
+            Src::Cli(r) => r.api(Some(sid), method, &json!({})).await,
+            Src::Api(c) => api_call(c, method, json!({ "session_id": sid })).await,
+        }
+    }
+
+    async fn block_call(&self, sid: &str, bid: &str, method: &str) -> Result<Value> {
+        match self {
+            Src::Cli(r) => r.block_call(sid, bid, method, &json!({})).await,
+            Src::Api(c) => api_block(c, sid, bid, method, json!({})).await,
+        }
+    }
+
+    async fn records(&self, sid: &str, bid: &str) -> Result<Vec<Record>> {
+        match self {
+            Src::Cli(r) => r.records(sid, bid).await,
+            Src::Api(_) => Ok(records_of(&self.block_call(sid, bid, "program_status").await?)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -632,33 +715,92 @@ pub async fn follow(shared: Shared) {
 /// Follow one Rex server, the local one (`None`) or a host's, for as long
 /// as the hub runs (or, for a host, until its follower is stopped). When
 /// local Rex isn't installed, clear its part of the mirror and check again
-/// every minute, quietly.
+/// every minute, quietly. The local server is followed on rex-rs when the
+/// worker's adapter is on its Api backend (docs/fleet-v2.md §22.4).
 async fn follow_server(shared: Shared, server: Option<String>) {
+    let worker = if server.is_none() { crate::worker::installed() } else { None };
+    follow_on(shared, server, worker.as_ref().map(|w| &w.rex)).await
+}
+
+/// `follow_server`, the local server's follower reading through `adapter`:
+/// on rex-rs while its backend is Api, by the CLI otherwise, and again on
+/// the other at once when the backend switches (§22.3).
+pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: Option<&crate::worker::rex::RexAdapter>) {
     let rex = Rex::on(server.as_deref());
     let name = server.as_deref().map_or("Rex".to_string(), |h| format!("Rex on {h}"));
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
     loop {
-        if server.is_none() && !installed() {
-            {
-                let mut core = shared.lock();
-                if core.mirror.link(Kind::Rex).connected || !said_missing {
-                    not_installed(&mut core);
-                }
-            }
-            said_missing = true;
-            sleep(Duration::from_secs(60)).await;
-            continue;
-        }
-        said_missing = false;
+        // Counted before the backend is read: a switch in between is seen (M3-C r1 N3).
+        let switches = adapter.map(|a| a.switch_count());
+        let api = match adapter {
+            Some(a) => a.api_client().await,
+            None => Ok(None),
+        };
         let started = std::time::Instant::now();
-        let err = follow_once(&shared, &rex).await.err().map(|e| format!("{e:#}"));
+        let err = match api {
+            Ok(Some(client)) => {
+                said_missing = false;
+                let follow = follow_api_once(&shared, client);
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, follow).await,
+                    _ => follow.await,
+                }
+                .err()
+                .map(|e| format!("{e:#}"))
+            }
+            // The Api backend, its connection down: the adapter tries again
+            // after its backoff, and under `auto` falls back to the CLI.
+            Err(e) => Some(format!("{e:#}")),
+            Ok(None) => {
+                if server.is_none() && !installed() {
+                    {
+                        let mut core = shared.lock();
+                        if core.mirror.link(Kind::Rex).connected || !said_missing {
+                            not_installed(&mut core);
+                        }
+                    }
+                    said_missing = true;
+                    match adapter {
+                        // Rex's API may be up, or come up meanwhile: a
+                        // switch wakes it.
+                        Some(a) => {
+                            a.try_api_again().await;
+                            if matches!(a.backend(), crate::worker::rex::RexBackend::Api(_)) {
+                                continue;
+                            }
+                            let _ = a
+                                .until_switched_from(switches.unwrap_or_default(), async {
+                                    sleep(Duration::from_secs(60)).await;
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                        None => sleep(Duration::from_secs(60)).await,
+                    }
+                    continue;
+                }
+                said_missing = false;
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, follow_once(&shared, &rex)).await,
+                    _ => follow_once(&shared, &rex).await,
+                }
+                .err()
+                .map(|e| format!("{e:#}"))
+            }
+        };
         let plain = super::plain_link_error(Kind::Rex, err.as_deref());
-        lost(&mut shared.lock(), server.as_deref(), plain);
+        let on_api = adapter.is_some_and(|a| matches!(a.backend(), crate::worker::rex::RexBackend::Api(_)));
+        lost(&mut shared.lock(), server.as_deref(), plain, on_api || installed());
         if let Some(h) = &server {
             HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).remove(h);
         }
         say!("lost {name}: {}", err.as_deref().unwrap_or("event stream ended"));
+        // Switched: followed again at once, on the other backend.
+        if adapter.map(|a| a.switch_count()) != switches {
+            backoff = Duration::from_secs(1);
+            continue;
+        }
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
@@ -680,9 +822,9 @@ fn not_installed(core: &mut crate::hub::Core) {
 /// Server `server`'s follower lost it (`None`: the local one's): its link
 /// says why, and each of its agents' graces holds from now, not from the
 /// hub's next tick.
-fn lost(core: &mut crate::hub::Core, server: Option<&str>, why: String) {
+fn lost(core: &mut crate::hub::Core, server: Option<&str>, why: String, installed: bool) {
     match server {
-        None => core.mirror.set_link(Kind::Rex, false, Some(why), installed()),
+        None => core.mirror.set_link(Kind::Rex, false, Some(why), installed),
         Some(h) => core.mirror.set_host_link(h, false, Some(why)),
     }
     let tracked = mine_tracked(core, server);
@@ -715,7 +857,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
         }
         None => (None, None),
     };
-    let mut lines = BufReader::new(stdout).lines();
+    let lines = BufReader::new(stdout).lines();
 
     let snap = match snapshot(rex, None).await {
         Ok(s) => s,
@@ -731,22 +873,125 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
         None => say!("following Rex"),
         Some(h) => say!("following Rex on {h}"),
     }
+    let res = follow_feed(shared, &Src::Cli(rex.clone()), Feed::Cli(lines), coverage).await;
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    }
+    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match (res, tail) {
+        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
+        (r, _) => r,
+    }
+}
 
+/// Follow the local Rex server on rex-rs (docs/fleet-v2.md §22.4), on the
+/// connection the worker's adapter shares: subscribe first, then
+/// `session.attach_all` (events with a `seq` above its answer's come after
+/// the snapshot), then the same snapshot and events the CLI follower reads,
+/// into the same mirror.
+pub(crate) async fn follow_api_once(shared: &Shared, client: ::rex::Client) -> Result<()> {
+    let events = client.events();
+    let floor = attach_all(&client).await?;
+    let src = Src::Api(client);
+    let snap = snapshot(&src, None).await?;
+    let coverage = install(&mut shared.lock(), snap, None);
+    say!("following Rex (its API)");
+    follow_feed(shared, &src, Feed::Api { events, floor }, coverage).await
+}
+
+/// `session.attach_all` with every event (scope `all`, as `rex events
+/// --all`): the `seq` it was answered at.
+async fn attach_all(c: &::rex::Client) -> Result<u64> {
+    let method = "session.attach_all";
+    match tokio::time::timeout(API_WAIT, c.call_raw(method, json!({ "event_scope": "all" }))).await {
+        Ok(Ok(r)) => Ok(r.seq),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!("rex-rs {method}"))),
+        Err(_) => Err(anyhow::Error::new(::rex::Error::Timeout(API_WAIT)).context(format!("rex-rs {method}"))),
+    }
+}
+
+/// A server's events, as each follower gets them: the lines of `rex events
+/// --all --json`, or rex-rs's event stream above the snapshot's `seq`.
+enum Feed {
+    Cli(tokio::io::Lines<BufReader<tokio::process::ChildStdout>>),
+    Api { events: ::rex::Events, floor: u64 },
+}
+
+/// What a feed gave next.
+enum Got {
+    /// An event, as one line of `rex events --all --json`.
+    Event(Value),
+    /// Rex-rs's subscriber fell behind and missed this many (`EventsLost`).
+    Lost(u64),
+    /// The stream ended, or the connection did.
+    End(anyhow::Error),
+}
+
+impl Feed {
+    /// The next event. Safe to drop mid-way, as a `select!` does.
+    async fn next(&mut self) -> Got {
+        match self {
+            Feed::Cli(lines) => loop {
+                match lines.next_line().await {
+                    Ok(Some(l)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                            return Got::Event(v);
+                        }
+                    }
+                    Ok(None) => return Got::End(anyhow::anyhow!("event stream ended")),
+                    Err(e) => return Got::End(e.into()),
+                }
+            },
+            Feed::Api { events, floor } => loop {
+                match events.recv().await {
+                    // Already in the snapshot.
+                    Ok(e) if e.seq <= *floor => {}
+                    // The frame `rex events` prints: `{type, payload}`.
+                    Ok(e) => {
+                        if let Ok(v) = serde_json::to_value(&e.event) {
+                            return Got::Event(v);
+                        }
+                    }
+                    Err(::rex::Error::EventsLost(n)) => return Got::Lost(n),
+                    Err(e) => return Got::End(anyhow::Error::new(e)),
+                }
+            },
+        }
+    }
+}
+
+/// A follower's loop once its first snapshot is in: each event applied
+/// to the mirror, a session its events say changed read again, and what a
+/// read missed read again, waiting longer each time. On rex-rs, missed
+/// events (`EventsLost`) make the server read in part at once, then read in
+/// full again (I07: never silently missed). Ends when the stream does.
+async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Coverage) -> Result<()> {
+    let server = src.server();
+    let label = server.map_or_else(|| "Rex".to_string(), |h| format!("Rex on {h}"));
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut pending_all = false;
     let mut deadline: Option<Instant> = None;
     // What a read missed is read again, waiting longer each time it fails.
     let mut retry = Retry::default();
     retry.after(coverage);
-    let res: Result<()> = loop {
+    loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let line = match line {
-                    Ok(Some(l)) => l,
-                    Ok(None) => break Err(anyhow::anyhow!("event stream ended")),
-                    Err(e) => break Err(e.into()),
+            got = feed.next() => {
+                let ev = match got {
+                    Got::Event(ev) => ev,
+                    Got::End(e) => return Err(e),
+                    Got::Lost(n) => {
+                        say!("{label}'s events fell behind ({n} missed): reading it all again");
+                        missed_events(&mut shared.lock(), server);
+                        let (Src::Api(c), Feed::Api { floor, .. }) = (src, &mut feed) else { continue };
+                        *floor = attach_all(c).await?;
+                        let snap = snapshot(src, None).await?;
+                        let coverage = install(&mut shared.lock(), snap, server);
+                        (pending, pending_all, deadline) = (BTreeSet::new(), false, None);
+                        retry.after(coverage);
+                        continue;
+                    }
                 };
-                let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                 let mut core = shared.lock();
                 let changes = apply_event_on(&mut core.mirror, &ev, server);
                 if !changes.panes.is_empty() {
@@ -762,28 +1007,47 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
                 deadline = None;
                 let what = if std::mem::take(&mut pending_all) { Fetch::All } else { Fetch::Sessions(std::mem::take(&mut pending)) };
                 pending.clear();
-                if let Err(e) = resync(shared, rex, what).await {
+                if let Err(e) = resync(shared, src, what).await {
                     say!("resync: {e:#}");
                 }
                 retry.after(shared.lock().mirror.coverage_on(Kind::Rex, server));
             }
             _ = async { sleep_until(retry.at.unwrap()).await }, if retry.at.is_some() => {
                 retry.at = None;
-                if let Err(e) = resync(shared, rex, Fetch::Missing).await {
+                if let Err(e) = resync(shared, src, Fetch::Missing).await {
                     say!("reading {label} again: {e:#}");
                 }
                 retry.again(shared.lock().mirror.coverage_on(Kind::Rex, server));
             }
         }
+    }
+}
+
+/// Events from a server were missed (rex-rs's `EventsLost`): what the
+/// mirror holds of it is read in part until a full read lands. Every pane
+/// on it is read again, its status included, since a missed event may
+/// have changed it; and every session on it is unread (`Failed`), so a
+/// pane made in the window and missing from the mirror is unknown, never
+/// gone (M3-C r1 N1).
+fn missed_events(core: &mut crate::hub::Core, server: Option<&str>) {
+    for p in core.mirror.panes.values_mut().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server) {
+        if p.coverage == Coverage::Complete {
+            p.coverage = Coverage::Partial;
+        }
+    }
+    let sessions: Vec<String> = core.mirror.sessions.values().filter(|s| s.runtime == Kind::Rex && s.host.as_deref() == server).map(|s| s.session_id.clone()).collect();
+    for sid in sessions {
+        core.mirror.unread_session(Kind::Rex, server, &sid);
+    }
+    let link = match server {
+        None => core.mirror.links.get_mut(&Kind::Rex),
+        Some(h) => core.mirror.host_links.get_mut(h),
     };
-    if let Some(task) = stderr_task {
-        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    if let Some(l) = link.filter(|l| l.connected) {
+        l.coverage = Coverage::Partial;
+        l.error = Some("Rex's events fell behind; reading it all again".into());
     }
-    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    match (res, tail) {
-        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
-        (r, _) => r,
-    }
+    core.live_changed();
 }
 
 /// Put a server's first snapshot, after connecting, into the mirror: on top
@@ -908,7 +1172,8 @@ fn apply_snapshot(m: &mut Mirror, snap: Snapshot, server: Option<&str>) -> BTree
 /// Fetch sessions (all, or `only`), their layouts, and the status of their
 /// terminals. With `known`, status is fetched just for panes not in it.
 /// A session or a status that can't be read is said so, not left out.
-async fn snapshot(rex: &Rex, only: Option<(BTreeSet<String>, BTreeSet<String>)>) -> Result<Snapshot> {
+async fn snapshot(src: impl Into<Src>, only: Option<(BTreeSet<String>, BTreeSet<String>)>) -> Result<Snapshot> {
+    let rex: Src = src.into();
     let (wanted, all_sessions, known) = match only {
         Some((sessions, known)) => (sessions.into_iter().collect::<Vec<_>>(), None, Some(known)),
         None => {
@@ -953,8 +1218,8 @@ async fn snapshot(rex: &Rex, only: Option<(BTreeSet<String>, BTreeSet<String>)>)
             set.spawn(async move {
                 let _permit = limit.acquire_owned().await;
                 let records = rex.records(&sid, &bid).await;
-                let process = rex.block_call(&sid, &bid, "process", &json!({})).await.ok();
-                let pwd = rex.block_call(&sid, &bid, "pwd", &json!({})).await.ok();
+                let process = rex.block_call(&sid, &bid, "process").await.ok();
+                let pwd = rex.block_call(&sid, &bid, "pwd").await.ok();
                 if let Err(e) = &records {
                     say!("{e:#}");
                 }
@@ -974,9 +1239,9 @@ fn session_ids(list: &Value) -> BTreeSet<String> {
     list["sessions"].as_array().map(|a| a.iter().filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-async fn fetch_session(rex: &Rex, sid: &str) -> Result<SessionSnapshot> {
-    let view = rex.api(Some(sid), "session.view", &json!({})).await?;
-    let blocks = rex.api(Some(sid), "session.list_blocks", &json!({})).await?;
+async fn fetch_session(rex: &Src, sid: &str) -> Result<SessionSnapshot> {
+    let view = rex.session_call(sid, "session.view").await?;
+    let blocks = rex.session_call(sid, "session.list_blocks").await?;
     let windows = view["windows"]
         .as_array()
         .map(|a| a.iter().filter_map(|w| Some(Window { window_id: w["window_id"].as_str()?.to_string(), label: w["label"].as_str().unwrap_or_default().to_string() })).collect())
@@ -1001,7 +1266,7 @@ async fn fetch_session(rex: &Rex, sid: &str) -> Result<SessionSnapshot> {
         session_id: sid.to_string(),
         label: view["label"].as_str().unwrap_or_default().to_string(),
         windows,
-        host: rex.server.clone(),
+        host: rex.server().map(str::to_string),
         coverage: Coverage::Complete,
     };
     Ok(SessionSnapshot { session, blocks })
@@ -1020,8 +1285,9 @@ enum Fetch {
 
 /// Fetch some sessions again (`Fetch`). Status is fetched only for panes
 /// the mirror doesn't hold read in full; events keep the rest current.
-async fn resync(shared: &Shared, rex: &Rex, what: Fetch) -> Result<()> {
-    let server = rex.server.as_deref();
+async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()> {
+    let rex: Src = src.into();
+    let server = rex.server();
     let (known, laid_out) = {
         let core = shared.lock();
         let known: BTreeSet<String> =
@@ -1052,7 +1318,7 @@ async fn resync(shared: &Shared, rex: &Rex, what: Fetch) -> Result<()> {
             (ids, true)
         }
     };
-    let snap = snapshot(rex, Some((sessions, known))).await?;
+    let snap = snapshot(&rex, Some((sessions, known))).await?;
     let mut core = shared.lock();
     let before = core.mirror.coverage_on(Kind::Rex, server);
     let mut changed = apply_snapshot(&mut core.mirror, snap, server);
@@ -1163,8 +1429,15 @@ pub async fn follow_hosts(shared: Shared) {
         if let Ok(hosts) = listed {
             // A Mac in the fleet with its own hub runs its own panes: this hub
             // keeps off its Rex, even when it's still in rex hosts (fleet).
-            let foreign = shared.lock().link.foreign("rex");
-            let theirs: BTreeSet<String> = hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).collect();
+            // So does an enrolled worker's Rex (docs/fleet-v2.md §11): its
+            // worker drives it, and one driver per Rex holds (I06, S10).
+            let (foreign, enrolled) = {
+                let core = shared.lock();
+                (core.link.foreign("rex"), enrolled_instances(core.store.conn()))
+            };
+            let workers: BTreeSet<String> = hosts.iter().filter(|h| entry_host_id(h).is_some_and(|i| enrolled.contains(i))).filter_map(host_label).map(str::to_string).collect();
+            let theirs: BTreeSet<String> =
+                hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).chain(workers.iter().cloned()).collect();
             let labels: BTreeSet<String> =
                 hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok() && !theirs.contains(*l)).map(str::to_string).collect();
             for l in &labels {
@@ -1198,7 +1471,9 @@ pub async fn follow_hosts(shared: Shared) {
                     core.live_changed();
                 }
                 forget_host(&l);
-                if theirs.contains(&l) {
+                if workers.contains(&l) {
+                    say!("stopped following Rex on {l}: it's an enrolled worker's, and its worker drives it");
+                } else if theirs.contains(&l) {
                     say!("stopped following Rex on {l}: it's another Mac's in the fleet, with its own hub");
                 } else {
                     say!("stopped following Rex on {l}: it's no longer in rex hosts");
@@ -1223,6 +1498,36 @@ pub async fn follow_hosts(shared: Shared) {
 
 /// How many `rex hosts` listings in a row a host must be missing from before it's let go.
 const HOST_MISSES: u32 = 3;
+
+/// A `rex hosts` entry's Rex installation (`host_id`), as a worker's
+/// `RuntimeCap::instance` names it (B5).
+pub fn entry_host_id(h: &Value) -> Option<&str> {
+    h["host_id"].as_str().or_else(|| h["host"]["host_id"].as_str()).filter(|i| !i.is_empty())
+}
+
+/// Which workers' Rex installations are theirs, never a basic host here
+/// (§11, S10): every live worker's but this hub's own embedded one (whose
+/// Rex is this Mac's), and a revoked one's while any attempt it ran hasn't
+/// ended: its agents may still run there (M2-B r1, S2).
+const ENROLLED: &str = "w.kind <> 'embedded' AND (w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended'))";
+
+/// The label of the worker that drives the Rex installation `instance`, if
+/// one does ([`ENROLLED`]).
+pub fn enrolled_worker(c: &rusqlite::Connection, instance: &str) -> Option<String> {
+    c.query_row(&format!("SELECT w.label FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1 AND {ENROLLED}"), [instance], |r| r.get(0))
+        .ok()
+}
+
+/// The Rex installations enrolled workers drive (`exec_runtimes`,
+/// [`ENROLLED`]), never followed here as basic hosts. A store that can't be
+/// read gives none, as before M2.
+pub fn enrolled_instances(c: &rusqlite::Connection) -> BTreeSet<String> {
+    let read = || -> rusqlite::Result<BTreeSet<String>> {
+        let mut st = c.prepare(&format!("SELECT r.instance FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE {ENROLLED}"))?;
+        st.query_map([], |r| r.get::<_, String>(0))?.collect()
+    };
+    read().unwrap_or_default()
+}
 
 /// Host panes that closed, to forget once nothing tracks them.
 static FORGET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1255,6 +1560,20 @@ pub fn apply_event(m: &mut Mirror, ev: &Value) -> Changes {
             }
         }
         t if t.starts_with("session_") => changes.resync_all = true,
+        // An event too large to send, in place of it: what it would have
+        // changed is read again (the session, its pane's status
+        // included), or everything when it names no session.
+        "event_dropped" => match s(&payload["session_id"]) {
+            Some(sid) => {
+                if let Some(p) = payload["block_id"].as_str().and_then(|b| m.panes.get_mut(b))
+                    && p.coverage == Coverage::Complete
+                {
+                    p.coverage = Coverage::Partial;
+                }
+                changes.resync.insert(sid);
+            }
+            None => changes.resync_all = true,
+        },
         _ => {}
     }
     changes
@@ -1336,6 +1655,9 @@ fn s(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local follower on rex-rs (docs/fleet-v2.md §22.4).
+    mod api;
 
     /// A Mac's Rex as `rex server status --json` says it (ids, paths and
     /// names made up): its only listener its socket, its tailnet node in
@@ -1977,7 +2299,7 @@ mod tests {
         core.mirror.apply_pane_status("session:cov-minor", "block:cov-minor-2", vec![], Some(&json!({ "foreground": { "name": "zsh" } })), None);
         agents::reconcile(&mut core, ["block:cov-minor-2".to_string()]);
         agents::pass(Duration::from_secs(5));
-        lost(&mut core, Some(host), "lost".into());
+        lost(&mut core, Some(host), "lost".into(), true);
         agents::pass(Duration::from_secs(5));
         agents::tick(&mut core);
         assert_eq!(core.store.state(&d).unwrap().unwrap().status, "done", "the closed pane's docket is let go, lost or not");
