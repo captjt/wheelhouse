@@ -88,6 +88,12 @@ edit() { # filter [jq args...]
   rmdir "$world.lock"
 }
 
+# UUID-like IDs for windows and blocks (N-a), so rapid opens/closes never
+# collide within one grace.
+new_uid() {
+  uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' || printf '%08x-%04x-%04x-%04x-%04x%08x' "$RANDOM$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM$RANDOM"
+}
+
 # A new pane runs an agent that's ready for its prompt: idle, as Claude Code
 # reports itself once it's up.
 pane_json() { # block label cwd [argv...]: what it runs, word for word, for a test to read
@@ -480,7 +486,7 @@ case "${1:-}" in
     done
     [ "${1:-}" = -- ] && shift
     before_open
-    n=$RANDOM
+    n=$(new_uid)
     sid="session:$name" wid="window:$label-$n" bid="block:$label-$n"
     # Named after its program until it's renamed, when renames fail.
     first=$label
@@ -520,7 +526,7 @@ case "${1:-}" in
       echo "Error: session target $sid not found" >&2
       exit 3
     fi
-    n=$RANDOM
+    n=$(new_uid)
     bid="block:$label-$n"
     played=""
     pane_pid=""

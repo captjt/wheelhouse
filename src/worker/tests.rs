@@ -827,6 +827,38 @@ fn r5_s3_fake_rex_refuses_to_kill_an_unowned_process() {
     assert!(exited, "fake-rex did not signal its own test world's sleep process");
 }
 
+/// N-a (review r5): fake-rex generates UUID-like block IDs rather than
+/// 15-bit `$RANDOM` suffixes that can collide within one grace.
+#[test]
+fn r7_na_fake_rex_block_ids_are_uuid_like() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wuid-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(&world.0, json!({ "sessions": [] }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let out1 = std::process::Command::new(&fake).args(["new", "wh", "-c", "/", "--window", "D-1", "--json", "--", "claude"]).env("WH_WORLD", &world.0).output().unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let v1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let sid = v1["session_id"].as_str().unwrap();
+    let b1 = v1["initial_windows"][0]["block_ids"][0].as_str().unwrap();
+    let out2 = std::process::Command::new(&fake)
+        .args(["run", "-s", sid, "--label", "D-1", "-c", "/", "--focus=false", "--json", "--", "claude"])
+        .env("WH_WORLD", &world.0)
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let b2 = v2["block_ids"][0].as_str().unwrap();
+    assert_ne!(b1, b2);
+    for b in [b1, b2] {
+        let suffix = b.strip_prefix("block:D-1-").unwrap_or_else(|| panic!("unexpected block id: {b}"));
+        let parts: Vec<&str> = suffix.split('-').collect();
+        let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+        assert_eq!(lens, [8, 4, 4, 4, 12], "expected UUID suffix in {b}");
+        assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit())), "non-hex UUID in {b}");
+    }
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
