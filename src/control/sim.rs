@@ -2477,11 +2477,26 @@ mod tests {
                 }
             }
 
-            // Advance simulated time and tick healthy workers.
+            // Advance simulated time, cycle 10 s long-poll heartbeats for idle healthy
+            // workers on FakeClock (matching real wait_ms = 10_000 polls), and tick.
             w.clock.advance(step);
             sim_elapsed += step;
-            for wk in &mut w.workers[10..n_workers] {
-                let _ = wk.tick();
+            for i in 10..n_workers {
+                let wid = w.workers[i].worker_id;
+                if links.since(wid) >= std::time::Duration::from_secs(10) {
+                    if let Some(h) = held[i].take() {
+                        h.abort();
+                    }
+                    w.workers[i].exchange().await.unwrap();
+                    let sb = links.exchange_seq(wid);
+                    held[i] = Some(w.workers[i].spawn_held_exchange(10_000).unwrap());
+                    let wt = std::time::Instant::now();
+                    while links.exchange_seq(wid) <= sb {
+                        assert!(wt.elapsed() < std::time::Duration::from_secs(5));
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+                let _ = w.workers[i].tick();
             }
             let now_sim = w.clock.mono_ms();
             for &r in &pre_auto {
@@ -2494,9 +2509,12 @@ mod tests {
             }
         }
 
-        // Clean up any remaining open held exchanges.
+        // Clean up any remaining open held exchanges and refresh healthy workers' links.
         for h in held.into_iter().flatten() {
             h.abort();
+        }
+        for wk in &mut w.workers[10..n_workers] {
+            wk.exchange().await.unwrap();
         }
         // Mark the 10 dark workers unreachable for subsequent P03 phases.
         for wk in &w.workers[0..10] {
