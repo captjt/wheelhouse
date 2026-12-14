@@ -551,8 +551,7 @@ async fn changes(State(shared): State<Shared>, Extension(links): Extension<Links
 
 /// `/api/events`' `{"type": "changes", "seq": N}` (§21.4): after each
 /// commit that wrote a change row, at most one per 250 ms, so a client
-/// holding no long poll knows to ask. M3-F supervises it in `serve`.
-#[allow(dead_code)] // M3-F supervises it in `serve`.
+/// holding no long poll knows to ask. Supervised in `serve`.
 pub async fn hints(shared: Shared) {
     hints_every(shared, HINT_GAP).await
 }

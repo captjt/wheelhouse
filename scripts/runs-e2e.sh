@@ -89,6 +89,10 @@ claude_in() { jq -e --arg b "$1" '[.sessions[].windows[].blocks[] | select(.bloc
 block_of() { db "$d" "SELECT b.block FROM exec_bindings b JOIN exec_runs r ON r.run_id = b.run_id WHERE r.docket = '$1' ORDER BY b.created_at DESC LIMIT 1"; }
 
 step "wh start goes through the dispatcher and the real wrapper to one claim"
+# The feed's hint (§21.4) on /api/events, for the check after this start.
+curl -sN -H 'accept: text/event-stream' "$(hub_base "$d")/api/events" >"$t/events1" 2>/dev/null &
+sse=$!
+sleep 0.5
 c0=$(creates "$d")
 as_hub "$d" "$wh" start -C "$d/home/code/api" "Fix the login bug" >"$t/start1" 2>&1 || fail "wh start: $(cat "$t/start1")"
 D1=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
@@ -107,6 +111,15 @@ grep -q "^$R1 .*running" "$t/ls1" || fail "wh run ls: $(cat "$t/ls1")"
 as_hub "$d" "$wh" run show "$R1" >"$t/show1" 2>&1 || fail "wh run show: $(cat "$t/show1")"
 grep -q "^$R1  running" "$t/show1" && grep -q "$R1.1  running on this-mac" "$t/show1" || fail "wh run show $R1: $(cat "$t/show1")"
 ok "$R1 runs on its embedded attempt in $B1, the stand-in exec'd by the real wrapper; one pane, one claim; listed and shown running"
+
+step "the change feed's hint reaches /api/events"
+until_s "a changes hint" 10 grep -q '"changes"' "$t/events1" || fail "no changes hint on /api/events: $(head -c 600 "$t/events1")"
+kill "$sse" 2>/dev/null || true
+seq=$(python3 -c 'import json, sys
+seqs = [json.loads(l[5:]).get("seq", 0) for l in open(sys.argv[1]) if l.startswith("data:") and "\"changes\"" in l]
+print(max(seqs, default=0))' "$t/events1")
+[ "${seq:-0}" -gt 0 ] || fail "the hint carries no seq: $(grep changes "$t/events1" | head -2)"
+ok "a {type: changes, seq: $seq} hint followed the start's commits"
 
 # A close, until the run ends: its pane gone from Rex, the run ended
 # canceled once, with one claim and one release.
