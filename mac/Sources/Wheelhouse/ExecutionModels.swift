@@ -1445,16 +1445,17 @@ struct CapacityNow: Hashable, Sendable, Codable {
 
 enum RuntimeCoverage: Hashable, Sendable, Codable {
     case complete
-    case partial(why: String)
+    case partial(missing: [String])
     case failed(why: String)
     case other(kind: String, why: String?)
 
-    enum CodingKeys: String, CodingKey { case coverage, why }
+    enum CodingKeys: String, CodingKey { case coverage, missing, why }
 
     var label: String {
         switch self {
         case .complete: return "complete"
-        case let .partial(why): return why.isEmpty ? "partial" : "partial: \(why)"
+        case let .partial(missing):
+            return missing.isEmpty ? "partial" : "partial: missing \(missing.joined(separator: ", "))"
         case let .failed(why): return why.isEmpty ? "failed" : "failed: \(why)"
         case let .other(kind, why):
             if let why, !why.isEmpty { return "\(kind): \(why)" }
@@ -1467,7 +1468,7 @@ enum RuntimeCoverage: Hashable, Sendable, Codable {
         let kind = try c.decode(String.self, forKey: .coverage)
         switch kind {
         case "complete": self = .complete
-        case "partial": self = .partial(why: try c.decodeIfPresent(String.self, forKey: .why) ?? "")
+        case "partial": self = .partial(missing: try c.decodeIfPresent([String].self, forKey: .missing) ?? [])
         case "failed": self = .failed(why: try c.decodeIfPresent(String.self, forKey: .why) ?? "")
         default: self = .other(kind: kind, why: try c.decodeIfPresent(String.self, forKey: .why))
         }
@@ -1478,9 +1479,9 @@ enum RuntimeCoverage: Hashable, Sendable, Codable {
         switch self {
         case .complete:
             try c.encode("complete", forKey: .coverage)
-        case let .partial(why):
+        case let .partial(missing):
             try c.encode("partial", forKey: .coverage)
-            try c.encode(why, forKey: .why)
+            try c.encode(missing, forKey: .missing)
         case let .failed(why):
             try c.encode("failed", forKey: .coverage)
             try c.encode(why, forKey: .why)

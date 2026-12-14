@@ -397,3 +397,14 @@ private func decode<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
     #expect(WorkerAction.drain.isReady(reason: ""))
     #expect(WorkerAction.undrain.doneWords(label: "mbp") == "mbp takes runs again.")
 }
+
+@Test func decodesPartialRuntimeCoverageWithMissingList() throws {
+    let raw = Data("""
+    {"coverage": "partial", "missing": ["session:wh-1", "block:91"]}
+    """.utf8)
+    let cov = try JSONDecoder().decode(RuntimeCoverage.self, from: raw)
+    #expect(cov == .partial(missing: ["session:wh-1", "block:91"]))
+    #expect(cov.label == "partial: missing session:wh-1, block:91")
+    let roundTrip = try JSONDecoder().decode(RuntimeCoverage.self, from: try JSONEncoder().encode(cov))
+    #expect(roundTrip == cov)
+}
