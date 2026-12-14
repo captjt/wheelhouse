@@ -108,8 +108,25 @@ async fn every_command_answers_json_with_its_exit_code() {
     // wh run
     let (code, v) = wh(&s, &["run", "show", &acc.alias, "--json"]).await;
     assert_eq!((code, v["allocations"][0]["state"].as_str()), (0, Some("claimed")), "{v}");
+    assert_eq!((v["placement"]["stage"].as_str(), v["placement"]["run"].as_str()), (Some("placed"), Some(me.run.hex().as_str())), "{v}");
     let (code, v) = wh(&s, &["run", "show", "D-99/r1", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("not_found")), "{v}");
+    // wh run why, against the live placement route
+    let (code, v) = wh(&s, &["run", "why", &acc.alias, "--json"]).await;
+    assert_eq!((code, v["stage"].as_str(), v["run"].as_str()), (0, Some("placed"), Some(me.run.hex().as_str())), "{v}");
+    let (code, v) = wh(&s, &["run", "why", "D-99/r1", "--json"]).await;
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("not_found")), "{v}");
+    // wh run start --preview, against the live preview route: nothing accepted
+    let runs_before: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs", [], |r| r.get(0)).unwrap();
+    let (code, v) = wh(&s, &["run", "start", "--preview", "--on", "mbp", "-C", "/Users/you/git/api", "--json"]).await;
+    assert_eq!(code, 0, "{v}");
+    assert!(v.get("run").is_none(), "preview makes no run: {v}");
+    assert!(v["text"].as_str().unwrap_or("").starts_with("Would start on mbp"), "{v}");
+    assert_eq!(v["candidates"][0]["eligible"], json!(true), "{v}");
+    let (code, v) = wh(&s, &["run", "start", "--preview", "--pool", "nope", "--repo", "acme/api", "--head", &"1".repeat(40), "--json"]).await;
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_spec")), "{v}");
+    let runs_after: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(runs_after, runs_before, "--preview accepts nothing");
     let (code, v) = wh(&s, &["run", "ls", "--worker", "mbp", "--json"]).await;
     assert_eq!((code, v["runs"][0]["run"].as_str()), (0, Some(me.run.hex().as_str())), "{v}");
     let (code, v) = wh(&s, &["run", "ls", "--status", "queued", "--json"]).await;
@@ -118,6 +135,17 @@ async fn every_command_answers_json_with_its_exit_code() {
     assert_eq!((code, v["runs"].as_array().map(Vec::len)), (0, Some(1)), "{v}");
     let (code, v) = wh(&s, &["run", "retry", &acc.alias, "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "a running run isn't retried: {v}");
+
+    // wh run why on a queued run shows its candidates and queue position.
+    let queued = crate::control::accept::submit_in(
+        &mut shared.lock(),
+        &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), "d799ea38df6c4621924c0e6580551bf1"),
+    )
+    .unwrap();
+    let (code, v) = wh(&s, &["run", "why", &queued.alias, "--json"]).await;
+    assert_eq!((code, v["run"].as_str(), v["candidates"][0]["label"].as_str()), (0, Some(queued.run.hex().as_str()), Some("mbp")), "{v}");
+    let (code, shown) = wh(&s, &["run", "show", &queued.alias, "--json"]).await;
+    assert_eq!((code, shown["placement"]["run"].as_str(), shown["placement"]["candidates"][0]["label"].as_str()), (0, Some(queued.run.hex().as_str()), Some("mbp")), "{shown}");
 
     // wh worker status: this hub runs no worker here.
     let (code, v) = wh(&s, &["worker", "status", "--json"]).await;
