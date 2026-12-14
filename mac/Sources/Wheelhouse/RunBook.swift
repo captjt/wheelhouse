@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 /// HTTP transport for Fleet v2 owner API reads and commands, mocked in `swift test`.
 protocol RunFeedTransport: Sendable {
@@ -73,6 +74,7 @@ final class RunBook {
     @ObservationIgnored private(set) var lastHintSeq: UInt64 = 0
 
     static let commandTimeoutSeconds: TimeInterval = 30
+    private static let logger = Logger(subsystem: "dev.wheelhouse.app", category: "RunBook")
 
     init(transport: any RunFeedTransport, longPollWaitMs: Int = 25_000) {
         self.transport = transport
@@ -328,6 +330,22 @@ final class RunBook {
                     break
                 }
             }
+            for bad in page.failedItems {
+                Self.logger.error("snapshot skipped undecodable item seq=\(bad.seq ?? 0) subject=\(bad.subject?.key ?? "unknown", privacy: .public): \(bad.message, privacy: .public)")
+                if let subject = bad.subject, let key = subject.key {
+                    let seq = bad.seq ?? 0
+                    if seq == 0 || seq >= (stagedSeq[key] ?? 0) {
+                        if seq > 0 { stagedSeq[key] = seq }
+                        switch subject {
+                        case let .run(id): stagedRuns.removeValue(forKey: id)
+                        case let .worker(id): stagedWorkers.removeValue(forKey: id)
+                        case let .pool(name): stagedPools.removeValue(forKey: name)
+                        case let .docket(id): stagedDockets.removeValue(forKey: id)
+                        case .provider, .other: break
+                        }
+                    }
+                }
+            }
             nextPageToken = page.page
         } while nextPageToken != nil
 
@@ -374,6 +392,12 @@ final class RunBook {
         var appliedAny = false
         for change in page.changes {
             if apply(change) {
+                appliedAny = true
+            }
+        }
+        for bad in page.failedChanges {
+            Self.logger.error("changes skipped undecodable item seq=\(bad.seq ?? 0) subject=\(bad.subject?.key ?? "unknown", privacy: .public): \(bad.message, privacy: .public)")
+            if dropUndecodableSubject(bad) {
                 appliedAny = true
             }
         }
@@ -442,6 +466,31 @@ final class RunBook {
                 return false
             }
         case .other:
+            return false
+        }
+    }
+
+    private func dropUndecodableSubject(_ bad: FeedDecodeFailure) -> Bool {
+        guard let subject = bad.subject, let key = subject.key else { return false }
+        if let seq = bad.seq {
+            let held = subjectSeq[key] ?? 0
+            guard seq > held else { return false }
+            subjectSeq[key] = seq
+            lastSeq = max(lastSeq, seq)
+        }
+        switch subject {
+        case let .run(id):
+            let had = runs.removeValue(forKey: id) != nil
+            runVersions[id, default: 0] += 1
+            feedRunVersions[id, default: 0] += 1
+            return had || true
+        case let .worker(id):
+            return workers.removeValue(forKey: id) != nil
+        case let .pool(name):
+            return pools.removeValue(forKey: name) != nil
+        case let .docket(id):
+            return docketHints.removeValue(forKey: id) != nil
+        case .provider, .other:
             return false
         }
     }

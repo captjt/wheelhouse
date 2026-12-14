@@ -1926,16 +1926,91 @@ struct FeedChange: Hashable, Sendable, Decodable {
     }
 }
 
+struct FeedDecodeFailure: Hashable, Sendable {
+    let seq: UInt64?
+    let subject: FeedSubject?
+    let message: String
+}
+
+private struct FeedChangeStub: Decodable {
+    let seq: UInt64?
+    let subject: FeedSubject?
+
+    enum CodingKeys: String, CodingKey { case seq, subject }
+
+    init(from decoder: Decoder) {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        seq = try? c?.decodeIfPresent(UInt64.self, forKey: .seq)
+        subject = try? c?.decodeIfPresent(FeedSubject.self, forKey: .subject)
+    }
+}
+
+/// Decodes one feed element without failing its enclosing page when a single
+/// object has an unexpected shape on a newer hub.
+private enum DecodedFeedEntry: Decodable {
+    case ok(FeedChange)
+    case failed(FeedDecodeFailure)
+
+    init(from decoder: Decoder) {
+        do {
+            self = .ok(try FeedChange(from: decoder))
+        } catch {
+            let stub = FeedChangeStub(from: decoder)
+            self = .failed(FeedDecodeFailure(seq: stub.seq, subject: stub.subject, message: String(describing: error)))
+        }
+    }
+}
+
 struct FeedSnapshotPage: Hashable, Sendable, Decodable {
     let cursor: String
     let items: [FeedChange]
     var page: String?
+    let failedItems: [FeedDecodeFailure]
+
+    enum CodingKeys: String, CodingKey { case cursor, items, page }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cursor = try c.decode(String.self, forKey: .cursor)
+        page = try c.decodeIfPresent(String.self, forKey: .page)
+        let entries = try c.decode([DecodedFeedEntry].self, forKey: .items)
+        var ok: [FeedChange] = []
+        var failed: [FeedDecodeFailure] = []
+        for entry in entries {
+            switch entry {
+            case let .ok(change): ok.append(change)
+            case let .failed(err): failed.append(err)
+            }
+        }
+        items = ok
+        failedItems = failed
+    }
 }
 
 struct FeedChangesPage: Hashable, Sendable, Decodable {
     let changes: [FeedChange]
     let next: String
     let more: Bool
+    let failedChanges: [FeedDecodeFailure]
+
+    enum CodingKeys: String, CodingKey { case changes, next, more }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        next = try c.decode(String.self, forKey: .next)
+        more = try c.decode(Bool.self, forKey: .more)
+        let entries = try c.decode([DecodedFeedEntry].self, forKey: .changes)
+        var ok: [FeedChange] = []
+        var failed: [FeedDecodeFailure] = []
+        for entry in entries {
+            switch entry {
+            case let .ok(change): ok.append(change)
+            case let .failed(err): failed.append(err)
+            }
+        }
+        changes = ok
+        failedChanges = failed
+    }
 }
 
 // MARK: - API Errors (§3.5)

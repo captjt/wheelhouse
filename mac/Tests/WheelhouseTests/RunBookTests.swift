@@ -661,3 +661,84 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     let studioAfter = try #require(book.orderedWorkers.first { $0.label == "studio" })
     #expect(studioAfter.capacity?.slotsFree == 2)
 }
+
+@Test @MainActor func runBookOneUndecodableItemDoesNotWedgeFeedOrSnapshot() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let snapBody1 = try #require((snap[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let items = try #require(snapBody1["items"] as? [[String: Any]])
+    let goodRunItem = items[0]
+    let goodWorkerItem = try #require(items.first { ($0["subject"] as? [String: Any])?["kind"] as? String == "worker" })
+    let goodRunObj = try #require(goodRunItem["object"] as? [String: Any])
+    let runId = try #require(goodRunObj["run"] as? String)
+
+    // Snapshot page with 1 malformed worker item and 1 valid run item.
+    var badSnapWorkerObj = try #require(goodWorkerItem["object"] as? [String: Any])
+    badSnapWorkerObj["revision"] = "broken"
+    let snapWithBadItem: [String: Any] = [
+        "cursor": "c1.3f9a2c4e5b6d7081.1342",
+        "items": [
+            [
+                "seq": 1341,
+                "subject": goodWorkerItem["subject"]!,
+                "op": "upsert",
+                "revision": 1,
+                "object": badSnapWorkerObj,
+            ],
+            goodRunItem,
+        ],
+    ]
+
+    // Changes page with 1 malformed run update (revision as string) and 1 valid worker upsert.
+    var badRunObj = goodRunObj
+    badRunObj["revision"] = "4"
+    let changesWithBadItem: [String: Any] = [
+        "changes": [
+            [
+                "seq": 1343,
+                "subject": ["kind": "run", "run": runId],
+                "op": "upsert",
+                "revision": 4,
+                "object": badRunObj,
+            ],
+            [
+                "seq": 1344,
+                "subject": goodWorkerItem["subject"]!,
+                "op": "upsert",
+                "revision": 2,
+                "object": goodWorkerItem["object"]!,
+            ],
+        ],
+        "next": "c1.3f9a2c4e5b6d7081.1344",
+        "more": false,
+    ]
+    let emptyNext: [String: Any] = [
+        "changes": [],
+        "next": "c1.3f9a2c4e5b6d7081.1344",
+        "more": false,
+    ]
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: snapWithBadItem)
+    try mock.enqueueGet(200, body: changesWithBadItem)
+    try mock.enqueueGet(200, body: emptyNext)
+
+    let book = RunBook(transport: mock)
+    // Snapshot succeeds despite the malformed worker item and loads the valid run.
+    try await book.syncStep()
+    #expect(book.hasSnapshot)
+    #expect(book.runs[runId] != nil)
+    #expect(book.workers.isEmpty)
+
+    // Poll advances cursor past the malformed run, drops the stale cached run, and applies the valid worker.
+    let feedVerBefore = book.feedRunVersion(runId)
+    _ = try await book.pollChanges()
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1344")
+    #expect(book.runs[runId] == nil)
+    #expect(book.feedRunVersion(runId) > feedVerBefore)
+    #expect(book.workers.count == 1)
+
+    // Subsequent poll succeeds from the advanced cursor.
+    _ = try await book.pollChanges()
+    #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1344")
+}
