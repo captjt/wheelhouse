@@ -237,43 +237,74 @@ impl MockRex {
             }
             Ok(json!({}))
         });
+        // Deduplicate create calls by `(instance_id, method, idempotency_key)`
+        // as Rex does for the lifetime of a server boot (§22.5).
+        fn dedupe(w: &mut Value, method: &str, p: &Value, make: impl FnOnce(&mut Value) -> Result<Value, ::rex::ApiError>) -> Result<Value, ::rex::ApiError> {
+            let key = p["idempotency_key"].as_str().filter(|k| !k.is_empty()).map(|k| {
+                let boot = w["instance_id"].as_str().unwrap_or("mock-boot-1");
+                format!("{boot}:{method}:{k}")
+            });
+            if let Some(ref k) = key
+                && let Some(prev) = w.get("_idempotency").and_then(|m| m.get(k))
+            {
+                return Ok(prev.clone());
+            }
+            let reply = make(w)?;
+            if let Some(k) = key {
+                if !w["_idempotency"].is_object() {
+                    w["_idempotency"] = json!({});
+                }
+                w["_idempotency"][k] = reply.clone();
+            }
+            Ok(reply)
+        }
         self.on("session.create", move |w, p| {
-            let i = n();
-            let win = &p["initial_windows"][0];
-            let label = win["window_label"].as_str().unwrap_or("pane");
-            let node = &win["layout"]["block"];
-            let (sid, wid, bid) = (format!("session:mock-{i}"), format!("window:mock-{i}"), format!("block:mock-{i}"));
-            let b = pane(&bid, node["label"].as_str().unwrap_or(label), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
-            let s = json!({ "session_id": sid, "label": p["label"], "windows": [{ "window_id": wid, "label": label, "blocks": [b] }] });
-            push(&mut w["sessions"], s);
-            Ok(json!({ "session_id": sid, "initial_windows": [{ "window_id": wid, "block_ids": [bid], "revision": 1 }] }))
+            dedupe(w, "session.create", p, |w| {
+                let i = n();
+                let win = &p["initial_windows"][0];
+                let label = win["window_label"].as_str().unwrap_or("pane");
+                let node = &win["layout"]["block"];
+                let (sid, wid, bid) = (format!("session:mock-{i}"), format!("window:mock-{i}"), format!("block:mock-{i}"));
+                let b = pane(&bid, node["label"].as_str().unwrap_or(label), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
+                let s = json!({ "session_id": sid, "label": p["label"], "windows": [{ "window_id": wid, "label": label, "blocks": [b] }] });
+                push(&mut w["sessions"], s);
+                Ok(json!({ "session_id": sid, "initial_windows": [{ "window_id": wid, "block_ids": [bid], "revision": 1 }] }))
+            })
         });
         self.on("session.new_window", move |w, p| {
-            let i = n();
-            let sid = p["session_id"].as_str().unwrap_or_default();
-            let node = &p["layout"]["block"];
-            let (wid, bid) = (format!("window:mock-{i}"), format!("block:mock-{i}"));
-            let label = p["window_label"].as_str().unwrap_or("pane");
-            let b = pane(&bid, node["label"].as_str().unwrap_or(label), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
-            let s =
-                w["sessions"].as_array_mut().and_then(|a| a.iter_mut().find(|s| s["session_id"] == sid)).ok_or_else(|| err(ErrorCode::SessionNotFound, 404, "no such session"))?;
-            push(&mut s["windows"], json!({ "window_id": wid, "label": label, "blocks": [b] }));
-            Ok(json!({ "window_id": wid, "block_ids": [bid], "revision": 1 }))
+            dedupe(w, "session.new_window", p, |w| {
+                let i = n();
+                let sid = p["session_id"].as_str().unwrap_or_default();
+                let node = &p["layout"]["block"];
+                let (wid, bid) = (format!("window:mock-{i}"), format!("block:mock-{i}"));
+                let label = p["window_label"].as_str().unwrap_or("pane");
+                let b = pane(&bid, node["label"].as_str().unwrap_or(label), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
+                let s = w["sessions"]
+                    .as_array_mut()
+                    .and_then(|a| a.iter_mut().find(|s| s["session_id"] == sid))
+                    .ok_or_else(|| err(ErrorCode::SessionNotFound, 404, "no such session"))?;
+                push(&mut s["windows"], json!({ "window_id": wid, "label": label, "blocks": [b] }));
+                Ok(json!({ "window_id": wid, "block_ids": [bid], "revision": 1 }))
+            })
         });
         self.on("session.new_split", move |w, p| {
-            let i = n();
-            let (sid, anchor) = (p["session_id"].as_str().unwrap_or_default(), p["anchor_id"].as_str().unwrap_or_default());
-            let node = &p["layout"]["block"];
-            let bid = format!("block:mock-{i}");
-            let b = pane(&bid, node["label"].as_str().unwrap_or("pane"), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
-            let s =
-                w["sessions"].as_array_mut().and_then(|a| a.iter_mut().find(|s| s["session_id"] == sid)).ok_or_else(|| err(ErrorCode::SessionNotFound, 404, "no such session"))?;
-            let win = s["windows"]
-                .as_array_mut()
-                .and_then(|ws| ws.iter_mut().find(|win| win["blocks"].as_array().is_some_and(|bs| bs.iter().any(|b| b["block_id"] == anchor))))
-                .ok_or_else(|| err(ErrorCode::NotFound, 404, "no such anchor"))?;
-            push(&mut win["blocks"], b);
-            Ok(json!({ "anchor_id": anchor, "block_ids": [bid], "split_ids": [], "revision": 1 }))
+            dedupe(w, "session.new_split", p, |w| {
+                let i = n();
+                let (sid, anchor) = (p["session_id"].as_str().unwrap_or_default(), p["anchor_id"].as_str().unwrap_or_default());
+                let node = &p["layout"]["block"];
+                let bid = format!("block:mock-{i}");
+                let b = pane(&bid, node["label"].as_str().unwrap_or("pane"), node["options"]["cwd"].as_str().unwrap_or("/"), &node["options"]["command"]);
+                let s = w["sessions"]
+                    .as_array_mut()
+                    .and_then(|a| a.iter_mut().find(|s| s["session_id"] == sid))
+                    .ok_or_else(|| err(ErrorCode::SessionNotFound, 404, "no such session"))?;
+                let win = s["windows"]
+                    .as_array_mut()
+                    .and_then(|ws| ws.iter_mut().find(|win| win["blocks"].as_array().is_some_and(|bs| bs.iter().any(|b| b["block_id"] == anchor))))
+                    .ok_or_else(|| err(ErrorCode::NotFound, 404, "no such anchor"))?;
+                push(&mut win["blocks"], b);
+                Ok(json!({ "anchor_id": anchor, "block_ids": [bid], "split_ids": [], "revision": 1 }))
+            })
         });
     }
 

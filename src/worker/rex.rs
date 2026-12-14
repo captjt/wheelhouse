@@ -628,7 +628,7 @@ async fn press(c: &::rex::Client, session: &str, block: &str, k: KeyEvent) -> Re
 /// true in the change that makes `worker::commands` pass `create_key`'s
 /// key (M3-I's line): `RuntimeCap` claims `server_lifetime` only then (M3-C
 /// r1 S1), and a test holds the two together.
-pub const KEYS_WIRED: bool = false;
+pub const KEYS_WIRED: bool = true;
 
 /// What `RuntimeCap.create_idempotency` says: Rex's key lasts as long as
 /// its server, on the Api backend whose creates send one.
