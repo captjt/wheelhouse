@@ -404,3 +404,35 @@ async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings()
     assert_eq!(st, 403, "outside caller on /agent/v1/brief must be 403: {resp}");
     t.abort();
 }
+
+/// r5-N3: calling `/activate` again on an already-consumed activation skips
+/// re-claiming the token while the worker's claim is still fresh, instead
+/// of hitting the control plane on every call.
+#[tokio::test]
+async fn r5_n3_consumed_activate_skips_reclaim_while_fresh() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r5n3").await;
+    driver(&b);
+    let run = a.submit(pin.worker, &b.work, "Fresh claim");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let l = b.w.read(crate::worker::open_launches).unwrap().into_iter().find(|l| l.attempt.run == run).unwrap();
+
+    let expires_of = || -> String { a.shared.lock().store.conn().query_row("SELECT expires_at FROM exec_tokens WHERE binding_id = ?1", [l.binding.hex()], |r| r.get(0)).unwrap() };
+    let before = expires_of();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // A second `/activate` from the pane's process tree (e.g., retry or child).
+    let mut p = Pane::of(&b, run);
+    let act = format!(
+        "curl -s -w '\\n%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H 'Content-Type: application/json' -d '{{\"correlation\":\"{}\"}}' http://localhost/worker/local/v1/activate",
+        l.correlation
+    );
+    let (_, out, err) = p.sh(&act).await;
+    let code = out.lines().last().unwrap_or_default().trim();
+    assert_eq!(code, "200", "repeated activate still returns the Launch: {out} {err}");
+    assert!(out.contains("WH_RUN_TOKEN_FILE"), "Launch still names token file: {out}");
+
+    // `expires_at` must not change because no second `tokens/claim` was sent.
+    let after = expires_of();
+    assert_eq!(after, before, "already-consumed activate must skip re-claiming while fresh");
+}

@@ -239,14 +239,17 @@ impl Worker {
         // Every refusal is checked in the consume's own transaction (C4): a
         // Cancel's fence can't slip in between a read and the consume.
         let at = Some((self.boot, self.mono_ms()));
-        match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
-            Consumed::Now => crate::fault::point("activate.consumed"),
-            Consumed::Already => {}
+        let fresh = match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
+            Consumed::Now => {
+                crate::fault::point("activate.consumed");
+                true
+            }
+            Consumed::Already => false,
             Consumed::Missing => return Ok(None),
             Consumed::Void => return Ok(Some(error(ErrorCode::Gone, GONE))),
             Consumed::Fenced => return Ok(Some(error(ErrorCode::AlreadyEnded, CANCELED))),
             Consumed::OtherBoot | Consumed::Expired => return Ok(Some(error(ErrorCode::Gone, "This agent's activation expired."))),
-        }
+        };
         let Some(act) = &a.activate else {
             return Ok(Some(error(ErrorCode::Gone, "This agent's activation is gone.")));
         };
@@ -264,7 +267,7 @@ impl Worker {
             launch.env.insert("WH_BINDING".into(), l.binding.hex());
             launch.env.remove(TOKEN_FILE);
             if launch.token {
-                match self.run_token(&l).await {
+                match self.run_token(&l, fresh).await {
                     Ok(Some(file)) => {
                         launch.env.insert(TOKEN_FILE.into(), file.to_string_lossy().into_owned());
                     }
@@ -471,12 +474,14 @@ impl Worker {
 
     /// §10.7 step 1 (V15): claim the launch's token (its hash only) and
     /// write the secret to `<run dir>/token` (0600). A claim is idempotent,
-    /// so a reply lost on its way, or a restart, only claims it again.
-    /// `None` when the control plane refuses it: the agent runs without
-    /// one. An error when it can't be reached: ask again.
-    pub async fn run_token(&self, l: &super::journal::Launch) -> anyhow::Result<Option<std::path::PathBuf>> {
+    /// so a reply lost on its way, or a restart, only claims it again; a
+    /// repeated `/activate` on an already-consumed activation skips the
+    /// claim while it's fresh (`force == false`, r5-N3). `None` when the
+    /// control plane refuses it: the agent runs without one. An error when
+    /// it can't be reached: ask again.
+    pub async fn run_token(&self, l: &super::journal::Launch, force: bool) -> anyhow::Result<Option<std::path::PathBuf>> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        if !self.claim_token(l, true).await? {
+        if !self.claim_token(l, force).await? {
             return Ok(None);
         }
         let secret = self.run_secret(l);
