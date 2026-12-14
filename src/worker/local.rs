@@ -150,7 +150,8 @@ impl Worker {
             return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
         }
         crate::fault::point("wrapper.registered");
-        self.partition.insert(&b.block);
+        // Held for its control plane at once (M2-B r1, N5).
+        self.hold_block(l.control, l.attempt, &b.block);
         self.made(&b.block);
         self.events.notify_waiters();
         Ok(wait())
@@ -275,6 +276,11 @@ impl Worker {
         if l.fenced {
             return Ok(error(ErrorCode::AlreadyEnded, CANCELED));
         }
+        // A remote control plane's attempt: the worker admits it (§5.4 #3b).
+        if self.is_remote(l.control) {
+            self.exec_remote(&l, &a)?;
+            return Ok((StatusCode::OK, Json(json!({}))).into_response());
+        }
         let Some(admit) = self.admit().cloned() else {
             return Ok(error(ErrorCode::Unavailable, "Wheelhouse can't start agents here yet: try again."));
         };
@@ -286,7 +292,7 @@ impl Worker {
                 crate::fault::point("exec.admitted");
                 self.tx(|t| t.set_exec(l.binding, &ExecReport::Started))?;
                 if let Some(block) = l.block() {
-                    self.partition.insert(block);
+                    self.hold_block(l.control, l.attempt, block);
                 }
                 if let Some(d) = a.activate.as_ref().and_then(|x| x.launch.then_deliver.clone()) {
                     let w = self.clone();

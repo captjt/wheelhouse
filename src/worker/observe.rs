@@ -32,6 +32,13 @@ impl PaneView {
         self.records.iter().find(|r| r.is_wrapper() && r.title.as_deref() == Some(correlation))
     }
 
+    /// Whether an agent runs here, as the tracker judges one
+    /// (`mirror::Pane::is_agent`): a status record that isn't a wrapper's,
+    /// or an agent's process in front.
+    pub fn is_agent(&self) -> bool {
+        self.records.iter().any(|r| !r.is_wrapper()) || matches!(self.process.as_deref(), Some("claude" | "codex" | "agy" | "pi"))
+    }
+
     /// Whether the foreground process is `name` with `pid`: a wrapper's
     /// liveness, judged by its process, never by a status record (B4, N5).
     pub fn runs(&self, name: &str, pid: u32) -> bool {

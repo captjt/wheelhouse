@@ -94,6 +94,7 @@ import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { runAliases, runLine } from "./runs";
 import { IconAgents, IconPause, IconPlay } from "./icons";
+import { RunsPanel } from "./RunViews";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
 import {
@@ -1164,6 +1165,7 @@ export function DocketScreen({
                 ))}
               <ReviewPanel d={d} />
               <BuildPanel d={d} />
+              <RunsPanel d={d} />
               <SubagentsSection d={d} />
 
               {(() => {

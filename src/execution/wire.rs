@@ -12,7 +12,7 @@ use super::ids::{
     ActivationId, AttemptRef, AuthorityGen, BindingGen, BindingId, BootId, CommandId, ConnectionGen, ControlId, CorrelationId, DeliveryId, Digest, EnrollmentGen, EventId, GitOid,
     OfferId, ProviderId, Revision, SessionId, WorkerId,
 };
-use super::input::{Delivery, DeliveryDisposition, InputReadiness};
+use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
@@ -127,6 +127,28 @@ pub fn exchange_reply_lines(control: ControlId, session: SessionId, body: &[u8])
     format!("wh-exchange-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
 }
 
+/// The bytes a `register` reply's `x-wh-control-sig` covers (V14a):
+/// `wh-register-resp/v1`, the control ID, the new session, and the
+/// lowercase hex SHA-256 of the reply's exact body bytes.
+pub fn register_reply_lines(control: ControlId, session: SessionId, body: &[u8]) -> String {
+    format!("wh-register-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
+}
+
+/// The bytes a refusal's `x-wh-control-sig` covers (V14e): a non-2xx reply
+/// to `register`, `exchange` or `blobs`. `wh-refusal/v1`, the control ID,
+/// the worker the request named, the enrollment the control plane holds
+/// for it (0 for none), the status, the hex SHA-256 of the reply's body,
+/// and the hex SHA-256 of the request's `x-wh-sig` value as sent: bound
+/// to that one request, so it can't be replayed onto another.
+pub fn refusal_lines(control: ControlId, worker: &str, enrollment: u32, status: u16, body: &[u8], request_sig: &[u8]) -> String {
+    format!("wh-refusal/v1\n{control}\n{worker}\n{enrollment}\n{status}\n{}\n{}", super::ids::hex(&sha2::Sha256::digest(body)), super::ids::hex(&sha2::Sha256::digest(request_sig)))
+}
+
+/// The header that names a signed request's body by its hex SHA-256
+/// (V14g): the hash its signed lines cover, so the signature is checked
+/// before the body is read.
+pub const CONTENT_SHA256: &str = "x-wh-content-sha256";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tuning {
     pub max_wait_ms: u32,       // 10_000: also the heartbeat
@@ -194,6 +216,9 @@ pub struct ExchangeResponse {
     pub need: Vec<Need>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_wanted: bool, // inventory gap: send a full snapshot next
+    /// (M3) The worker's grant, from the first reply after it changed until its next Register (§19.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 /// Served in this order.
@@ -253,6 +278,7 @@ pub enum Command {
     Bind(Bind),
     Activate(Activate),
     Deliver(Delivery), // §3.9
+    Answer(Answer),    // §3.9 (M2-D)
     Inspect(Inspect),
     Cancel(Cancel),
     ReleaseOffer(ReleaseOffer),
@@ -632,6 +658,9 @@ pub struct Settle {
     pub attempt: AttemptRef,
     pub outcome: Outcome,
     pub reason: ReasonCode,
+    /// (M3) What becomes of its workspace (§18.11, M3r1-S15); none: `released`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceDisposition>,
 }
 
 #[cfg(test)]

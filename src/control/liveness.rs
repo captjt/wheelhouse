@@ -14,7 +14,7 @@
 //! this boot.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -78,6 +78,19 @@ pub struct Sweep {
     boot: Instant,
     pass: Pass,
     seen: HashMap<AttemptRef, Seen>,
+    /// The Inspect each remote attempt's pass sent, at the phase and
+    /// revision it was sent for (Open 3).
+    inspects: HashMap<AttemptRef, Inspected>,
+}
+
+/// A remote attempt's pass, sent: its `Inspect`, by its place in its
+/// worker's outbox.
+#[derive(Clone, Debug)]
+struct Inspected {
+    phase: AttemptPhase,
+    revision: u64,
+    principal: String,
+    cmd_seq: u64,
 }
 
 /// An attempt in Starting or Unknown as the sweep last saw it.
@@ -126,7 +139,7 @@ pub struct Swept {
 
 impl Sweep {
     pub fn new(settings: Settings, pass: Pass, boot: Instant) -> Self {
-        Sweep { settings, boot, pass, seen: HashMap::new() }
+        Sweep { settings, boot, pass, seen: HashMap::new(), inspects: HashMap::new() }
     }
 
     /// Note each attempt in Starting or Unknown, and say which are stalled
@@ -135,6 +148,7 @@ impl Sweep {
     pub fn due(&mut self, core: &Core, now: Instant) -> Result<Vec<Due>> {
         let found = waiting(core)?;
         self.seen.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
+        self.inspects.retain(|a, _| found.iter().any(|(_, x)| x.attempt_ref() == *a));
         let mut out = Vec::new();
         for (_, a) in found {
             let me = a.attempt_ref();
@@ -236,6 +250,11 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         (due, cs::control_id(core.store.conn()).ok())
     };
     for d in due.iter().filter(|d| d.act == Act::Quarantine) {
+        // A remote attempt whose worker is unreachable now isn't quarantined:
+        // its phase waits for its worker (D2, Open 3).
+        if d.kind == AttemptKind::Remote && unreachable(&shared.lock(), d.attempt) {
+            continue;
+        }
         let done = quarantine(&mut shared.lock(), d);
         match done {
             Ok(true) => out.quarantined.push(d.attempt),
@@ -258,11 +277,13 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
                 basic_pass(&mut shared.lock(), d);
                 Ran::Found(None)
             }
-            // A remote attempt's pass is an `Inspect` to its worker (M2): no
-            // pass has run until it answers, so it's never quarantined
-            // before (D2: one unreached keeps its phase). An attached one is
-            // born Running and has no pass.
-            AttemptKind::Remote | AttemptKind::Attached => Ran::No,
+            // A remote attempt's pass is an `Inspect` to its worker (Open 3):
+            // it has run once the worker acknowledged it, never before, and
+            // none is sent while the worker is unreachable (D2: one unreached
+            // keeps its phase).
+            AttemptKind::Remote => remote_pass(&mut shared.lock(), st, d),
+            // An attached one is born Running and has no pass.
+            AttemptKind::Attached => Ran::No,
         };
         // No pass ran: nothing settles or quarantines it. The next sweep
         // tries again.
@@ -279,6 +300,56 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: Instant) -> Swept {
         }
     }
     out
+}
+
+/// Open 3 (lead, M2-A r1): a remote attempt's pass is `Inspect {attempt}`
+/// to its worker, one pending at a time per attempt. It counts as run once
+/// the worker's `ack_commands` passes that command: what the worker finds
+/// comes back as its own events, which move the attempt by their rows
+/// (§8.6), so the pass itself proves nothing here. While the worker is
+/// unreachable nothing is sent, and nothing counts. A sent Inspect that was
+/// voided, or left with an old enrollment (V14c), is sent again.
+fn remote_pass(core: &mut Core, st: &mut Sweep, d: &Due) -> Ran {
+    match remote_pass_in(core, st, d) {
+        Ok(r) => r,
+        Err(e) => {
+            say!("runs: {}'s Inspect couldn't be sent: {e:#}", d.attempt);
+            Ran::No
+        }
+    }
+}
+
+fn remote_pass_in(core: &mut Core, st: &mut Sweep, d: &Due) -> Result<Ran> {
+    if unreachable(core, d.attempt) {
+        return Ok(Ran::No);
+    }
+    let Some(w) = cs::attempt(core.store.conn(), d.attempt)?.and_then(|a| a.worker_id) else { return Ok(Ran::No) };
+    if let Some(i) = st.inspects.get(&d.attempt)
+        && i.phase == d.phase
+        && i.revision == d.revision
+    {
+        let state: Option<String> =
+            core.store.conn().query_row("SELECT state FROM exec_outbox WHERE principal = ?1 AND cmd_seq = ?2", params![i.principal, i.cmd_seq as i64], |r| r.get(0)).optional()?;
+        match state.as_deref() {
+            Some("acked") => return Ok(Ran::Found(None)),
+            Some("pending") => return Ok(Ran::No),
+            _ => {}
+        }
+    }
+    let at = crate::time::now_ms();
+    let (cmd_seq, _) = core.store.write(|tx| super::worker_api::inspect_seq(tx.conn(), w, d.attempt, d.revision, &at))?;
+    st.inspects.insert(d.attempt, Inspected { phase: d.phase, revision: d.revision, principal: cs::worker_principal(w), cmd_seq });
+    core.runs.outbox.notify_waiters();
+    Ok(Ran::No)
+}
+
+/// Whether a remote attempt's worker is unreachable now (§10.8's
+/// `stale_after`, `obs_quality`).
+fn unreachable(core: &Core, a: AttemptRef) -> bool {
+    core.store
+        .conn()
+        .query_row("SELECT obs_quality FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run.hex(), a.n], |r| r.get::<_, String>(0))
+        .is_ok_and(|q| q == "unreachable")
 }
 
 /// V13a (replacing V11b's Stopping only): the basic and attached attempts,

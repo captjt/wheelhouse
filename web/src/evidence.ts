@@ -83,7 +83,8 @@ export function attentionShown(att: Attention[] | null | undefined, asks: AskKey
   return (att ?? []).filter((a) => {
     if (a.kind === "review" && (has(a.docket, ["review"]) || has(a.title, ["review"]))) return false;
     if (a.kind === "build" && has(a.docket, ["blocked", "error", "review"])) return false;
-    const k = `${a.docket ?? a.title}:${a.kind}`;
+    // A quarantined item is its run's: two on one docket are two items.
+    const k = `${a.docket ?? a.title}:${a.kind}${a.run ? `:${a.run}` : ""}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;

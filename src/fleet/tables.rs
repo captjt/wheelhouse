@@ -84,6 +84,10 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("exec_audit", Class::Local, "Owner actions on workers, providers and invites"),
     ("exec_canceled_lost", Class::Local, "Attempts marked lost while their run was canceled: their panes still close (R5-1)"),
     ("exec_record_outbox", Class::Local, "Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet"),
+    // M3 (docs/fleet-v2.md §18.12, §19.5, §21.7, r2-A4).
+    ("exec_worker_keys", Class::Local, "Every key a worker held, by enrollment: the control plane's own"),
+    ("exec_pools", Class::Local, "Host pools the owner defined"),
+    ("exec_changes", Class::Local, "Change rows for clients' cursors; rebuilt as a new epoch if lost"),
 ];
 
 /// A table's class, if it's classed.

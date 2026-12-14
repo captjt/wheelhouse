@@ -1,0 +1,143 @@
+{
+  "about": "M3: 429s (§20), round 2. Over the submitter's token bucket, over the fleet's queue cap, over a project's cap (on the legacy route too), a 9th register at once; and a replay, which is never limited.",
+  "cases": [
+    {
+      "name": "bucket",
+      "given": {
+        "principal": "controller:review",
+        "tokens": 0,
+        "next_token_ms": 50,
+        "jitter_ms": 112
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "6029fe570537de3c5d8c36888c560915"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "1"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Review is starting runs faster than Wheelhouse takes them: try again in a moment.",
+            "retry": "later",
+            "correlation": "91c0de4f",
+            "retry_after_ms": 162
+          }
+        }
+      }
+    },
+    {
+      "name": "queue",
+      "given": {
+        "queued": 1000,
+        "max_queued": 1000,
+        "jitter_ms": 412
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "6029fe570537de3c5d8c36888c560915"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "6"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Wheelhouse has 1000 runs waiting: try again in a few seconds.",
+            "retry": "later",
+            "correlation": "5b1e09c2",
+            "retry_after_ms": 5412
+          }
+        }
+      }
+    },
+    {
+      "name": "project",
+      "given": {
+        "project": "repo:acme/api",
+        "queued_in_project": 200,
+        "max_queued_per_project": 200,
+        "jitter_ms": 88,
+        "checked": "in submit_spec, after normalization made the project key (M3r1-S18)"
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/agents/start",
+        "body_note": "the legacy start route reaches the same check: it calls submit_spec"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "6"
+        },
+        "body": {
+          "error": "acme/api has 200 runs waiting: try again in a few seconds",
+          "code": "admission_pressure",
+          "retry_after_ms": 5088
+        }
+      },
+      "note": "The legacy route's own shape (start.rs's Answer::coded): error is the message string, not an ApiError object (§20.3, r2-N7)."
+    },
+    {
+      "name": "register",
+      "given": {
+        "registers_running": 8,
+        "refused_last_second": 5,
+        "jitter_ms": 300
+      },
+      "request": {
+        "method": "POST",
+        "path": "/worker/v1/register"
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "3",
+          "x-wh-control-sig": "<signed as V14e says>"
+        },
+        "body": {
+          "error": {
+            "code": "admission_pressure",
+            "message": "Eight workers are registering: try again shortly.",
+            "retry": "later",
+            "correlation": "2f8e6a10",
+            "retry_after_ms": 2050
+          }
+        }
+      },
+      "note": "retry_after_ms = 500 + 250 × min(6, 5 refused in the last second) + 300 of jitter (M3r1-S18). The limit stays in worker_api::Links (M3-E)."
+    },
+    {
+      "name": "replay",
+      "given": {
+        "queued": 1000,
+        "exec_requests": [
+          {
+            "principal": "owner",
+            "request_id": "d799ea38df6c4621924c0e6580551bf0"
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/runs",
+        "body_request_id": "d799ea38df6c4621924c0e6580551bf0"
+      },
+      "response": {
+        "status": 202,
+        "headers": {
+          "x-wh-replayed": "true"
+        },
+        "body": "<the stored body, byte for byte (api/replayed.json)>"
+      },
+      "note": "Checked before any limit: a replay answers its stored body."
+    }
+  ]
+}

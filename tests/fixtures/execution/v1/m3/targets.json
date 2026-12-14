@@ -1,0 +1,69 @@
+{
+  "about": "M3: where a new run on D-62 can go (§18.10 PlacementTarget, §24.1; M3r1-S16), read with the same snapshot as placement.json after its pass.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/placement/targets?docket=D-62"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "targets": [
+        {
+          "kind": "auto",
+          "label": "Auto",
+          "reachable": true,
+          "note": "the best worker for each run"
+        },
+        {
+          "kind": "worker",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "This Mac",
+          "reachable": true,
+          "slots": [
+            8,
+            8
+          ],
+          "note": "full"
+        },
+        {
+          "kind": "worker",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp",
+          "reachable": true,
+          "slots": [
+            2,
+            4
+          ],
+          "note": "2 of 4 free"
+        },
+        {
+          "kind": "worker",
+          "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+          "label": "mini",
+          "reachable": false,
+          "slots": [
+            0,
+            4
+          ],
+          "note": "isn't reporting"
+        },
+        {
+          "kind": "pool",
+          "pool": "mac",
+          "label": "mac",
+          "reachable": true,
+          "members": [
+            "studio",
+            "mbp",
+            "mini"
+          ],
+          "note": "3 workers"
+        }
+      ],
+      "default": {
+        "kind": "auto"
+      }
+    }
+  },
+  "note": "default: D-62's last run asked for auto (its spec's placement), so the picker starts there; that the pass sent it to mbp is the run's explanation, not its placement (§24.1, r2-N7)."
+}

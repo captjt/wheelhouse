@@ -98,6 +98,31 @@ pub enum ReasonCode {
     NoEdge,
     AmbiguousEdge,
     Stalled,
+    // M3: eligibility and placement (§18.3, §18.10)
+    WorkerDraining,
+    WorkerQuarantined,
+    WorkerUnreachable,
+    NotInPool,
+    GrantRole,
+    GrantProject,
+    MissingFeature,
+    OsMismatch,
+    RuntimeUnavailable,
+    NoSource,
+    InteractiveReserve,
+    PreparingFull,
+    PermitExhausted,
+    FairShare,
+    ProjectCap,
+    Withdrawn,
+    DeclinedHere,
+    // M3: why a candidate won (§18.4's placement note)
+    RepoCached,
+    Origin,
+    MostFree,
+    HoldsLineage,
+    // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    BelowFloor,
     #[serde(other)]
     Other,
 }
@@ -122,6 +147,7 @@ pub enum ErrorCode {
     AlreadyEnded,       // 409 never
     BindingManaged,     // 409 never        wh join from a pane another run holds
     DuplicateWrapper,   // 409 never        a second wrapper for one launch gets nothing
+    DuplicateWorker,    // 409 never        two machines register as one worker (M2-A r1)
     LabelTaken,         // 409 after_change a live worker or provider has that label
     Gone,               // 410 never        a void launch, a token already claimed
     CursorExpired,      // 410 never        take a fresh snapshot
@@ -133,7 +159,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 24] = [
+    pub const ALL: [ErrorCode; 25] = [
         ErrorCode::Malformed,
         ErrorCode::UnsupportedVersion,
         ErrorCode::UnsupportedFeature,
@@ -150,6 +176,7 @@ impl ErrorCode {
         ErrorCode::AlreadyEnded,
         ErrorCode::BindingManaged,
         ErrorCode::DuplicateWrapper,
+        ErrorCode::DuplicateWorker,
         ErrorCode::LabelTaken,
         ErrorCode::Gone,
         ErrorCode::CursorExpired,
@@ -169,8 +196,8 @@ impl ErrorCode {
             Unauthenticated => 401,
             Forbidden => 403,
             NotFound => 404,
-            RequestConflict | DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | AlreadyEnded | BindingManaged | DuplicateWrapper | LabelTaken
-            | RuntimeEnrolled | InvalidState => 409,
+            RequestConflict | DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | AlreadyEnded | BindingManaged | DuplicateWrapper | DuplicateWorker
+            | LabelTaken | RuntimeEnrolled | InvalidState => 409,
             Gone | CursorExpired => 410,
             AdmissionPressure => 429,
             Unavailable => 503,
@@ -186,7 +213,7 @@ impl ErrorCode {
             AdmissionPressure | Unavailable => Retry::Later,
             OutcomeUnknown => Retry::SameRequest,
             Malformed | UnsupportedVersion | UnsupportedFeature | InvalidSpec | Unauthenticated | Forbidden | NotFound | RequestConflict | AlreadyEnded | BindingManaged
-            | DuplicateWrapper | Gone | CursorExpired | RuntimeEnrolled => Retry::Never,
+            | DuplicateWrapper | DuplicateWorker | Gone | CursorExpired | RuntimeEnrolled => Retry::Never,
         }
     }
 }
@@ -250,6 +277,7 @@ mod tests {
             ("already_ended", 409, Retry::Never),
             ("binding_managed", 409, Retry::Never),
             ("duplicate_wrapper", 409, Retry::Never),
+            ("duplicate_worker", 409, Retry::Never),
             ("label_taken", 409, Retry::AfterChange),
             ("gone", 410, Retry::Never),
             ("cursor_expired", 410, Retry::Never),

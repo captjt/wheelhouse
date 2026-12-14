@@ -44,6 +44,7 @@ fn events() -> Vec<Event> {
         Event::BasicUnknown,
         Event::Adopted,
         Event::Stalled,
+        Event::Withdraw,
     ];
     out.extend((0..=MAX_SPAWN + 1).map(|spawn| Event::NotCreated { spawn }));
     out.extend([false, true].map(|waiting| Event::Woken { waiting }));
@@ -158,17 +159,18 @@ fn the_table_has_every_edge_of_section_4() {
     // §4.2 lists A1–A32 with A8a, A19t, A20a, A20b, A23a, A31n and A31u, less
     // A13 (removed, N10): 38. Round 4 adds A31a (V1) and A33 (V8), and A17's
     // two targets need two ids (A17, A17w, V7): 41. V10 adds A31s, A31ns and
-    // A31us: 44. V11 adds A20u: 45. V13 adds A8s: 46.
-    assert_eq!(Edge::ALL.len(), 46);
-    assert_eq!((begins.len(), in_rows.len()), (3, 43));
-    assert_eq!(EDGES.len(), 46, "A12, A20 and A29 take two rows each");
+    // A31us: 44. V11 adds A20u: 45. V13 adds A8s: 46. V14d adds A21u: 47.
+    // M3 adds A3w and A6r (§27.1): 49.
+    assert_eq!(Edge::ALL.len(), 49);
+    assert_eq!((begins.len(), in_rows.len()), (3, 46));
+    assert_eq!(EDGES.len(), 49, "A12, A20 and A29 take two rows each");
     let keys: usize = EDGES.iter().map(|r| r.from.len() * r.on.len()).sum();
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
     assert_eq!(
-        keys, 126,
-        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V11's A20u (two) and A33 from Stopping, plus V13's A8s"
+        keys, 132,
+        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V11's A20u (two) and A33 from Stopping, plus V13's A8s, plus V14d's A21u (127), plus M3's A3w from four phases and A6r from one"
     );
 }
 
@@ -644,7 +646,9 @@ fn run_events() -> Vec<RunEvent> {
     for outcome in Outcome::ALL {
         for retryable in [false, true] {
             for requeues in 0..=MAX_REQUEUES + 1 {
-                out.push(RunEvent::AttemptEnded { outcome, retryable, requeues });
+                for counted in [false, true] {
+                    out.push(RunEvent::AttemptEnded { outcome, retryable, requeues, counted });
+                }
             }
         }
     }
@@ -697,18 +701,81 @@ fn a_run_is_accepted_queued_and_canceled_in_the_queue() {
 fn a_not_started_attempt_requeues_three_times_then_the_run_ends() {
     let r = Run { status: RunStatus::Placing, desired: Desired::Run, outcome: None };
     for requeues in 0..MAX_REQUEUES {
-        let e = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues };
+        let e = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted: true };
         assert_eq!(run_step(&r, &e, Actor::Control).map(|s| (s.edge, s.to)), Ok((RunEdge::R4, RunStatus::Queued)), "requeue {requeues}");
     }
-    let fourth = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues: MAX_REQUEUES };
+    let fourth = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues: MAX_REQUEUES, counted: true };
     assert_eq!(run_step(&r, &fourth, Actor::Control), Ok(RunStep { edge: RunEdge::R6, to: RunStatus::Ended, outcome: Some(Outcome::NotStarted) }));
-    let permanent = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: false, requeues: 0 };
+    let permanent = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: false, requeues: 0, counted: true };
     assert_eq!(run_step(&r, &permanent, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6));
     let canceled = Run { desired: Desired::Cancel, ..r };
-    let e = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues: 0 };
+    let e = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues: 0, counted: true };
     assert_eq!(run_step(&canceled, &e, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6), "a canceled run never requeues");
-    let exited = RunEvent::AttemptEnded { outcome: Outcome::Exited, retryable: true, requeues: 0 };
+    let exited = RunEvent::AttemptEnded { outcome: Outcome::Exited, retryable: true, requeues: 0, counted: true };
     assert_eq!(run_step(&r, &exited, Actor::Control).map(|s| s.outcome), Ok(Some(Outcome::Exited)), "R6 copies the attempt's outcome");
+}
+
+/// §27.2: an uncounted requeue passes whatever the count, so a flapping
+/// laptop can't use up a run's three automatic requeues; a counted one
+/// still ends the run at `MAX_REQUEUES`.
+#[test]
+fn an_uncounted_requeue_passes_whatever_the_count() {
+    let r = Run { status: RunStatus::Placing, desired: Desired::Run, outcome: None };
+    for requeues in [0, MAX_REQUEUES - 1, MAX_REQUEUES, MAX_REQUEUES + 5] {
+        let uncounted = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted: false };
+        assert_eq!(run_step(&r, &uncounted, Actor::Control).map(|s| (s.edge, s.to)), Ok((RunEdge::R4, RunStatus::Queued)), "uncounted at {requeues}");
+        let counted = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted: true };
+        let want = if requeues < MAX_REQUEUES { RunEdge::R4 } else { RunEdge::R6 };
+        assert_eq!(run_step(&r, &counted, Actor::Control).map(|s| s.edge), Ok(want), "counted at {requeues}");
+    }
+    // Uncounted still needs a retryable not_started end and desired = run.
+    let permanent = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: false, requeues: 0, counted: false };
+    assert_eq!(run_step(&r, &permanent, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6));
+    let canceled = Run { desired: Desired::Cancel, ..r };
+    let e = RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues: 0, counted: false };
+    assert_eq!(run_step(&canceled, &e, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6));
+    let exited = RunEvent::AttemptEnded { outcome: Outcome::Exited, retryable: true, requeues: 0, counted: false };
+    assert_eq!(run_step(&r, &exited, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6));
+}
+
+/// A3w (§18.8, §27.1): the scheduler withdraws a dispatched attempt that
+/// was never bound, from Offered, Reserved, Preparing or Stopping. It never
+/// passes from Starting: A5 issued a Bind there.
+#[test]
+fn a3w_withdraws_only_what_was_never_bound() {
+    for kind in AttemptKind::ALL {
+        for phase in AttemptPhase::ALL {
+            let got = edge(at(phase, None, kind), Event::Withdraw, Actor::Scheduler);
+            let withdrawable = matches!(phase, Offered | Reserved | Preparing | Stopping) && kind.dispatched();
+            if withdrawable {
+                assert_eq!(got, Ok((Edge::A3w, Ended)), "{kind:?} {phase:?}");
+            } else {
+                assert_eq!(got, Err(Refusal::NoEdge), "{kind:?} {phase:?}");
+            }
+        }
+        // Only the scheduler withdraws.
+        for actor in Actor::ALL.into_iter().filter(|a| *a != Actor::Scheduler) {
+            assert_eq!(edge(at(Offered, None, kind), Event::Withdraw, actor), Err(Refusal::NoEdge));
+        }
+    }
+    assert_eq!(edge(at(Starting, None, AttemptKind::Remote), Event::Withdraw, Actor::Scheduler), Err(Refusal::NoEdge), "a Bind was issued in Starting");
+    assert_eq!(Edge::A3w.outcomes(), [Outcome::NotStarted, Outcome::Canceled]);
+}
+
+/// A6r (§27.1): a `PrepareFailed` from Reserved, sent from checking the
+/// Prepare alone, ends the attempt not started; from Preparing it's A6.
+#[test]
+fn a6r_ends_a_prepare_refused_before_preparing() {
+    for kind in [AttemptKind::Remote, AttemptKind::Embedded] {
+        assert_eq!(edge(at(Reserved, None, kind), Event::PrepareFailed, Actor::Worker), Ok((Edge::A6r, Ended)));
+        assert_eq!(edge(at(Preparing, None, kind), Event::PrepareFailed, Actor::Worker), Ok((Edge::A6, Ended)));
+        assert_eq!(edge(at(Offered, None, kind), Event::PrepareFailed, Actor::Worker), Err(Refusal::NoEdge), "nothing to prepare before a reservation");
+        assert_eq!(edge(at(Starting, None, kind), Event::PrepareFailed, Actor::Worker), Err(Refusal::NoEdge), "prepared already");
+    }
+    for kind in [AttemptKind::Basic, AttemptKind::Attached] {
+        assert_eq!(edge(at(Reserved, None, kind), Event::PrepareFailed, Actor::Worker), Err(Refusal::NoEdge));
+    }
+    assert_eq!(Edge::A6r.outcomes(), [Outcome::NotStarted]);
 }
 
 #[test]
@@ -722,7 +789,7 @@ fn an_owner_retries_only_a_run_that_ended_badly() {
     let u = at(Unknown, Some(Running), Remote);
     let a28 = step(&u, &Event::Supersede, Actor::Owner).unwrap();
     let live = Run { status: status_of(u.phase).unwrap(), desired: Desired::Run, outcome: None };
-    let ended = run_step(&live, &RunEvent::AttemptEnded { outcome: a28.outcomes()[0], retryable: false, requeues: 0 }, Actor::Control).unwrap();
+    let ended = run_step(&live, &RunEvent::AttemptEnded { outcome: a28.outcomes()[0], retryable: false, requeues: 0, counted: true }, Actor::Control).unwrap();
     assert_eq!((ended.edge, ended.outcome), (RunEdge::R6, Some(Outcome::Superseded)));
     let r = Run { status: ended.to, desired: Desired::Run, outcome: ended.outcome };
     assert_eq!(run_step(&r, &RunEvent::Retry, Actor::Owner).map(|s| s.edge), Ok(RunEdge::R5));

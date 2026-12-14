@@ -195,6 +195,9 @@ fn accept(tx: &mut Tx<'_>, s: &mut Signer<'_>, sub: &Submission, spec_bytes: &st
             made_docket: made,
             parent_run: sub.supersede,
             at: &at,
+            // Normalization's project key and the submitting worker: M3-B (§18.2, §18.4).
+            project: None,
+            origin_worker: None,
         },
     )?;
     let row = cs::run(c, run_id)?.ok_or_else(|| anyhow!("run {run_id} wasn't kept"))?;

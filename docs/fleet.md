@@ -1146,6 +1146,9 @@ moving work, "Working state off the record"):
 | `exec_audit` | Node-local | Owner actions on workers, providers and invites |
 | `exec_canceled_lost` | Node-local | Attempts marked lost while their run was canceled: their panes still close (R5-1) |
 | `exec_record_outbox` | Node-local | Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet |
+| `exec_worker_keys` | Node-local | Every key a worker held, by enrollment: the control plane's own |
+| `exec_pools` | Node-local | Host pools the owner defined |
+| `exec_changes` | Node-local | Change rows for clients' cursors; rebuilt as a new epoch if lost |
 
 The `exec_*` tables are Fleet v2's control plane ([fleet-v2.md](fleet-v2.md)
 §5.2, §5.6): every one is this node's own, never sent to a peer and never

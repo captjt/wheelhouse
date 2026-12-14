@@ -16,14 +16,37 @@
 //! - `normalize`: what a caller sent, as the `RunSpec` that's stored (§3.2).
 //! - `liveness`: the stall sweep and its quarantine (§4.6, V8).
 //! - `api`: the owner API v1, `/api/v1/runs*` and `/api/v1/workers*` (§9).
+//! - `enroll`: invites, enrollment and the owner's worker commands (§10.3,
+//!   §9.2's M2 rows); the sandbox credential's check (S5, contract only).
+//! - `worker_api`: the worker transport, `/worker/v1/*` (§10.1, §10.2,
+//!   §10.4–§10.8): signed requests, register, exchange, blobs, freshness.
+//! - `bindings`: live input by binding, `/api/v1/bindings/*` (§9.2, M2-D):
+//!   deliveries and answers through the worker that holds the pane.
+//! - `forward`: on a Mac whose worker serves the Studio too, a start or a
+//!   run command that's the Studio's, sent there (§11, S9).
+//! - `views`: what the owner API and the change feed serve for a run, a
+//!   worker, a pool and a docket (§21.1, §23.2), and `LinkSource` (M3).
+//! - `changes`: the change feed, `/api/v1/snapshot` and `/api/v1/changes`,
+//!   and the `changes` hint on `/api/events` (§21, M3).
+//! - `compact`: the feed's floor and the event store's tombstones and
+//!   stream floors (§21.5, §21.6, M3).
+//! - `pools`: host pools and their routes, `/api/v1/pools*` (§19.1, §19.6).
 
 pub mod accept;
 pub mod admit;
 pub mod agent_tx;
 pub mod api;
+pub mod bindings;
+pub mod changes;
+pub mod compact;
 pub mod dispatch;
 pub mod embedded;
+pub mod enroll;
+pub mod forward;
 pub mod liveness;
 pub mod normalize;
+pub mod pools;
 pub mod record_outbox;
 pub mod store;
+pub mod views;
+pub mod worker_api;

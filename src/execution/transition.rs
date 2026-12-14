@@ -228,6 +228,9 @@ pub enum Event {
     Adopted,
     /// A33 (V8): a stall the reconciliation couldn't settle.
     Stalled,
+    /// A3w (M3): the scheduler takes back an offer no Bind was issued for,
+    /// from a worker that stopped reporting, drains or was revoked (§18.8).
+    Withdraw,
 }
 
 /// An event's kind, without its facts: what a table row matches on.
@@ -275,6 +278,7 @@ pub enum On {
     BasicUnknown,
     Adopted,
     Stalled,
+    Withdraw,
 }
 
 impl Event {
@@ -321,6 +325,7 @@ impl Event {
             Event::BasicUnknown => On::BasicUnknown,
             Event::Adopted => On::Adopted,
             Event::Stalled => On::Stalled,
+            Event::Withdraw => On::Withdraw,
         }
     }
 }
@@ -477,6 +482,8 @@ pub enum Edge {
     A20a,
     A20b,
     A21,
+    /// V14d: a canceled attempt in Unknown whose stop is proven.
+    A21u,
     A22,
     A23,
     A23a,
@@ -497,10 +504,14 @@ pub enum Edge {
     A31us,
     A32,
     A33,
+    /// M3: an offer withdrawn from a worker that stopped reporting (§18.8).
+    A3w,
+    /// M3: a prepare refused from the Prepare alone, before any Preparing.
+    A6r,
 }
 
 impl Edge {
-    pub const ALL: [Edge; 46] = [
+    pub const ALL: [Edge; 49] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -528,6 +539,7 @@ impl Edge {
         Edge::A20a,
         Edge::A20b,
         Edge::A21,
+        Edge::A21u,
         Edge::A22,
         Edge::A23,
         Edge::A23a,
@@ -547,15 +559,19 @@ impl Edge {
         Edge::A31us,
         Edge::A32,
         Edge::A33,
+        Edge::A3w,
+        Edge::A6r,
     ];
 
     /// The outcomes an edge that ends the attempt may record; empty for the rest.
     pub fn outcomes(self) -> &'static [Outcome] {
         match self {
-            Edge::A3 | Edge::A6 | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
+            Edge::A3 | Edge::A6 | Edge::A6r | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
+            // Not started from Offered, Reserved or Preparing; canceled from Stopping (§27.1).
+            Edge::A3w => &[Outcome::NotStarted, Outcome::Canceled],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
             Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed],
-            Edge::A8s | Edge::A21 | Edge::A31ns => &[Outcome::Canceled],
+            Edge::A8s | Edge::A21 | Edge::A21u | Edge::A31ns => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
             Edge::A28 => &[Outcome::Superseded, Outcome::Lost],
@@ -595,7 +611,7 @@ const fn row(edge: Edge, from: &'static [AttemptPhase], on: &'static [(On, Actor
     Row { edge, from, on, guard, to }
 }
 
-use Actor::{Control, Controller, Observer, Owner, Provider, Tracker, Worker};
+use Actor::{Control, Controller, Observer, Owner, Provider, Scheduler, Tracker, Worker};
 use Guard as G;
 use Target::{Phase, Prior, Same};
 
@@ -661,6 +677,7 @@ pub const EDGES: &[Row] = &[
     ),
     row(Edge::A20b, &[Stopping], &[(On::Ended, Worker)], G::Remote, Same),
     row(Edge::A21, &[Stopping], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
+    row(Edge::A21u, &[Unknown], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
     row(Edge::A22, &[Starting, Running, Waiting, Suspended, Finishing, Stopping], &[(On::Reconcile, Observer)], G::Doubt, Phase(Unknown)),
     row(Edge::A23, &[Unknown], &[(On::Reconcile, Observer), (On::Reconcile, Tracker)], G::Restorable, Prior),
     row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)), // V3
@@ -682,6 +699,9 @@ pub const EDGES: &[Row] = &[
     row(Edge::A31ns, &[Stopping], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
     row(Edge::A31us, &[Stopping], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
     row(Edge::A33, &[Starting, Unknown, Stopping], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)), // V8, V11
+    // M3 (§27.1): a withdrawn offer, nothing bound (§18.8); a prepare refused before Preparing.
+    row(Edge::A3w, &[Offered, Reserved, Preparing, Stopping], &[(On::Withdraw, Scheduler)], G::Dispatched, Phase(Ended)),
+    row(Edge::A6r, &[Reserved], &[(On::PrepareFailed, Worker)], G::Dispatched, Phase(Ended)),
 ];
 
 /// The edges that create an attempt (§4.2's "none →"). "None" is never an
@@ -983,8 +1003,10 @@ pub enum RunEvent {
     Dispatch,
     /// R4 or R6: its current attempt ended. `retryable`: the end's reason
     /// allows a requeue; `requeues`: automatic requeues so far (a contended
-    /// workspace's hold never counts, S9).
-    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32 },
+    /// workspace's hold never counts, S9); `counted`: whether this requeue
+    /// counts toward `MAX_REQUEUES` (M3, §27.2: a withdrawal, a grant
+    /// decline or a per-worker failure with another candidate doesn't).
+    AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32, counted: bool },
     /// R5: an owner's retry.
     Retry,
 }
@@ -1027,14 +1049,16 @@ impl RunGuard {
         match self {
             RunGuard::Always => "Always: nothing beyond the caller's checks.",
             RunGuard::DesiredRun => "`desired = run`.",
-            RunGuard::Requeue => "The `attempt_ended` says `not_started`, retryable, with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`.",
+            RunGuard::Requeue => "The `attempt_ended` says `not_started`, retryable, and uncounted or with fewer than `MAX_REQUEUES` requeues so far, and `desired = run`.",
             RunGuard::NoRequeue => "An `attempt_ended` that `requeue` doesn't take.",
             RunGuard::RetryableOutcome => "The run ended `failed`, `lost`, `not_started` or `superseded`.",
         }
     }
 
     pub fn passes(self, r: &Run, e: &RunEvent) -> bool {
-        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues } if requeues < MAX_REQUEUES) && r.desired == Desired::Run;
+        // An uncounted requeue passes whatever the count (§27.2).
+        let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted } if !counted || requeues < MAX_REQUEUES)
+            && r.desired == Desired::Run;
         match self {
             RunGuard::Always => true,
             RunGuard::DesiredRun => r.desired == Desired::Run,

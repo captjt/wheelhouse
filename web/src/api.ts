@@ -467,6 +467,20 @@ export type Attention = {
   node?: string | null;
   /** That Mac isn't heard from. */
   away?: boolean;
+  /** A quarantined run's (kind `quarantined`, docs/fleet-v2.md §4.6): its ID. One item per attempt. */
+  run?: string | null;
+  /**
+   * A remote agent's permission prompt (kind `prompt`, proposed for M2-C's
+   * `control::live`: see M2-E's report). Its run's alias, binding and
+   * generation, its worker's label, and the prompt as seen with its digest.
+   */
+  alias?: string | null;
+  binding?: string | null;
+  generation?: number | null;
+  worker?: string | null;
+  prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string } | null;
+  /** The commands that settle it, as `wh attention` prints them. */
+  actions?: string[] | null;
 };
 
 export type LinearRef = {
@@ -924,6 +938,10 @@ export type DocketPage = {
 /** A refusal from the hub: its sentence, and its status (409: not now, or not on what was said). */
 export type ApiError = Error & { status?: number; body?: unknown };
 
+/** A refusal's sentence: the hub's `{"error": "…"}`, or the owner API's `{"error": {code, message}}` (docs/fleet-v2.md §3.5). */
+const errorText = (e: unknown): string =>
+  e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : String(e);
+
 async function handle<T>(res: Response): Promise<T> {
   const text = await res.text();
   let body: unknown = text;
@@ -935,7 +953,7 @@ async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const msg =
       typeof body === "object" && body && "error" in body
-        ? String((body as { error: unknown }).error)
+        ? errorText((body as { error: unknown }).error)
         : text;
     const err: ApiError = new Error(msg || `${res.status}`);
     err.status = res.status;
@@ -964,7 +982,7 @@ export async function getText(path: string): Promise<string> {
     let msg = text;
     try {
       const b = JSON.parse(text);
-      if (b && typeof b === "object" && "error" in b) msg = String(b.error);
+      if (b && typeof b === "object" && "error" in b) msg = errorText(b.error);
     } catch {
       /* plain text */
     }

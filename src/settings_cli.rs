@@ -576,7 +576,13 @@ fn object_patch_with_nulls(orig: &Value, edited: &Value) -> Value {
 fn is_merged_object_setting(key: &str) -> bool {
     matches!(
         crate::settings::registry::find(key).map(|(s, _)| s.kind),
-        Some(crate::settings::registry::Kind::Checks | crate::settings::registry::Kind::Gates | crate::settings::registry::Kind::Prices)
+        Some(
+            crate::settings::registry::Kind::Checks
+                | crate::settings::registry::Kind::Gates
+                | crate::settings::registry::Kind::Prices
+                | crate::settings::registry::Kind::Aging
+                | crate::settings::registry::Kind::Admission
+        )
     )
 }
 

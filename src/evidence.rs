@@ -142,6 +142,7 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
         }
     }
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
+    out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
     for (key, a) in &core.review.attention {
         let d = crate::review::docket_of(core, key);
         out.push((0, json!({ "docket": d, "title": key, "kind": "review", "text": format!("Review of {key}: {}", a.text), "at": null })));
@@ -193,6 +194,42 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
         }));
     }
     out
+}
+
+/// A quarantined worker waits on its owner (Proto-S8): two machines
+/// registering as one, or two workers driving one Rex. `{docket: null,
+/// kind: "worker", worker, text, actions}`, one per worker, saying why
+/// and that revoking it is the way out.
+fn quarantined_workers(core: &Core) -> Vec<Value> {
+    // Label, worker ID, when it changed, and the latest quarantine's reason.
+    type Row = (String, String, String, Option<String>);
+    let read = || -> anyhow::Result<Vec<Row>> {
+        let c = core.store.conn();
+        let mut st = c.prepare(
+            "SELECT w.label, w.worker_id, w.updated_at,
+                    (SELECT a.reason FROM exec_audit a WHERE a.action = 'quarantine' AND a.subject = 'worker:' || w.worker_id ORDER BY a.rowid DESC LIMIT 1)
+             FROM exec_workers w WHERE w.state = 'quarantined' ORDER BY w.label",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    };
+    match read() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(label, id, at, why)| {
+                let why = why.unwrap_or_else(|| "contradictory evidence".into());
+                json!({
+                    "docket": null, "title": label, "kind": "worker", "worker": id, "at": at,
+                    "text": format!("Worker {label} is quarantined ({why}): revoke it, then on each machine run wh worker leave --new-key and enroll it on its own"),
+                    "actions": [format!("wh workers revoke {label} --reason TEXT"), "wh worker leave --new-key".to_string()],
+                })
+            })
+            .collect(),
+        Err(e) => {
+            say!("workers: the quarantined workers can't be read: {e:#}");
+            Vec::new()
+        }
+    }
 }
 
 /// Whether a stalled attempt stalled in Stopping (V11b): its A33 entry

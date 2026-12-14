@@ -75,6 +75,11 @@ import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { AwayMacs } from "./Away";
+import { RunDetail } from "./RunViews";
+import { PromptCard } from "./Remote";
+import { promptOf } from "./bindings";
+import { docketFrom } from "./hubs";
+import { quarantinedPlace, type Action } from "./runs";
 import { NodeChip, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
@@ -320,8 +325,15 @@ export function inboxItems(
   );
 }
 
-/** An attention item's key in the list. */
-const attKey = (a: Attention) => `at:${a.docket ?? a.title}:${a.kind}`;
+/** A quarantined run's three actions (§4.6, as `wh attention` lists them): Inspect shows it as `wh run show` does. */
+const QUARANTINED_ACTIONS: { label: string; action?: Action }[] = [
+  { label: "Inspect" },
+  { label: "Retry", action: "retry" },
+  { label: "Mark lost", action: "mark_lost" },
+];
+
+/** An attention item's key in the list: a quarantined one is its run's (two on one docket are two items). */
+const attKey = (a: Pick<Attention, "docket" | "title" | "kind" | "run">) => `at:${a.docket ?? a.title}:${a.kind}${a.run ? `:${a.run}` : ""}`;
 
 function firstLine(s?: string) {
   return s
@@ -622,6 +634,8 @@ export function InboxView() {
     seq: number;
   } | null>(null);
   const [sheetKey, setSheetKey] = useState<string | null>(null);
+  // A quarantined run's Inspect, Retry or Mark lost (§4.6): its detail, over the Inbox.
+  const [runAsk, setRunAsk] = useState<{ id: string; action?: Action } | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const changeGroupBy = (g: "priority" | "docket") => {
@@ -669,6 +683,10 @@ export function InboxView() {
       ),
     [hub.state, allItems],
   );
+
+  // A remote agent's prompt is an ask: it has its own group, above the rest.
+  const prompts = att.filter((a) => a.kind === "prompt");
+  const others = att.filter((a) => a.kind !== "prompt");
 
   const selAtt = att.find((a) => attKey(a) === sel);
   const current = selAtt
@@ -976,7 +994,7 @@ export function InboxView() {
   // Single canonical count: answerable asks (permissions, questions, messages,
   // review gates) match the Inbox badge everywhere; failures are shown separately.
   const counts = {
-    waiting: activeItems.filter((i) => isAnswerableKind(i.kind)).length,
+    waiting: activeItems.filter((i) => isAnswerableKind(i.kind)).length + prompts.length,
     error: activeItems.filter((i) => i.kind === "error").length,
   };
 
@@ -1272,6 +1290,119 @@ export function InboxView() {
   };
 
   const showToolbar = activeItems.length > 0 || snoozedItems.length > 0;
+  // One attention item's row: its icon, its words, and what settles it here.
+  const attRow = (a: Attention) => {
+    const k = attKey(a);
+    const d = a.docket ? hub.byId.get(a.docket) : undefined;
+    return (
+      <a
+        key={k}
+        data-inbox={k}
+        className={`inbox-item att-item att-kind-${a.kind}${currentKey === k ? " sel" : ""}`}
+        href={
+          a.docket
+            ? `#/d/${a.docket}`
+            : `#${a.href ?? "/reviews"}`
+        }
+        onClick={(e) => {
+          e.preventDefault();
+          if (!a.docket) return go(a.href ?? "/reviews");
+          if (
+            window.matchMedia("(max-width: 760px)").matches ||
+            !d
+          )
+            go(`/d/${a.docket}`);
+          else setSel(k);
+        }}
+        onDoubleClick={() => a.docket && go(`/d/${a.docket}`)}
+        onContextMenu={(e) => {
+          if (!d) return;
+          e.preventDefault();
+          menu.open(
+            { x: e.clientX, y: e.clientY },
+            rowMenu(d, hub, pane),
+          );
+        }}
+      >
+        <span className="inbox-avatar att-avatar">
+          <AttentionIcon kind={a.kind} size={14} />
+        </span>
+        <span className="inbox-main">
+          <span className="inbox-top">
+            <span className="inbox-title">
+              {d ? <TitleText d={d} /> : a.title}
+            </span>
+            <NodeChip
+              node={
+                a.node ??
+                nodeOfDocket(a.docket, hub.state?.presence)
+              }
+            />
+            {a.away && (
+              <span className="stale-chip">
+                {asleepBadge(a.node)}
+              </span>
+            )}
+            <span className="inbox-age">{ago(a.at)}</span>
+          </span>
+          <span className="inbox-line">
+            {a.docket && (
+              <span className="row-id">{a.docket}</span>
+            )}
+            <InlineMd text={a.text} links={false} />
+          </span>
+          {a.kind === "quarantined" &&
+            a.run &&
+            (() => {
+              // Another Mac's run (fleet phase 8) isn't on this hub: say where it is.
+              const place = quarantinedPlace(
+                a,
+                a.docket ? docketFrom(a.docket) : "",
+                macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? ""),
+              );
+              if (!place.here)
+                return (
+                  <span className="inbox-stale-note att-run-there">
+                    {place.words}
+                  </span>
+                );
+              return (
+                <span className="inbox-actions att-run-actions">
+                  {QUARANTINED_ACTIONS.map((x) => (
+                    <button
+                      key={x.label}
+                      type="button"
+                      className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setRunAsk({ id: a.run!, action: x.action });
+                      }}
+                    >
+                      {x.label}
+                    </button>
+                  ))}
+                </span>
+              );
+            })()}
+            {a.kind === "prompt" &&
+              (() => {
+                // Another Mac's docket (fleet phase 8): its binding isn't this hub's to answer.
+                if (a.docket && docketFrom(a.docket))
+                  return (
+                    <span className="inbox-stale-note att-run-there">
+                      It's on {macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? "")}: answer it there.
+                    </span>
+                  );
+                const p = promptOf(a);
+                if (!p) return <span className="inbox-stale-note att-run-there">Wheelhouse can't tell which prompt this is: answer it in Rex.</span>;
+                return <PromptCard key={`${p.binding}:${p.generation}`} p={p} row />;
+              })()}
+        </span>
+      </a>
+    );
+  };
+
   const completelyEmpty =
     activeItems.length === 0 && att.length === 0 && snoozedItems.length === 0;
 
@@ -1447,7 +1578,7 @@ export function InboxView() {
       ) : (
         <div className="split">
           <div className="split-list">
-            {orderedItems.length === 0 && (
+            {orderedItems.length === 0 && prompts.length === 0 && (
               <div className="inbox-none muted small">
                 {hasFilter
                   ? "No items match these filters."
@@ -1519,80 +1650,28 @@ export function InboxView() {
                 })}
               </div>
             )}
-            {att.length > 0 && (
+            {prompts.length > 0 && (
+              <>
+                <div className="group-head static inbox-group">
+                  <span className="group-label">On other Macs</span>
+                  <span className="view-count">{prompts.length}</span>
+                  <span className="spacer" />
+                  <span className="muted small">Agents waiting on a prompt</span>
+                </div>
+                {prompts.map(attRow)}
+              </>
+            )}
+            {others.length > 0 && (
               <>
                 <div className="group-head static inbox-group">
                   <span className="group-label">Attention</span>
-                  <span className="view-count">{att.length}</span>
+                  <span className="view-count">{others.length}</span>
                   <span className="spacer" />
                   <span className="muted small">
                     Not asks, but worth a look
                   </span>
                 </div>
-                {att.map((a) => {
-                  const k = attKey(a);
-                  const d = a.docket ? hub.byId.get(a.docket) : undefined;
-                  return (
-                    <a
-                      key={k}
-                      data-inbox={k}
-                      className={`inbox-item att-item att-kind-${a.kind}${currentKey === k ? " sel" : ""}`}
-                      href={
-                        a.docket
-                          ? `#/d/${a.docket}`
-                          : `#${a.href ?? "/reviews"}`
-                      }
-                      onClick={(e) => {
-                        e.preventDefault();
-                        if (!a.docket) return go(a.href ?? "/reviews");
-                        if (
-                          window.matchMedia("(max-width: 760px)").matches ||
-                          !d
-                        )
-                          go(`/d/${a.docket}`);
-                        else setSel(k);
-                      }}
-                      onDoubleClick={() => a.docket && go(`/d/${a.docket}`)}
-                      onContextMenu={(e) => {
-                        if (!d) return;
-                        e.preventDefault();
-                        menu.open(
-                          { x: e.clientX, y: e.clientY },
-                          rowMenu(d, hub, pane),
-                        );
-                      }}
-                    >
-                      <span className="inbox-avatar att-avatar">
-                        <AttentionIcon kind={a.kind} size={14} />
-                      </span>
-                      <span className="inbox-main">
-                        <span className="inbox-top">
-                          <span className="inbox-title">
-                            {d ? <TitleText d={d} /> : a.title}
-                          </span>
-                          <NodeChip
-                            node={
-                              a.node ??
-                              nodeOfDocket(a.docket, hub.state?.presence)
-                            }
-                          />
-                          {a.away && (
-                            <span className="stale-chip">
-                              {asleepBadge(a.node)}
-                            </span>
-                          )}
-                          <span className="inbox-age">{ago(a.at)}</span>
-                        </span>
-                        <span className="inbox-line">
-                          {a.docket && (
-                            <span className="row-id">{a.docket}</span>
-                          )}
-                          <InlineMd text={a.text} links={false} />
-                        </span>
-                      </span>
-                    </a>
-                  );
-                })}
+                {others.map(attRow)}
               </>
             )}
           </div>
@@ -1632,6 +1711,14 @@ export function InboxView() {
             ) : null}
           </div>
         </div>
+      )}
+      {runAsk && (
+        <RunDetail
+          key={`${runAsk.id}:${runAsk.action ?? ""}`}
+          id={runAsk.id}
+          action={runAsk.action}
+          onClose={() => setRunAsk(null)}
+        />
       )}
       {sheetItem && (
         <Sheet

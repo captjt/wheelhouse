@@ -142,6 +142,10 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::bindings::routes())
+        .merge(crate::control::enroll::routes())
+        .merge(crate::control::worker_api::routes(shared.clone()))
+        .merge(crate::worker::remote::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
@@ -225,7 +229,14 @@ pub async fn serve(shared: Shared) -> Result<()> {
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as
 /// `tailscale serve` reports them. Nothing else is trusted there.
-async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+    // A worker's routes are signed by its enrolled key on every request
+    // (docs/fleet-v2.md §10.1): a tagged node or a sandbox carries no
+    // Tailscale login. The host-name check still applies (`guard`).
+    if is_worker_route(req.uri().path()) {
+        req.extensions_mut().insert(TailnetWorker);
+        return next.run(req).await;
+    }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
     match (login, owner) {
@@ -243,14 +254,16 @@ async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) 
 /// Our own host names only (DNS rebinding), and no cross-site writes but
 /// another fleet member's app's (`fleet::web`), on the routes it needs.
 async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
-    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some();
+    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
     let h = req.headers();
     if !host_ok(h, via_tailnet) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
     // A peer's call is signed by its hub key, checked on every route
-    // (`fleet::api`): it's never a browser's, so carries no site to check.
-    let peer = req.uri().path().starts_with("/fleet/v1/");
+    // (`fleet::api`), and a worker's by its enrolled key (`/worker/v1`,
+    // `control::worker_api`): never a browser's, so neither carries a site
+    // to check.
+    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path());
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -317,6 +330,18 @@ fn preflight(origin: &str) -> Response {
 /// Set on requests that came through the tailnet listener, after the owner check.
 #[derive(Clone, Copy)]
 pub(crate) struct ViaTailnet;
+
+/// Set on a worker's request that came through the tailnet listener: no
+/// owner check (it's signed instead), so it's not `ViaTailnet`, but its
+/// tailnet host name is still this Mac's.
+#[derive(Clone, Copy)]
+pub(crate) struct TailnetWorker;
+
+/// The worker transport's routes (docs/fleet-v2.md §10.1), exactly: no
+/// other path under `/worker/v1/` skips a check (M2-A r1).
+fn is_worker_route(path: &str) -> bool {
+    crate::control::worker_api::is_route(path)
+}
 
 /// Loopback names always; a tailnet name only through the tailnet listener,
 /// which has already checked the caller is the owner (`owner_only`).
@@ -671,9 +696,20 @@ async fn new_docket(State(shared): State<Shared>, Json(req): Json<NewDocket>) ->
     if title.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "a docket needs a title"));
     }
+    // On a Mac whose worker serves the Studio too, a new docket is the
+    // Studio's (an `S-` docket), as a start's is (docs/fleet-v2.md §11; the
+    // lead, M2-B r1): made there, or refused, saying so.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets", &json!({ "title": title })).await);
+    }
     let mut core = shared.lock();
     let id = core.open(&Who::Owner, title, json!({ "protocol": "none", "title_source": "person" })).map_err(internal)?;
     Ok(Json(json!({ "docket": id })))
+}
+
+/// The Studio's answer to a request this Mac sent it, as this hub answers.
+fn studio_answer((status, v): (StatusCode, Value)) -> ApiResult {
+    if status.is_success() { Ok(Json(v)) } else { Err((status, Json(v))) }
 }
 
 #[derive(Deserialize)]
@@ -688,6 +724,12 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     let body = req.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
+    }
+    let missing = shared.lock().store.state(&id).map_err(internal)?.is_none();
+    // A docket only the Studio has (one it just made for this Mac, M2-B r1):
+    // the note goes there, as the owner's.
+    if missing && let Some(s) = crate::control::forward::studio(&shared) {
+        return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
     }
     let (home, by) = {
         let core = shared.lock();
@@ -1147,6 +1189,23 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             return Err(fail(StatusCode::BAD_REQUEST, why));
         }
     }
+    // An agent another Mac's worker drives: typed by that worker, by its
+    // binding, only once it's ready, and never kept for later (M2-D).
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        // Another Mac's forwarded message never takes this path: who sent
+        // it would be its word alone (M2-D r1).
+        if via.is_some() {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
+            ));
+        }
+        if req.steer {
+            return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
+        }
+        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, m)| fail(s, m));
+    }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
         let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
@@ -1276,6 +1335,9 @@ struct ComposeReq {
     images: Vec<crate::images::Ref>,
 }
 
+/// The composer's key for a remote agent's target: its binding (M2-D).
+const REMOTE: &str = "binding:";
+
 /// Map typing/delivery errors: `MaybeTyped` and `PastedNoEnter` return 409
 /// Conflict (never 500) so no client retries a prompt that may already be in the pane.
 fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
@@ -1363,16 +1425,36 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                         Some((a.agent.block.clone(), names, shown))
                     })
                     .collect();
+                // Agents another Mac's worker drives for it: by binding (M2-D).
+                let mut here = here;
+                for (b, run) in crate::control::bindings::remote_agents(core.store.conn(), &id).map_err(internal)? {
+                    let app = run.spec().map(|s| crate::control::store::word(&s.agent.app)).unwrap_or_default();
+                    let role = (run.role_kind != crate::execution::spec::RoleKind::Agent).then(|| crate::control::store::word(&run.role_kind));
+                    let names = crate::compose::names(&[&b.label], role.as_deref(), &app);
+                    let shown = format!("{} ({})", names.first().map(|n| format!("@{n}")).unwrap_or_default(), crate::mirror::app_name(&app));
+                    here.push((format!("{REMOTE}{}", b.binding_id), names, shown));
+                }
                 crate::compose::targets(&to, &here).map_err(conflict)?.into_iter().map(|(b, _, shown)| (b.clone(), shown.clone())).collect()
             };
             // Over the limit with its images' paths: refused below, before anything is kept.
             let here = with_images(shared, &id, &text, &images);
             let mut sent = Vec::new();
             for (block, shown) in targets {
+                // A remote agent, by its binding: typed by its worker (M2-D).
+                let remote = block.strip_prefix(REMOTE).and_then(|b| crate::execution::ids::BindingId::parse(b).ok());
                 // An agent on another machine can't open a path on this Mac: its images are named.
-                let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
+                let elsewhere = !images.is_empty() && (remote.is_some() || crate::hosts::elsewhere(&shared.lock(), &block).is_some());
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await;
+                let r = match remote {
+                    Some(b) => {
+                        let row = crate::control::store::binding(shared.lock().store.conn(), b).ok().flatten();
+                        match row {
+                            Some(row) => crate::control::bindings::send(shared, &row, &text, None).await.map(Json).map_err(|(s, m)| fail(s, m)),
+                            None => Err(fail(StatusCode::CONFLICT, "that agent's pane is gone")),
+                        }
+                    }
+                    None => send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await,
+                };
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
@@ -1820,6 +1902,15 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A new docket from a Linear issue: its title, its link, its description as
 /// the intent, and its comments on the thread.
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
+    // The Studio's, when this Mac's worker serves one (M2-B r1), unless a
+    // docket here has that issue already.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        let here = crate::linear::docket_of_issue(&shared.lock(), &req.key.trim().to_ascii_uppercase()).map_err(internal)?;
+        if let Some(d) = here {
+            return Ok(Json(json!({ "docket": d, "existing": true })));
+        }
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets/from-linear", &json!({ "key": req.key.trim() })).await);
+    }
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
     if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
@@ -2151,6 +2242,11 @@ async fn pane_name(State(shared): State<Shared>, Json(req): Json<NameReq>) -> Ap
     }
     let session = {
         let core = shared.lock();
+        // A pane this Mac's worker holds for another control plane keeps the
+        // name its run gave it (B6).
+        if let Some(why) = agents::elsewhere_refusal(&core, &req.block) {
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": why, "code": "binding_managed" }))));
+        }
         core.mirror.panes.get(&req.block).map(|p| p.session_id.clone()).ok_or_else(|| fail(StatusCode::NOT_FOUND, "that pane isn't open"))?
     };
     crate::runtime::for_id(&req.block).rename(&session, &req.block, &name).await.map_err(internal)?;
@@ -3066,6 +3162,21 @@ async fn hook(State(shared): State<Shared>, Json(req): Json<Hook>) -> ApiResult 
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
     let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    // B6 (docs/fleet-v2.md §11): a pane this Mac's worker holds for another
+    // control plane (one that lost WH_SOCKET) is never a docket's here: its
+    // hook goes to the worker, as a `Hook` event on its run's stream.
+    // The worker `wh serve` booted, read with no hub lock (M2-B r1, N9); a
+    // hub with none installed (a test's) is asked under its lock.
+    let held = match crate::worker::installed() {
+        Some(w) => w.partition.remote(&req.block).map(|h| (w, h)),
+        None => {
+            let core = shared.lock();
+            agents::served_elsewhere(&core, &req.block).and_then(|h| Some((core.runs.worker.clone()?, h)))
+        }
+    };
+    if let Some((w, h)) = held {
+        return w.hook_remote(h, &req.event, &req.agent, &req.payload).map(Json).map_err(internal);
+    }
     // The hook's own work first: memory can't hold it up.
     let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
     // Which repo: git, off the lock, with a deadline (the client waits 2s).
