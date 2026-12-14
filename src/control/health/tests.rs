@@ -227,6 +227,9 @@ fn backlog_stopped_streams_disk_and_invites() {
         }
         tx.commit().unwrap();
     }
+    // A conflict marker for a nonexistent attempt is ignored; one for a live
+    // attempt is `bad` in both `checks()` and `attention()`, and clears once
+    // that attempt ends (review r1 SF4).
     sql(
         &core,
         "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, 0, ?3, 'sha256:0', '', 'conflict', 'stream_conflict', ?4)",
@@ -241,13 +244,140 @@ fn backlog_stopped_streams_disk_and_invites() {
     let found = run(&core, &facts(&core));
     let b = of(&found, "command_backlog");
     assert_eq!((b[0].level, b[0].text.as_str()), (Level::Warn, "mbp has 1001 commands waiting to be taken: it's unreachable or stuck"));
-    let s = of(&found, "stopped_streams");
-    assert_eq!(s[0].level, Level::Bad);
-    assert!(s[0].text.starts_with("mbp's events for attempt:8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b.1 stopped at a conflict"), "{}", s[0].text);
+    assert!(of(&found, "stopped_streams").is_empty(), "nonexistent attempt marker stays clear");
     let d = of(&found, "disk");
     assert_eq!((d[0].level, d[0].text.as_str()), (Level::Warn, "mbp has 1024 MB free, under execution.min_disk (2048 MB)"));
     let i = of(&found, "invites");
     assert_eq!((i[0].level, i[0].text.as_str()), (Level::Note, "1 invite expired unused (mini)"));
+
+    // Now add a real quarantined attempt on mbp with a conflict marker.
+    let run_id = crate::execution::ids::RunId(cs::new_id());
+    let mut spec = spec_a();
+    spec.placement = crate::execution::spec::Placement::Pin { worker: mbp, requires: Default::default() };
+    let bytes = serde_json::to_string(&spec).unwrap();
+    let digest = crate::execution::ids::Digest::of(bytes.as_bytes());
+    let conflict_at = "2026-12-13T11:15:00.000Z";
+    let alias = {
+        let c = core.store.conn();
+        let n = cs::NewRun {
+            run_id,
+            docket: "D-7",
+            spec: &spec,
+            spec_bytes: &bytes,
+            spec_digest: &digest,
+            policy: "{}",
+            principal: "owner",
+            origin: "api",
+            made_docket: false,
+            parent_run: None,
+            at: NOW,
+            project: None,
+            origin_worker: None,
+        };
+        let ord = cs::insert_run(c, &n).unwrap();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id,
+                n: 1,
+                worker_id: mbp,
+                kind: crate::execution::transition::AttemptKind::Remote,
+                phase: crate::execution::state::AttemptPhase::Quarantined,
+                offer_id: Some(crate::execution::ids::OfferId(cs::new_id())),
+                workspace_key: Some("folder:/Users/you/git/api"),
+                placement: None,
+                at: NOW,
+            },
+        )
+        .unwrap();
+        format!("D-7/r{ord}")
+    };
+    sql(
+        &core,
+        "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, 0, ?3, 'sha256:1', '', 'conflict', 'stream_conflict', ?4)",
+        [p.clone(), format!("attempt:{}.1!conflict", run_id.hex()), cs::new_id().hex(), conflict_at.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let s = of(&found, "stopped_streams");
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].level, Level::Bad);
+    assert!(s[0].text.starts_with(&format!("mbp's events for {alias}.1 stopped at a conflict")), "{}", s[0].text);
+    let att = attention(&core);
+    let item = att.iter().find(|x| x["check"] == "stopped_streams").unwrap_or_else(|| panic!("{att:?}"));
+    assert_eq!(item["at"].as_str(), Some(conflict_at), "at is when the conflict happened, not now");
+
+    // Once resolved (attempt ended), both doctor and attention clear.
+    sql(&core, "UPDATE exec_attempts SET phase = 'ended' WHERE run_id = ?1 AND n = 1", [run_id.hex()]);
+    assert!(of(&run(&core, &facts(&core)), "stopped_streams").is_empty(), "cleared from doctor once ended");
+    assert!(attention(&core).iter().all(|x| x["check"] != "stopped_streams"), "cleared from attention once ended");
+}
+
+/// Review r1 Nit 5: a duplicate Rex that already quarantined one worker shows
+/// one attention item (the quarantined worker), not a second duplicate_rex item.
+#[test]
+fn a_quarantined_duplicate_rex_makes_one_attention_item() {
+    let shared = crate::control::worker_api::tests::hub();
+    let (a, b) = (host(&shared, "mbp", 9), host(&shared, "mini", 10));
+    let core = shared.lock();
+    let caps = json!({ "runtimes": [{ "kind": "rex", "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21" }] }).to_string();
+    for w in [a, b] {
+        sql(&core, "UPDATE exec_workers SET capabilities = ?2 WHERE worker_id = ?1", [w.hex(), caps.clone()]);
+    }
+    sql(&core, "UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [b.hex()]);
+    sql(&core, "INSERT INTO exec_audit (at, principal, action, subject, reason) VALUES (?1, 'hub', 'quarantine', ?2, 'duplicate Rex')", [NOW.to_string(), cs::worker_principal(b)]);
+    assert!(of(&run(&core, &facts(&core)), "duplicate_rex").is_empty(), "quarantined_worker covers it");
+    assert_eq!(of(&run(&core, &facts(&core)), "quarantined_worker").len(), 1);
+    let states = core.store.states().unwrap();
+    let all = crate::evidence::attention(&core, &states);
+    let mine: Vec<&Value> = all.iter().filter(|i| i["kind"] == "worker" || i["check"] == "duplicate_rex").collect();
+    assert_eq!(mine.len(), 1, "one item, not two: {mine:?}");
+    assert_eq!(mine[0]["kind"], "worker");
+}
+
+/// Review r1 Nit 4: fleet attention items stamp `at` with when the condition
+/// began, not "now", so `at` does not drift as the clock advances.
+#[test]
+fn fleet_attention_at_is_when_the_condition_began() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at(NOW));
+    let shared = crate::control::worker_api::tests::hub();
+    shared.lock().clock = clock.clone();
+    let (a, b) = (host(&shared, "mbp", 9), host(&shared, "mini", 10));
+    let core = shared.lock();
+    let quiet_since = "2026-12-12T08:00:00.000Z";
+    let dup_at = "2026-12-13T10:30:00.000Z";
+    let caps = json!({ "runtimes": [{ "kind": "rex", "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21" }] }).to_string();
+    sql(
+        &core,
+        "UPDATE exec_workers SET last_seen_at = ?2, updated_at = '2026-12-13T10:00:00.000Z', capabilities = ?3 WHERE worker_id = ?1",
+        [a.hex(), quiet_since.into(), caps.clone()],
+    );
+    sql(&core, "UPDATE exec_workers SET last_seen_at = ?2, updated_at = ?3, capabilities = ?4 WHERE worker_id = ?1", [b.hex(), NOW.into(), dup_at.into(), caps]);
+    let first = attention(&core);
+    clock.advance(600_000);
+    let second = attention(&core);
+    let at_of = |items: &[Value], check: &str| items.iter().find(|i| i["check"] == check).and_then(|i| i["at"].as_str()).map(str::to_string);
+    assert_eq!(at_of(&first, "workers_reporting").as_deref(), Some(quiet_since));
+    assert_eq!(at_of(&second, "workers_reporting").as_deref(), Some(quiet_since));
+    assert_eq!(at_of(&first, "duplicate_rex").as_deref(), Some(dup_at));
+    assert_eq!(at_of(&second, "duplicate_rex").as_deref(), Some(dup_at));
+}
+
+/// Review r1 Nit 3: `Facts::of` loads settings once, off the hub lock.
+#[test]
+fn facts_of_reads_settings_once_off_the_hub_lock() {
+    let shared = Shared::new(core());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f = Facts::of_with(&shared, || {
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            let _g = s.lock();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(1)).expect("hub lock must not be held while reading settings");
+        json!({ "execution": { "min_disk": 4096, "unknown_stall": 900 } })
+    });
+    assert_eq!(f.settings.min_disk_mb, 4096);
+    assert_eq!(f.unknown_stall, Duration::from_secs(900));
 }
 
 /// Change feed (M3-D): its line always; subjects it couldn't read lately a

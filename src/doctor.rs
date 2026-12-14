@@ -218,12 +218,24 @@ fn fleet(r: &mut Report) {
         r.note("fleet", "the hub didn't say how its fleet is: it may be older than this wh", "wh up, to run this build's hub");
         return;
     };
-    for (mark, what, text, fix) in fleet_lines(&v) {
-        match (mark, fix) {
-            ("ok", _) | (_, None) => r.ok(&what, &text),
-            ("note", Some(f)) => r.note(&what, &text, &f),
-            ("warn", Some(f)) => r.warn(&what, &text, &f),
-            (_, Some(f)) => r.bad(&what, &text, &f),
+    apply_fleet(r, &v);
+}
+
+/// Apply fleet checks from `/api/v1/doctor` to `r`: a non-ok check with no
+/// fix keeps its level and counts, never falling through to `ok`.
+fn apply_fleet(r: &mut Report, v: &Value) {
+    for (mark, what, text, fix) in fleet_lines(v) {
+        match mark {
+            "ok" => r.ok(&what, &text),
+            "note" => r.line("·", &what, &text, fix.as_deref()),
+            "warn" => {
+                r.warn += 1;
+                r.line("!", &what, &text, fix.as_deref());
+            }
+            _ => {
+                r.bad += 1;
+                r.line("✗", &what, &text, fix.as_deref());
+            }
         }
     }
 }
@@ -465,6 +477,21 @@ mod tests {
             ]
         );
         assert_eq!(lines[1].3.as_deref(), Some("wake it, or wh workers drain mbp"));
+    }
+
+    /// Review r1 Nit 7: a non-ok check with no fix keeps its level and
+    /// increments warn/bad rather than falling through to ok.
+    #[test]
+    fn a_non_ok_fleet_check_without_a_fix_is_not_ok() {
+        let v = serde_json::json!({ "checks": [
+            { "check": "control_plane", "level": "ok", "text": "ok line" },
+            { "check": "invites", "level": "note", "text": "note without fix" },
+            { "check": "disk", "level": "warn", "text": "warn without fix" },
+            { "check": "duplicate_rex", "level": "bad", "text": "bad without fix" },
+        ] });
+        let mut r = Report::default();
+        apply_fleet(&mut r, &v);
+        assert_eq!((r.warn, r.bad), (1, 1));
     }
 
     /// The list reads the store as M1-B's queue keeps it.

@@ -117,7 +117,9 @@ fn a_stuck_rotation_is_an_attention_item() {
     let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-status-{}", crate::control::store::new_id().short())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let w = worker_in(&dir.0);
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-13T12:00:00.000Z"));
     let mut core = crate::hub::test_core();
+    core.clock = clock.clone();
     core.runs.worker = Some(w.clone());
     assert!(crate::control::health::attention(&core).iter().all(|i| i["check"] != "rotation"));
     *w.remote.rotation_note.lock().unwrap() = Some("refused 10 times in a row: wh worker rotate again with a new code".into());
@@ -126,4 +128,9 @@ fn a_stuck_rotation_is_an_attention_item() {
     let item = items.iter().find(|i| i["check"] == "rotation").unwrap_or_else(|| panic!("{items:?}"));
     assert_eq!((item["kind"].as_str(), item["title"].as_str()), (Some("fleet"), Some("fleet")));
     assert_eq!(item["text"], "this worker's new key is stuck: refused 10 times in a row: wh worker rotate again with a new code");
+    assert_eq!(item["at"].as_str(), Some("2026-12-13T12:00:00.000Z"));
+    clock.advance(600_000);
+    let later = crate::control::health::attention(&core);
+    let item2 = later.iter().find(|i| i["check"] == "rotation").unwrap();
+    assert_eq!(item2["at"].as_str(), Some("2026-12-13T12:00:00.000Z"), "at stays pinned to when rotation stopped");
 }

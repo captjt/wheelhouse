@@ -45,15 +45,24 @@ pub struct Check {
     /// What it's about, as the feed names it (`worker:<id>`, `run:<id>`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// When the condition began, for the Inbox's attention items (not serialized
+    /// on `/api/v1/doctor`).
+    #[serde(skip)]
+    pub since: Option<String>,
 }
 
 impl Check {
     fn new(check: &'static str, level: Level, text: impl Into<String>, fix: Option<String>) -> Check {
-        Check { check, level, text: text.into(), fix, subject: None }
+        Check { check, level, text: text.into(), fix, subject: None, since: None }
     }
 
     fn about(mut self, subject: String) -> Check {
         self.subject = Some(subject);
+        self
+    }
+
+    fn since(mut self, at: Option<String>) -> Check {
+        self.since = at;
         self
     }
 }
@@ -103,20 +112,23 @@ pub struct Facts {
 
 impl Facts {
     pub fn of(shared: &Shared) -> Facts {
-        let core = shared.lock();
-        let worker = core.runs.worker.clone();
-        Facts {
-            now: core.clock.wall(),
-            links: core.workers.clone(),
-            linked: core.runs.linked(),
-            worker,
-            settings: crate::settings::registry::execution_settings(),
-            unknown_stall: crate::settings::registry::liveness_settings().unknown_stall,
-            wh_rex: std::env::var_os("WH_REX").is_some(),
-            skew: skew_lately(),
-            unreadable: crate::control::changes::unreadable_lately(),
-            below_floor: crate::control::compact::below_floor_seen(),
-        }
+        Self::of_with(shared, || crate::settings::load().unwrap_or_default())
+    }
+
+    /// Read settings once, off the hub lock, then snapshot the hub's memory.
+    pub(crate) fn of_with(shared: &Shared, load: impl FnOnce() -> Value) -> Facts {
+        let raw = load();
+        let settings = crate::settings::registry::execution_settings_from(&raw);
+        let unknown_stall = crate::settings::registry::liveness_settings_from(&raw).unknown_stall;
+        let wh_rex = std::env::var_os("WH_REX").is_some();
+        let skew = skew_lately();
+        let unreadable = crate::control::changes::unreadable_lately();
+        let below_floor = crate::control::compact::below_floor_seen();
+        let (now, links, linked, worker) = {
+            let core = shared.lock();
+            (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone())
+        };
+        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor }
     }
 }
 
@@ -144,17 +156,18 @@ struct WorkerRow {
     kind: String,
     state: String,
     last_seen_at: Option<String>,
+    updated_at: Option<String>,
     caps: Option<Value>,
 }
 
 fn workers(c: &Connection) -> Result<Vec<WorkerRow>> {
-    let mut st = c.prepare("SELECT worker_id, label, kind, state, last_seen_at, capabilities FROM exec_workers WHERE state <> 'revoked' ORDER BY label")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?)))?;
+    let mut st = c.prepare("SELECT worker_id, label, kind, state, last_seen_at, updated_at, capabilities FROM exec_workers WHERE state <> 'revoked' ORDER BY label")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, Option<String>>(6)?)))?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, label, kind, state, last_seen_at, caps) = row?;
+        let (id, label, kind, state, last_seen_at, updated_at, caps) = row?;
         let id = WorkerId::parse(&id).map_err(|e| anyhow!("{id:?}: {e}"))?;
-        out.push(WorkerRow { id, label, kind, state, last_seen_at, caps: caps.and_then(|c| serde_json::from_str(&c).ok()) });
+        out.push(WorkerRow { id, label, kind, state, last_seen_at, updated_at, caps: caps.and_then(|c| serde_json::from_str(&c).ok()) });
     }
     Ok(out)
 }
@@ -214,7 +227,8 @@ fn reporting(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
         quiet += 1;
         out.push(
             Check::new("workers_reporting", level, format!("{} hasn't reported for {}", w.label, span(age)), Some(format!("wake it, or wh workers drain {}", w.label)))
-                .about(subject(w)),
+                .about(subject(w))
+                .since(w.last_seen_at.clone()),
         );
     }
     let hosts = ws.iter().filter(|w| w.kind == "host").count();
@@ -245,10 +259,12 @@ fn quarantined(c: &Connection, ws: &[WorkerRow], out: &mut Vec<Check>) -> Result
     Ok(())
 }
 
-/// Duplicate Rex: a runtime instance two workers report is `bad`.
+/// Duplicate Rex: a runtime instance two non-quarantined workers report is
+/// `bad`. A duplicate that already quarantined one of the workers is reported
+/// by `quarantined` (and `evidence::quarantined_workers`), not twice.
 fn duplicate_rex(ws: &[WorkerRow], out: &mut Vec<Check>) {
     let mut by: BTreeMap<String, Vec<&WorkerRow>> = BTreeMap::new();
-    for w in ws {
+    for w in ws.iter().filter(|w| w.state != "quarantined") {
         for r in w.caps.as_ref().and_then(|c| c["runtimes"].as_array()).into_iter().flatten() {
             if let Some(i) = r["instance"].as_str().filter(|i| !i.is_empty()) {
                 by.entry(i.to_string()).or_default().push(w);
@@ -257,12 +273,16 @@ fn duplicate_rex(ws: &[WorkerRow], out: &mut Vec<Check>) {
     }
     for (instance, owners) in by.into_iter().filter(|(_, o)| o.len() > 1) {
         let labels: Vec<&str> = owners.iter().map(|w| w.label.as_str()).collect();
-        out.push(Check::new(
-            "duplicate_rex",
-            Level::Bad,
-            format!("{} report the same Rex (host {}): one driver per Rex", labels.join(" and "), &instance[..instance.len().min(12)]),
-            Some(format!("wh workers revoke {} --reason TEXT, then wh worker leave --new-key there and enroll it again", labels[labels.len() - 1])),
-        ));
+        let since = owners.iter().filter_map(|w| w.updated_at.clone()).max();
+        out.push(
+            Check::new(
+                "duplicate_rex",
+                Level::Bad,
+                format!("{} report the same Rex (host {}): one driver per Rex", labels.join(" and "), &instance[..instance.len().min(12)]),
+                Some(format!("wh workers revoke {} --reason TEXT, then wh worker leave --new-key there and enroll it again", labels[labels.len() - 1])),
+            )
+            .since(since),
+        );
     }
 }
 
@@ -288,13 +308,16 @@ fn rex_backend(f: &Facts, out: &mut Vec<Check>) {
 /// (that reads the journal: never under the hub lock).
 fn rotation(f: &Facts, pending: bool, out: &mut Vec<Check>) {
     let Some(w) = &f.worker else { return };
-    if let Some(why) = crate::worker::status::rotation_stopped(w) {
-        out.push(Check::new(
-            "rotation",
-            Level::Bad,
-            format!("this worker's new key is stuck: {why}"),
-            Some("wh worker status; ask for a new rotation code there (wh workers invite NAME --rotate) and run wh worker rotate".into()),
-        ));
+    if let Some((why, at)) = crate::worker::status::rotation_stopped_since(w, &f.now) {
+        out.push(
+            Check::new(
+                "rotation",
+                Level::Bad,
+                format!("this worker's new key is stuck: {why}"),
+                Some("wh worker status; ask for a new rotation code there (wh workers invite NAME --rotate) and run wh worker rotate".into()),
+            )
+            .since(Some(at)),
+        );
     } else if pending && let Some(p) = w.rotation_pending() {
         out.push(Check::new(
             "rotation",
@@ -404,14 +427,24 @@ fn backlog(c: &Connection, ws: &[WorkerRow], out: &mut Vec<Check>) -> Result<()>
     Ok(())
 }
 
-/// Held events, stopped streams: a stream a conflict stopped is `bad`.
+/// Held events, stopped streams: a stream a conflict stopped is `bad` while
+/// its attempt isn't Ended (or while a non-revoked worker's principal stream
+/// has a conflict marker). Lookups use the partial active-attempts index and
+/// `exec_events`'s primary key `(principal, stream, seq)`, never scanning the
+/// event store.
 fn stopped_streams(c: &Connection, ws: &[WorkerRow], out: &mut Vec<Check>) -> Result<()> {
-    let mut st = c.prepare("SELECT principal, stream FROM exec_events WHERE stream LIKE '%!conflict' ORDER BY principal, stream")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (principal, stream) in rows {
-        let Some(w) = ws.iter().find(|w| cs::worker_principal(w.id) == principal) else { continue };
-        let stream = stream.trim_end_matches("!conflict");
-        let alias = stream_alias(c, stream)?.unwrap_or_else(|| stream.to_string());
+    // 1. Live (non-ended) attempts with a `!conflict` marker.
+    let mut live_st = c.prepare("SELECT run_id, n, worker_id FROM exec_attempts WHERE phase <> 'ended' AND worker_id IS NOT NULL ORDER BY worker_id, run_id, n")?;
+    let live: Vec<(String, u32, String)> = live_st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut marker = c.prepare("SELECT MIN(received_at) FROM exec_events WHERE principal = ?1 AND stream = ?2")?;
+    for (run_id, n, wid) in live {
+        let Ok(wid) = WorkerId::parse(&wid) else { continue };
+        let Some(w) = ws.iter().find(|w| w.id == wid) else { continue };
+        let principal = cs::worker_principal(w.id);
+        let stream = format!("attempt:{run_id}.{n}!conflict");
+        let at: Option<String> = marker.query_row([&principal, &stream], |r| r.get(0))?;
+        let Some(at) = at else { continue };
+        let alias = stream_alias(c, &format!("attempt:{run_id}.{n}"))?.unwrap_or_else(|| format!("attempt:{run_id}.{n}"));
         out.push(
             Check::new(
                 "stopped_streams",
@@ -419,7 +452,24 @@ fn stopped_streams(c: &Connection, ws: &[WorkerRow], out: &mut Vec<Check>) -> Re
                 format!("{}'s events for {alias} stopped at a conflict: that attempt is quarantined", w.label),
                 Some(format!("wh run show {alias}; then inspect {}", w.label)),
             )
-            .about(subject(w)),
+            .about(subject(w))
+            .since(Some(at)),
+        );
+    }
+    // 2. A non-revoked worker's principal stream stopped at a conflict.
+    for w in ws {
+        let principal = cs::worker_principal(w.id);
+        let at: Option<String> = marker.query_row([&principal, "principal!conflict"], |r| r.get(0))?;
+        let Some(at) = at else { continue };
+        out.push(
+            Check::new(
+                "stopped_streams",
+                Level::Bad,
+                format!("{}'s events for principal stopped at a conflict", w.label),
+                Some(format!("wh workers show {}; then inspect {}", w.label, w.label)),
+            )
+            .about(subject(w))
+            .since(Some(at)),
         );
     }
     Ok(())
@@ -579,22 +629,9 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
         reporting(&ws, &f, &mut out);
         duplicate_rex(&ws, &mut out);
         rotation(&f, false, &mut out);
-        // Stopped streams, from the links' memory (the store's would scan
-        // every event under the lock).
-        for w in &ws {
-            let n = f.links.link(w.id).map_or(0, |l| l.streams_stopped);
-            if n > 0 {
-                out.push(
-                    Check::new(
-                        "stopped_streams",
-                        Level::Bad,
-                        format!("{}'s events stopped at a conflict on {n} stream{}: their attempts are quarantined", w.label, if n == 1 { "" } else { "s" }),
-                        Some(format!("wh doctor; wh workers show {}", w.label)),
-                    )
-                    .about(subject(w)),
-                );
-            }
-        }
+        // Stopped streams whose attempt isn't Ended: O(live attempts) PK lookups
+        // on exec_events, clearing immediately once resolved.
+        stopped_streams(c, &ws, &mut out)?;
         Ok(out)
     };
     match read() {
@@ -611,7 +648,7 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
                     .map(|w| w.label);
                 json!({
                     "docket": null, "title": title.unwrap_or_else(|| "fleet".into()), "kind": "fleet", "check": c.check, "text": c.text,
-                    "at": f.now, "subject": c.subject, "actions": c.fix.into_iter().collect::<Vec<_>>(),
+                    "at": c.since, "subject": c.subject, "actions": c.fix.into_iter().collect::<Vec<_>>(),
                 })
             })
             .collect(),

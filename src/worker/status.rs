@@ -208,6 +208,32 @@ pub fn rotation_stopped(w: &Worker) -> Option<String> {
     w.remote.rotation_note.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Like [`rotation_stopped`], paired with when this condition was first seen
+/// (stable across reads while the note stays the same, cleared when it clears).
+pub fn rotation_stopped_since(w: &Worker, now: &str) -> Option<(String, String)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<WorkerId, (String, String)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let mut map = seen.lock().unwrap_or_else(|e| e.into_inner());
+    match rotation_stopped(w) {
+        Some(why) => {
+            let at = match map.get(&w.worker) {
+                Some((prev, at)) if *prev == why => at.clone(),
+                _ => {
+                    map.insert(w.worker, (why.clone(), now.to_string()));
+                    now.to_string()
+                }
+            };
+            Some((why, at))
+        }
+        None => {
+            map.remove(&w.worker);
+            None
+        }
+    }
+}
+
 /// `GET /api/v1/worker/status`: this hub's worker's status (§23.4).
 pub fn routes() -> Router<crate::hub::Shared> {
     Router::new().route("/api/v1/worker/status", get(status_route))
