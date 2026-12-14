@@ -143,7 +143,7 @@ export function PoolsSection() {
                           ))}
                         </span>
                       ) : (
-                        <span className="muted">none yet — add this pool in a worker's grant</span>
+                        <span className="muted">none yet: add this pool in a worker's grant</span>
                       )}
                     </dd>
                   </dl>
