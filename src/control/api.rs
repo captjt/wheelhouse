@@ -117,14 +117,10 @@ pub trait Dispatch: Send + Sync {
     /// replay). A racing duplicate gets the first one's bytes.
     #[allow(clippy::result_large_err)]
     fn cancel(&self, shared: &Shared, c: &Cancel, cmd: &OwnerCommand) -> std::result::Result<(String, bool), ApiError>;
-    /// A retry's next attempt (§4.2 A28, then A1 or A30), placed in the
-    /// retry's own transaction.
-    fn place(&self, _tx: &mut Tx<'_>, _s: &mut crate::hub::Signer<'_>, _run: RunId) -> Result<crate::control::dispatch::Placed> {
-        Ok(crate::control::dispatch::Placed::Nothing)
-    }
-    /// After that commit: what was placed is driven (its worker told, or
-    /// its create run).
-    fn wake(&self, shared: &Shared, run: RunId, placed: crate::control::dispatch::Placed);
+    /// After a retry's commit (R5, after A28 for `--supersede`): the run is
+    /// queued, and the dispatcher's pass places it, or its fast path when
+    /// nothing else waits. A retry is never placed inline (M3r1-S1).
+    fn wake(&self, shared: &Shared, run: RunId);
 }
 
 /// `/api/v1/runs*` and `/api/v1/workers*`, on this build's dispatcher.
@@ -587,6 +583,8 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     // A27's stop proof is the mirror's (the pane shown gone), read under the
     // same lock as the commit, so nothing moves between.
     let gone = (cmd.action == Action::Resolve).then(|| shown_gone(&core, run)).flatten();
+    // R5's new place and aging start on the hub's clock (§18.14).
+    let now = core.clock.wall();
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
         let r = match r {
@@ -597,10 +595,7 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         let wake = match cmd.action {
             Action::MarkLost => mark_lost(tx, s, &r, current, cmd).map(|_| None)?,
             Action::Resolve => resolve(tx, s, &r, current, cmd, gone).map(|_| None)?,
-            Action::Retry => {
-                let run = retry(tx, s, &r, current, cmd)?;
-                Some((run, d.place(tx, s, run)?))
-            }
+            Action::Retry => Some(retry(tx, s, &r, current, cmd, &now)?),
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
@@ -618,8 +613,8 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     drop(core);
     match res {
         Ok(((body, again, wake), _)) => {
-            if let Some((run, placed)) = wake {
-                d.wake(shared, run, placed);
+            if let Some(run) = wake {
+                d.wake(shared, run);
             }
             Ok((body, again))
         }
@@ -811,7 +806,7 @@ fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current:
 /// attempt when `supersede` is set: the run is queued again for a new
 /// attempt, with `run retried` on the record. The dispatcher places it
 /// once this commits (its `wake`).
-fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody) -> Result<RunId> {
+fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<RunId> {
     let by = s.owner().to_string();
     let mut r = r.clone();
     if let Some(a) = current.filter(|a| a.phase != AttemptPhase::Ended) {
@@ -820,9 +815,15 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
                 writable(&r, &a, "it's superseded")?;
                 let step = tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map_err(|e| anyhow!("{}: {e}", alias_of(&r, &a)))?;
                 let block = block_of(tx.conn(), &a)?;
+                // §18.7 (r2-call1): an Unknown attempt may still be running, so
+                // superseding it holds it as `mark_lost` does (V8): charged, its
+                // lock kept, until stop or absence proof. A revoked worker's
+                // runtime is fenced, which is that proof (M3r1-S7).
+                let hold = a.phase == AttemptPhase::Unknown && !on_revoked(tx.conn(), &a)?;
                 let fx = Effects {
                     end: Some(End::new(Outcome::Superseded, ReasonCode::SupersededByRun)),
                     by: Some(by.clone()),
+                    hold,
                     release: Some(json!({ "reason": "superseded", "block": block })),
                     ..Default::default()
                 };
@@ -859,18 +860,29 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
         return Err(refused_on(ErrorCode::RoleBusy, format!("{inst} is {}'s now: cancel it first.", other.alias()), &r));
     }
     let c = tx.conn();
-    let at = crate::time::now_ms();
+    let at = now.to_string();
     let mut next = r.clone();
     next.status = rs.to;
     next.outcome = rs.outcome;
     next.desired = Desired::Run;
     next.holds_role = true;
     next.queue = None;
+    // R5 enters the queue last, as R1 does: a new place, and aging from now (§27.2).
+    next.queue_seq = Some(cs::next_queue_seq(c)?);
+    next.queued_at = Some(at.clone());
     let next = cs::put_run_moved(c, &r, &next, &at, true)?;
     let n = cs::attempts(c, r.run_id)?.iter().map(|a| a.n).max().unwrap_or(0) + 1;
     let data = json!({ "what": "run", "v": 1, "event": "retried", "run": r.run_id.hex(), "attempt": n, "by": by });
     record_outbox::write(tx, s, RunEntry { docket: &next.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: r.run_id, n: None })?;
     Ok(r.run_id)
+}
+
+/// Whether an attempt's worker is revoked: its runtime instance is fenced.
+fn on_revoked(c: &rusqlite::Connection, a: &AttemptRow) -> Result<bool> {
+    Ok(match a.worker_id {
+        Some(w) => cs::worker(c, w)?.is_some_and(|x| x.state == "revoked"),
+        None => false,
+    })
 }
 
 /// A cancel goes to the dispatcher (N3) after this command's checks: the

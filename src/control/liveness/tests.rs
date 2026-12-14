@@ -4,7 +4,8 @@ use crate::execution::state::RunStatus;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MIN: Duration = Duration::from_secs(60);
+/// A minute on the sweep's clock (`Clock::mono_ms`).
+const MIN: u64 = 60_000;
 
 /// A pass that finds `ev` each time, counting its calls.
 fn finds(ev: Option<Evidence>) -> (Pass, Arc<AtomicUsize>) {
@@ -46,7 +47,7 @@ async fn a_stalled_starting_attempt_gets_one_pass_then_is_quarantined() {
     let (acc, me, _, _) = at::registered(&mut core, "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "block:l1");
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     assert_eq!(sweep(&shared, &mut st, t0).await, Swept::default(), "seen, not stalled");
     assert_eq!(sweep(&shared, &mut st, t0 + 9 * MIN).await, Swept::default());
@@ -88,7 +89,7 @@ async fn an_unknown_attempt_found_in_doubt_again_is_quarantined_on_the_next_swee
     uncertain(&mut core, me);
     let shared = Shared::new(core);
     let (pass, calls) = finds(Some(Evidence::Doubt));
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     assert_eq!(sweep(&shared, &mut st, t0 + 29 * MIN).await, Swept::default(), "not before unknown_stall");
@@ -133,7 +134,7 @@ async fn what_the_pass_proves_moves_the_attempt_by_its_own_row() {
     uncertain(&mut core, live);
     let shared = Shared::new(core);
     let (pass, _) = finds(Some(Evidence::Live));
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     let s = sweep(&shared, &mut st, t0 + 30 * MIN).await;
@@ -162,7 +163,7 @@ async fn a_committed_change_restarts_the_stall_clock() {
     let (_, me, _, _) = at::registered(&mut core, "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5", "block:l5");
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     // Progress at 9 minutes: a committed change to it.
@@ -185,13 +186,13 @@ async fn a_restart_starts_the_clocks_again() {
     let mut core = at::core();
     let (_, me, _, _) = at::registered(&mut core, "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6", "block:l6");
     let shared = Shared::new(core);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let (pass, _) = finds(None);
     let mut st = Sweep::new(Settings::default(), pass.clone(), t0);
     sweep(&shared, &mut st, t0).await;
     sweep(&shared, &mut st, t0 + 10 * MIN).await;
     // A restart, just before the quarantine would have come.
-    let boot = t0 + 10 * MIN + Duration::from_secs(30);
+    let boot = t0 + 10 * MIN + 30_000;
     let mut st = Sweep::new(Settings::default(), pass, boot);
     assert_eq!(sweep(&shared, &mut st, boot).await, Swept::default());
     assert_eq!(sweep(&shared, &mut st, boot + 9 * MIN).await, Swept::default());
@@ -208,7 +209,7 @@ async fn a_stalled_basic_attempt_is_looked_for_by_its_label() {
     let (_, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7", "rex:mini");
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     assert_eq!(sweep(&shared, &mut st, t0 + 30 * MIN).await.passed, [(me, None)]);
@@ -226,7 +227,7 @@ async fn r2_t5_with_no_worker_no_pass_runs_and_nothing_is_quarantined() {
     let mut core = at::core();
     let (_, me, _, _) = at::registered(&mut core, "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5", "block:t5a");
     let shared = Shared::new(core);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), embedded_pass(), t0);
     sweep(&shared, &mut st, t0).await;
     for m in [10, 11, 12, 60] {
@@ -245,7 +246,7 @@ async fn r2_t5_a_remote_attempt_isnt_quarantined_without_its_workers_pass() {
     core.store.conn().execute("UPDATE exec_attempts SET kind = 'remote' WHERE run_id = ?1", [me.run.hex()]).unwrap();
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     for m in [10, 11, 60] {
@@ -268,7 +269,7 @@ async fn r3_v11b_a_stalled_stopping_attempt_is_quarantined_and_says_so() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Stopping);
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     assert_eq!(sweep(&shared, &mut st, t0).await, Swept::default());
     let s = sweep(&shared, &mut st, t0 + 10 * MIN).await;
@@ -320,7 +321,7 @@ async fn r4_open3_a_remote_attempts_pass_is_one_inspect_counted_once_acked() {
     let (me, principal) = remote_starting(&mut core, "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4", "block:o3a");
     let shared = Shared::new(core);
     let (pass, calls) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     let s = sweep(&shared, &mut st, t0 + 10 * MIN).await;
@@ -350,7 +351,7 @@ async fn r4_open3_nothing_while_its_worker_is_unreachable() {
     let shared = Shared::new(core);
     let quiet = |q: &str| shared.lock().store.conn().execute("UPDATE exec_attempts SET obs_quality = ?2 WHERE run_id = ?1", params![me.run.hex(), q]).unwrap();
     let (pass, _) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     quiet("unreachable");
     sweep(&shared, &mut st, t0).await;
@@ -379,7 +380,7 @@ async fn r4_open3_an_inspect_left_with_an_old_enrollment_is_sent_again() {
     let (me, principal) = remote_starting(&mut core, "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6", "block:o3c");
     let shared = Shared::new(core);
     let (pass, _) = finds(None);
-    let t0 = Instant::now();
+    let t0 = 1_000_000u64;
     let mut st = Sweep::new(Settings::default(), pass, t0);
     sweep(&shared, &mut st, t0).await;
     sweep(&shared, &mut st, t0 + 10 * MIN).await;

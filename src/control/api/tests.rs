@@ -118,7 +118,7 @@ impl Dispatch for StandIn {
         res.map(|(v, _)| v).map_err(|e| api_error(ErrorCode::StaleRevision, format!("{e:#}")))
     }
 
-    fn wake(&self, _: &Shared, run: RunId, _: crate::control::dispatch::Placed) {
+    fn wake(&self, _: &Shared, run: RunId) {
         self.wakes.lock().unwrap().push(run);
     }
 }
@@ -425,23 +425,28 @@ fn a_racing_duplicate_cancel_gets_the_stored_bytes() {
     assert_eq!(rows(&shared.lock(), "exec_owner_commands"), 1);
 }
 
-/// A28 then A1 in one commit: a retry with `supersede` ends the quarantined
-/// attempt and places attempt 2 in the same transaction, through M1-D1's
-/// placement, so its 200 already shows attempt 2 offered.
+/// A retry is never placed inline (M3r1-S1): A28 and R5 commit with the
+/// command, so its 200 shows the run queued again with attempt 1
+/// superseded; the dispatcher then places it, here on its fast path, as
+/// nothing else waits, so attempt 2 is offered right after.
 #[tokio::test]
-async fn a_retry_places_its_next_attempt_in_its_own_commit() {
+async fn a_retry_is_queued_in_its_commit_and_placed_after_it() {
     let mut c = core();
     let (acc, _) = quarantined(&mut c, REQ, "block:133");
     let shared = Shared::new(c);
-    let rev = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap().revision;
+    let before = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap();
     let app = routes().with_state(shared.clone());
-    let body = json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": rev, "supersede": true });
+    let body = json!({ "command_id": "d0000000000000000000000000000002", "action": "retry", "expected_revision": before.revision, "supersede": true });
     let (st, _, b) = call(app, "POST", &format!("/api/v1/runs/{}/commands", acc.run.hex()), &body.to_string(), &[]).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["run"]["attempts"][0]["end"]["outcome"], "superseded");
-    let next = &v["run"]["attempts"][1];
-    assert_eq!((v["run"]["status"].as_str(), next["attempt"]["n"].as_u64(), next["phase"].as_str()), (Some("placing"), Some(2), Some("offered")), "{v}");
+    assert_eq!((v["run"]["status"].as_str(), v["run"]["attempts"].as_array().unwrap().len()), (Some("queued"), 1), "{v}");
+    // R5 enters the queue last: a new place, and aging from now (§27.2).
+    let after = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap();
+    assert!(after.queue_seq > before.queue_seq, "{:?} after {:?}", after.queue_seq, before.queue_seq);
+    let a2 = cs::attempt(shared.lock().store.conn(), AttemptRef { run: acc.run, n: 2 }).unwrap().expect("placed after the commit");
+    assert_eq!((after.status, a2.phase), (RunStatus::Placing, AttemptPhase::Offered));
 }
 
 // ---- GET /api/v1/runs/{run} and the list -------------------------------------------------
