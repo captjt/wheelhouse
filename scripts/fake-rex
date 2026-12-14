@@ -202,7 +202,7 @@ kill_pane_pid() { # signal pid [correlation]
   case ${comm##*/} in
     sleep | claude) ;;
     wh) case " $args " in *" __activate "*) ;; *) return 0 ;; esac ;;
-    sh) case "$args" in *sleep* | */bin/claude*) ;; *) return 0 ;; esac ;;
+    sh | bash) case "$args" in *sleep* | */bin/claude*) ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
   kill "$sig" "$pid" 2>/dev/null || true

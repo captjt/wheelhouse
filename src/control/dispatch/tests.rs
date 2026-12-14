@@ -99,7 +99,7 @@ fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
     match base {
         "sleep" | "claude" => true,
         "wh" => args.split_whitespace().any(|a| a == "__activate"),
-        "sh" => args.contains("sleep") || args.contains("/bin/claude"),
+        "sh" | "bash" => args.contains("sleep") || args.contains("/bin/claude"),
         _ => false,
     }
 }
