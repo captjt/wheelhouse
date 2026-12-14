@@ -184,3 +184,107 @@ async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_
     let has_exec_failed: i64 = a.shared.lock().store.conn().query_row("SELECT count(*) FROM exec_events WHERE bytes LIKE '%\"type\":\"exec_failed\"%'", [], |r| r.get(0)).unwrap();
     assert_eq!(has_exec_failed, 1, "ExecFailed event must reach control plane");
 }
+
+/// r5-S-C: an activation received in boot 1 and never consumed before a
+/// restart is voided `ActivationExpired` on boot 2 (§8.6 step 1). The
+/// control plane must requeue the run (R4) and place attempt 2 without
+/// dropping its docket or writing `run ended`.
+#[tokio::test]
+async fn r5_sc_unconsumed_activation_at_restart_requeues_to_attempt_2() {
+    use crate::control::admit;
+    use crate::control::dispatch;
+    use crate::execution::codes::{Outcome, ReasonCode};
+    use crate::execution::ids::AttemptRef;
+    use crate::execution::journal::WrapperRegistration;
+    use crate::execution::state::RunStatus;
+    use crate::execution::wire::{Command, EventBody, Principal};
+    use crate::mirror::Coverage;
+    use crate::worker::observe::{Observe, PaneView, Seen};
+    use crate::worker::recover::Pass;
+    use crate::worker::{Settings, Worker, rex};
+
+    struct GoneObserve;
+    impl Observe for GoneObserve {
+        fn coverage(&self) -> Coverage {
+            Coverage::Complete
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn pane(&self, _: &str) -> Seen {
+            Seen::Gone
+        }
+        fn panes(&self) -> Vec<PaneView> {
+            vec![]
+        }
+    }
+
+    let mut core = crate::control::admit::tests::core();
+    let (acc, me, bind, act) = crate::control::admit::tests::registered(&mut core, "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "block:r5sc");
+    let control = cs::control_id(core.store.conn()).unwrap();
+    let worker_id = cs::attempt(core.store.conn(), me).unwrap().unwrap().worker_id.unwrap();
+    let principal = Principal::Worker { worker: worker_id, enrollment: 1 };
+
+    // Boot 1: worker journals the registered launch and the unconsumed Activate.
+    let dir = crate::worker::journal::temp_dir("r5sc");
+    let make_worker = || {
+        let mut settings = Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+        settings.path = Some("/usr/bin:/bin".into());
+        Worker::open(&dir.0.join("worker"), settings, std::sync::Arc::new(GoneObserve), rex::RexAdapter::open(Default::default())).unwrap()
+    };
+    let w1 = make_worker();
+    w1.tx(|t| {
+        t.put_launch(control, me, bind.binding, bind.generation, bind.spawn, bind.correlation, None)?;
+        t.set_registered(bind.binding, bind.spawn, &WrapperRegistration { block: "block:r5sc".into(), pid: 42_000, at: crate::time::now_ms() })?;
+        t.put_activation(control, &act, w1.boot, w1.mono_ms() + 60_000)?;
+        Ok(())
+    })
+    .unwrap();
+    drop(w1);
+
+    // Boot 2: worker restarts with a new BootId. `Pass::Boot` voids the
+    // unconsumed activation (`ActivationExpired`) and emits `WrapperGone`.
+    let w2 = make_worker();
+    let _ = w2.sweep(Pass::Boot).await;
+    let l = w2.read(|t| t.launch(bind.binding, bind.spawn)).unwrap().unwrap();
+    assert_eq!(l.void.as_ref().map(|v| v.reason), Some(ReasonCode::ActivationExpired));
+    let next_seq: i64 = core.store.conn().query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM exec_events WHERE stream = ?1", [format!("attempt:{me}")], |r| r.get(0)).unwrap();
+    let events: Vec<_> = w2
+        .journal(|j| j.unacked(control))
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| crate::execution::wire::WireEvent {
+            event: e.event,
+            stream: e.stream,
+            seq: next_seq as u64 + i as u64,
+            lane: e.lane,
+            digest: crate::execution::ids::Digest::of(e.bytes.as_bytes()),
+            bytes: e.bytes,
+        })
+        .collect();
+    assert!(events.iter().any(|e| matches!(serde_json::from_str::<EventBody>(&e.bytes), Ok(EventBody::WrapperGone { reason: ReasonCode::ActivationExpired, .. }))));
+
+    // Control plane admits `WrapperGone { ActivationExpired }` and drives dispatch.
+    let batch = admit::batch(&mut core, &principal, &events).unwrap();
+    assert!(batch.taken.iter().all(|t| t.disposition == admit::Disposition::Admitted), "{:?}", batch.taken);
+    let run_before_drive = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!(run_before_drive.status, RunStatus::Queued, "ActivationExpired must requeue the run via R4, not end it");
+    assert_eq!(run_before_drive.requeues, 1);
+    assert!(core.store.state(&acc.docket).unwrap().unwrap().is_open(), "requeued run must not drop its docket");
+    let ended_entries = core.store.entries(&acc.docket).unwrap().into_iter().filter_map(|e| e.entry().ok()).filter(|e| e.kind == "observed" && e.data["event"] == "ended").count();
+    assert_eq!(ended_entries, 0, "requeued attempt must not write run ended");
+
+    // Scheduler pass places attempt 2 immediately.
+    let shared = Shared::new(core);
+    let _ = dispatch::pass(&shared);
+    let core = shared.lock();
+    let run_after = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+    assert_eq!((run_after.status, run_after.current_n), (RunStatus::Placing, Some(2)), "attempt 2 must be placed");
+    let a1 = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
+    let a2 = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 2 }).unwrap().unwrap();
+    assert_eq!((a1.phase, a1.outcome, a1.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::ActivationExpired)));
+    assert_eq!(a2.phase, AttemptPhase::Offered);
+    let has_offer_2 = crate::control::admit::tests::commands(&core).into_iter().any(|c| matches!(c.body, Command::Offer(o) if o.attempt == AttemptRef { run: acc.run, n: 2 }));
+    assert!(has_offer_2, "Offer for attempt 2 must be in outbox");
+}

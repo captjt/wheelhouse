@@ -309,18 +309,22 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        // An offer or a reservation voided (A3) stays off the record (§6.3)
-        // unless the run ends with it (R6): placed again (R4), nothing is
-        // written (M1-F, lead). A3w's withdrawal (`quiet`) also stays off.
-        let off_record = quiet || (step.edge == Edge::A3 && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
+        // An offer or a reservation voided (A3), or an unconsumed activation
+        // voided at boot (A12, `activation_expired`, r5-S-C), stays off the
+        // record (§6.3) unless the run ends with it (R6): placed again (R4),
+        // nothing is written (M1-F, lead). A3w's withdrawal (`quiet`) also
+        // stays off.
+        let off_record = quiet || (matches!(step.edge, Edge::A3 | Edge::A12) && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
         if !off_record {
             put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         }
         // A docket made for a run that never started goes, the reason
-        // first (as start.rs does). Only while its pen is here: a status
+        // first (as start.rs does). Only when the run actually ended (never
+        // when A12 requeues via R4), and only while its pen is here: a status
         // isn't queued (§6.2).
         // V12: not while another run on it hasn't ended.
         if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns)
+            && r.status == RunStatus::Ended
             && run.made_docket
             && s.writable(tx, &run.docket).is_ok()
             && !cs::live_runs_on(tx.conn(), &run.docket, Some(run.run_id))?
@@ -921,7 +925,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             if !binds.iter().any(|x| x.binding == *b) {
                 return refused(ReasonCode::IdentityConflict);
             }
-            fx.end = Some(End::new(Outcome::NotStarted, *reason));
+            // An unconsumed activation voided at boot (`activation_expired`,
+            // §8.6 step 1) never started an agent: requeue the run (R4) so
+            // attempt 2 starts it, bounded by MAX_REQUEUES (r5-S-C).
+            let retryable = *reason == ReasonCode::ActivationExpired;
+            fx.end = Some(End { retryable, ..End::new(Outcome::NotStarted, *reason) });
             Event::WrapperGone
         }
         EventBody::NotAdmitted { binding: b, .. } => {
