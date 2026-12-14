@@ -1075,17 +1075,34 @@ async fn bench_start_p95() {
         for _ in 0..3 {
             h.start_once(&client).await;
         }
-        if let Ok(resp) = client.get(h.url("/api/v1/worker/status")).header("x-wheelhouse", "1").send().await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<serde_json::Value>().await
-        {
-            let backend = v["rex"]["backend"].as_str().unwrap_or("unknown");
-            let why = v["rex"]["why"].as_str().unwrap_or("");
-            println!("P01 {}: rex backend = {backend} ({why})", h.name);
-            if let Some(expected) = modes[idx]
-                && (expected == "api" || expected == "cli")
-            {
-                assert_eq!(backend, expected, "{} expected rex backend {expected}, got {backend} ({why})", h.name);
+        match modes[idx] {
+            Some(expected) => {
+                let resp = client
+                    .get(h.url("/api/v1/worker/status"))
+                    .header("x-wheelhouse", "1")
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("P01 {}: GET /api/v1/worker/status failed: {e}", h.name));
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_else(|e| panic!("P01 {}: reading /api/v1/worker/status failed: {e}", h.name));
+                assert!(status.is_success(), "P01 {}: /api/v1/worker/status returned {status}: {body}", h.name);
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("P01 {}: /api/v1/worker/status invalid JSON ({e}): {body}", h.name));
+                let backend = v["rex"]["backend"].as_str().unwrap_or_else(|| panic!("P01 {}: missing rex.backend in {v}", h.name));
+                let why = v["rex"]["why"].as_str().unwrap_or("");
+                println!("P01 {}: rex backend = {backend} ({why})", h.name);
+                if expected == "api" || expected == "cli" {
+                    assert_eq!(backend, expected, "P01 {}: expected rex backend {expected}, got {backend} ({why})", h.name);
+                }
+            }
+            None => {
+                if let Ok(resp) = client.get(h.url("/api/v1/worker/status")).header("x-wheelhouse", "1").send().await
+                    && resp.status().is_success()
+                    && let Ok(v) = resp.json::<serde_json::Value>().await
+                    && let Some(backend) = v["rex"]["backend"].as_str()
+                {
+                    let why = v["rex"]["why"].as_str().unwrap_or("");
+                    println!("P01 {}: rex backend = {backend} ({why})", h.name);
+                }
             }
         }
     }
