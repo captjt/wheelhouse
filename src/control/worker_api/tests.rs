@@ -179,31 +179,173 @@ fn c_clone(c: &Caller) -> Caller {
     Caller { key: c.key.clone(), worker: c.worker, enrollment: c.enrollment, control: c.control, skew_ms: c.skew_ms }
 }
 
-/// §10.4: the minor is the overlap's top; no overlap, or another major, is
-/// 400 `unsupported_version`.
+/// §10.4, §28.1: the minor is the overlap's top; no overlap, or another major,
+/// is 400 `unsupported_version`. Minor-0 peers negotiate minor 0 and keep
+/// working; minor-1 peers negotiate minor 1 and intersect minor-1 features.
 #[tokio::test]
 async fn negotiation_takes_the_overlap_and_an_incompatible_version_is_400() {
-    assert_eq!(negotiate(1, (0, 3)), Some(0));
+    assert_eq!(negotiate(1, (0, 3)), Some(1));
+    assert_eq!(negotiate(1, (0, 1)), Some(1));
+    assert_eq!(negotiate(1, (1, 2)), Some(1));
     assert_eq!(negotiate(1, (0, 0)), Some(0));
-    assert_eq!(negotiate(1, (1, 2)), None);
+    assert_eq!(negotiate(1, (2, 3)), None);
     assert_eq!(negotiate(2, (0, 0)), None);
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
     let mut r = c.register_body(BootId(cs::new_id()), "host-mbp");
-    r.minor_min = 1;
-    r.minor_max = 2;
+    r.minor_min = 2;
+    r.minor_max = 3;
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_of(&bytes)["code"], "unsupported_version");
-    // Features: the intersection.
+    // Minor-0 peer: features intersect only minor-0 features even if it sends a minor-1 one.
     let mut r = c.register_body(BootId(cs::new_id()), "host-mbp");
+    r.minor_min = 0;
+    r.minor_max = 0;
     let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
     caps.features.insert("from.the.future".into());
+    caps.features.insert("inputs.v1".into());
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w.header.minor, 0);
+    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate"]);
+
+    // Minor-1 peer: negotiates minor 1 and intersects minor-1 features.
+    r.minor_min = 0;
+    r.minor_max = 1;
+    caps.features.insert("results.v1".into());
     r.capabilities = Some(caps);
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let w: Welcome = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate"]);
+    assert_eq!(w.header.minor, 1);
+    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate", "inputs.v1", "results.v1"]);
+}
+
+/// §28.1, §29.4: a minor-0 worker is never sent a minor-1 command during
+/// exchange, while minor-0 commands still travel; once it registers at minor 1,
+/// the minor-1 command travels. A minor-0 worker is ineligible for roles that
+/// require a minor-1 feature (`missing_feature`).
+#[tokio::test]
+async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_roles() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let boot = BootId(cs::new_id());
+
+    // Register at minor 0.
+    let mut r = c.register_body(boot, "host-mbp");
+    r.minor_min = 0;
+    r.minor_max = 0;
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w0.header.minor, 0);
+
+    // Queue a minor-1 command (ReleaseLineage) and a minor-0 command (Inspect).
+    let at = crate::time::now_ms();
+    {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        cs::outbox_push(
+            conn,
+            &cs::worker_principal(c.worker),
+            Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            &at,
+        )
+        .unwrap();
+        cs::outbox_push(conn, &cs::worker_principal(c.worker), Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+    }
+
+    // Exchange on minor 0: only Inspect arrives, never ReleaseLineage.
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp0: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp0.commands.len(), 1);
+    assert!(matches!(resp0.commands[0].body, Command::Inspect(_)), "minor-0 peer gets only minor-0 commands: {:?}", resp0.commands);
+
+    // Scheduler eligibility check: a role needing `inputs.v1` rejects the minor-0 worker with `missing_feature`.
+    let spec: crate::execution::spec::RunSpec = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "target": {"kind": "docket", "docket": "D-42"},
+        "role": {"kind": "reviewer", "instance": "review:acme/api#61/r1/claude"},
+        "agent": {"app": "claude-code"},
+        "workspace": {"kind": "git", "repo": "acme/api", "head": "1111111111111111111111111111111111111111", "mode": "isolated"},
+        "placement": {"mode": "auto"},
+        "resources": {"slots": 1},
+        "priority": "normal"
+    }))
+    .unwrap();
+    let cand0 = crate::scheduler::Candidate {
+        worker: c.worker,
+        label: "mbp".into(),
+        kind: crate::execution::worker::WorkerKind::Host,
+        state: crate::execution::worker::WorkerState::Active,
+        enrollment: 1,
+        revision: 1,
+        reachable: true,
+        slots: 4,
+        charged: 0,
+        unmanaged: 0,
+        preparing: 0,
+        disk_free_mb: Some(10_000),
+        repos: ["acme/api".to_string()].into(),
+        minor: 0,
+        features: ["activation.exec_gate".to_string()].into(),
+        grant: crate::execution::worker::Grant {
+            revision: 1,
+            roles: [crate::execution::spec::RoleKind::Reviewer].into(),
+            projects: ["*".to_string()].into(),
+            pools: Default::default(),
+            labels: Default::default(),
+            max_slots: 4,
+            trust: crate::execution::worker::TrustClass::Owner,
+        },
+        caps: Some(caps.clone()),
+    };
+    let demand = crate::scheduler::Demand {
+        run: RunId(cs::new_id()),
+        revision: 1,
+        docket: "D-42".into(),
+        spec,
+        project: crate::scheduler::ProjectKey("repo:acme/api".into()),
+        queue_seq: 1,
+        waited_ms: 0,
+        origin: None,
+        lineage_home: None,
+        needs: ["inputs.v1".to_string(), "results.v1".to_string()].into(),
+        declined: Vec::new(),
+        writer_key: None,
+    };
+    let snap = crate::scheduler::Snapshot { workers: vec![cand0], ..Default::default() };
+    let planned = crate::scheduler::plan(&snap, std::slice::from_ref(&demand), &crate::scheduler::Fair::default());
+    assert!(planned.offers.is_empty(), "minor-0 worker must not be offered a minor-1 role");
+    assert_eq!(planned.waits.len(), 1);
+    assert_eq!(planned.waits[0].code, ReasonCode::MissingFeature);
+
+    // Re-register at minor 1 with the minor-1 features: now ReleaseLineage arrives on exchange.
+    r.minor_min = 0;
+    r.minor_max = 1;
+    for f in wire::MINOR_1_FEATURES {
+        caps.features.insert(f.into());
+    }
+    r.capabilities = Some(caps);
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w1.header.minor, 1);
+    let ex1 = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex1).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp1: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(resp1.commands.iter().any(|cmd| matches!(cmd.body, Command::ReleaseLineage(_))), "minor-1 peer gets minor-1 commands: {:?}", resp1.commands);
 }
 
 /// §10.2 (S4): Welcome is signed over its lines and every exchange reply
@@ -551,7 +693,7 @@ async fn blobs_are_only_what_its_prepare_named() {
         let core = shared.lock();
         let input = wire::InputRef { digest: d.clone(), bytes: bytes.len() as u64, name: "a.png".into(), purpose: "image".into() };
         let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
-        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000 });
+        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None });
         cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Run, Some(me), None, body, &crate::time::now_ms()).unwrap();
     }
     let (status, _, got) = send(&shared, c.request("GET", &q, b"")).await;

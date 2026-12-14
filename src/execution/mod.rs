@@ -11,6 +11,7 @@
 pub mod binding;
 pub mod codes;
 pub mod digest;
+pub mod effect;
 pub mod feed;
 pub mod ids;
 pub mod input;
@@ -298,16 +299,13 @@ mod tests {
         assert!(wrong.is_empty(), "{} differences from docs/fleet-v2.md:\n{}", wrong.len(), wrong.join("\n"));
     }
 
-    /// The Rust blocks between two headings, with every line a later
-    /// milestone's package adds (`M4-A adds it`) left out.
+    /// The Rust blocks between two headings.
     fn blocks(doc: &str, from: &str, to: &str) -> String {
         let (a, b) = (doc.find(from).unwrap_or_else(|| panic!("{from}")), doc.find(to).unwrap_or_else(|| panic!("{to}")));
         let mut out = String::new();
         for block in doc[a..b].split("```rust").skip(1) {
-            for line in block.split("```").next().unwrap().lines().filter(|l| !l.contains("M4-A adds it")) {
-                out.push_str(line);
-                out.push('\n');
-            }
+            out.push_str(block.split("```").next().unwrap());
+            out.push('\n');
         }
         out
     }
@@ -338,6 +336,56 @@ mod tests {
             ),
             ("src/execution/feed.rs", "### 21.2 Types", "### 21.3 ", &["Cursor", "Subject", "ChangeOp", "Change", "SnapshotPage", "ChangesPage"], &[]),
             ("src/execution/views.rs", "### 23.2 `WorkerView`, complete", "### 23.3 ", &["WorkerView"], &["RuntimeView", "LinkView", "AttemptBrief"]),
+        ];
+        let mut wrong = Vec::new();
+        for (file, from, to, whole, members) in cases {
+            let (want, want_sigs) = items(&tokens(&strip_comments(&blocks(&doc, from, to))));
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let ours = tokens(&strip_comments(non_test(&text)));
+            let (have, _) = items(&ours);
+            for name in whole.iter().chain(members.iter()) {
+                let (Some(d), Some(h)) = (want.get(*name), have.get(*name)) else {
+                    wrong.push(format!("{file}: {name} missing (doc {}, code {})", want.contains_key(*name), have.contains_key(*name)));
+                    continue;
+                };
+                let (d, h) = if members.contains(name) { (without_attributes(d), without_attributes(h)) } else { (d.clone(), h.clone()) };
+                if d != h {
+                    wrong.push(format!("{file}: {name}:\n  doc:  {}\n  code: {}", d.join(" "), h.join(" ")));
+                }
+            }
+            let joined = format!(" {} ", ours.join(" "));
+            for sig in &want_sigs {
+                if !joined.contains(&format!(" {} ", sig.join(" "))) {
+                    wrong.push(format!("{file}: signature missing: {}", sig.join(" ")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} differences from docs/fleet-v2.md:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// M4's types in `src/execution/` (§25.3's `effect.rs`, §26.5's
+    /// `workspace.rs`, §26.6's `spec.rs`, and §28.1's `wire.rs` structs) are
+    /// the doc's, item for item. §28.1 gives its new wire structs without
+    /// derives, so their members are compared, not their attributes.
+    #[test]
+    fn m4_types_match_sections_25_3_26_5_26_6_and_28_1() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let doc = std::fs::read_to_string(root.join("docs/fleet-v2.md")).unwrap();
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: &[Case] = &[
+            (
+                "src/execution/effect.rs",
+                "### 25.3 The effect ledger",
+                "### 25.4 ",
+                &[
+                    "EffectKind", "EffectState", "Payload", "PrRef", "ParentRef", "ParentField", "Basis", "BasisKind", "ProviderReceipt", "Lookup", "EffectView", "MAX_SENDS",
+                    "ABSENCE_AFTER_MS", "ABSENCE_GAP_MS",
+                ],
+                &[],
+            ),
+            ("src/execution/workspace.rs", "### 26.5 The writable lineage", "### 26.6 ", &["CHECKPOINT_VERSION", "Checkpoint", "FileChange", "Excluded", "ExcludeWhy"], &[]),
+            ("src/execution/spec.rs", "### 26.6 Results", "### 26.7 ", &["ResultSpec", "Marker"], &[]),
+            ("src/execution/wire.rs", "### 28.1 Protocol minor 1", "### 28.2 ", &[], &["ReleaseLineage", "Finish", "Refresh", "RunChecks", "CheckDef", "FileRef", "CheckReport"]),
         ];
         let mut wrong = Vec::new();
         for (file, from, to, whole, members) in cases {

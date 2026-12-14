@@ -45,6 +45,7 @@ fn events() -> Vec<Event> {
         Event::Adopted,
         Event::Stalled,
         Event::Withdraw,
+        Event::SourceFailed,
     ];
     out.extend((0..=MAX_SPAWN + 1).map(|spawn| Event::NotCreated { spawn }));
     out.extend([false, true].map(|waiting| Event::Woken { waiting }));
@@ -160,18 +161,15 @@ fn the_table_has_every_edge_of_section_4() {
     // A13 (removed, N10): 38. Round 4 adds A31a (V1) and A33 (V8), and A17's
     // two targets need two ids (A17, A17w, V7): 41. V10 adds A31s, A31ns and
     // A31us: 44. V11 adds A20u: 45. V13 adds A8s: 46. V14d adds A21u: 47.
-    // M3 adds A3w and A6r (§27.1): 49.
-    assert_eq!(Edge::ALL.len(), 49);
-    assert_eq!((begins.len(), in_rows.len()), (3, 46));
-    assert_eq!(EDGES.len(), 49, "A12, A20 and A29 take two rows each");
+    // M3 adds A3w and A6r (§27.1): 49. M4 adds A3b (§27.1): 50.
+    assert_eq!(Edge::ALL.len(), 50);
+    assert_eq!((begins.len(), in_rows.len()), (3, 47));
+    assert_eq!(EDGES.len(), 50, "A12, A20 and A29 take two rows each");
     let keys: usize = EDGES.iter().map(|r| r.from.len() * r.on.len()).sum();
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
-    assert_eq!(
-        keys, 132,
-        "118 in round 3's reading, less A26 from Quarantined, plus A28's mark_lost from Unknown and Quarantined, plus V10's three from Stopping, plus V11's A20u (two) and A33 from Stopping, plus V13's A8s, plus V14d's A21u (127), plus M3's A3w from four phases and A6r from one"
-    );
+    assert_eq!(keys, 134, "132 in M3, plus M4's A3b from Offered and Reserved");
 }
 
 #[test]
@@ -588,6 +586,10 @@ fn bodies() -> Vec<EventBody> {
         serde_json::json!({"type": "sandbox_suspended", "sandbox": "sb"}),
         serde_json::json!({"type": "sandbox_resumed", "sandbox": "sb"}),
         serde_json::json!({"type": "sandbox_gone", "sandbox": "sb", "volume_kept": false}),
+        serde_json::json!({"type": "result_ready", "name": "draft", "version": 1, "marker": "READY", "files": []}),
+        serde_json::json!({"type": "checkpoint_ready", "checkpoint": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}),
+        serde_json::json!({"type": "refreshed", "head": "1111111111111111111111111111111111111111"}),
+        serde_json::json!({"type": "checks_reported", "lineage": "build:D-1", "generation": 1, "head": "1111111111111111111111111111111111111111", "dirty": false, "reports": []}),
     ]
     .into_iter()
     .map(|v| serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{v}: {e}")))
@@ -604,7 +606,7 @@ fn every_wire_event_is_a_transition_or_handled_beside() {
             Classified::Beside(x) => assert!(beside.insert(x), "{x:?} twice"),
         }
     }
-    assert_eq!(transitions.len() + beside.len(), 32, "one of each EventBody variant");
+    assert_eq!(transitions.len() + beside.len(), 36, "one of each EventBody variant");
     let listed: HashSet<Beside> = NOT_TRANSITIONS.iter().map(|(b, _, _)| *b).collect();
     assert_eq!(listed.len(), NOT_TRANSITIONS.len());
     assert_eq!(beside, listed, "the table of events that aren't transitions is exactly the ones handled beside");
@@ -776,6 +778,29 @@ fn a6r_ends_a_prepare_refused_before_preparing() {
         assert_eq!(edge(at(Reserved, None, kind), Event::PrepareFailed, Actor::Worker), Err(Refusal::NoEdge));
     }
     assert_eq!(Edge::A6r.outcomes(), [Outcome::NotStarted]);
+}
+
+/// A3b (§27.1): when the control plane can't make a bundle before sending
+/// Prepare, Control ends the dispatched Offered or Reserved attempt
+/// not_started; never from Preparing or Starting, and never for basic or
+/// attached attempts.
+#[test]
+fn a3b_ends_a_dispatched_attempt_whose_bundle_failed_before_prepare() {
+    for kind in AttemptKind::ALL {
+        for phase in AttemptPhase::ALL {
+            let got = edge(at(phase, None, kind), Event::SourceFailed, Actor::Control);
+            if kind.dispatched() && matches!(phase, Offered | Reserved) {
+                assert_eq!(got, Ok((Edge::A3b, Ended)), "{kind:?} {phase:?}");
+            } else {
+                assert_eq!(got, Err(Refusal::NoEdge), "{kind:?} {phase:?}");
+            }
+        }
+        for actor in Actor::ALL.into_iter().filter(|a| *a != Actor::Control) {
+            assert_eq!(edge(at(Reserved, None, kind), Event::SourceFailed, actor), Err(Refusal::NoEdge));
+        }
+    }
+    assert_eq!(Edge::A3b.outcomes(), [Outcome::NotStarted]);
+    assert_eq!(Edge::A19t.outcomes(), [Outcome::Exited, Outcome::Canceled, Outcome::Failed, Outcome::Completed]);
 }
 
 #[test]

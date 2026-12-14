@@ -138,7 +138,7 @@ async fn nothing_one_control_plane_sends_touches_the_others_rows() {
         seq += 1;
         cmd(seq, a, body)
     };
-    let prepare = next(Command::Prepare(crate::execution::wire::Prepare { offer: offer_id, attempt: a, source: None, inputs: vec![], lease_ms: 60_000 }));
+    let prepare = next(Command::Prepare(crate::execution::wire::Prepare { offer: offer_id, attempt: a, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: None }));
     let release = next(Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer: offer_id, attempt: a }));
     let activate = next(Command::Activate(crate::execution::wire::Activate {
         attempt: a,

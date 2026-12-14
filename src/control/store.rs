@@ -972,6 +972,8 @@ impl RunRow {
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             attempts,
+            results: Vec::new(),
+            finish_requested_at: None,
         }
     }
 }

@@ -68,8 +68,8 @@ pub const REQ_DOMAIN: &str = "wh-worker-req/v1";
 pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream (§10.5).
 pub const HOLD_MAX: usize = 64;
-/// What this control plane says it can do (§10.4's negotiation).
-pub const FEATURES: [&str; 1] = ["activation.exec_gate"];
+/// What this control plane says it can do (§10.4's negotiation, §28.1).
+pub const FEATURES: [&str; 8] = ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
 
 // ---- signed requests (§10.2) -----------------------------------------------------------
 
@@ -1133,7 +1133,8 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         )
         .into());
     };
-    let features: BTreeSet<String> = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
+    let features: BTreeSet<String> =
+        r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str()) && wire::feature_minor(f) <= minor).cloned().collect()).unwrap_or_default();
     let tag = principal.tag();
     let session = SessionId(new_session_id());
     let at = crate::time::now_ms();
@@ -1566,7 +1567,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let (commands, gone, revoked) = {
             let core = shared.lock();
             let c = core.store.conn();
-            let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+            let raw_pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+            let pending_count = raw_pending.len().min(u32::MAX as usize) as u32;
+            // §28.1: a minor-0 session is never sent a minor-1 command.
+            let pending: Vec<WireCommand> = raw_pending.into_iter().filter(|cmd| cmd.body.min_minor() <= h.minor).collect();
             let st: Option<(Option<String>, String, String)> = c
                 .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
                 .optional()
@@ -1575,7 +1579,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             // The pending count is the list just read; the stopped streams
             // are read again at most every STOPPED_EVERY (review r1 N4).
             let stopped = if links.stopped_due(who.worker) { stopped_streams(c, who.worker).ok() } else { None };
-            links.counted(who.worker, pending.len().min(u32::MAX as usize) as u32, stopped);
+            links.counted(who.worker, pending_count, stopped);
             let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
             let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)

@@ -200,7 +200,7 @@ pub(crate) fn registered(core: &mut Core, request: &str, block: &str) -> (Accept
     let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
     let a = offer(core, acc.run);
     let me = a.attempt_ref();
-    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = last_bind(core, me);
     send(core, me, &[bound(&bind, block), EventBody::Registered { binding: bind.binding, block: block.into() }]);
     let act = commands(core)
@@ -425,7 +425,7 @@ fn not_created_binds_once_more_then_ends() {
     let acc = accept::submit_in(&mut core, &submission(spec_a(), "88888888888888888888888888888888")).unwrap();
     let a = offer(&mut core, acc.run);
     let me = a.attempt_ref();
-    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None, tree: None }]);
     let one = last_bind(&core, me);
     assert_eq!(one.spawn, 1);
     send(&mut core, me, &[EventBody::NotCreated { binding: one.binding, why: "no Rex".into() }]);
@@ -582,7 +582,7 @@ fn a_workers_signed_nonsense_is_refused_not_an_error() {
     let acc = accept::submit_in(&mut core, &submission(spec_a(), "ffff0000ffff0000ffff0000ffff0000")).unwrap();
     let a = offer(&mut core, acc.run);
     let me = a.attempt_ref();
-    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+    send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None, tree: None }]);
     let bind = last_bind(&core, me);
     let b = batch(&mut core, &principal(), &[event(me, 3, &bound(&bind, "block:31"))]).expect("a pane another binding holds isn't an error");
     assert_eq!(b.taken[0].disposition, Disposition::Refused);
@@ -596,7 +596,7 @@ pub(crate) fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted
     let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
     let a = offer(core, acc.run);
     let me = a.attempt_ref();
-    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = last_bind(core, me);
     (acc, me, bind)
 }
@@ -758,7 +758,7 @@ fn r5_v13b_a_create_refused_after_the_cancel_ends_it_canceled() {
         let acc = accept::submit_in(&mut core, &submission(spec_a(), if last { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7b" } else { "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7c" })).unwrap();
         let a = offer(&mut core, acc.run);
         let me = a.attempt_ref();
-        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None }]);
+        send(&mut core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/x".into(), head: None, tree: None }]);
         if last {
             let one = last_bind(&core, me);
             send(&mut core, me, &[EventBody::NotCreated { binding: one.binding, why: "no Rex".into() }]);

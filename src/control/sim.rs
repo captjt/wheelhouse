@@ -572,7 +572,7 @@ impl SimWorker {
                         if let Some(r) = t.reservation_of(self.control, attempt)? {
                             t.set_reservation(r.offer, ReservationState::Held)?;
                         }
-                        t.event(self.control, &stream, Lane::Run, &EventBody::Prepared { cwd, head })?;
+                        t.event(self.control, &stream, Lane::Run, &EventBody::Prepared { cwd, head, tree: None })?;
                         Ok(())
                     })?;
                     self.traces.entry(attempt).or_default().prepared_ms = Some(now);

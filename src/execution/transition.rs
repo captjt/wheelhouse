@@ -231,6 +231,9 @@ pub enum Event {
     /// A3w (M3): the scheduler takes back an offer no Bind was issued for,
     /// from a worker that stopped reporting, drains or was revoked (§18.8).
     Withdraw,
+    /// A3b (M4): the control plane couldn't make the attempt's bundle before
+    /// any Prepare was sent (§26.4, §27.1).
+    SourceFailed,
 }
 
 /// An event's kind, without its facts: what a table row matches on.
@@ -279,6 +282,7 @@ pub enum On {
     Adopted,
     Stalled,
     Withdraw,
+    SourceFailed,
 }
 
 impl Event {
@@ -326,6 +330,7 @@ impl Event {
             Event::Adopted => On::Adopted,
             Event::Stalled => On::Stalled,
             Event::Withdraw => On::Withdraw,
+            Event::SourceFailed => On::SourceFailed,
         }
     }
 }
@@ -508,10 +513,12 @@ pub enum Edge {
     A3w,
     /// M3: a prepare refused from the Prepare alone, before any Preparing.
     A6r,
+    /// M4: the control plane couldn't make the attempt's bundle before Prepare (§27.1).
+    A3b,
 }
 
 impl Edge {
-    pub const ALL: [Edge; 49] = [
+    pub const ALL: [Edge; 50] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -561,16 +568,17 @@ impl Edge {
         Edge::A33,
         Edge::A3w,
         Edge::A6r,
+        Edge::A3b,
     ];
 
     /// The outcomes an edge that ends the attempt may record; empty for the rest.
     pub fn outcomes(self) -> &'static [Outcome] {
         match self {
-            Edge::A3 | Edge::A6 | Edge::A6r | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
+            Edge::A3 | Edge::A3b | Edge::A6 | Edge::A6r | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
             // Not started from Offered, Reserved or Preparing; canceled from Stopping (§27.1).
             Edge::A3w => &[Outcome::NotStarted, Outcome::Canceled],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
-            Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed],
+            Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed, Outcome::Completed],
             Edge::A8s | Edge::A21 | Edge::A21u | Edge::A31ns => &[Outcome::Canceled],
             Edge::A25 => &[Outcome::Lost],
             Edge::A27 => &[Outcome::Lost, Outcome::Canceled],
@@ -702,6 +710,8 @@ pub const EDGES: &[Row] = &[
     // M3 (§27.1): a withdrawn offer, nothing bound (§18.8); a prepare refused before Preparing.
     row(Edge::A3w, &[Offered, Reserved, Preparing, Stopping], &[(On::Withdraw, Scheduler)], G::Dispatched, Phase(Ended)),
     row(Edge::A6r, &[Reserved], &[(On::PrepareFailed, Worker)], G::Dispatched, Phase(Ended)),
+    // M4 (§27.1): the control plane couldn't make the attempt's bundle before Prepare.
+    row(Edge::A3b, &[Offered, Reserved], &[(On::SourceFailed, Control)], G::Dispatched, Phase(Ended)),
 ];
 
 /// The edges that create an attempt (§4.2's "none →"). "None" is never an
@@ -898,6 +908,11 @@ pub enum Beside {
     SandboxResumed,
     SandboxGone,
     ExecFailed,
+    // M4, protocol minor 1 (§28.1)
+    ResultReady,
+    CheckpointReady,
+    Refreshed,
+    ChecksReported,
 }
 
 /// §4.2's table: the event, its stream, and what handles it.
@@ -914,6 +929,10 @@ pub const NOT_TRANSITIONS: &[(Beside, &str, &str)] = &[
     (Beside::SandboxResumed, "provider", "The observation (A17 waits for the sandbox worker's own Woken)."),
     (Beside::SandboxGone, "provider", "A22 (Reconcile with doubt) for the attempts bound to it when the volume is gone; with volume_kept, the observation only."),
     (Beside::ExecFailed, "attempt", "Remote only: informational; the worker's Ended with a failed receipt ends the attempt (A19, N10)."),
+    (Beside::ResultReady, "attempt", "control::results::admit: checks blobs and admits the result version into exec_results (§26.6)."),
+    (Beside::CheckpointReady, "attempt", "control::checkpoints::take: records exec_checkpoints pending and schedules verification (§26.5)."),
+    (Beside::Refreshed, "attempt", "Review's refresh handler: delivers the delta to the reviewer's binding (§26.8)."),
+    (Beside::ChecksReported, "principal", "control::checks::take: writes observed check-report entries and triggers the repeat (§26.7)."),
 ];
 
 /// What a wire event is to the state machine.
@@ -960,6 +979,10 @@ pub fn classify(body: &EventBody) -> Classified {
         EventBody::SandboxSuspended { .. } => T(On::SandboxSuspended),
         EventBody::SandboxResumed { .. } => B(Beside::SandboxResumed),
         EventBody::SandboxGone { .. } => B(Beside::SandboxGone),
+        EventBody::ResultReady { .. } => B(Beside::ResultReady),
+        EventBody::CheckpointReady { .. } => B(Beside::CheckpointReady),
+        EventBody::Refreshed { .. } => B(Beside::Refreshed),
+        EventBody::ChecksReported { .. } => B(Beside::ChecksReported),
     }
 }
 

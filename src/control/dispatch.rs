@@ -812,9 +812,13 @@ fn workers_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges:
             _ => link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms && !l.offer_silent),
         };
         let capacity = link.and_then(|l| l.capacity.as_ref());
+        let minor = u16::try_from(minor).unwrap_or(0).max(link.map_or(0, |l| l.minor));
         let features = match link.filter(|l| !l.features.is_empty()) {
             Some(l) => l.features.clone(),
-            None => caps.as_ref().map(|k| k.features.iter().filter(|x| super::worker_api::FEATURES.contains(&x.as_str())).cloned().collect()).unwrap_or_default(),
+            None => caps
+                .as_ref()
+                .map(|k| k.features.iter().filter(|x| super::worker_api::FEATURES.contains(&x.as_str()) && wire::feature_minor(x) <= minor).cloned().collect())
+                .unwrap_or_default(),
         };
         workers.push(Candidate {
             worker,
@@ -830,7 +834,7 @@ fn workers_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges:
             preparing: preparing.get(&id).copied().unwrap_or(0),
             disk_free_mb: capacity.map(|c| c.disk_free_mb).filter(|n| *n > 0).or_else(|| caps.as_ref().map(|k| k.limits.disk_free_mb).filter(|n| *n > 0)),
             repos: caps.as_ref().map(|k| k.workspace.repos.clone()).unwrap_or_default(),
-            minor: u16::try_from(minor).unwrap_or(0).max(link.map_or(0, |l| l.minor)),
+            minor,
             features,
             grant,
             caps,
@@ -1622,6 +1626,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
                 source,
                 inputs: Vec::new(),
                 lease_ms: wire::Tuning::default().prepare_lease_ms,
+                checkpoint: None,
             });
             let w = WorkerId::parse(worker).map_err(|e| anyhow!("{e}"))?;
             cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at)?;

@@ -109,6 +109,19 @@ impl Worker {
                 })?;
                 self.events.notify_waiters();
             }
+            // M4 minor-1 commands: implemented by M4-C and M4-F.
+            Command::Refresh(_) | Command::RunChecks(_) | Command::ReleaseLineage(_) | Command::Finish(_) => {
+                self.tx(|t| {
+                    t.put_command(control, cmd, "rejected")?;
+                    t.event(
+                        control,
+                        &Stream::Principal,
+                        Lane::Control,
+                        &EventBody::CommandRejected { command: cmd.command, reason: ReasonCode::MissingFeature, detail: "this worker doesn't handle minor-1 commands yet".into() },
+                    )
+                })?;
+                self.events.notify_waiters();
+            }
         }
         Ok(())
     }
@@ -218,7 +231,7 @@ impl Worker {
             }
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
-                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None })?;
+                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None, tree: None })?;
                     Ok(Some(Prepared::Folder(path)))
                 }
                 Some(WorkspaceSpec::Folder { path }) => failed(ReasonCode::PrepareFailed, true, format!("{path} isn't a folder on this Mac")),

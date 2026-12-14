@@ -920,7 +920,7 @@ async fn resolve_never_takes_a_missing_pane_as_stop_proof() {
     let acc = accept::submit_in(&mut c, &submission(spec_a(), REQ)).unwrap();
     let a = offer(&mut c, acc.run);
     let me = a.attempt_ref();
-    send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = last_bind(&c, me);
     send(&mut c, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "rex new: no reply in 30 s".into() }]);
     to_phase(&mut c, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);

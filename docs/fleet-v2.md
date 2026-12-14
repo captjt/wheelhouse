@@ -161,7 +161,7 @@ macro_rules! ids { ($($n:ident),*) => { $(
     pub struct $n(pub Id128);
 )* } }
 ids!(RunId, BindingId, RequestId, WorkerId, ProviderId, OfferId, CommandId, EventId,
-     ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId);
+     ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId, EffectId);
 
 /// One attempt of one run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -462,6 +462,20 @@ pub struct RunState {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptState>,         // oldest first, all of them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultView>,            // (M4) admitted results (§26.6, §28.2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_requested_at: Option<String>, // (M4) a controller's finish (§26.2, §28.2)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultView {
+    pub attempt: u32,
+    pub name: String,
+    pub version: u32,
+    pub marker: String,
+    pub files: Vec<FileRef>,
+    pub at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -636,6 +650,11 @@ pub enum ReasonCode {
     RepoCached, Origin, MostFree, HoldsLineage,
     // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
     BelowFloor,
+    // M4: results, workspaces and effects (§25, §26)
+    ResultMissing, ResultConflict, CheckpointIncomplete, CheckpointMismatch, LineageBusy, BundleFailed,
+    InvalidInput, HeadMoved, DraftChanged, NewerVersion, StoodDown, BranchMoved, PrClosed, BundleBad,
+    ParentFailed, ProviderRefused, LookupNeeded, PublisherRestarted, Restored, Resolved, Finished,
+    Retried,
     #[serde(other)]
     Other,
 }
@@ -924,12 +943,12 @@ pub enum CodeSource {
     LocalClone { repo: String },
     /// A verified bundle from the control plane's blob store. The only source
     /// for `TrustClass::Sandbox`. Fetched with GET /worker/v1/blobs/{digest}.
-    Bundle { digest: Digest, bytes: u64, refs: BTreeMap<String, GitOid> },
+    Bundle { digest: Digest, bytes: u64, refs: BTreeMap<String, GitOid>, #[serde(default, skip_serializing_if = "Option::is_none")] base: Option<GitOid> },
 }
 
 /// [Yard 7] Commits a worker hands back. The control plane's publisher pushes them;
 /// no worker holds provider (GitHub) credentials.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReturnBundle {
     pub digest: Digest,
     pub bytes: u64,
@@ -1164,7 +1183,7 @@ Semantics are in §10. Every message is JSON over HTTPS. One endpoint carries st
 
 ```rust
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
 
 /// Who sends a message to the control plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1345,6 +1364,11 @@ pub enum Command {
     ReleaseSandbox(ReleaseSandbox),
     // round 2 (B1)
     Settle(Settle),
+    // M4, protocol minor 1 (§28.1)
+    Refresh(Refresh),
+    RunChecks(RunChecks),
+    ReleaseLineage(ReleaseLineage),
+    Finish(Finish),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1370,6 +1394,8 @@ pub struct Prepare {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputRef>,                // images and files to materialize
     pub lease_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1460,7 +1486,7 @@ pub enum EventBody {
     Reserved { offer: OfferId, #[serde(default, skip_serializing_if = "Option::is_none")] workspace: Option<WorkspaceKey> },
     Declined { offer: OfferId, reason: ReasonCode, permanent: bool },
     Preparing { lease_ms: u32 },
-    Prepared { cwd: String, #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<GitOid> },
+    Prepared { cwd: String, #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<GitOid>, #[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest> },
     PrepareFailed { reason: ReasonCode, permanent: bool, detail: String },
     Bound { binding: Binding },               // created, identity known (CreateOutcome::Created)
     NotCreated { binding: BindingId, why: String },
@@ -1491,6 +1517,11 @@ pub enum EventBody {
     SandboxSuspended { sandbox: String },
     SandboxResumed { sandbox: String },
     SandboxGone { sandbox: String, volume_kept: bool },
+    // M4, protocol minor 1 (§28.1)
+    ResultReady { name: String, version: u32, marker: String, files: Vec<FileRef>, #[serde(default, skip_serializing_if = "Option::is_none")] bundle: Option<ReturnBundle> },
+    CheckpointReady { checkpoint: Digest },
+    Refreshed { head: GitOid },
+    ChecksReported { lineage: String, generation: u32, head: GitOid, dirty: bool, reports: Vec<CheckReport>, #[serde(default, skip_serializing_if = "Option::is_none")] refused: Option<ReasonCode> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1678,6 +1709,7 @@ pub enum Event {
     Adopted,                                         // V1: the tracker adopted a basic attempt's pane by its label
     Stalled,                                         // V8: a stall the reconciliation couldn't settle
     Withdraw,                                        // M3, A3w: the scheduler takes back an offer no Bind was issued for (§18.8)
+    SourceFailed,                                    // M4, A3b: the control plane couldn't make the attempt's bundle before Prepare (§26.4)
 }
 
 /// An event's kind, without its facts: what a row matches on. Serialized in
@@ -1691,7 +1723,7 @@ pub enum On {
     CapacityReserved, CapacityDeclined, SandboxSuspended,
     Activate, Cancel, Release, SessionStart, Void, NewBoot, Revoked, Reconcile, Conflict,
     Resolve, Supersede, MarkLost, BasicCreated, BasicNotCreated, BasicUnknown, Adopted, Stalled,
-    Withdraw, // M3 (§27.1)
+    Withdraw, SourceFailed, // M3, M4 (§27.1)
 }
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
@@ -1741,6 +1773,7 @@ pub enum Edge {
     A19t, A20, A20u, A20a, A20b, A21, A21u, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
     A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us; V11: A20u; V13: A8s; V14d: A21u
     A3w, A6r,                                 // M3 (§27.1)
+    A3b,                                      // M4 (§27.1)
 }
 
 /// Where a row goes.
@@ -1871,7 +1904,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A17w | Suspended → Waiting | `woken` (Worker) | `agent_waiting`: the woken binding's agent waits on a person, by the inventory's program status (V7). Checked first: as A17: inventory showing the binding live, same block and correlation. | Control tx: phase; slot charged again. Record: `run resumed`. |
 | A18 | Running, Waiting or Suspended → Finishing | `finishing` (Worker) | `remote` (B1). Checked first: the process ended. | Control tx: phase. |
 | A19 | Running, Waiting, Finishing or Unknown → Ended (`exited`, `completed`, `failed`: the receipt's) | `ended` (Worker) | `remote` (B1). From Unknown too, on a verified receipt (N2). Checked first: the receipt verifies under the worker's key, names this attempt and generation, and `events_through` is contiguous. An `ExecFailed` comes with a receipt saying `failed`, `exec_failed` (N10). `completed` needs the role's required outputs (M4). | Control tx: binding `released`; allocations released by the receipt's `workspace`; `exec_receipts` `admitted`; run `ended` (R6). Record: `release`, then `run ended` (receipt as a blob), then today's status rule (`agents::release_as`: the last agent on an ordinary docket sets it done). |
-| A19t | Running, Waiting, Suspended, Stopping or Unknown → Ended (`exited`; `canceled` when `desired = cancel`; `failed` on an exec failure) | `release` (Tracker) | `tracker_owned`: an embedded, basic or attached attempt (B1). Checked first: the tracker's `Grace` is over (the mirror showed the pane `Seen::Gone` for the whole grace, M0), or a hook, `wh leave`, `wh join` or `agents::settle` released the pane (§7.3), or a cancel with `keep_pane` (N3), or the wrapper's `{ok: false}` exec report (`failed`, `exec_failed`, N10). From Quarantined there's no row: it's refused `no_edge` and stored; the tracker logs it, and its `release` stays on the record (note). | One `Core::commit`, as the release: binding `released`; allocations released; `exec_receipts` `admitted` with an `observed_exit` receipt: the worker key signs it through `worker::ReceiptSigner` for an embedded attempt, the control plane's `exec-control` key for a basic one (`control_observed`, N7), and an attached one has none (note: an embedded attempt has no worker receipt); run `ended` (R6); outbox `Settle` for a dispatched attempt (attached and basic ones hold nothing at a worker). Record: `release`, then `run ended`, then `agents::release_as`'s status rule. |
+| A19t | Running, Waiting, Suspended, Stopping or Unknown → Ended (`exited`; `canceled` when `desired = cancel`; `failed` on an exec failure; `completed` when every required result is admitted, §27.3) | `release` (Tracker) | `tracker_owned`: an embedded, basic or attached attempt (B1). Checked first: the tracker's `Grace` is over (the mirror showed the pane `Seen::Gone` for the whole grace, M0), or a hook, `wh leave`, `wh join` or `agents::settle` released the pane (§7.3), or a cancel with `keep_pane` (N3), or the wrapper's `{ok: false}` exec report (`failed`, `exec_failed`, N10). From Quarantined there's no row: it's refused `no_edge` and stored; the tracker logs it, and its `release` stays on the record (note). | One `Core::commit`, as the release: binding `released`; allocations released; `exec_receipts` `admitted` with an `observed_exit` receipt: the worker key signs it through `worker::ReceiptSigner` for an embedded attempt, the control plane's `exec-control` key for a basic one (`control_observed`, N7), and an attached one has none (note: an embedded attempt has no worker receipt); run `ended` (R6); outbox `Settle` for a dispatched attempt (attached and basic ones hold nothing at a worker). Record: `release`, then `run ended`, then `agents::release_as`'s status rule. |
 | A20 | Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended or Finishing → Stopping | `cancel` (Owner, Controller) | `always`. The cancel commits first (§4.4). A cancel of a run already at `desired = cancel` is a no-op (200) in every phase (V11); one with `close_pane` of a basic or attached attempt in Stopping whose binding is `live` with a block issues its close again (V11). Quarantined is resolved by A27 or A28. A tracker-owned attempt cancelled with `keep_pane` doesn't take this row: the cancel's commit runs `release_only` and A19t (`canceled`) at once, then queues `Settle`; the interrupt runs after the commit (N3). An attached or basic run with `close_pane` goes to Stopping and the control plane closes the pane after the commit; the tracker then ends it (A19t, N3). | Control tx: run `desired = cancel`, rev +1; no Activate issued after this; outbox Cancel on the control lane; `prior_phase` cleared. Record: `run cancel-requested`. |
 | A20 | Unknown → Stopping (V11) | `cancel` (Owner, Controller) | `not_basic` (V11). Checked first: as the row above. | As the row above. |
 | A20u | Unknown → `Same` (V11) | `cancel` (Owner, Controller) | `basic` (V11). A basic attempt whose create's outcome is unknown has no worker to stop and no pane known: it keeps its phase. If its pane turns up, A31a adopts it and the control plane closes it after the commit (V10), and the tracker ends it `canceled`; if it never does, A33 quarantines it after `unknown_stall`. | Control tx: run `desired = cancel`, rev +1; no outbox command (a basic attempt has no worker). Record: `run cancel-requested`. |
@@ -1901,6 +1934,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A33 | Starting, Unknown or Stopping → Quarantined | `stalled` (Control) | `always` (V8, V11). Checked first: the attempt made no admitted progress in Starting or Stopping for `starting_stall`, or stayed Unknown for `unknown_stall`, and the §8.6 pass for this one attempt didn't settle it (§4.6). | Control tx: phase, reason `stalled`, `prior_phase` cleared; its slot and workspace stay charged (I07). Record: `run quarantined` with reason `stalled`, and `was: "stopping"` from Stopping (V11). After the commit: the owner's attention item (§4.6). |
 | A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8; unacked Offer: V18) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`, or (V18) the attempt is still `Offered`, its `offer` row in `exec_outbox` is still `pending`, and no new Register or Exchange request has arrived from the worker since that row was queued (or since this boot) for at least `execution.offer_unacked_after`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` rewritten in place as its `ReleaseOffer {offer, attempt}`, still pending (M3r1-S9d, V16), or, with none pending, an outbox `ReleaseOffer` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
 | A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
+| A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 
 Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u, A33, A3w and A6r included, with their actors and guards (V7); `begin` has its own test (S3, N6).
 
@@ -1919,6 +1953,10 @@ Every key not in this table is refused `no_edge` (V7). In particular: nothing le
 | `SandboxGone` | provider | A22 for the attempts bound to it when the volume is gone; with `volume_kept`, the observation only. |
 | any event for an attempt that isn't its run's current one | attempt | Stored `late`; never advances anything (§10.5). |
 | `ExecFailed` | attempt | Remote only: informational; the worker's `Ended` with a `failed` receipt ends the attempt (A19, N10). |
+| `ResultReady` | attempt | `control::results::admit`: checks blobs and admits the result version into `exec_results` (§26.6, M4). |
+| `CheckpointReady` | attempt | `control::checkpoints::take`: records `exec_checkpoints` pending and schedules verification (§26.5, M4). |
+| `Refreshed` | attempt | Review's refresh handler: delivers the delta to the reviewer's binding (§26.8, M4). |
+| `ChecksReported` | principal | `control::checks::take`: writes `observed` `check-report` entries and triggers the repeat (§26.7, M4). |
 
 A transition event that the table refuses is stored with disposition `refused` and its reason (`no_edge`, `ambiguous_edge`, or the failed check's, V7), logged, and the stream's cursor moves past it: the worker never resends it forever, and nothing changes. Only a database error stops a batch. When an attempt is Unknown and new evidence for it arrives (an event, an inventory, a tracker observation), its reconciliation runs again (N2).
 
@@ -2053,7 +2091,7 @@ Each guard reads only the `Attempt` and the `Event` (`Guard::passes`, §4). Rows
 | Guard | Passes when | Rows |
 | --- | --- | --- |
 | `always` | Always: nothing beyond the caller's checks of identity, generation and state. | A14, A15, A16, A20, A20a, A26, A27, A28, A33 |
-| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r |
+| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r, A3b |
 | `remote` | The attempt is on a remote worker, whose own events end it (B1). | A18, A19, A20b, A29 (`rebound`) |
 | `tracker_owned` | The attempt is embedded, basic or attached: M0's tracker owns its end (B1). | A19t, A29 (`session_start`) |
 | `basic` | The attempt is basic (A30): the hub drives a legacy Rex host itself. | A20u, A31, A31n, A31u, A31a, A31s, A31ns, A31us |
@@ -5852,6 +5890,7 @@ The package that lands a row appends it to `transition.rs`'s `EDGES` and to §4.
 | A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8; unacked Offer: V18) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`, or (V18) the attempt is still `Offered`, its `offer` row in `exec_outbox` is still `pending`, and no new Register or Exchange request has arrived from the worker since that row was queued (or since this boot) for at least `execution.offer_unacked_after`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` rewritten in place as its `ReleaseOffer {offer, attempt}`, still pending (M3r1-S9d, V16), or, with none pending, an outbox `ReleaseOffer` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
 | A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 | A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
+| A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 
 `On` gains `Withdraw` (M3) and `SourceFailed` (M4); `Event` gains `Withdraw` and `SourceFailed`; `Edge` gains `A3w`, `A6r` (M3) and `A3b` (M4). `Edge::A3w.outcomes()` is `[NotStarted, Canceled]`, by the phase it leaves. All three are rows `step()` walks: the generated test covers them with every `(phase, event, actor)` as it does the rest, and a test asserts A3w's guard never passes from Starting (a Bind was issued there by A5).
 

@@ -422,7 +422,7 @@ mod tests {
         let acc = crate::control::accept::submit_in(&mut c, &submission(spec_a(), "e4000000000000000000000000000002")).unwrap();
         let a = offer(&mut c, acc.run);
         let me = a.attempt_ref();
-        send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+        send(&mut c, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
         let bind = last_bind(&c, me);
         send(&mut c, me, &[EventBody::CreateUncertain { binding: bind.binding, why: "lost".into() }]);
         to_phase(&mut c, me, Event::Stalled, Actor::Control, ReasonCode::Stalled);

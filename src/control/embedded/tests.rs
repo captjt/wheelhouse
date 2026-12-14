@@ -278,7 +278,7 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished(), "nothing to hand over yet");
-    send(&mut shared.lock(), me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(&mut shared.lock(), me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     shared.lock().runs.outbox.notify_one();
     let r = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("woken by the outbox").unwrap().unwrap();
     assert!(r.commands.iter().any(|c| matches!(c.body, Command::Bind(_))), "{:?}", r.commands);
@@ -337,7 +337,7 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
     send(&mut core, me, &[EventBody::Reserved { offer, workspace: None }]);
     crate::control::dispatch::drive(&mut core).unwrap();
-    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = last_bind(&core, me);
     send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
     let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).expect("activated at its registration");
@@ -382,7 +382,7 @@ async fn an_exec_before_the_mirror_shows_the_pane_still_binds() {
     let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
     send(&mut core, me, &[EventBody::Reserved { offer, workspace: None }]);
     crate::control::dispatch::drive(&mut core).unwrap();
-    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    send(&mut core, me, &[EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = last_bind(&core, me);
     send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
     let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).expect("activated at its registration");

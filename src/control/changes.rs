@@ -314,7 +314,8 @@ fn object(c: &Connection, subject: &Subject, key: &str, links: &dyn LinkSource, 
             let head = h["head"].as_u64().unwrap_or(0);
             (h, head, false)
         }),
-        Subject::Provider { .. } | Subject::Other => None,
+        // Effects and lineages on the feed are M4-G's (§15.4, r2-N3).
+        Subject::Provider { .. } | Subject::Effect { .. } | Subject::Lineage { .. } | Subject::Other => None,
     })
 }
 

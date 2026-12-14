@@ -795,7 +795,7 @@ impl Worker {
                 Ok(()) => {
                     // Prepared: held for its Bind, as a folder's is.
                     t.set_reservation(offer, ReservationState::Held)?;
-                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: cwd.clone(), head: Some(head.clone()) })?;
+                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: cwd.clone(), head: Some(head.clone()), tree: None })?;
                 }
                 Err(r) => {
                     t.set_reservation(offer, ReservationState::Released)?;
