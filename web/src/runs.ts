@@ -121,6 +121,8 @@ export type AttemptState = {
 /** One of §9.2's commands, as `permitted` names them. */
 export type Action = "cancel" | "retry" | "resolve" | "mark_lost";
 
+export type RunAllocation = { attempt: number; class: string; amount: number; state: string };
+
 export type RunState = {
   run: string;
   alias: string;
@@ -133,10 +135,13 @@ export type RunState = {
   queue?: { code: string; text: string; since: string } | null;
   current?: number | null;
   outcome?: string | null;
+  project?: string | null;
+  priority?: "interactive" | "normal" | "background" | null;
   created_at: string;
   updated_at: string;
   attempts?: AttemptState[];
-  /** What a command may do now: only `GET /api/v1/runs/{run}` says. */
+  allocations?: RunAllocation[];
+  /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
 };
 
@@ -145,24 +150,127 @@ export type ApiErrorBody = {
   code: string;
   message: string;
   retry?: string;
+  retry_after_ms?: number;
   correlation?: string;
   revision?: number;
   run?: string;
   docket?: string;
 };
 
+/** One agent capability reported by a worker (§3.6, §23.2). */
+export type AgentCap = {
+  app: "claude-code" | "codex" | "agy" | "pi" | string;
+  version?: string | null;
+  hooks: boolean;
+  models?: string[];
+};
+
+/** One runtime capability reported by a worker (§3.6, §23.2). */
+export type RuntimeCap = {
+  kind: string;
+  version?: string;
+  instance?: string;
+  boot?: string;
+  create_idempotency?: "none" | "server_lifetime" | string;
+  coverage?: boolean;
+  input?: { readiness: boolean; paste: boolean; keys: boolean; answers?: string[] };
+};
+
+/** Workspace capabilities reported by a worker (§3.6). */
+export type WorkspaceCaps = {
+  folder: boolean;
+  modes: string[];
+  local_clone: boolean;
+  bundles: boolean;
+  repos?: string[];
+};
+
+/** A worker's reported capabilities in full (§3.6, §23.2). */
+export type Capabilities = {
+  protocol?: { major: number; minor_min: number; minor_max: number };
+  features?: string[];
+  os?: string;
+  arch?: string;
+  runtimes?: RuntimeCap[];
+  agents?: (AgentCap | string)[];
+  tools?: string[];
+  workspace?: WorkspaceCaps;
+  limits?: { slots: number; disk_free_mb: number; max_bundle_mb: number };
+  ephemeral?: boolean;
+};
+
+/** A worker's current grant (§3.6, §19.2). */
+export type Grant = {
+  revision?: number;
+  projects?: string[];
+  roles?: string[];
+  pools?: string[];
+  max_slots?: number;
+  trust?: string;
+  labels?: string[];
+};
+
+/** Live capacity report from a worker (§3.13, §23.2). */
+export type CapacityNow = {
+  slots_free: number;
+  slots_total: number;
+  unmanaged_agents?: number;
+  disk_free_mb?: number;
+  draining?: boolean;
+};
+
+/** One runtime as served on WorkerView (§23.2). */
+export type RuntimeView = {
+  instance: string;
+  boot: string;
+  backend: string;
+  coverage: { coverage: string; reason?: string };
+  quarantined: boolean;
+};
+
+/** A remote worker's link diagnostics (§23.2). */
+export type LinkView = {
+  connection: number;
+  session_age_ms: number;
+  minor: number;
+  features?: string[];
+  commands_pending: number;
+  events_held: number;
+  streams_stopped: number;
+  inventory_rev: number;
+  last_register_at?: string | null;
+};
+
+/** One live or held attempt brief on WorkerView (§23.2). */
+export type AttemptBrief = {
+  attempt: AttemptRef;
+  alias: string;
+  phase: AttemptPhase;
+  observation: Observation;
+  held: boolean;
+};
+
+/** A worker as served by the owner API and change feed (§23.2). */
 export type WorkerView = {
   worker: string;
   label: string;
   kind: string;
   state: string;
-  /** Its enrollment generation: a drain, undrain or revoke names the one seen (`expected_enrollment`). */
+  /** Its enrollment generation: a drain, undrain, grant or revoke names the one seen (`expected_enrollment`). */
   enrollment?: number;
+  revision?: number;
   observation: Observation;
-  capacity: { slots_free: number; slots_total: number; unmanaged_agents?: number; disk_free_mb?: number; draining?: boolean };
-  capabilities?: { os?: string; runtimes?: { kind: string; version?: string }[]; agents?: string[]; tools?: string[] } | null;
-  grant?: { trust?: string; max_slots?: number } | null;
-  attempts: AttemptRef[];
+  capacity: CapacityNow | null;
+  charged?: number;
+  /** Effective slot limit; null means unlimited. */
+  slots?: number | null;
+  capabilities?: Capabilities | null;
+  grant?: Grant | null;
+  pools?: string[];
+  runtimes?: RuntimeView[];
+  link?: LinkView | null;
+  attempts: (AttemptBrief | AttemptRef)[];
+  quarantine_reason?: string | null;
   last_seen_at?: string | null;
   /** `GET /api/v1/workers/{worker}` only: its live attempts in full. */
   live?: AttemptState[];
@@ -688,11 +796,38 @@ export class RunBook {
 
 // ---- workers (`wh workers`) ----
 
-/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker, §8.2). */
-export function slotsWords(w: Pick<WorkerView, "capacity">): string {
-  const total = w.capacity?.slots_total ?? 0;
-  if (total >= 4294967295) return "no slot limit";
-  return `${w.capacity?.slots_free ?? 0} of ${total} slot${total === 1 ? "" : "s"} free`;
+/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker, §8.2, §18.7). */
+export function slotsWords(w: Pick<WorkerView, "capacity" | "slots" | "charged">): string {
+  const UNLIMITED = 4294967295;
+  if (w.capacity != null) {
+    const total = w.capacity.slots_total;
+    if (total >= UNLIMITED || total === 0) return "no slot limit";
+    return `${w.capacity.slots_free} of ${total} slot${total === 1 ? "" : "s"} free`;
+  }
+  if (w.slots === null) return "no slot limit";
+  if (typeof w.slots === "number") {
+    if (w.slots === 0 || w.slots >= UNLIMITED) return "no slot limit";
+    const free = Math.max(0, w.slots - (w.charged ?? 0));
+    return `${free} of ${w.slots} slot${w.slots === 1 ? "" : "s"} free`;
+  }
+  return "slots unknown";
+}
+
+/** One agent capability in words: `claude-code 2.1.341`, `codex`. Accepts legacy strings too. */
+export function agentCapWords(a: AgentCap | string): string {
+  if (typeof a === "string") return a;
+  const base = [a.app, a.version].filter(Boolean).join(" ");
+  if (a.models && a.models.length > 0) return `${base} (${a.models.join(", ")})`;
+  return base || "agent";
+}
+
+/** Summary line of what a worker runs on: OS/arch, runtimes, agents. */
+export function workerRunsOn(caps: Capabilities | null | undefined): string {
+  if (!caps) return "";
+  const platform = [caps.os, caps.arch].filter(Boolean).join("/");
+  const runtimes = (caps.runtimes ?? []).map((r) => [r.kind, r.version].filter(Boolean).join(" ")).join(", ");
+  const agents = (caps.agents ?? []).map(agentCapWords).join(", ");
+  return [platform, runtimes, agents].filter(Boolean).join(" · ");
 }
 
 /** What a worker is, in words: `this Mac's own`, `a Mac`, `a sandbox`. */

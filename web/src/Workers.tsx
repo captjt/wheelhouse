@@ -22,7 +22,7 @@ import {
 import type { Change } from "./follow";
 import { ago, useClock, useData } from "./live";
 import { fetchV1, since } from "./book";
-import { attemptShort, kindWords, newCommandId, runHref, seenNote, slotsWords, workerSeen, workerTone, type WorkerView } from "./runs";
+import { attemptShort, kindWords, newCommandId, runHref, seenNote, slotsWords, workerRunsOn, workerSeen, workerTone, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
 // The workers runs go to (docs/fleet-v2.md §9.2, §10.3, `wh workers`): on one
@@ -258,7 +258,7 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
   const [asking, setAsking] = useState<WorkerAction | null>(null);
   if (!w) return <div className="worker-detail muted small">{error ?? "Reading…"}</div>;
   const caps = w.capabilities;
-  const runtimes = (caps?.runtimes ?? []).map((r) => [r.kind, r.version].filter(Boolean).join(" ")).join(", ");
+  const runsOn = workerRunsOn(caps);
   const acts = workerActions(w);
   return (
     <div className="worker-detail">
@@ -269,10 +269,10 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
           {w.grant?.trust ? ` · trust ${w.grant.trust}` : ""}
           {w.enrollment && w.kind !== "embedded" ? ` · enrollment ${w.enrollment}` : ""}
         </dd>
-        {caps && (
+        {runsOn && (
           <>
             <dt>runs on</dt>
-            <dd>{[caps.os, runtimes, (caps.agents ?? []).join(", ")].filter(Boolean).join(" · ")}</dd>
+            <dd>{runsOn}</dd>
           </>
         )}
         <dt>heard</dt>
