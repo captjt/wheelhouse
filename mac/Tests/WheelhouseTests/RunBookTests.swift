@@ -742,3 +742,55 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     _ = try await book.pollChanges()
     #expect(book.cursor == "c1.3f9a2c4e5b6d7081.1344")
 }
+
+@Test @MainActor func runBookLoadDocketRunsMergesOlderHistoryWithoutOverwritingFeed() async throws {
+    let feed = try loadFeedFixture()
+    let snap = try #require(feed["snapshot"] as? [[String: Any]])
+    let changes = try #require(feed["changes"] as? [[String: Any]])
+    let snapBody1 = try #require((snap[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let snapBody2 = try #require((snap[1]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let ch0Body = try #require((changes[0]["response"] as? [String: Any])?["body"] as? [String: Any])
+    let items = try #require(snapBody1["items"] as? [[String: Any]])
+    let recentRunObj = try #require(items[0]["object"] as? [String: Any])
+    let recentRunId = try #require(recentRunObj["run"] as? String)
+
+    // An older ended run (>7 days old) not present in the 7-day feed snapshot.
+    let olderEndedRun: [String: Any] = [
+        "run": "11111111111111111111111111111111",
+        "alias": "D-12/r1",
+        "docket": "D-12",
+        "role": ["kind": "agent"],
+        "desired": "run",
+        "status": "ended",
+        "revision": 4,
+        "outcome": "completed",
+        "created_at": "2026-11-01T10:00:00Z",
+        "updated_at": "2026-11-01T10:30:00Z",
+        "attempts": [],
+        "permitted": [],
+    ]
+
+    let mock = MockFeedTransport()
+    try mock.enqueueGet(200, body: snapBody1)
+    try mock.enqueueGet(200, body: snapBody2)
+    try mock.enqueueGet(200, body: ch0Body) // flips recentRun to unreachable at rev 3
+    // Docket history GET returns both the older ended run and an older-observation copy of recentRun.
+    try mock.enqueueGet(200, body: [
+        "runs": [recentRunObj, olderEndedRun],
+        "next": "11111111111111111111111111111111",
+    ])
+
+    let book = RunBook(transport: mock)
+    try await book.syncStep() // snapshot (only 7-day run)
+    try await book.syncStep() // changes (recentRun -> unreachable)
+    #expect(book.runs(for: "D-12").count == 1)
+
+    await book.loadDocketRuns("D-12")
+    let all = book.runs(for: "D-12")
+    #expect(all.count == 2)
+    #expect(all.map(\.alias) == ["D-12/r2", "D-12/r1"])
+    // Feed-held run MUST NOT be overwritten by the docket history GET.
+    #expect(book.run(recentRunId)?.currentAttempt?.observation.isUnreachable == true)
+    #expect(book.docketHasMoreRuns("D-12") == true)
+    #expect(mock.calls.last?.path == "/api/v1/runs?docket=D-12&status=all&limit=200")
+}

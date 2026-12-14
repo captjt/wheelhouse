@@ -898,6 +898,11 @@ struct RunCommandResponse: Hashable, Sendable, Codable {
     let run: RunState
 }
 
+struct RunsListResponse: Hashable, Sendable, Codable {
+    let runs: [RunState]
+    var next: String?
+}
+
 // MARK: - Placement & Explanation models (§18.10)
 
 enum PlacementStage: Hashable, Sendable, Codable {

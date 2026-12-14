@@ -53,6 +53,8 @@ final class RunBook {
     private(set) var cursor: String?
     private(set) var lastSeq: UInt64 = 0
     private(set) var hasSnapshot = false
+    /// Increments each time a snapshot installs so open docket pages re-merge older history.
+    private(set) var snapshotGeneration: UInt64 = 0
     /// True while recovering from 410 `cursor_expired`: nothing stale is shown as actionable.
     private(set) var resnapshotting = false
     private(set) var error: String?
@@ -65,6 +67,8 @@ final class RunBook {
     @ObservationIgnored private var runVersions: [String: Int] = [:]
     /// Per-run version bump strictly when the change feed (snapshot or changes) updates that run.
     @ObservationIgnored private var feedRunVersions: [String: Int] = [:]
+    /// Whether `GET /api/v1/runs?docket=<d>&status=all&limit=200` returned a `next` cursor.
+    @ObservationIgnored private var docketHasMore: [String: Bool] = [:]
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var wakeContinuation: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var pendingWake = false
@@ -100,6 +104,11 @@ final class RunBook {
     /// Runs for a docket, live first then ended, each newest first.
     func runs(for docket: String) -> [RunState] {
         RunState.order(runs.values.filter { $0.docket == docket })
+    }
+
+    func docketHasMoreRuns(_ docket: String) -> Bool {
+        _ = version
+        return docketHasMore[docket] ?? false
     }
 
     /// All non-revoked workers ordered with embedded first, then by label.
@@ -262,6 +271,7 @@ final class RunBook {
         subjectSeq.removeAll()
         runVersions.removeAll()
         feedRunVersions.removeAll()
+        docketHasMore.removeAll()
         cursor = nil
         lastSeq = 0
         hasSnapshot = false
@@ -356,9 +366,11 @@ final class RunBook {
         subjectSeq = stagedSeq
         runVersions = stagedRunVersions
         feedRunVersions = stagedFeedRunVersions
+        docketHasMore.removeAll()
         cursor = snapCursor
         lastSeq = snapCursor.flatMap(Self.cursorSeq) ?? 0
         hasSnapshot = true
+        snapshotGeneration &+= 1
         resnapshotting = false
         error = nil
         bumpVersion()
@@ -535,6 +547,40 @@ final class RunBook {
     }
 
     // MARK: - Detail reads & periodic worker refresh (§21.1, §24.1)
+
+    /// Load a docket's full run history (`status=all&limit=200`) when its page
+    /// opens so runs older than the 7-day feed snapshot still appear. Never
+    /// overwrites subjects already held by the change feed.
+    func loadDocketRuns(_ docket: String) async {
+        let gen = generation
+        let seqsBefore = subjectSeq
+        let path = "/api/v1/runs?docket=\(Self.queryEncode(docket))&status=all&limit=200"
+        guard let res = try? await transport.get(path, longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let page = try? JSONDecoder().decode(RunsListResponse.self, from: res.data),
+              gen == generation
+        else { return }
+        var changed = false
+        for r in page.runs {
+            let key = "run:\(r.run)"
+            if subjectSeq[key] != nil || (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) {
+                continue
+            }
+            if let existing = runs[r.run] {
+                if existing == r || existing.revision > r.revision { continue }
+            }
+            runs[r.run] = r
+            runVersions[r.run, default: 0] += 1
+            changed = true
+        }
+        let hasMore = page.next != nil
+        if docketHasMore[docket] != hasMore {
+            docketHasMore[docket] = hasMore
+            changed = true
+        }
+        if changed { bumpVersion() }
+    }
 
     /// Read one run in full (`GET /api/v1/runs/{run}`), including its M3
     /// placement `Explanation` and `allocations`.

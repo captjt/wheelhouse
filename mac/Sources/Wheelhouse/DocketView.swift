@@ -234,6 +234,8 @@ struct DocketView: View {
         // Again when this docket changes (an event names it, or its line in
         // the hub's state changed), and only then: not for another's.
         .task(id: "\(id) \(store.changes(of: id))") { loader.load(id, hub: store.hub, epoch: store.epoch) }
+        // Load full run history (up to 200) for this docket so runs older than the 7-day feed snapshot appear.
+        .task(id: "\(id):\(store.runBook.snapshotGeneration)") { await store.runBook.loadDocketRuns(id) }
         // While the Listener reads a call, look again now and then: it can take minutes.
         .task(id: page?.calls?.contains(where: \.reading) == true) {
             guard page?.calls?.contains(where: \.reading) == true else { return }

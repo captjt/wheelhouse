@@ -38,6 +38,7 @@ struct RunsSection: View {
 
     var body: some View {
         let runs = store.runBook.runs(for: d.id)
+        let hasMore = store.runBook.docketHasMoreRuns(d.id)
         if !runs.isEmpty {
             let live = runs.filter { $0.status != .ended }
             let ended = runs.filter { $0.status == .ended }
@@ -77,8 +78,17 @@ struct RunsSection: View {
                     .buttonStyle(.link)
                     .font(.system(size: 12))
                 }
+
+                if hasMore && (showAllEnded || hidden == 0) {
+                    Text("The newest 200 runs. wh run ls --docket \(d.id) --all lists every one.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.muted)
+                }
             }
             .id("runs")
+            .onChange(of: d.id) { _, _ in
+                showAllEnded = false
+            }
         }
     }
 
