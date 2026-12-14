@@ -1429,3 +1429,78 @@ fn v18_silent_worker_is_skipped_until_it_exchanges_again() {
         assert!(!facts(&core).links.get(&w1).unwrap().offer_silent, "new exchange clears offer_silent");
     }
 }
+
+/// S1 (r2-S1): an A3w `withdrawn` attempt is never treated as a row-0 decline;
+/// row 0 covers only a worker's `Declined` or `PrepareFailed` event.
+#[test]
+fn withdrawn_attempt_is_not_a_row0_decline() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w = host(&mut core, 0xb7, "mbp", 4, &["acme/api"]);
+    core.runs.since.remove(&w);
+    core.workers.seen_now(w);
+
+    let run = queued(&mut core, git("acme/api", auto()), "d7000000000000000000000000000007");
+    place(&mut core, run).unwrap();
+    clock.advance(10_000);
+    assert_eq!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap(), vec![run]);
+
+    let r = run_of(&core, run);
+    let dec = declined(core.store.conn(), &r, &clock.wall()).unwrap();
+    assert!(dec.is_empty(), "A3w withdrawal must not become a row-0 decline: {dec:?}");
+}
+
+/// S4 (r2-S4): after a control-plane restart (`Runs` and `Links` fresh, so
+/// `offer_queued` is empty), V18's boot rule measures pending Offers from
+/// `boot_ms`: a worker that has not exchanged since boot loses its pending
+/// Offer at `boot + offer_unacked_after`, while one that has exchanged since
+/// boot keeps its Offer.
+#[test]
+fn v18_boot_rule_withdraws_pending_offer_for_silent_worker_after_restart() {
+    let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
+    let mut core = at::core();
+    core.clock = clock.clone();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+    let w_quiet = host(&mut core, 0xb8, "quiet", 4, &["acme/api"]);
+    let w_back = host(&mut core, 0xb9, "back", 4, &["acme/api"]);
+    core.runs.since.remove(&w_quiet);
+    core.runs.since.remove(&w_back);
+    core.workers.seen_now(w_quiet);
+    core.workers.seen_now(w_back);
+
+    // Place one auto run onto each worker before the simulated restart.
+    core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w_back.hex()]).unwrap();
+    let run_quiet = queued(&mut core, git("acme/api", auto()), "d8000000000000000000000000000008");
+    place(&mut core, run_quiet).unwrap();
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [w_back.hex()]).unwrap();
+    core.store.conn().execute("UPDATE exec_workers SET state = 'draining' WHERE worker_id = ?1", [w_quiet.hex()]).unwrap();
+    let run_back = queued(&mut core, git("acme/api", auto()), "d9000000000000000000000000000009");
+    place(&mut core, run_back).unwrap();
+    core.store.conn().execute("UPDATE exec_workers SET state = 'active' WHERE worker_id = ?1", [w_quiet.hex()]).unwrap();
+
+    // Simulate a control-plane restart at t + 5 s: fresh `Runs` (empty `offer_queued`)
+    // and fresh `Links` whose `boot_ms` is t + 5 s.
+    clock.advance(5_000);
+    core.runs = Runs::default();
+    core.workers = crate::control::worker_api::Links::with_clock(clock.clone());
+
+    // `w_back` exchanges after boot (without acking the Offer yet); `w_quiet` never does.
+    clock.advance(1_000);
+    core.workers.seen_now(w_back);
+
+    // At boot + 9.999 s: neither is withdrawn yet.
+    clock.advance(8_999);
+    assert!(withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap().is_empty());
+
+    // At boot + 10.000 s: `w_quiet`'s pending Offer is withdrawn by the boot rule,
+    // while `w_back`'s Offer stays Offered because it exchanged since boot.
+    clock.advance(1);
+    let moved = withdraw_with(&mut core, clock.as_ref(), &Settings::now()).unwrap();
+    assert_eq!(moved, vec![run_quiet], "only the worker silent since boot is withdrawn");
+    let a_quiet = cs::attempt(core.store.conn(), AttemptRef { run: run_quiet, n: 1 }).unwrap().unwrap();
+    assert_eq!((a_quiet.phase, a_quiet.outcome, a_quiet.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+    let a_back = cs::attempt(core.store.conn(), AttemptRef { run: run_back, n: 1 }).unwrap().unwrap();
+    assert_eq!(a_back.phase, AttemptPhase::Offered, "worker that exchanged since boot keeps its Offer");
+}

@@ -962,15 +962,6 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
     let mut out = Vec::new();
     for (n, worker, reason, ended) in rows {
         let Ok(w) = WorkerId::parse(&worker) else { continue };
-        let parsed_reason = reason.as_deref().and_then(|x| cs::parse(x).ok());
-        // V18: a worker whose unacked offer was just withdrawn (A3w) is still
-        // inside the 30 s staleness window; treat it as a transient row-0 skip
-        // so the same pass places the run onto another healthy worker instead
-        // of looping back to the silent worker.
-        if parsed_reason == Some(ReasonCode::Withdrawn) {
-            out.push(scheduler::Declined { worker: w, reason: ReasonCode::Withdrawn, permanent: false, ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)) });
-            continue;
-        }
         let stream = admit::stream_key(&wire::Stream::Attempt { attempt: AttemptRef { run: r.run_id, n } });
         let bytes: Option<String> = c
             .query_row(
@@ -985,7 +976,12 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
             Some(_) => false,
             None => continue,
         };
-        out.push(scheduler::Declined { worker: w, reason: parsed_reason.unwrap_or(ReasonCode::Declined), permanent, ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)) });
+        out.push(scheduler::Declined {
+            worker: w,
+            reason: reason.as_deref().and_then(|x| cs::parse(x).ok()).unwrap_or(ReasonCode::Declined),
+            permanent,
+            ago_ms: ended.as_deref().map_or(0, |e| ms_between(e, now)),
+        });
     }
     Ok(out)
 }
@@ -1044,16 +1040,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             if pending_offer {
                 let (queued_mono, queued_seq) = core.runs.offer_queued.get(&me).copied().unwrap_or((boot_mono, 0));
                 let age_ms = now_mono.saturating_sub(queued_mono);
-                let exchanged_since = core.workers.exchange_seq(w) > queued_seq || {
-                    #[cfg(test)]
-                    {
-                        core.runs.since.get(&w).is_some_and(|&since_ms| since_ms < age_ms)
-                    }
-                    #[cfg(not(test))]
-                    {
-                        false
-                    }
-                };
+                let exchanged_since = core.workers.exchange_seq(w) > queued_seq;
                 if !exchanged_since && age_ms >= unacked_limit {
                     due.push((me, w, label, "which didn't answer the offer".to_string()));
                     v18_workers.push((me, w, queued_seq));
