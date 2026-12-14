@@ -266,14 +266,6 @@ impl Drop for Answering {
     }
 }
 
-/// How many prompts are waiting in `block`: Rex's live `program_status` read
-/// carries every record (root and subagents), so a stale mirror must not
-/// inflate the count; Herdr's `hc get` keeps only the root record, so the
-/// mirror's count stays as a floor there.
-fn waiting_count(block: &str, live: usize, mirrored: usize) -> usize {
-    if runtime::of(block) == runtime::Kind::Herdr { live.max(mirrored) } else { live }
-}
-
 /// Approve (`true`) or deny (`false`) the prompt on a docket's agent: from
 /// this Mac, or (`via`) from a peer's hub that may answer it.
 pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
@@ -323,8 +315,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     if !plain(live_msg.as_deref()) {
         bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in {where_}.");
     }
-    let live = records.iter().filter(|r| r.state == "blocked").count();
-    let waiting = waiting_count(&block, live, mirrored);
+    let waiting = records.iter().filter(|r| r.state == "blocked").count().max(mirrored);
     if waiting > 1 {
         bail!("{waiting} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
     }
@@ -538,17 +529,5 @@ mod tests {
         // A long option wrapped onto a line further in is still that option.
         let wrapped = agy("command").replace("(Persist to settings.json)", "\n     (Persist to settings.json)");
         assert_eq!(agy_keys(&wrapped), tool);
-    }
-
-    #[test]
-    fn waiting_count_uses_live_records_for_rex_and_mirror_floor_for_herdr() {
-        // Rex's live program_status carries root and subagent records: a stale
-        // mirror with 2 blocked prompts must not block an approval when only 1
-        // prompt is live.
-        assert_eq!(waiting_count("block:builder-2", 1, 2), 1);
-        assert_eq!(waiting_count("block:builder-2", 2, 1), 2);
-        // Herdr's `hc get` omits subagent records, so the mirror stays as a floor.
-        assert_eq!(waiting_count("herdr:t2", 1, 2), 2);
-        assert_eq!(waiting_count("herdr:t2", 2, 1), 2);
     }
 }
