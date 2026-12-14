@@ -25,6 +25,7 @@ import {
   sendRotateInvite,
   workerAttemptItems,
 } from "../src/enroll.ts";
+import { attentionShown, fleetAttentionTarget } from "../src/evidence.ts";
 import { addEvent, affects, emptyChange, isEmpty, merge } from "../src/follow.ts";
 import {
   buildRawRunSpec,
@@ -578,4 +579,85 @@ test("host pool validation, PUT/DELETE bodies, stale_revision and invalid_state,
   assert.match(offerText, /linux\/x86_64/);
   assert.match(offerText, /claude-code/);
   assert.match(offerText, /tools: git, rust/);
+});
+
+// ---- Inbox fleet attention items (M3-F, §24.2) ----
+
+test("Inbox fleet attention items open the run or worker and never collapse distinct fleet alerts", () => {
+  const wId = mbpWorker.worker;
+  const quarantinedWorker = {
+    docket: null,
+    title: "mbp",
+    kind: "worker",
+    worker: wId,
+    text: "Worker mbp is quarantined (cloned key): revoke it, then on each machine run wh worker leave --new-key and enroll it on its own",
+    actions: ["wh workers revoke mbp --reason TEXT", "wh worker leave --new-key"],
+  };
+  const stoppedAttempt = {
+    docket: null,
+    title: "mbp",
+    kind: "fleet",
+    check: "stopped_streams",
+    subject: `worker:${wId}`,
+    text: "mbp's events for D-12/r2.1 stopped at a conflict: that attempt is quarantined",
+    actions: ["wh run show D-12/r2.1; then inspect mbp"],
+  };
+  const stoppedAttempt2 = {
+    docket: null,
+    title: "mbp",
+    kind: "fleet",
+    check: "stopped_streams",
+    subject: `worker:${wId}`,
+    text: "mbp's events for D-14/r1.1 stopped at a conflict: that attempt is quarantined",
+    actions: ["wh run show D-14/r1.1; then inspect mbp"],
+  };
+  const stuckRotation = {
+    docket: null,
+    title: "fleet",
+    kind: "fleet",
+    check: "rotation",
+    subject: null,
+    text: "Rotation to studio stopped: signed refusal",
+    actions: ["wh worker status"],
+  };
+  const dupRex = {
+    docket: null,
+    title: "fleet",
+    kind: "fleet",
+    check: "duplicate_rex",
+    subject: null,
+    text: "studio and mbp report the same Rex (host 3f1c2b7a): one driver per Rex",
+    actions: ["wh workers revoke mbp --reason TEXT"],
+  };
+
+  // All 5 stay distinct in attentionShown
+  const shown = attentionShown([quarantinedWorker, stoppedAttempt, stoppedAttempt2, stuckRotation, dupRex, dupRex], []);
+  assert.equal(shown.length, 5, "distinct fleet alerts stay separate while exact duplicates collapse");
+
+  // Quarantined worker opens Settings › Workers › <id>
+  assert.deepEqual(fleetAttentionTarget(quarantinedWorker), {
+    href: `/settings/workers/${wId}`,
+    primaryLabel: "Open worker",
+  });
+
+  // Stopped stream on an attempt opens the run AND offers Open worker
+  assert.deepEqual(fleetAttentionTarget(stoppedAttempt), {
+    href: "/d/D-12/run/r2",
+    primaryLabel: "Inspect run",
+    workerHref: `/settings/workers/${wId}`,
+    runAlias: "D-12/r2.1",
+  });
+
+  // Stuck rotation and duplicate Rex open Settings › Workers
+  assert.deepEqual(fleetAttentionTarget(stuckRotation), {
+    href: "/settings/workers",
+    primaryLabel: "Open workers",
+  });
+  assert.deepEqual(fleetAttentionTarget(dupRex), {
+    href: "/settings/workers",
+    primaryLabel: "Open workers",
+  });
+
+  // Non-fleet attention returns null
+  assert.equal(fleetAttentionTarget({ kind: "quarantined", text: "D-1/r1 stalled" }), null);
 });

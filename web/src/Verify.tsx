@@ -454,6 +454,9 @@ export function AttentionIcon({ kind, size = 14 }: { kind: string; size?: number
       return wrap("word", <IconCheck size={size} />);
     case "quarantined":
       return wrap("quarantined", <IconPause size={size} />);
+    case "worker":
+    case "fleet":
+      return wrap("fleet", <IconX size={size} />);
     case "prompt":
       return <LiveIcon state="blocked" size={size} />;
     default:

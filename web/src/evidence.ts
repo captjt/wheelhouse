@@ -73,6 +73,17 @@ export function independence(v: Pick<VerdictView, "independent">): string | null
 /** An ask the Inbox shows, as far as attention needs to know. */
 export type AskKey = { docket: string; kind: string };
 
+/** Stable deduplication key for an attention item (quarantined runs, workers, and fleet checks). */
+export function attentionKey(a: Pick<Attention, "docket" | "title" | "kind" | "run" | "worker" | "check" | "subject" | "text">): string {
+  const parts = [a.docket ?? a.title, a.kind];
+  if (a.run) parts.push(a.run);
+  if (a.worker) parts.push(a.worker);
+  if (a.check) parts.push(a.check);
+  if (a.subject) parts.push(a.subject);
+  if (a.kind === "fleet" && a.text) parts.push(a.text);
+  return parts.join(":");
+}
+
 /**
  * Attention that isn't already an ask: a Review that needs you is in the
  * Inbox as its review, and a Build's blocked or failed agent as that agent.
@@ -83,10 +94,46 @@ export function attentionShown(att: Attention[] | null | undefined, asks: AskKey
   return (att ?? []).filter((a) => {
     if (a.kind === "review" && (has(a.docket, ["review"]) || has(a.title, ["review"]))) return false;
     if (a.kind === "build" && has(a.docket, ["blocked", "error", "review"])) return false;
-    // A quarantined item is its run's: two on one docket are two items.
-    const k = `${a.docket ?? a.title}:${a.kind}${a.run ? `:${a.run}` : ""}`;
+    const k = attentionKey(a);
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
   });
+}
+
+/** Where a fleet or worker attention item opens (run detail or Settings › Workers). */
+export type FleetAttentionTarget = {
+  /** Primary route path without `#` (e.g. `/d/D-12/run/r2` or `/settings/workers/<id>`). */
+  href: string;
+  primaryLabel: string;
+  /** Optional secondary route to the worker when the primary opens a run. */
+  workerHref?: string;
+  runAlias?: string;
+};
+
+/** Extract the run or worker route for M3-F's fleet and quarantined-worker attention items (§24.2). */
+export function fleetAttentionTarget(a: Pick<Attention, "kind" | "worker" | "subject" | "actions" | "text">): FleetAttentionTarget | null {
+  if (a.kind !== "worker" && a.kind !== "fleet") return null;
+  const workerId = a.worker || (a.subject?.startsWith("worker:") ? a.subject.slice("worker:".length) : null);
+  const workerHref = workerId ? `/settings/workers/${encodeURIComponent(workerId)}` : "/settings/workers";
+  if (a.kind === "fleet") {
+    const fromAction = (a.actions ?? []).map((x) => x.match(/wh run show ([A-Za-z0-9_-]+\/r\d+(?:\.\d+)?)/)?.[1]).find(Boolean);
+    const fromText = a.text?.match(/\b([A-Za-z0-9_-]+\/r\d+(?:\.\d+)?)\b/)?.[1];
+    const alias = fromAction ?? fromText ?? null;
+    if (alias) {
+      const i = alias.indexOf("/");
+      const docket = alias.slice(0, i);
+      const runN = alias.slice(i + 1).split(".")[0];
+      return {
+        href: `/d/${docket}/run/${runN}`,
+        primaryLabel: "Inspect run",
+        workerHref: workerId ? workerHref : undefined,
+        runAlias: alias,
+      };
+    }
+  }
+  return {
+    href: workerHref,
+    primaryLabel: workerId ? "Open worker" : "Open workers",
+  };
 }

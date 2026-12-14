@@ -18,7 +18,7 @@ import {
 } from "./api";
 import { atName, composeToast, type ComposeResult } from "./compose";
 import { AttentionIcon } from "./Verify";
-import { attentionShown } from "./evidence";
+import { attentionKey, attentionShown, fleetAttentionTarget } from "./evidence";
 import {
   ReviewActions,
   RiskChip,
@@ -332,8 +332,8 @@ const QUARANTINED_ACTIONS: { label: string; action?: Action }[] = [
   { label: "Mark lost", action: "mark_lost" },
 ];
 
-/** An attention item's key in the list: a quarantined one is its run's (two on one docket are two items). */
-const attKey = (a: Pick<Attention, "docket" | "title" | "kind" | "run">) => `at:${a.docket ?? a.title}:${a.kind}${a.run ? `:${a.run}` : ""}`;
+/** An attention item's key in the list: quarantined runs, workers and fleet checks stay distinct. */
+const attKey = (a: Pick<Attention, "docket" | "title" | "kind" | "run" | "worker" | "check" | "subject" | "text">) => `at:${attentionKey(a)}`;
 
 function firstLine(s?: string) {
   return s
@@ -1294,19 +1294,17 @@ export function InboxView() {
   const attRow = (a: Attention) => {
     const k = attKey(a);
     const d = a.docket ? hub.byId.get(a.docket) : undefined;
+    const fleetTarget = fleetAttentionTarget(a);
+    const fallbackHref = fleetTarget?.href ?? a.href ?? "/reviews";
     return (
       <a
         key={k}
         data-inbox={k}
         className={`inbox-item att-item att-kind-${a.kind}${currentKey === k ? " sel" : ""}`}
-        href={
-          a.docket
-            ? `#/d/${a.docket}`
-            : `#${a.href ?? "/reviews"}`
-        }
+        href={a.docket ? `#/d/${a.docket}` : `#${fallbackHref}`}
         onClick={(e) => {
           e.preventDefault();
-          if (!a.docket) return go(a.href ?? "/reviews");
+          if (!a.docket) return go(fallbackHref);
           if (
             window.matchMedia("(max-width: 760px)").matches ||
             !d
@@ -1398,6 +1396,34 @@ export function InboxView() {
                 if (!p) return <span className="inbox-stale-note att-run-there">Wheelhouse can't tell which prompt this is: answer it in Rex.</span>;
                 return <PromptCard key={`${p.binding}:${p.generation}`} p={p} row />;
               })()}
+            {fleetTarget && (
+              <span className="inbox-actions att-run-actions">
+                <button
+                  type="button"
+                  className="btn btn-small btn-primary"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    go(fleetTarget.href);
+                  }}
+                >
+                  {fleetTarget.primaryLabel}
+                </button>
+                {fleetTarget.workerHref && (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      go(fleetTarget.workerHref!);
+                    }}
+                  >
+                    Open worker
+                  </button>
+                )}
+              </span>
+            )}
         </span>
       </a>
     );

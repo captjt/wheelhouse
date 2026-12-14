@@ -281,8 +281,9 @@
   background: var(--hover);
 }
 
-/* The Inbox's quarantined run: its icon, and Inspect, Retry and Mark lost. */
-.att-quarantined {
+/* The Inbox's quarantined run and fleet attention items: icons and actions. */
+.att-quarantined,
+.att-fleet {
   color: var(--error);
   background: var(--danger-tint);
 }
