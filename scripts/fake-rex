@@ -401,64 +401,70 @@ case "${1:-}" in
     # Each pane's records go out as status events too, as Rex sends them,
     # since the hub reads a pane it knows only from its events; and a pane
     # whose foreground process changed (an exec, an exit) says so.
-    if [ "$(q '$w.down // false')" = true ]; then
+    snap=$(q '$w')
+    if [ "$(jq -c '.down // false' <<<"$snap")" = true ]; then
       echo "simulated rex server down" >&2
       exit 1
     fi
-    restarts=$(q '$w.restarts // 0')
-    blocks_q='[($w.sessions // [])[] as $s | $s.windows[].blocks[] | {key: .block_id, value: $s.session_id}] | from_entries'
-    prev_blocks=$(q "$blocks_q")
-    prev_ev_seq=$(q '$w.block_event_seq // 0')
-    prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
-    procs='[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: {name: .process, pid: .pid, cwd: .cwd}}] | from_entries'
-    prev_procs=$(q "$procs")
+    restarts=$(jq -c '.restarts // 0' <<<"$snap")
+    blocks_q='[(.sessions // [])[] as $s | $s.windows[].blocks[] | {key: .block_id, value: $s.session_id}] | from_entries'
+    prev_blocks=$(jq -c "$blocks_q" <<<"$snap")
+    prev_ev_seq=$(jq -c '.block_event_seq // 0' <<<"$snap")
+    prev_ids=$(jq -c '[(.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries' <<<"$snap")
+    procs='[(.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: {name: .process, pid: .pid, cwd: .cwd}}] | from_entries'
+    prev_procs=$(jq -c "$procs" <<<"$snap")
     last=$(md5 -q "$world" 2>/dev/null || true)
     while kill -0 "$PPID" 2>/dev/null; do
-      if [ "$(q '$w.down // false')" = true ]; then
-        echo "simulated rex server down" >&2
-        exit 1
-      fi
-      [ "$(q '$w.restarts // 0')" = "$restarts" ] || exit 0
+      [ -e "$world" ] || exit 0
       now=$(md5 -q "$world" 2>/dev/null || true)
       if [ "$now" != "$last" ]; then
         last=$now
+        snap=$(q '$w')
+        if [ "$(jq -c '.down // false' <<<"$snap")" = true ]; then
+          echo "simulated rex server down" >&2
+          exit 1
+        fi
+        [ "$(jq -c '.restarts // 0' <<<"$snap")" = "$restarts" ] || exit 0
         echo '{"type":"session_world_changed"}'
         # Real Rex emits block_created and block_closed as panes open and
         # close: replay logged events (even within one 400 ms poll), plus
         # any block IDs added or removed by direct world edits (review r4 B1).
-        q '($w.block_events // [])[] | select(.seq > $since)
-          | {type: "session_event", payload: {session_id: .session_id, event: {type: .type, payload: {block_id: .block_id}}}}' --argjson since "$prev_ev_seq"
-        q '([($w.block_events // [])[] | select(.seq > $since) | select(.type == "block_created") | .block_id]) as $logged
-          | ($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+        # Every query and prev_* update reads the same atomic $snap so an edit
+        # right after block_created is never lost between reads.
+        jq -c '(.block_events // [])[] | select(.seq > $since)
+          | {type: "session_event", payload: {session_id: .session_id, event: {type: .type, payload: {block_id: .block_id}}}}' \
+          --argjson since "$prev_ev_seq" <<<"$snap"
+        jq -c '([(.block_events // [])[] | select(.seq > $since) | select(.type == "block_created") | .block_id]) as $logged
+          | (.sessions // [])[] as $s | $s.windows[].blocks[] as $b
           | select(($prev[$b.block_id] == null) and (($logged | index($b.block_id)) == null))
           | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_created", payload: {block_id: $b.block_id}}}}' \
-          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks"
-        q '([($w.block_events // [])[] | select(.seq > $since) | select(.type == "block_closed") | .block_id]) as $logged
-          | ([($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: true}] | from_entries) as $cur
-          | ($prev | to_entries[]) | select(($cur[.key] == null) and (($logged | index(.key)) == null))
-          | {type: "session_event", payload: {session_id: .value, event: {type: "block_closed", payload: {block_id: .key}}}}' \
-          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks"
-        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks" <<<"$snap"
+        jq -c '([(.block_events // [])[] | select(.seq > $since) | select(.type == "block_closed") | .block_id]) as $logged
+          | ([(.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: true}] | from_entries) as $cur
+          | ($prev | to_entries[]) | .key as $k | select(($cur[$k] == null) and (($logged | index($k)) == null))
+          | {type: "session_event", payload: {session_id: .value, event: {type: "block_closed", payload: {block_id: $k}}}}' \
+          --argjson since "$prev_ev_seq" --argjson prev "$prev_blocks" <<<"$snap"
+        jq -c '(.sessions // [])[] as $s | $s.windows[].blocks[] as $b
           | ([($b.records // [])[] | (.id // "")]) as $cur
           | (($prev[$b.block_id] // []) - $cur) as $gone
           | select(($gone | length) > 0)
           | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
               block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "program_status_removed",
-              payload: {ids: $gone}}}}}' --argjson prev "$prev_ids"
-        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b | $b.records[]? |
+              payload: {ids: $gone}}}}}' --argjson prev "$prev_ids" <<<"$snap"
+        jq -c '(.sessions // [])[] as $s | $s.windows[].blocks[] as $b | $b.records[]? |
           {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
             block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "program_status_changed",
-            payload: {id: (.id // ""), record: .}}}}}'
-        q '($w.sessions // [])[] as $s | $s.windows[].blocks[] as $b
+            payload: {id: (.id // ""), record: .}}}}}' <<<"$snap"
+        jq -c '(.sessions // [])[] as $s | $s.windows[].blocks[] as $b
           | {name: $b.process, pid: $b.pid, cwd: $b.cwd} as $now
           | select($prev[$b.block_id] != $now)
           | {type: "session_event", payload: {session_id: $s.session_id, event: {type: "block_event", payload: {
               block_id: $b.block_id, creator_name: "com.superlogical.terminal", name: "process_changed",
-              payload: {foreground: ($now | with_entries(select(.value != null)))}}}}}' --argjson prev "$prev_procs"
-        prev_blocks=$(q "$blocks_q")
-        prev_ev_seq=$(q '$w.block_event_seq // 0')
-        prev_ids=$(q '[($w.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries')
-        prev_procs=$(q "$procs")
+              payload: {foreground: ($now | with_entries(select(.value != null)))}}}}}' --argjson prev "$prev_procs" <<<"$snap"
+        prev_blocks=$(jq -c "$blocks_q" <<<"$snap")
+        prev_ev_seq=$(jq -c '.block_event_seq // 0' <<<"$snap")
+        prev_ids=$(jq -c '[(.sessions // [])[] | .windows[].blocks[] | {key: .block_id, value: [(.records // [])[] | (.id // "")]}] | from_entries' <<<"$snap")
+        prev_procs=$(jq -c "$procs" <<<"$snap")
       fi
       sleep 0.4
     done

@@ -702,10 +702,43 @@ fn r5_b1_fake_rex_emits_block_created_and_block_closed_for_short_lived_pane() {
             }
         }
     }
+    // Also cover a direct world edit removing an existing block (no `.block_events` entry).
+    world.edit(|w| {
+        w["sessions"][0]["windows"].as_array_mut().unwrap().push(json!({
+            "window_id": "window:ed",
+            "label": "ed",
+            "blocks": [{ "block_id": "block:direct", "label": "ed", "cwd": "/", "process": "claude", "records": [] }]
+        }));
+    });
+    let mut saw_direct_created = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && !saw_direct_created {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            let inner = &v["payload"]["event"];
+            if inner["payload"]["block_id"].as_str() == Some("block:direct") && inner["type"].as_str() == Some("block_created") {
+                saw_direct_created = true;
+            }
+        }
+    }
+    world.edit(|w| {
+        w["sessions"][0]["windows"].as_array_mut().unwrap().clear();
+    });
+    let mut saw_direct_closed = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && !saw_direct_closed {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            let inner = &v["payload"]["event"];
+            if inner["payload"]["block_id"].as_str() == Some("block:direct") && inner["type"].as_str() == Some("block_closed") {
+                saw_direct_closed = true;
+            }
+        }
+    }
     let _ = ev.kill();
     let _ = ev.wait();
     assert!(saw_created, "fake-rex events must emit block_created for {block}");
     assert!(saw_closed, "fake-rex events must emit block_closed for {block}");
+    assert!(saw_direct_created, "fake-rex events must emit block_created for direct world edit");
+    assert!(saw_direct_closed, "fake-rex events must emit block_closed for direct world edit");
 }
 
 /// S2 (review r4): when a world goes away while `fake-rex` waits on its lock,
