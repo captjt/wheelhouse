@@ -258,6 +258,11 @@
 .worker-detail {
   padding: 2px 12px 10px;
 }
+.worker-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
 .worker-attempts {
   margin-top: 8px;
 }

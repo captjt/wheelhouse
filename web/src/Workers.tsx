@@ -1,48 +1,80 @@
-import { useReducer, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import {
+  canEditGrant,
+  canRotateWorker,
+  diskWords,
   elsewhereWords,
-  enrollCommand,
+  grantAskFrom,
+  grantProblem,
   inviteProblem,
   inviteStep,
   inviteWords,
+  linkSummary,
   ROLES,
+  rotateCommand,
+  runtimeSummary,
+  sendGrantCommand,
   sendInvite,
+  sendRotateInvite,
   sendWorkerCommand,
   TTLS,
   workerActions,
   workerActionView,
+  workerAttemptItems,
   workerCommandReady,
   workerDoneWords,
   type Elsewhere,
+  type GrantAsk,
+  type Invited,
   type InviteEvent,
   type InviteStep,
   type WorkerAction,
   type WorkerSent,
 } from "./enroll";
 import type { Change } from "./follow";
-import { ago, useClock, useData } from "./live";
-import { fetchV1, since } from "./book";
+import { ago, useClock, useData, useHub } from "./live";
+import { fetchV1, runBook, since, usePools, useWorkers } from "./book";
 import { attemptShort, kindWords, newCommandId, runHref, seenNote, slotsWords, workerRunsOn, workerSeen, workerTone, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
-// The workers runs go to (docs/fleet-v2.md §9.2, §10.3, `wh workers`): on one
-// Mac, its own; with more, each Mac invited here. It sits in Settings beside
-// Runtimes, where the app keeps the terminals agents run in: a worker is
-// where those runs go. An invite, a drain, an undrain and a revoke are asked
-// here, and the runs another control plane placed on this Mac are listed.
+// The workers runs go to (docs/fleet-v2.md §9.2, §10.3, §19.2–§19.4, §23.2,
+// §24.2): full WorkerView (pools, labels, slots, backend, link, attempts),
+// grant editing, key rotation by invite, drain, undrain, revoke, and invite
+// with pools and labels. Backed by RunBook's change feed with a 10 s detail
+// refresh for live capacity and link stats (§21.1).
 
 /** A worker's live attempts change with its runs: their `run` events, and the stream reopening. */
-const followRuns = (c: Change) => c.runs.size > 0;
+const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 
-/** How often a worker's view is read when nothing happens: its observation ages (unreachable past 30 s). */
-const EVERY = 30_000;
+/** How often a detail view refreshes live capacity/link stats (§21.1). */
+const DETAIL_EVERY = 10_000;
+const ELSEWHERE_EVERY = 30_000;
 
-export function WorkersSection() {
+export function WorkersSection({ initialWorker }: { initialWorker?: string }) {
   useClock();
-  const { data, error, reload } = useData<{ workers: WorkerView[] }>("/api/v1/workers", followRuns, { every: EVERY });
-  const [open, setOpen] = useState<string | null>(null);
+  const { workers: feedWorkers, resyncing, error: feedError, reload: reloadFeed } = useWorkers();
+  const { pools: feedPools } = usePools();
+  // Fallback read when feed hasn't populated yet or hub doesn't serve the feed.
+  const { data: legacyData, error: legacyError, reload: reloadLegacy } = useData<{ workers: WorkerView[] }>(
+    feedWorkers === undefined && !resyncing ? "/api/v1/workers" : null,
+    followRuns,
+    { every: DETAIL_EVERY },
+  );
+  const [open, setOpen] = useState<string | null>(initialWorker ?? null);
   const [invite, dispatch] = useReducer(inviteStep, { at: "closed" } as InviteStep);
-  const workers = data?.workers ?? [];
+
+  useEffect(() => {
+    if (initialWorker) setOpen(initialWorker);
+  }, [initialWorker]);
+
+  const workers = feedWorkers ?? legacyData?.workers;
+  const error = feedError ?? legacyError;
+  const hostPoolNames = (feedPools ?? []).filter((p) => p.kind === "host").map((p) => p.name);
+  const reloadAll = () => {
+    reloadFeed();
+    reloadLegacy();
+  };
+
   return (
     <section className="set-section" id="set-workers">
       <div className="set-head">
@@ -59,22 +91,32 @@ export function WorkersSection() {
         <InviteFlow
           step={invite}
           dispatch={dispatch}
+          hostPools={hostPoolNames}
           onDone={() => {
             dispatch({ e: "done" });
-            reload();
+            reloadAll();
           }}
         />
       )}
-      {error && !data ? (
+      {resyncing ? (
+        <p className="muted small">Syncing workers from the hub…</p>
+      ) : error && !workers ? (
         <div className="set-err">{error}</div>
-      ) : !data ? (
+      ) : !workers ? (
         <p className="muted small">Reading the workers…</p>
       ) : workers.length === 0 ? (
         <p className="muted small">No workers yet: this hub's own starts when it does.</p>
       ) : (
         <ul className="worker-list">
           {workers.map((w) => (
-            <WorkerRow key={w.worker} w={w} open={open === w.worker} onToggle={() => setOpen(open === w.worker ? null : w.worker)} onChanged={reload} />
+            <WorkerRow
+              key={w.worker}
+              w={w}
+              hostPools={hostPoolNames}
+              open={open === w.worker}
+              onToggle={() => setOpen(open === w.worker ? null : w.worker)}
+              onChanged={reloadAll}
+            />
           ))}
         </ul>
       )}
@@ -83,21 +125,24 @@ export function WorkersSection() {
   );
 }
 
-// ---- the invite (§10.3 step 1) -------------------------------------------------
+// ---- the invite (§10.3 step 1, §19.4 pools & labels) --------------------------
 
-/**
- * Invite another Mac: its name, the projects and roles it may run, how long
- * the code works. The code is shown once, here, with the control key's
- * fingerprint and what to run on that Mac; Done drops it for good.
- */
-function InviteFlow({ step, dispatch, onDone }: { step: InviteStep; dispatch: (e: InviteEvent) => void; onDone: () => void }) {
-  // One invite per press: a second click before the button greys out makes none.
+function InviteFlow({
+  step,
+  dispatch,
+  hostPools,
+  onDone,
+}: {
+  step: InviteStep;
+  dispatch: (e: InviteEvent) => void;
+  hostPools: string[];
+  onDone: () => void;
+}) {
   const sending = useRef(false);
   const make = async () => {
     if (step.at !== "form" || sending.current) return;
     const ask = step.ask;
     dispatch({ e: "send" });
-    // A bad ask stays on the form with why (the step says it), and nothing is sent.
     if (inviteProblem(ask)) return;
     sending.current = true;
     const r = await sendInvite(fetchV1, ask).finally(() => (sending.current = false));
@@ -109,6 +154,7 @@ function InviteFlow({ step, dispatch, onDone }: { step: InviteStep; dispatch: (e
   const busy = step.at === "sending";
   const error = step.at === "form" ? step.error : null;
   const set = (patch: Partial<typeof ask>) => dispatch({ e: "edit", ask: { ...ask, ...patch } });
+  const chosenPools = ask.pools ?? [];
   const onEnter = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.nativeEvent.isComposing) void make();
   };
@@ -133,6 +179,32 @@ function InviteFlow({ step, dispatch, onDone }: { step: InviteStep; dispatch: (e
           ))}
         </div>
       </div>
+      {hostPools.length > 0 && (
+        <div className="run-field">
+          <span className="muted small">Host pools (optional)</span>
+          <div className="run-seg">
+            {hostPools.map((pool) => (
+              <label key={pool} className={`run-check${chosenPools.includes(pool) ? " on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={chosenPools.includes(pool)}
+                  onChange={(e) => set({ pools: e.target.checked ? [...chosenPools, pool] : chosenPools.filter((x) => x !== pool) })}
+                />
+                <span>{pool}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      <label className="run-field">
+        <span className="muted small">Labels (optional, matched by requires label:&lt;name&gt;)</span>
+        <input className="set-input run-input" disabled={busy} value={ask.labels ?? ""} placeholder="gpu, fast" onChange={(e) => set({ labels: e.target.value })} onKeyDown={onEnter} />
+      </label>
+      <label className="run-field">
+        <span className="muted small">Slot limit (optional, default 4; 0 for no limit)</span>
+        <input className="set-input run-input" disabled={busy} inputMode="numeric" value={ask.max_slots ?? ""} placeholder="4" onChange={(e) => set({ max_slots: e.target.value })} onKeyDown={onEnter} />
+      </label>
       <label className="run-field">
         <span className="muted small">The code works for</span>
         <select className="set-input run-input" disabled={busy} value={ask.ttl_s} onChange={(e) => set({ ttl_s: Number(e.target.value) })}>
@@ -165,6 +237,7 @@ function InviteCode({ step, dispatch, onDone }: { step: Extract<InviteStep, { at
   const toast = useToast();
   const codeEl = useRef<HTMLElement>(null);
   const w = inviteWords(step.label, step.invited);
+  const isRotate = Boolean(step.invited.rotates);
   const copy = (text: string, what: string, el?: HTMLElement | null) =>
     (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"))).then(
       () => {
@@ -173,14 +246,13 @@ function InviteCode({ step, dispatch, onDone }: { step: Extract<InviteStep, { at
       },
       () => {
         if (what === "code") dispatch({ e: "copied", ok: false });
-        // Selected, to copy by hand.
         if (el) window.getSelection()?.selectAllChildren(el);
       },
     );
   return (
-    <div className="worker-invite worker-code" role="group" aria-label={`The invite for ${step.label}`}>
+    <div className="worker-invite worker-code" role="group" aria-label={isRotate ? `Rotation invite for ${step.label}` : `The invite for ${step.label}`}>
       <p className="run-ask">
-        <strong>Invite for {step.label}</strong> <span className="muted">· good until {w.until}</span>
+        <strong>{isRotate ? `Rotation code for ${step.label}` : `Invite for ${step.label}`}</strong> <span className="muted">· good until {w.until}</span>
       </p>
       <div className="worker-code-row">
         <code ref={codeEl} className="worker-code-text" aria-label="The invite code">
@@ -195,7 +267,7 @@ function InviteCode({ step, dispatch, onDone }: { step: Extract<InviteStep, { at
         {w.once}
       </p>
       <p className="muted small worker-code-on">On {step.label}:</p>
-      <CommandLine text={enrollCommand(step.invited.control?.endpoint ?? "")} onCopy={(t, el) => void copy(t, "command", el)} />
+      <CommandLine text={w.enroll} onCopy={(t, el) => void copy(t, "command", el)} />
       <p className="muted small">{w.asks}</p>
       <dl className="run-facts">
         <dt>key</dt>
@@ -229,16 +301,36 @@ function CommandLine({ text, onCopy }: { text: string; onCopy: (t: string, el: H
   );
 }
 
-// ---- a worker, and drain, undrain, revoke ----------------------------------------
+// ---- a worker, full WorkerView, grant, rotate, drain, undrain, revoke --------
 
-function WorkerRow({ w, open, onToggle, onChanged }: { w: WorkerView; open: boolean; onToggle: () => void; onChanged: () => void }) {
+function WorkerRow({
+  w,
+  hostPools,
+  open,
+  onToggle,
+  onChanged,
+}: {
+  w: WorkerView;
+  hostPools: string[];
+  open: boolean;
+  onToggle: () => void;
+  onChanged: () => void;
+}) {
   const live = w.attempts.length;
+  const pools = w.pools ?? w.grant?.pools ?? [];
+  const backend = w.runtimes?.[0]?.backend;
   return (
     <li className={`worker-row${open ? " open" : ""}`}>
       <button className="worker-line" onClick={onToggle} aria-expanded={open}>
         <span className="worker-top">
           <span className="worker-label">{w.label}</span>
           <span className={`run-chip run-${workerTone(w)}`}>{w.state}</span>
+          {backend && <span className="run-chip run-idle where-kind-chip">{backend}</span>}
+          {pools.map((p) => (
+            <span key={p} className="run-chip run-progress where-kind-chip">
+              {p}
+            </span>
+          ))}
           <span className="spacer" />
           <span className="run-when">{live} live</span>
         </span>
@@ -247,27 +339,105 @@ function WorkerRow({ w, open, onToggle, onChanged }: { w: WorkerView; open: bool
           {w.observation.quality === "unreachable" && w.last_seen_at ? `, last heard ${since(w.last_seen_at)}` : ""} · {slotsWords(w)}
         </span>
       </button>
-      {open && <WorkerDetail id={w.worker} onChanged={onChanged} />}
+      {open && <WorkerDetail id={w.worker} fallback={w} hostPools={hostPools} onChanged={onChanged} />}
     </li>
   );
 }
 
-/** One worker's view: what it runs on, when it was last heard, its live attempts (each linking to its run), and what an owner may do to it. */
-function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
-  const { data: w, error, reload } = useData<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`, followRuns, { every: EVERY });
-  const [asking, setAsking] = useState<WorkerAction | null>(null);
+type DetailPanel = null | { kind: "action"; action: WorkerAction } | { kind: "grant" } | { kind: "rotate" };
+
+/** Full WorkerView (§23.2): pools, labels, slots, backend, link, attempts, plus grant, rotate, drain, undrain, revoke. */
+function WorkerDetail({
+  id,
+  fallback,
+  hostPools,
+  onChanged,
+}: {
+  id: string;
+  fallback: WorkerView;
+  hostPools: string[];
+  onChanged: () => void;
+}) {
+  const { data: liveW, error, reload } = useData<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`, followRuns, { every: DETAIL_EVERY });
+  const [panel, setPanel] = useState<DetailPanel>(null);
+  const w = liveW ?? fallback;
   if (!w) return <div className="worker-detail muted small">{error ?? "Reading…"}</div>;
+
   const caps = w.capabilities;
   const runsOn = workerRunsOn(caps);
+  const pools = w.pools ?? w.grant?.pools ?? [];
+  const labels = w.grant?.labels ?? [];
+  const projects = w.grant?.projects ?? [];
+  const roles = w.grant?.roles ?? [];
+  const tools = caps?.tools ?? [];
+  const repos = caps?.workspace?.repos ?? [];
+  const runtimes = w.runtimes ?? [];
+  const attempts = workerAttemptItems(w);
+  const disk = diskWords(w.capacity?.disk_free_mb ?? caps?.limits?.disk_free_mb);
   const acts = workerActions(w);
+  const canGrant = canEditGrant(w);
+  const canRotate = canRotateWorker(w);
+
+  const done = () => {
+    setPanel(null);
+    reload();
+    void runBook.pullChanges().catch(() => {});
+    onChanged();
+  };
+
   return (
     <div className="worker-detail">
+      {w.quarantine_reason && (
+        <div className="callout callout-blocked run-said" role="alert">
+          Quarantined: {w.quarantine_reason}
+        </div>
+      )}
       <dl className="run-facts">
         <dt>kind</dt>
         <dd>
           {w.kind}
           {w.grant?.trust ? ` · trust ${w.grant.trust}` : ""}
           {w.enrollment && w.kind !== "embedded" ? ` · enrollment ${w.enrollment}` : ""}
+          {w.revision != null ? ` · rev ${w.revision}` : ""}
+        </dd>
+        <dt>slots</dt>
+        <dd>
+          {slotsWords(w)}
+          {w.charged != null ? ` · ${w.charged} charged` : ""}
+          {w.capacity?.unmanaged_agents ? ` · ${w.capacity.unmanaged_agents} unmanaged` : ""}
+          {disk ? ` · ${disk}` : ""}
+        </dd>
+        <dt>pools</dt>
+        <dd>
+          {pools.length > 0 ? (
+            <span className="worker-chips">
+              {pools.map((p) => (
+                <span key={p} className="run-chip run-progress">
+                  {p}
+                </span>
+              ))}
+            </span>
+          ) : (
+            <span className="muted">none</span>
+          )}
+        </dd>
+        <dt>labels</dt>
+        <dd>
+          {labels.length > 0 ? (
+            <span className="worker-chips">
+              {labels.map((l) => (
+                <span key={l} className="run-chip run-idle">
+                  {l}
+                </span>
+              ))}
+            </span>
+          ) : (
+            <span className="muted">none</span>
+          )}
+        </dd>
+        <dt>grant</dt>
+        <dd>
+          {roles.length > 0 ? roles.join(", ") : "agent"} · {projects.length > 0 ? projects.join(", ") : "folders only"}
         </dd>
         {runsOn && (
           <>
@@ -275,16 +445,44 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
             <dd>{runsOn}</dd>
           </>
         )}
+        {tools.length > 0 && (
+          <>
+            <dt>tools</dt>
+            <dd>{tools.join(", ")}</dd>
+          </>
+        )}
+        {repos.length > 0 && (
+          <>
+            <dt>repos</dt>
+            <dd>{repos.join(", ")}</dd>
+          </>
+        )}
+        {runtimes.length > 0 && (
+          <>
+            <dt>backend</dt>
+            <dd>{runtimes.map(runtimeSummary).join("; ")}</dd>
+          </>
+        )}
+        {w.link && (
+          <>
+            <dt>link</dt>
+            <dd>
+              {linkSummary(w.link)}
+              {w.link.last_register_at ? ` · registered ${since(w.link.last_register_at)}` : ""}
+            </dd>
+          </>
+        )}
         <dt>heard</dt>
         <dd>{w.last_seen_at ? since(w.last_seen_at) : w.observation.quality === "current" ? "just now" : "never"}</dd>
         <dt>worker</dt>
         <dd className="mono-s">{w.worker}</dd>
       </dl>
-      {(w.live ?? []).length === 0 ? (
+
+      {attempts.length === 0 ? (
         <p className="muted small">Nothing runs on it now.</p>
       ) : (
         <ul className="worker-attempts">
-          {(w.live ?? []).map((a) => {
+          {attempts.map((a) => {
             const seen = seenNote(a);
             return (
               <li key={a.alias}>
@@ -292,7 +490,8 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
                   <span className="run-alias">{a.alias.split("/")[0]}</span>
                   <span>{attemptShort(a)}</span>
                   <span className={`run-phase run-phase-${a.phase}`}>{a.phase.replace(/_/g, " ")}</span>
-                  {a.binding?.block && <span className="mono-s muted">{a.binding.block}</span>}
+                  {a.held && <span className="run-chip run-warn where-kind-chip">held</span>}
+                  {a.block && <span className="mono-s muted">{a.block}</span>}
                   {seen && <span className="muted small">seen: {seen}</span>}
                 </a>
               </li>
@@ -300,23 +499,28 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
           })}
         </ul>
       )}
-      {asking ? (
-        <WorkerCommandForm
-          key={asking}
-          w={w}
-          action={asking}
-          onBack={() => setAsking(null)}
-          onDone={() => {
-            setAsking(null);
-            reload();
-            onChanged();
-          }}
-        />
+
+      {panel?.kind === "action" ? (
+        <WorkerCommandForm key={panel.action} w={w} action={panel.action} onBack={() => setPanel(null)} onDone={done} />
+      ) : panel?.kind === "grant" ? (
+        <WorkerGrantForm w={w} hostPools={hostPools} onBack={() => setPanel(null)} onDone={done} />
+      ) : panel?.kind === "rotate" ? (
+        <WorkerRotateFlow w={w} onBack={() => setPanel(null)} onDone={done} />
       ) : (
-        acts.length > 0 && (
+        (canGrant || canRotate || acts.length > 0) && (
           <div className="run-actions">
+            {canGrant && (
+              <button className="btn btn-small" onClick={() => setPanel({ kind: "grant" })}>
+                Edit grant
+              </button>
+            )}
+            {canRotate && (
+              <button className="btn btn-small" onClick={() => setPanel({ kind: "rotate" })}>
+                Rotate key
+              </button>
+            )}
             {acts.map((a) => (
-              <button key={a} className={`btn btn-small${a === "revoke" ? " worker-revoke" : ""}`} onClick={() => setAsking(a)}>
+              <button key={a} className={`btn btn-small${a === "revoke" ? " worker-revoke" : ""}`} onClick={() => setPanel({ kind: "action", action: a })}>
                 {workerActionView(w, a).label}
               </button>
             ))}
@@ -327,15 +531,233 @@ function WorkerDetail({ id, onChanged }: { id: string; onChanged: () => void }) 
   );
 }
 
+/** Edit a worker's grant: pools, labels, projects, roles, max slots (§19.2). */
+function WorkerGrantForm({
+  w: shown,
+  hostPools,
+  onBack,
+  onDone,
+}: {
+  w: WorkerView;
+  hostPools: string[];
+  onBack: () => void;
+  onDone: () => void;
+}) {
+  const toast = useToast();
+  const [w, setW] = useState(shown);
+  const [ask, setAsk] = useState<GrantAsk>(() => grantAskFrom(shown));
+  const [busy, setBusy] = useState(false);
+  const [said, setSaid] = useState<Exclude<WorkerSent, { kind: "done" }> | null>(null);
+  const id = useRef<{ key: string; id: string } | null>(null);
+
+  const allPools = Array.from(new Set([...hostPools, ...ask.pools])).sort();
+  const problem = grantProblem(ask);
+  const ready = !problem && !busy;
+
+  const send = async () => {
+    if (!ready) return;
+    const key = JSON.stringify([w.worker, w.enrollment, ask]);
+    if (id.current?.key !== key) id.current = { key, id: newCommandId() };
+    setBusy(true);
+    const out = await sendGrantCommand(fetchV1, w, ask, id.current.id);
+    setBusy(false);
+    if (out.kind === "done") {
+      toast(`Updated grant for ${out.worker.label}.`);
+      onDone();
+      return;
+    }
+    if (out.kind === "stale" && out.worker) {
+      setW(out.worker);
+      setAsk(grantAskFrom(out.worker));
+    }
+    setSaid(out);
+  };
+
+  const set = (patch: Partial<GrantAsk>) => setAsk((prev) => ({ ...prev, ...patch }));
+  const onEnter = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) void send();
+  };
+
+  return (
+    <div className="run-form" role="group" aria-label={`Edit grant for ${w.label}`}>
+      {said && (
+        <div className={said.kind === "stale" ? "callout callout-blocked run-said" : "set-err run-said"} role={said.kind === "stale" ? "status" : "alert"}>
+          {said.message}
+        </div>
+      )}
+      <p className="run-ask">
+        <strong>Grant for {w.label}</strong> <span className="muted">Changes apply to new placements; running work continues.</span>
+      </p>
+      {allPools.length > 0 && (
+        <div className="run-field">
+          <span className="muted small">Host pools</span>
+          <div className="run-seg">
+            {allPools.map((pool) => (
+              <label key={pool} className={`run-check${ask.pools.includes(pool) ? " on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={ask.pools.includes(pool)}
+                  onChange={(e) => set({ pools: e.target.checked ? [...ask.pools, pool] : ask.pools.filter((x) => x !== pool) })}
+                />
+                <span>{pool}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      <label className="run-field">
+        <span className="muted small">Labels (matched by requires label:&lt;name&gt;)</span>
+        <input className="set-input run-input" disabled={busy} value={ask.labels} placeholder="gpu, fast" onChange={(e) => set({ labels: e.target.value })} onKeyDown={onEnter} />
+      </label>
+      <label className="run-field">
+        <span className="muted small">Projects (repo patterns: *, owner/*, owner/name)</span>
+        <input className="set-input run-input" disabled={busy} value={ask.projects} placeholder="acme/*" onChange={(e) => set({ projects: e.target.value })} onKeyDown={onEnter} />
+      </label>
+      <div className="run-field">
+        <span className="muted small">Roles</span>
+        <div className="run-seg">
+          {ROLES.map((r) => (
+            <label key={r} className={`run-check${ask.roles.includes(r) ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={ask.roles.includes(r)}
+                onChange={(e) => set({ roles: e.target.checked ? [...ask.roles, r] : ask.roles.filter((x) => x !== r) })}
+              />
+              <span>{r}</span>
+            </label>
+          ))}
+        </div>
+      </div>
+      <label className="run-field">
+        <span className="muted small">Slot limit (0 for no limit)</span>
+        <input className="set-input run-input" disabled={busy} inputMode="numeric" value={ask.max_slots} placeholder="0" onChange={(e) => set({ max_slots: e.target.value })} onKeyDown={onEnter} />
+      </label>
+      <label className="run-field">
+        <span className="muted small">Reason (optional)</span>
+        <input className="set-input run-input" disabled={busy} value={ask.reason} placeholder="Added to mac pool" onChange={(e) => set({ reason: e.target.value })} onKeyDown={onEnter} />
+      </label>
+      {problem && <p className="muted small run-why-not">{problem}</p>}
+      <div className="run-form-foot">
+        <button className="btn btn-small" disabled={busy} onClick={onBack}>
+          Back
+        </button>
+        <button className="btn btn-small btn-primary" disabled={!ready} onClick={() => void send()}>
+          {busy ? "Saving…" : "Save grant"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Issue a rotation invite (`rotate: true`) for a live worker (§19.4). Code shown once, never stored. */
+function WorkerRotateFlow({ w, onBack, onDone }: { w: WorkerView; onBack: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const [ttl, setTtl] = useState(TTLS[0].s);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [invited, setInvited] = useState<Invited | null>(null);
+  const [copied, setCopied] = useState<"no" | "yes" | "failed">("no");
+  const codeEl = useRef<HTMLElement>(null);
+
+  const make = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await sendRotateInvite(fetchV1, w.label, ttl);
+    setBusy(false);
+    if (res.ok) setInvited(res.invited);
+    else setError(res.message);
+  };
+
+  if (invited) {
+    const words = inviteWords(w.label, invited);
+    const copy = (text: string, what: string, el?: HTMLElement | null) =>
+      (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"))).then(
+        () => {
+          if (what === "code") setCopied("yes");
+          toast(what === "code" ? "Copied the code" : "Copied the command");
+        },
+        () => {
+          if (what === "code") setCopied("failed");
+          if (el) window.getSelection()?.selectAllChildren(el);
+        },
+      );
+    return (
+      <div className="worker-invite worker-code" role="group" aria-label={`Rotation code for ${w.label}`}>
+        <p className="run-ask">
+          <strong>Rotation code for {w.label}</strong> <span className="muted">· good until {words.until}</span>
+        </p>
+        <div className="worker-code-row">
+          <code ref={codeEl} className="worker-code-text" aria-label="The rotation code">
+            {invited.code}
+          </code>
+          <button className="btn btn-small btn-primary" autoFocus onClick={() => void copy(invited.code, "code", codeEl.current)}>
+            {copied === "yes" ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <p className="worker-code-once">
+          {copied === "failed" ? "Copying didn't work here: it's selected, so copy it by hand. " : ""}
+          {words.once}
+        </p>
+        <p className="muted small worker-code-on">On {w.label}:</p>
+        <CommandLine text={rotateCommand()} onCopy={(t, el) => void copy(t, "command", el)} />
+        <p className="muted small">{words.asks}</p>
+        <div className="run-form-foot">
+          <button
+            className="btn btn-small"
+            onClick={() => {
+              setInvited(null);
+              onDone();
+            }}
+          >
+            Done: forget the code
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="run-form" role="group" aria-label={`Rotate key for ${w.label}`}>
+      {error && (
+        <div className="set-err run-said" role="alert">
+          {error}
+        </div>
+      )}
+      <p className="run-ask">
+        <strong>Rotate {w.label}'s key?</strong>{" "}
+        <span className="muted">Its current grant and live runs continue. Run `wh worker rotate` on {w.label} and paste the code.</span>
+      </p>
+      <label className="run-field">
+        <span className="muted small">The code works for</span>
+        <select className="set-input run-input" disabled={busy} value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
+          {TTLS.map((t) => (
+            <option key={t.s} value={t.s}>
+              {t.words}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="run-form-foot">
+        <button className="btn btn-small" disabled={busy} onClick={onBack}>
+          Back
+        </button>
+        <button className="btn btn-small btn-primary" disabled={busy} onClick={() => void make()}>
+          {busy ? "Making code…" : "Make rotation code"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * A drain, undrain or revoke, asked once, against the enrollment shown.
- * Revoke asks why and says what happens to the live runs. Its command ID
- * stays while what it would send stays, so pressing again after "it may
- * have gone through" gets the hub's first answer. A worker that enrolled
- * again meanwhile is shown as it is now, and asked again.
  */
 function WorkerCommandForm({ w: shown, action, onBack, onDone }: { w: WorkerView; action: WorkerAction; onBack: () => void; onDone: () => void }) {
   const toast = useToast();
+  const hub = useHub();
   const [w, setW] = useState(shown);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -352,6 +774,7 @@ function WorkerCommandForm({ w: shown, action, onBack, onDone }: { w: WorkerView
     setBusy(false);
     if (out.kind === "done") {
       toast(workerDoneWords(out.worker.label, action));
+      hub.reload();
       onDone();
       return;
     }
@@ -391,10 +814,8 @@ function WorkerCommandForm({ w: shown, action, onBack, onDone }: { w: WorkerView
 
 // ---- the runs another control plane placed here (M2-B's `elsewhere`) ----------------
 
-/** On a laptop that's also the Studio's worker: the Studio's runs on this Mac, as `wh run ls` lists them, "on studio". */
 function ElsewhereRuns() {
-  // `elsewhere` comes with the first page of live runs for no docket; one run is enough to ask.
-  const { data } = useData<{ elsewhere?: Elsewhere[] }>("/api/v1/runs?status=live&limit=1", followRuns, { every: EVERY });
+  const { data } = useData<{ elsewhere?: Elsewhere[] }>("/api/v1/runs?status=live&limit=1", followRuns, { every: ELSEWHERE_EVERY });
   const rows = data?.elsewhere ?? [];
   if (rows.length === 0) return null;
   return (

@@ -4,6 +4,27 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import {
+  canEditGrant,
+  canRotateWorker,
+  diskWords,
+  emptyInvite,
+  grantAskFrom,
+  grantCommandBody,
+  grantProblem,
+  inviteBody,
+  inviteProblem,
+  inviteWords,
+  linkSummary,
+  patternOk,
+  poolNameOk,
+  rotateCommand,
+  rotateInviteBody,
+  runtimeSummary,
+  sendGrantCommand,
+  sendRotateInvite,
+  workerAttemptItems,
+} from "../src/enroll.ts";
 import { addEvent, affects, emptyChange, isEmpty, merge } from "../src/follow.ts";
 import {
   buildRawRunSpec,
@@ -387,4 +408,94 @@ test("placement preview, targets, explanation and submit against m3/placement.js
   const sub = await submitRun(f, placementFixture.preview.request.body.spec, "01".repeat(16));
   assert.equal(sub.ok, true);
   assert.equal(calls.at(-1)?.path, "/api/v1/runs");
+});
+
+// ---- Workers view in full, grant editing and rotation (§19.2–§19.4, §23.2, §24.2) ----
+
+test("WorkerView full formatting against m3/feed.json: runtimes, link, disk, attempts", () => {
+  const mbpAfter: WorkerView = feed.changes[0].response.body.changes[1].object;
+  assert.equal(runtimeSummary(mbpAfter.runtimes![0]), "api · complete coverage · 3f1c2b7a");
+  assert.equal(runtimeSummary({ ...mbpAfter.runtimes![0], quarantined: true }), "api · complete coverage · 3f1c2b7a · quarantined");
+  assert.equal(linkSummary(mbpAfter.link!), "conn 3 · up 2m · proto 1.0 · inv rev 41");
+  assert.equal(
+    linkSummary({ ...mbpAfter.link!, commands_pending: 2, events_held: 1, streams_stopped: 1 }),
+    "conn 3 · up 2m · proto 1.0 · inv rev 41 · 2 cmds pending · 1 held · 1 stopped",
+  );
+  assert.equal(diskWords(29952), "29.3 GB free");
+  assert.equal(diskWords(512), "512 MB free");
+  assert.equal(diskWords(null), null);
+
+  const items = workerAttemptItems(mbpAfter);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].alias, "D-12/r2.1");
+  assert.equal(items[0].phase, "running");
+  assert.equal(items[0].held, false);
+});
+
+test("grant editing: validation, embedded worker allowed, body and stale_revision retry (§19.2)", async () => {
+  assert.equal(canEditGrant(studioWorker), true, "embedded worker takes grants");
+  assert.equal(canEditGrant({ state: "revoked" }), false);
+  assert.equal(poolNameOk("mac-1"), true);
+  assert.equal(poolNameOk("Bad_Name"), false);
+  assert.equal(patternOk("*"), true);
+  assert.equal(patternOk("acme/*"), true);
+  assert.equal(patternOk("acme/api"), true);
+  assert.equal(patternOk("bad/repo/extra"), false);
+
+  const ask = grantAskFrom(mbpWorker);
+  assert.deepEqual(ask.pools, ["mac"]);
+  assert.equal(ask.projects, "acme/*");
+  assert.equal(ask.max_slots, "4");
+  assert.equal(grantProblem(ask), null);
+  assert.match(grantProblem({ ...ask, roles: [] }) ?? "", /at least one role/);
+  assert.match(grantProblem({ ...ask, labels: "BAD LABEL" }) ?? "", /label/);
+  assert.match(grantProblem({ ...ask, projects: "nope" }) ?? "", /project pattern/);
+
+  const body = grantCommandBody(mbpWorker, { ...ask, labels: "gpu, fast", reason: "add gpu" }, "aa".repeat(16));
+  assert.deepEqual(body, {
+    command_id: "aa".repeat(16),
+    action: "grant",
+    expected_enrollment: 1,
+    grant: {
+      pools: ["mac"],
+      labels: ["gpu", "fast"],
+      projects: ["acme/*"],
+      roles: ["agent", "reviewer"],
+      max_slots: 4,
+    },
+    reason: "add gpu",
+  });
+
+  const updated = { ...mbpWorker, revision: 7 };
+  const f: Fetcher = async () => ({ status: 200, etag: null, body: updated });
+  const res = await sendGrantCommand(f, mbpWorker, ask, "aa".repeat(16));
+  assert.equal(res.kind, "done");
+});
+
+test("invite with pools and labels, and rotation invite for a live worker (§19.4)", async () => {
+  // Invite with pools and labels
+  const ask = { ...emptyInvite(), label: "mbp", pools: ["mac"], labels: "gpu", max_slots: "6" };
+  assert.equal(inviteProblem(ask), null);
+  assert.deepEqual(inviteBody(ask).grant, { roles: ["agent"], pools: ["mac"], labels: ["gpu"], max_slots: 6 });
+
+  // Rotation permissions & request body
+  assert.equal(canRotateWorker(studioWorker), false, "embedded worker does not rotate by invite");
+  assert.equal(canRotateWorker(mbpWorker), true);
+  assert.equal(canRotateWorker({ kind: "host", state: "quarantined" }), false, "quarantined clone must be revoked");
+  assert.deepEqual(rotateInviteBody("mbp", 900), { label: "mbp", kind: "host", rotate: true, ttl_s: 900 });
+  assert.equal(rotateCommand(), "wh worker rotate");
+
+  const rotInvited = {
+    invite: "11".repeat(16),
+    code: "whinv1_abc.4f1c2a9be1d84f7aa0c3e6d1b2f49a77",
+    expires_at: "2026-12-13T18:15:00.000Z",
+    control: { id: "c0ffee00c0ffee00c0ffee00c0ffee00", fingerprint: "4f1c2a9be1d84f7aa0c3e6d1b2f49a77", endpoint: "https://studio:7500" },
+    rotates: mbpWorker.worker,
+  };
+  const words = inviteWords("mbp", rotInvited);
+  assert.equal(words.enroll, "wh worker rotate", "rotation invite prints wh worker rotate, never the code");
+  assert.ok(!words.enroll.includes("whinv1_"));
+
+  const sent = await sendRotateInvite(async () => ({ status: 201, etag: null, body: rotInvited }), "mbp", 900);
+  assert.equal(sent.ok, true);
 });
