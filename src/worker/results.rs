@@ -38,6 +38,9 @@ pub const WATCH_PREFIX: &str = "results.";
 struct ResultsState {
     finished: HashSet<AttemptRef>,
     awaiting_ack: HashMap<(ControlId, AttemptRef), u64>,
+    /// One pinned workspace root fd per live attempt, opened at Prepare time so
+    /// result polls never reopen the workspace root by path (r5-SF3).
+    roots: HashMap<AttemptRef, Arc<safe_fs::Root>>,
 }
 
 /// Lock-free leaf tracking attempts whose final embedded result check and
@@ -87,10 +90,29 @@ impl Results {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).finished.contains(&attempt)
     }
 
+    /// Open and pin the workspace root fd for `attempt` without following a
+    /// symlink at the root component (r5-SF3).
+    pub fn pin_root(&self, attempt: AttemptRef, cwd: &Path) -> Option<Arc<safe_fs::Root>> {
+        let root = Arc::new(safe_fs::Root::open(cwd).ok()?);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).roots.insert(attempt, root.clone());
+        Some(root)
+    }
+
+    /// Return the already-pinned workspace root fd for `attempt`, if any.
+    pub fn root(&self, attempt: AttemptRef) -> Option<Arc<safe_fs::Root>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).roots.get(&attempt).cloned()
+    }
+
+    /// Release the pinned workspace root fd for `attempt`.
+    pub fn unpin_root(&self, attempt: AttemptRef) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).roots.remove(&attempt);
+    }
+
     pub fn forget(&self, attempt: AttemptRef) {
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         st.finished.remove(&attempt);
         st.awaiting_ack.retain(|(_, a), _| *a != attempt);
+        st.roots.remove(&attempt);
     }
 }
 
@@ -129,10 +151,7 @@ pub struct Snapshot {
     pub files: Vec<(String, Vec<u8>, Digest)>,
 }
 
-fn read_once(cwd: &Path, spec: &ResultSpec) -> Result<Option<Snapshot>> {
-    let Ok(root) = safe_fs::Root::open(cwd) else {
-        return Ok(None);
-    };
+fn read_once_root(root: &safe_fs::Root, spec: &ResultSpec) -> Result<Option<Snapshot>> {
     let Ok(marker_bytes) = root.read_regular_file(&spec.marker.file, None, true) else {
         return Ok(None);
     };
@@ -154,17 +173,16 @@ fn read_once(cwd: &Path, spec: &ResultSpec) -> Result<Option<Snapshot>> {
     Ok(Some(Snapshot { marker: first, files }))
 }
 
-/// §26.6 stable read (M4r1-S16): read the marker and every file, wait `delay`,
-/// then read them again. Returns `Some` only when the marker's first line and
-/// every file's size and digest match both reads.
-pub async fn stable_read(cwd: &Path, spec: &ResultSpec, delay: Duration) -> Result<Option<Snapshot>> {
-    let Some(first) = read_once(cwd, spec)? else {
+/// §26.6 stable read against a pinned [`safe_fs::Root`] (r5-SF3): read the marker
+/// and every file, wait `delay`, then read them again through the same root fd.
+pub async fn stable_read_root(root: &safe_fs::Root, spec: &ResultSpec, delay: Duration) -> Result<Option<Snapshot>> {
+    let Some(first) = read_once_root(root, spec)? else {
         return Ok(None);
     };
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let Some(second) = read_once(cwd, spec)? else {
+    let Some(second) = read_once_root(root, spec)? else {
         return Ok(None);
     };
     if first.marker != second.marker || first.files.len() != second.files.len() {
@@ -176,6 +194,15 @@ pub async fn stable_read(cwd: &Path, spec: &ResultSpec, delay: Duration) -> Resu
         }
     }
     Ok(Some(second))
+}
+
+/// §26.6 stable read (M4r1-S16): opens `cwd` via `safe_fs::Root::open` (refusing
+/// a symlinked root) and performs [`stable_read_root`].
+pub async fn stable_read(cwd: &Path, spec: &ResultSpec, delay: Duration) -> Result<Option<Snapshot>> {
+    let Ok(root) = safe_fs::Root::open(cwd) else {
+        return Ok(None);
+    };
+    stable_read_root(&root, spec, delay).await
 }
 
 /// Compute the deterministic combined digest stored in `wj_results.digest`
@@ -207,12 +234,12 @@ pub fn snapshot_digest(marker: &str, files: &[FileRef], bundle: Option<&ReturnBu
 /// Returns how many new result versions were journaled.
 pub async fn check_attempt(worker: &Worker, watch: &WatchSpec, stable_wait: Duration) -> Result<usize> {
     let cwd = PathBuf::from(&watch.cwd);
-    if !cwd.is_dir() {
+    let Some(root) = worker.results.root(watch.attempt).or_else(|| worker.results.pin_root(watch.attempt, &cwd)) else {
         return Ok(0);
-    }
+    };
     let mut sent = 0usize;
     for spec in &watch.specs {
-        let Some(snap) = stable_read(&cwd, spec, stable_wait).await? else {
+        let Some(snap) = stable_read_root(&root, spec, stable_wait).await? else {
             continue;
         };
         let file_refs: Vec<FileRef> = snap.files.iter().map(|(p, b, d)| FileRef { path: p.clone(), digest: d.clone(), bytes: b.len() as u64 }).collect();
@@ -277,15 +304,19 @@ pub fn load_watch(worker: &Worker, control: ControlId, attempt: AttemptRef) -> R
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-/// Save a watch spec in `wj_meta`.
+/// Save a watch spec in `wj_meta` and pin its workspace root fd if not yet pinned (r5-SF3).
 pub fn save_watch(worker: &Worker, watch: &WatchSpec) -> Result<()> {
+    if worker.results.root(watch.attempt).is_none() {
+        let _ = worker.results.pin_root(watch.attempt, Path::new(&watch.cwd));
+    }
     let key = watch_key(watch.control, watch.attempt);
     let raw = serde_json::to_string(watch)?;
     worker.journal(|j| j.set_meta(&key, &raw))
 }
 
-/// Remove a watch spec from `wj_meta`.
+/// Remove a watch spec from `wj_meta` and release its pinned workspace root fd.
 pub fn forget_watch(worker: &Worker, control: ControlId, attempt: AttemptRef) -> Result<()> {
+    worker.results.unpin_root(attempt);
     let key = watch_key(control, attempt);
     worker.journal(|j| j.forget_meta(&key)).map(|_| ())
 }
@@ -339,6 +370,7 @@ pub async fn run(worker: Worker) {
                         let _ = w.cut_attempt_checkpoint(watch.control, watch.attempt).await;
                     }
                     finish_when_acked(&w, watch.control, watch.attempt);
+                    w.results.unpin_root(watch.attempt);
                     let _ = w.journal(|j| j.forget_meta(&key));
                     return;
                 }

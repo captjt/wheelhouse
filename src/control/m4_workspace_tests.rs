@@ -4430,3 +4430,65 @@ fn probe_s5_n10_tree_digest_peak_memory() {
     let growth_mib = after.saturating_sub(before) >> 20;
     assert!(growth_mib < 64, "300 MiB tree walk must stream hashes without buffering all bytes (RSS grew by {growth_mib} MiB, digest={d})");
 }
+
+/// N6 (r5-SF3): `Root::open` refuses a symlinked workspace root (`O_NOFOLLOW` + dev/ino check),
+/// and results pin one root fd at Prepare time so swapping `cwd` for a symlink later leaks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_s5_n6_root_symlink_refused_and_results_pins_root_fd() {
+    use crate::worker::safe_fs as sfs;
+
+    let (root, ws) = q_root("s5n6");
+    let secret_dir = root.join("secret-dir");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("id"), b"TOP-SECRET\n").unwrap();
+    std::fs::write(secret_dir.join("READY"), b"READY_TO_POST 1\n").unwrap();
+    let ws_link = root.join("ws-link");
+    std::os::unix::fs::symlink(&secret_dir, &ws_link).unwrap();
+
+    // Direct `Root::open` and `stable_read` refuse a symlinked root.
+    assert!(sfs::Root::open(&ws_link).is_err(), "N6 Root::open must refuse a symlinked root");
+    let spec =
+        ResultSpec { name: "draft".into(), files: vec!["id".into()], marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() }, required: true, bundle: false };
+    assert!(wres::stable_read(&ws_link, &spec, Duration::ZERO).await.unwrap().is_none(), "N6 stable_read must refuse a symlinked root");
+
+    // Pinned root fd from Prepare time is unaffected if `ws` is later swapped for a symlink.
+    let shared = hub();
+    let worker = standin_worker(&root, "n6", None, vec![], &shared);
+    let (cid, me, docket) = {
+        let mut core = shared.lock();
+        let cid = cs::control_id(core.store.conn()).unwrap();
+        let key = Key::generate("test");
+        let w_id = register_worker_caps(&mut core, "n6", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
+        let docket = open_docket(&mut core);
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &GitOid::parse("1111111111111111111111111111111111111111").unwrap(), None, None, Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        cs::insert_attempt(
+            core.store.conn(),
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Embedded,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:isolated"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        (cid, me, docket)
+    };
+    assert!(worker.results.pin_root(me, &ws).is_some(), "pinning real ws root must succeed");
+    // Swap `ws` path on disk for a symlink to `secret_dir`.
+    let moved_ws = root.join("ws-moved");
+    std::fs::rename(&ws, &moved_ws).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &ws).unwrap();
+    let watch = wres::WatchSpec { control: cid, attempt: me, cwd: ws.to_string_lossy().into_owned(), docket, base: None, specs: vec![spec] };
+    let sent = wres::check_attempt(&worker, &watch, Duration::ZERO).await.unwrap();
+    assert_eq!(sent, 0, "pinned root fd must never follow swapped symlink at cwd path");
+    assert!(shared.lock().store.blob(Digest::of(b"TOP-SECRET\n").hex()).unwrap().is_none(), "secret bytes must never reach hub");
+    worker.results.forget(me);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1465,6 +1465,8 @@ impl Worker {
         })?;
         if said && let Ok(out) = &outcome {
             let cwd_s = out.cwd.to_string_lossy().into_owned();
+            // Pin one workspace root fd at Prepare time for subsequent result polls (r5-SF3).
+            let _ = self.results.pin_root(req.attempt, &out.cwd);
             self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&req.offer) {
                     s.1 = Some(cwd_s.clone());

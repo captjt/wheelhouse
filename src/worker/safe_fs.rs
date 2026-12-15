@@ -227,27 +227,80 @@ impl OwnedFdExt for OwnedFd {
     }
 }
 
-/// Pinned workspace root directory descriptor with its canonical realpath.
+/// Pinned workspace root directory descriptor with its canonical realpath and device id.
 pub struct Root {
     fd: OwnedFd,
     canon: PathBuf,
+    dev: libc::dev_t,
 }
 
 impl Root {
-    /// Open `path` as a confined workspace root (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`)
-    /// and resolve its canonical path via `realpath`.
+    /// Open `path` as a confined workspace root without following a symlink at
+    /// the final component (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`),
+    /// verifying `fstat(fd)`'s `(st_dev, st_ino)` against `lstat` on both the
+    /// parent entry and the canonical realpath (r5-SF3).
     pub fn open(path: &Path) -> Result<Self, SafeFsError> {
-        let canon = realpath_of(path).map_err(map_io_err)?;
-        let c_path = CString::new(canon.as_os_str().as_bytes()).map_err(|_| SafeFsError::InvalidPath("root path contains NUL".into()))?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        // SAFETY: `c_path` is a valid NUL-terminated path; returned fd is checked >= 0.
-        let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
-        if raw < 0 {
-            return Err(map_io_err(io::Error::last_os_error()));
+        if path.as_os_str().is_empty() {
+            return Err(SafeFsError::InvalidPath("root path is empty".into()));
         }
-        // SAFETY: `raw` is a newly opened file descriptor owned exclusively by `Root`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        Ok(Root { fd, canon })
+        let (fd, canon, fd_st) = if let Some(last_os) = path.file_name() {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| SafeFsError::InvalidPath("root parent contains NUL".into()))?;
+            let last_c = CString::new(last_os.as_bytes()).map_err(|_| SafeFsError::InvalidPath("root name contains NUL".into()))?;
+            // SAFETY: `parent_c` is NUL-terminated; returned fd is checked >= 0.
+            let raw_parent = unsafe { libc::open(parent_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            if raw_parent < 0 {
+                return Err(map_io_err(io::Error::last_os_error()));
+            }
+            // SAFETY: `raw_parent` is a newly opened directory fd owned here.
+            let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `parent_fd` is a valid dirfd and `last_c` is a single NUL-terminated component.
+            let raw = unsafe { libc::openat(parent_fd.as_raw_fd(), last_c.as_ptr(), flags) };
+            if raw < 0 {
+                let err = io::Error::last_os_error();
+                return Err(match err.raw_os_error() {
+                    Some(libc::ELOOP) => SafeFsError::SymlinkLeaf(format!("root {} is a symlink", path.display())),
+                    _ => map_io_err(err),
+                });
+            }
+            // SAFETY: `raw` is a newly opened directory fd owned here.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let fd_st = fstat_fd(fd.as_fd_borrowed())?;
+            let at_st = fstatat_nofollow(parent_fd.as_fd_borrowed(), &last_c)?;
+            if at_st.st_dev != fd_st.st_dev || at_st.st_ino != fd_st.st_ino {
+                return Err(SafeFsError::SymlinkLeaf(format!("root {} changed during open", path.display())));
+            }
+            let parent_canon = realpath_of(parent).map_err(map_io_err)?;
+            let canon = parent_canon.join(last_os);
+            let canon_st = lstat_path(&canon)?;
+            if canon_st.st_dev != fd_st.st_dev || canon_st.st_ino != fd_st.st_ino {
+                return Err(SafeFsError::SymlinkLeaf(format!("root {} identity mismatch against canonical path", path.display())));
+            }
+            (fd, canon, fd_st)
+        } else {
+            let canon = realpath_of(path).map_err(map_io_err)?;
+            let c_path = CString::new(canon.as_os_str().as_bytes()).map_err(|_| SafeFsError::InvalidPath("root path contains NUL".into()))?;
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `c_path` is NUL-terminated; returned fd is checked >= 0.
+            let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+            if raw < 0 {
+                return Err(map_io_err(io::Error::last_os_error()));
+            }
+            // SAFETY: `raw` is a newly opened directory fd owned here.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let fd_st = fstat_fd(fd.as_fd_borrowed())?;
+            let canon_st = lstat_path(&canon)?;
+            if canon_st.st_dev != fd_st.st_dev || canon_st.st_ino != fd_st.st_ino {
+                return Err(SafeFsError::SymlinkLeaf(format!("root {} identity mismatch", path.display())));
+            }
+            (fd, canon, fd_st)
+        };
+        Ok(Root { fd, canon, dev: fd_st.st_dev })
+    }
+
+    pub fn dev(&self) -> libc::dev_t {
+        self.dev
     }
 
     pub fn canon_path(&self) -> &Path {
@@ -837,6 +890,18 @@ fn fstatat_nofollow(parent: BorrowedFd<'_>, name: &CStr) -> Result<libc::stat, S
         return Err(map_io_err(io::Error::last_os_error()));
     }
     // SAFETY: `fstatat` initialized `st` on success.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn lstat_path(path: &Path) -> Result<libc::stat, SafeFsError> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `c_path` is NUL-terminated and `st` is valid out memory.
+    let rc = unsafe { libc::lstat(c_path.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(map_io_err(io::Error::last_os_error()));
+    }
+    // SAFETY: `lstat` initialized `st` on success.
     Ok(unsafe { st.assume_init() })
 }
 

@@ -266,17 +266,23 @@ impl Worker {
         })?;
         match prepared {
             Some(Prepared::Again) => say!("worker: a second Prepare for {} is ignored: it's prepared, or being prepared, already", p.attempt),
-            Some(Prepared::Folder(cwd, inputs)) if inputs.is_empty() => self.mem(|m| {
-                if let Some(s) = m.spaces.get_mut(&p.offer) {
-                    s.1 = Some(cwd);
-                }
-            }),
+            Some(Prepared::Folder(cwd, inputs)) if inputs.is_empty() => {
+                let _ = self.results.pin_root(p.attempt, std::path::Path::new(&cwd));
+                self.mem(|m| {
+                    if let Some(s) = m.spaces.get_mut(&p.offer) {
+                        s.1 = Some(cwd);
+                    }
+                });
+            }
             Some(Prepared::Folder(cwd, inputs)) => {
                 let w = self.clone();
                 let offer = p.offer;
                 let attempt = p.attempt;
                 tokio::spawn(async move {
                     let res = w.materialize_inputs(control, attempt, std::path::Path::new(&cwd), &inputs).await;
+                    if res.is_ok() {
+                        let _ = w.results.pin_root(attempt, std::path::Path::new(&cwd));
+                    }
                     let _ = w.tx(|t| {
                         let ours = t.reservation(offer)?.filter(|r| r.control == control && r.boot == w.boot && r.state == ReservationState::Preparing);
                         if ours.is_none() {
