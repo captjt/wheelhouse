@@ -6008,11 +6008,11 @@ An **uncounted** requeue passes whatever the count, and doesn't increment `exec_
 | Feature | Adds |
 | --- | --- |
 | `inputs.v1` | `Prepare.inputs` land at `<workspace>/.tmp/inputs/<purpose>/<name>` (§26.3) |
-| `results.v1` | `EventBody::ResultReady`; the worker watches `policy.results` markers (§26.6) |
-| `checkpoints.v1` | `Prepare.checkpoint`, `Prepared.tree`, `EventBody::CheckpointReady`; cutting at a builder's end (§26.5) |
+| `results.v1` | `Activate.results`, `Activate.docket`, `EventBody::ResultReady`; the worker watches `policy.results` markers (§26.6, r1) |
+| `checkpoints.v1` | `Prepare.checkpoint`, `Prepare.lineage_generation` (on restore), `Activate.docket`, `Prepared.tree`, `EventBody::CheckpointReady`; cutting at a builder's end (§26.5, r1) |
 | `refresh.v1` | `Command::Refresh`, `EventBody::Refreshed` (§26.8) |
 | `checks.v1` | `Command::RunChecks`, `EventBody::ChecksReported` (§26.7) |
-| `lineages.v1` | `Command::ReleaseLineage` (§26.5, M4r1-S4) |
+| `lineages.v1` | `Command::ReleaseLineage`, `Prepare.lineage_generation`, `Activate.lineage_generation` (§26.5, M4r1-S4, r1) |
 | `finish.v1` | `Command::Finish` (§26.2, M4r1-S15) |
 
 ```rust
@@ -6060,7 +6060,17 @@ pub struct FileRef { pub path: String, pub digest: Digest, pub bytes: u64 }
 pub struct CheckReport { pub name: String, pub digest: Digest, #[serde(default)] pub exit: Option<i32>, pub ok: bool, pub ms: u64, pub output: Digest, #[serde(default)] pub patch: Option<Digest> }
 
 // Optional fields on existing messages (a minor-0 peer ignores them; nothing sends them without the feature):
-pub struct Prepare { /* … */ #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest> }
+pub struct Prepare {
+    /* … */
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub lineage_generation: Option<u32>, // r1
+}
+pub struct Activate {
+    /* … */
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub results: Vec<ResultSpec>,          // r1 (`results.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub docket: Option<String>,          // r1 (`results.v1` / `checkpoints.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub lineage_generation: Option<u32>, // r1 (`lineages.v1`)
+}
 // EventBody::Prepared gains `#[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest>` so minor-0 bytes stay the same (r1).
 ```
 
@@ -6082,7 +6092,8 @@ All are additive: an optional field with `#[serde(default)]`, readable by an old
 | `CodeSource::Bundle` (§3.8) | `base: Option<GitOid>` | M4 | §26.4: the prerequisite of a thin bundle; none: a full one (M4r1-S3) |
 | `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt: AttemptRef, name, version, marker, files, at}`, r1) | M4 | §26.6 |
 | `RunState` (§3.3) | `finish_requested_at: Option<String>` | M4 | §26.2 |
-| `Prepare` (§3.13) | `checkpoint: Option<Digest>` | M4 | §26.5 |
+| `Prepare` (§3.13) | `checkpoint: Option<Digest>`, `lineage_generation: Option<u32>` (r1) | M4 | §26.5 |
+| `Activate` (§3.13) | `results: Vec<ResultSpec>`, `docket: Option<String>`, `lineage_generation: Option<u32>` (r1) | M4 | §26.5, §26.6, §28.1 |
 | `EventBody::Prepared` | `tree: Option<Digest>` | M4 | §26.5 |
 | `WireEvent`'s `Stream` | none: `ChecksReported` uses `Stream::Principal` | M4 | §28.1 |
 

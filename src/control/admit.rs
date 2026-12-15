@@ -1433,29 +1433,23 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         launch.env.insert("WH_RUN".into(), a.run_id.hex());
         launch.env.insert("WH_BINDING".into(), b.binding_id.hex());
     }
-    // M4-C internal launch metadata: stripped by `worker::commands::activate`
-    // before storing the activation so the agent process never sees these keys.
-    // Only added when M4-C result watching or writable-lineage metadata is needed,
-    // keeping minor-0 / M1–M3 Activate payloads byte-for-byte unchanged.
-    let mut needs_docket = false;
-    let result_specs = super::results::policy_results(&run.policy());
-    if !result_specs.is_empty() {
-        let principal = cs::worker_principal(w);
-        let supports = cs::embedded_worker(c)? == Some(w) || cs::principal_features(c, &principal)?.contains("results.v1");
-        if supports && let Ok(raw) = serde_json::to_string(&result_specs) {
-            launch.env.insert(crate::worker::commands::ENV_RESULT_SPECS.into(), raw);
-            needs_docket = true;
-        }
-    }
-    if let Some(lineage) = a.workspace_key.as_deref().and_then(super::lineages::lineage_from_key)
-        && let Some(row) = super::lineages::get(c, lineage)?
+    // Minor-1 Activate fields (§28.1, r1): sent only when the peer negotiated
+    // the corresponding feature so minor-0 / M1–M3 Activate payloads stay
+    // byte-for-byte identical.
+    let is_embedded = cs::embedded_worker(c)? == Some(w);
+    let feats = if is_embedded { std::collections::BTreeSet::new() } else { cs::principal_features(c, &cs::worker_principal(w))? };
+    let supports = |f: &str| is_embedded || feats.contains(f);
+
+    let results = if supports("results.v1") { super::results::policy_results(&run.policy()) } else { Vec::new() };
+    let writable_lineage = a.workspace_key.as_deref().and_then(super::lineages::lineage_from_key);
+    let lineage_generation = if supports("lineages.v1")
+        && let Some(lineage) = writable_lineage
     {
-        launch.env.insert(crate::worker::commands::ENV_LINEAGE_GEN.into(), row.generation.to_string());
-        needs_docket = true;
-    }
-    if needs_docket {
-        launch.env.insert(crate::worker::commands::ENV_DOCKET.into(), run.docket.clone());
-    }
+        super::lineages::get(c, lineage)?.map(|row| row.generation)
+    } else {
+        None
+    };
+    let docket = if !results.is_empty() || (writable_lineage.is_some() && supports("checkpoints.v1")) { Some(run.docket.clone()) } else { None };
     let id = ActivationId(cs::new_id());
     c.execute(
         "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",
@@ -1469,6 +1463,9 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         intent_revision: run.revision,
         ttl_ms: wire::Tuning::default().activation_ttl_ms,
         launch,
+        results,
+        docket,
+        lineage_generation,
     });
     // The control lane (§10.6).
     cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;

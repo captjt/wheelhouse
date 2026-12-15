@@ -516,8 +516,6 @@ pub const CHUNK_SIZE: usize = 16 << 20;
 pub const MAX_CHUNKS: u32 = 128;
 /// How long an unfinished chunked upload is held in memory before pruning.
 const CHUNK_STALE_MS: u64 = 10 * 60 * 1000;
-/// Header carrying the lineage's current generation on a blob GET for a writable attempt.
-pub const LINEAGE_GEN_HEADER: &str = "x-wh-lineage-generation";
 /// Every allowed blob upload purpose (§26.5).
 pub const BLOB_PURPOSES: [&str; 7] = ["receipt", "artifact", "result", "return_bundle", "checkpoint", "checkpoint_files", "check_output"];
 /// Two boots taking turns registering one worker within this long are a clone (Proto-S8).
@@ -2070,14 +2068,6 @@ pub(crate) fn blob_get_allowed(core: &crate::hub::Core, worker: WorkerId, a: Att
     false
 }
 
-/// The lineage's current generation if `attempt` is on a writable lineage.
-pub(crate) fn attempt_lineage_generation(c: &rusqlite::Connection, a: AttemptRef) -> Option<u32> {
-    let row = cs::attempt(c, a).ok().flatten()?;
-    let key = row.workspace_key?;
-    let lineage = key.split_once(":writable:").map(|(_, l)| l)?;
-    c.query_row("SELECT generation FROM exec_lineages WHERE lineage = ?1", [lineage], |r| r.get::<_, u32>(0)).optional().ok().flatten()
-}
-
 /// Parse a single HTTP `Range: bytes=start-end` header against `len`.
 /// Returns `Ok(Some((start, end_inclusive)))`, `Ok(None)` when no Range header,
 /// or `Err(())` when unsatisfiable.
@@ -2123,17 +2113,16 @@ async fn blob_get(
     }
     let not_found = || error(api_error(ErrorCode::NotFound, "There's no such input for this attempt."));
     let (Ok(d), Some(a)) = (Digest::parse(&digest), attempt_of(&q.attempt)) else { return not_found() };
-    let (bytes, lineage_gen) = {
+    let bytes = {
         let core = shared.lock();
         if !blob_get_allowed(&core, who.worker, a, &d) {
             return not_found();
         }
         let Ok(Some(bytes)) = core.store.blob(d.hex()) else { return not_found() };
-        let generation = attempt_lineage_generation(core.store.conn(), a);
-        (bytes, generation)
+        bytes
     };
     let total = bytes.len();
-    let mut res = match parse_range(&headers, total) {
+    match parse_range(&headers, total) {
         Ok(None) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream"), (header::ACCEPT_RANGES, "bytes")], bytes).into_response(),
         Ok(Some((start, end))) => {
             let slice = bytes[start..=end].to_vec();
@@ -2151,13 +2140,7 @@ async fn blob_get(
             }
             r
         }
-    };
-    if let Some(g) = lineage_gen
-        && let Ok(v) = HeaderValue::from_str(&g.to_string())
-    {
-        res.headers_mut().insert(LINEAGE_GEN_HEADER, v);
     }
-    res
 }
 
 /// Target authorized for a blob PUT (§26.5).

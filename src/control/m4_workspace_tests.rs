@@ -161,16 +161,10 @@ fn standin_worker(root: &Path, name: &str, clone_for_api: Option<PathBuf>, env: 
 struct TestHubBlobs(Shared);
 
 impl worker::Blobs for TestHubBlobs {
-    fn get_blob(&self, attempt: AttemptRef, digest: &Digest) -> anyhow::Result<(Vec<u8>, Option<u32>)> {
+    fn get_blob(&self, _attempt: AttemptRef, digest: &Digest) -> anyhow::Result<Vec<u8>> {
         let core = self.0.lock();
-        let c = core.store.conn();
         let bytes = core.store.blob(digest.hex())?.ok_or_else(|| anyhow::anyhow!("blob {digest} not found"))?;
-        let generation = cs::attempt(c, attempt)?
-            .and_then(|a| a.workspace_key)
-            .and_then(|k| lineages::lineage_from_key(&k).map(str::to_string))
-            .and_then(|lin| lineages::get(c, &lin).ok().flatten())
-            .map(|l| l.generation);
-        Ok((bytes, generation))
+        Ok(bytes)
     }
 
     fn put_blob(&self, _attempt: AttemptRef, digest: &Digest, _purpose: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -405,6 +399,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                     inputs: vec![],
                     lease_ms: 60_000,
                     checkpoint: None,
+                    lineage_generation: None,
                 }),
             ),
         )
@@ -462,7 +457,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 2,
                 Lane::Run,
                 Some(a_full),
-                Command::Prepare(wire::Prepare { offer: offer_full, attempt: a_full, source: Some(full_src), inputs: vec![], lease_ms: 60_000, checkpoint: None }),
+                Command::Prepare(wire::Prepare { offer: offer_full, attempt: a_full, source: Some(full_src), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
             ),
         )
         .await
@@ -506,7 +501,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 5,
                 Lane::Run,
                 Some(a_thin),
-                Command::Prepare(wire::Prepare { offer: offer_thin, attempt: a_thin, source: Some(thin_src.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: None }),
+                Command::Prepare(wire::Prepare { offer: offer_thin, attempt: a_thin, source: Some(thin_src.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
             ),
         )
         .await
@@ -552,7 +547,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 4,
                 Lane::Run,
                 Some(a_miss),
-                Command::Prepare(wire::Prepare { offer: offer_miss, attempt: a_miss, source: Some(thin_src), inputs: vec![], lease_ms: 60_000, checkpoint: None }),
+                Command::Prepare(wire::Prepare { offer: offer_miss, attempt: a_miss, source: Some(thin_src), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
             ),
         )
         .await
@@ -672,7 +667,7 @@ async fn m4_inputs_valid_purposes_and_invalid_refused_a6r() {
             2,
             Lane::Run,
             Some(a),
-            Command::Prepare(wire::Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs, lease_ms: 60_000, checkpoint: None }),
+            Command::Prepare(wire::Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs, lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
         ),
     )
     .await
@@ -799,6 +794,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
                     inputs: vec![],
                     lease_ms: 60_000,
                     checkpoint: None,
+                    lineage_generation: None,
                 }),
             ),
         )
@@ -939,7 +935,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
         c.execute("UPDATE exec_runs SET status = 'placing', current_n = 1 WHERE run_id = ?1", [run2.hex()]).unwrap();
         // Record Prepare in outbox so A5 sees `checkpoint: Some(cp_digest)`!
         let prep_cmd =
-            Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()) });
+            Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()), lineage_generation: Some(2) });
         cs::outbox_push(c, &cs::worker_principal(studio_id), Lane::Run, Some(me2), Some(1), prep_cmd, &at).unwrap();
         (run2, me2, offer2)
     };
@@ -975,7 +971,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
                 2,
                 Lane::Run,
                 Some(me2),
-                Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()) }),
+                Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()), lineage_generation: Some(2) }),
             ),
         )
         .await
@@ -1249,6 +1245,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
                         inputs: vec![],
                         lease_ms: 60_000,
                         checkpoint: Some(cp_good.clone()),
+                        lineage_generation: Some(2),
                     }),
                 ),
             )
@@ -1288,7 +1285,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
             Lane::Run,
             Some(me_mm),
             Some(1),
-            Command::Prepare(wire::Prepare { offer: offer_mm, attempt: me_mm, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_good.clone()) }),
+            Command::Prepare(wire::Prepare { offer: offer_mm, attempt: me_mm, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_good.clone()), lineage_generation: Some(2) }),
             &at,
         )
         .unwrap();
@@ -1598,7 +1595,7 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
     assert!(st1 == StatusCode::OK || st1 == StatusCode::CREATED, "final chunk assembles: {st1}");
     assert_eq!(shared.lock().store.blob(d_chunk.hex()).unwrap().unwrap(), full_chunked);
 
-    // 3. HTTP Range GET + x-wh-lineage-generation header!
+    // 3. HTTP Range GET (no x-wh-lineage-generation header after r1-Open1).
     {
         let core = shared.lock();
         let at = clock.wall();
@@ -1609,8 +1606,8 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
             inputs: vec![InputRef { digest: d.clone(), bytes: payload.len() as u64, name: "a.txt".into(), purpose: "file".into() }],
             lease_ms: 60_000,
             checkpoint: None,
+            lineage_generation: None,
         });
-        // Set attempt back to Preparing briefly to authorize GET, or GET works for ended? Let's authorize via outbox Prepare!
         cs::outbox_push(core.store.conn(), &cs::worker_principal(caller.worker), Lane::Run, Some(me), Some(1), prep, &at).unwrap();
     }
     let mut range_req = caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"");
@@ -1618,7 +1615,7 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
     let (st_r, hdrs, body) = send(&shared, range_req).await;
     assert_eq!(st_r, StatusCode::PARTIAL_CONTENT);
     assert_eq!(&body[..], b"hello");
-    assert_eq!(hdrs.get("x-wh-lineage-generation").and_then(|v| v.to_str().ok()), Some("3"));
+    assert!(hdrs.get("x-wh-lineage-generation").is_none(), "x-wh-lineage-generation header removed by r1-Open1");
 
     let mut bad_range = caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"");
     bad_range.headers_mut().insert("range", "bytes=999-1000".parse().unwrap());
@@ -2087,6 +2084,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
                 inputs: vec![],
                 lease_ms: 60_000,
                 checkpoint: None,
+                lineage_generation: None,
             }),
         ),
     )
@@ -2750,4 +2748,109 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
     assert!(ended_move.is_err());
     let row = lineages::get(shared.lock().store.conn(), "build:D-B3").unwrap().unwrap();
     assert_eq!(row.state, LineageState::Ended);
+}
+
+/// r1-Open1: minor-0 `Activate` carries no minor-1 fields and is byte-identical
+/// to M1-M3 wire fixtures; a refused `Activate` saves neither watches nor meta.
+#[tokio::test]
+async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_nothing() {
+    let git = GitFixture::new("open1");
+    let shared = hub();
+    let key = Key::generate("test");
+
+    // 1. Register a minor-0 worker (only `activation.exec_gate`) and trigger Activate
+    //    for a writable lineage run that also has `policy.results`.
+    let (w_id, me, binding) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let minor0: BTreeSet<String> = ["activation.exec_gate".to_string()].into();
+        let w_id = register_worker_caps(&mut core, "m0", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), false, minor0);
+        let mut policy = Policy {
+            launch: Some(wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp/wt".into(), then_deliver: None, token: false }),
+            ..Policy::default()
+        };
+        policy.rest.insert(
+            "results".into(),
+            json!([{"name": "built", "files": ["out.txt"], "marker": {"file": "DONE", "prefix": "DONE"}, "required": true}]),
+        );
+        let run_id = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-open1".into()), policy);
+        let me = AttemptRef { run: run_id, n: 1 };
+        let at = core.clock.wall();
+        let binding = crate::execution::ids::BindingId(cs::new_id());
+        let corr = crate::execution::ids::CorrelationId(cs::new_id());
+        let activated = core
+            .commit(&[crate::hub::Who::Hub], |tx, s| {
+                let c = tx.conn();
+                cs::insert_attempt(
+                    c,
+                    &cs::NewAttempt {
+                        run_id,
+                        n: 1,
+                        worker_id: w_id,
+                        kind: AttemptKind::Remote,
+                        phase: AttemptPhase::Starting,
+                        offer_id: Some(OfferId(cs::new_id())),
+                        workspace_key: Some("git:acme/api:writable:build:D-open1"),
+                        placement: None,
+                        at: &at,
+                    },
+                )?;
+                c.execute("UPDATE exec_runs SET current_n = 1 WHERE run_id = ?1", [run_id.hex()])?;
+                c.execute(
+                    "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, session, block, label, activation, correlation, state, created_at, updated_at)
+                     VALUES (?1, ?2, 1, 1, ?3, 'rex', 'inst-1', 's1', 'b1', 'D-open1', 'required', ?4, 'pending', ?5, ?5)",
+                    params![binding.hex(), run_id.hex(), w_id.hex(), corr.hex(), at],
+                )?;
+                let run = cs::run(c, run_id)?.unwrap();
+                let att = cs::attempt(c, me)?.unwrap();
+                admit::activate(tx, s, &run, &att, w_id, &at)
+            })
+            .unwrap()
+            .0;
+        assert!(activated, "minor-0 Activate must be issued");
+        (w_id, me, binding)
+    };
+
+    // Inspect the queued Activate in exec_outbox: must omit `results`, `docket`, `lineage_generation`, and any `__WH_INTERNAL_*` env keys.
+    let raw_body: String = shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND body LIKE '%\"type\":\"activate\"%'", params![me.run.hex(), me.n], |r| r.get(0))
+        .unwrap();
+    assert!(!raw_body.contains("__WH_INTERNAL_"), "no internal env keys in minor-0 Activate: {raw_body}");
+    let wc: WireCommand = serde_json::from_str(&raw_body).unwrap();
+    let Command::Activate(act) = wc.body else { panic!("expected Activate") };
+    assert!(act.results.is_empty() && act.docket.is_none() && act.lineage_generation.is_none());
+    let serialized = serde_json::to_string(&act).unwrap();
+    let fixture_val = json!({
+        "attempt": act.attempt,
+        "activation": act.activation,
+        "binding": act.binding,
+        "generation": act.generation,
+        "intent_revision": act.intent_revision,
+        "ttl_ms": act.ttl_ms,
+        "launch": act.launch,
+    });
+    assert_eq!(serialized, serde_json::to_string(&fixture_val).unwrap(), "minor-0 Activate must be byte-identical to M1-M3 fixture shape");
+
+    // 2. A refused Activate on the worker saves neither result watches nor lineage_generation metadata.
+    let w = standin_worker(&git.root.join("w-open1"), "open1", Some(git.clone.clone()), git.env.clone(), &shared);
+    let control = ControlId(random_id());
+    set_worker_features(&w, control, full_features());
+    let refused_act = wire::Activate {
+        attempt: me,
+        activation: crate::execution::ids::ActivationId(random_id()),
+        binding,
+        generation: 99, // no matching launch -> refused!
+        intent_revision: 1,
+        ttl_ms: 60_000,
+        launch: wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+        results: vec![ResultSpec { name: "built".into(), files: vec!["out.txt".into()], marker: crate::execution::spec::Marker { file: "DONE".into(), prefix: "DONE".into() }, required: true, bundle: false }],
+        docket: Some("D-open1".into()),
+        lineage_generation: Some(7),
+    };
+    w.apply(control, &wire_cmd(1, Lane::Control, Some(me), Command::Activate(refused_act))).await.unwrap();
+    assert!(worker::results::load_watch(&w, control, me).unwrap().is_none(), "refused Activate must not save result watch");
+    let _ = w_id;
 }

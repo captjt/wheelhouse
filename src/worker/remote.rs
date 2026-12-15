@@ -1218,23 +1218,23 @@ impl Worker {
         }
         Ok(true)
     }
-    /// Fetch a blob from `control` for `attempt`, returning `(bytes, lineage_gen)`.
+    /// Fetch a blob from `control` for `attempt`.
     /// Uses local [`Blobs`] for the embedded control plane (or tests) and signed
     /// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>` for a remote control plane.
-    pub async fn get_blob(&self, control: ControlId, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<(Vec<u8>, Option<u32>)> {
+    pub async fn get_blob(&self, control: ControlId, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>> {
         if !self.is_remote(control)
             && let Some(b) = self.blobs()
         {
-            let (bytes, generation) = b.get_blob(attempt, digest)?;
+            let bytes = b.get_blob(attempt, digest)?;
             anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "blob {digest} failed digest check");
-            return Ok((bytes, generation));
+            return Ok(bytes);
         }
         if let Some(b) = self.blobs()
             && self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control))).ok().flatten().is_none()
         {
-            let (bytes, generation) = b.get_blob(attempt, digest)?;
+            let bytes = b.get_blob(attempt, digest)?;
             anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "blob {digest} failed digest check");
-            return Ok((bytes, generation));
+            return Ok(bytes);
         }
         let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
         let path = format!("/worker/v1/blobs/{digest}?attempt={attempt}");
@@ -1247,14 +1247,13 @@ impl Worker {
         }
         let res = req.send().await.with_context(|| format!("GET {path}"))?;
         let status = res.status().as_u16();
-        let generation = res.headers().get(crate::control::worker_api::LINEAGE_GEN_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u32>().ok());
         let body = res.bytes().await?;
         if !(200..300).contains(&status) {
             bail!("GET {path} failed ({status}): {}", String::from_utf8_lossy(&body));
         }
         let bytes = body.to_vec();
         anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "downloaded blob {digest} failed digest verification");
-        Ok((bytes, generation))
+        Ok(bytes)
     }
 
     /// Upload a blob to `control` for `attempt` with `purpose`. Blobs over 25 MiB

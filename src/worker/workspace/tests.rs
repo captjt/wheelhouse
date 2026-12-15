@@ -198,7 +198,7 @@ impl H {
     /// Offer an attempt with `ws`, and Prepare it from `source`.
     async fn offer_and_prepare(&self, ws: WorkspaceSpec, source: Option<CodeSource>) -> (AttemptRef, OfferId) {
         let (a, offer) = self.offer(ws, None).await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
         (a, offer)
     }
 
@@ -830,7 +830,7 @@ async fn an_activate_runs_its_agent_in_the_attempts_own_worktree() {
     let h = H::new("activate", |_, _| {});
     let launch = |cwd: &str| Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: cwd.into(), then_deliver: None, token: false };
     let activate = |a: AttemptRef, binding, cwd: &str| {
-        Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch: launch(cwd) })
+        Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch: launch(cwd), results: vec![], docket: None, lineage_generation: None })
     };
     for asked in ["", "own"] {
         let (a, _) = prepared(&h).await;
@@ -1093,7 +1093,7 @@ async fn a_second_prepare_never_touches_the_worktree() {
     let h = H::new("again", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-slow-add", body));
     let (a, offer) = h.prepare(&h.s.first).await;
     let again =
-        || Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None });
+        || Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None });
     for _ in 0..400 {
         if h.kinds(a).iter().any(|k| k == "preparing") {
             break;

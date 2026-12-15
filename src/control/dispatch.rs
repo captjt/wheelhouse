@@ -1641,9 +1641,16 @@ fn activate_withheld(core: &mut Core) -> Result<bool> {
 /// What `prepare_choice` decided for one `Reserved` attempt.
 enum PrepareChoice {
     /// Ready to queue `Prepare` synchronously inside `prepare()`.
-    Ready { source: Option<crate::execution::workspace::CodeSource>, checkpoint: Option<crate::execution::ids::Digest> },
+    Ready { source: Option<crate::execution::workspace::CodeSource>, checkpoint: Option<crate::execution::ids::Digest>, lineage_generation: Option<u32> },
     /// Needs an uncached git bundle built off-lock by `prepare_bundles()`.
-    NeedBundle { repo: String, base: Option<crate::execution::ids::GitOid>, head: crate::execution::ids::GitOid, full: bool, checkpoint: Option<crate::execution::ids::Digest> },
+    NeedBundle {
+        repo: String,
+        base: Option<crate::execution::ids::GitOid>,
+        head: crate::execution::ids::GitOid,
+        full: bool,
+        checkpoint: Option<crate::execution::ids::Digest>,
+        lineage_generation: Option<u32>,
+    },
     /// Cannot determine a source commit at all; `prepare_bundles()` ends A3b.
     NoCommit { repo: String },
 }
@@ -1657,8 +1664,11 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
     use crate::execution::workspace::{Checkpoint, CodeSource};
 
     let WorkspaceSpec::Git { repo, base, head, mode, lineage } = &spec.workspace else {
-        return Ok(PrepareChoice::Ready { source: None, checkpoint: None });
+        return Ok(PrepareChoice::Ready { source: None, checkpoint: None, lineage_generation: None });
     };
+    let is_embedded = cs::embedded_worker(c)? == Some(worker);
+    let feats = if is_embedded { std::collections::BTreeSet::new() } else { cs::principal_features(c, &cs::worker_principal(worker))? };
+    let supports = |f: &str| is_embedded || feats.contains(f);
     let (grant_json, caps_json): (String, Option<String>) = c
         .query_row("SELECT grant_json, capabilities FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
@@ -1673,42 +1683,48 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
     )?;
 
     // §26.5 step 5 (r2-N4): set `Prepare.checkpoint` ONLY while the lineage is `moving`.
+    let mut lineage_generation: Option<u32> = None;
     if *mode == IsolationMode::Writable {
         let name = lineage.clone().unwrap_or_else(|| run.run_id.hex());
-        if let Some(row) = super::lineages::get(c, &name)?
-            && row.state == LineageState::Moving
-            && let Some(cp_d) = row.checkpoint
-        {
-            let cp_bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [cp_d.hex()], |r| r.get(0)).optional()?;
-            let Some(cp_bytes) = cp_bytes else {
-                return Ok(PrepareChoice::NoCommit { repo: repo.clone() });
-            };
-            let cp: Checkpoint = serde_json::from_slice(&cp_bytes)?;
-            let want_full = !worker_has_repo || prev_rev_unavail;
-            if !want_full {
-                let src = CodeSource::Bundle { digest: cp.bundle.digest.clone(), bytes: cp.bundle.bytes, refs: cp.bundle.refs.clone(), base: Some(cp.bundle.base.clone()) };
-                return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d) });
+        if let Some(row) = super::lineages::get(c, &name)? {
+            if supports("lineages.v1") {
+                lineage_generation = Some(row.generation);
             }
-            if let Some(src) = super::bundles::cached(c, repo, None, &cp.tip, true)? {
-                return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d) });
+            if row.state == LineageState::Moving
+                && let Some(cp_d) = row.checkpoint
+            {
+                let cp_bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [cp_d.hex()], |r| r.get(0)).optional()?;
+                let Some(cp_bytes) = cp_bytes else {
+                    return Ok(PrepareChoice::NoCommit { repo: repo.clone() });
+                };
+                let cp: Checkpoint = serde_json::from_slice(&cp_bytes)?;
+                let restore_gen = if supports("lineages.v1") || supports("checkpoints.v1") { Some(row.generation) } else { None };
+                let want_full = !worker_has_repo || prev_rev_unavail;
+                if !want_full {
+                    let src = CodeSource::Bundle { digest: cp.bundle.digest.clone(), bytes: cp.bundle.bytes, refs: cp.bundle.refs.clone(), base: Some(cp.bundle.base.clone()) };
+                    return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d), lineage_generation: restore_gen });
+                }
+                if let Some(src) = super::bundles::cached(c, repo, None, &cp.tip, true)? {
+                    return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d), lineage_generation: restore_gen });
+                }
+                return Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: None, head: cp.tip, full: true, checkpoint: Some(cp_d), lineage_generation: restore_gen });
             }
-            return Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: None, head: cp.tip, full: true, checkpoint: Some(cp_d) });
         }
     }
 
     // §26.4: owner worker with the repo gets LocalClone; otherwise a Bundle.
     // Keep M3 compatibility when a worker has no caps stored yet or has the repo with owner trust.
     if (worker_has_repo || caps.is_none()) && trust == TrustClass::Owner {
-        return Ok(PrepareChoice::Ready { source: Some(CodeSource::LocalClone { repo: repo.clone() }), checkpoint: None });
+        return Ok(PrepareChoice::Ready { source: Some(CodeSource::LocalClone { repo: repo.clone() }), checkpoint: None, lineage_generation });
     }
     let _ = me;
     let head_oid = head.clone();
     let full = !worker_has_repo || base.is_none() || prev_rev_unavail;
     let bundle_base = if full { None } else { base.clone() };
     if let Some(src) = super::bundles::cached(c, repo, bundle_base.as_ref(), &head_oid, full)? {
-        return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: None });
+        return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: None, lineage_generation });
     }
-    Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: bundle_base, head: head_oid, full, checkpoint: None })
+    Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: bundle_base, head: head_oid, full, checkpoint: None, lineage_generation })
 }
 
 /// A reserved offer is prepared: Prepare, once. Folder workspaces, `LocalClone`
@@ -1734,7 +1750,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
             let w = WorkerId::parse(worker_s).map_err(|e| anyhow!("{e}"))?;
             let Some(run) = cs::run(c, run_id)? else { continue };
             let Ok(spec) = run.spec() else { continue };
-            let PrepareChoice::Ready { source, checkpoint } = prepare_choice(c, &run, me, w, &spec)? else {
+            let PrepareChoice::Ready { source, checkpoint, lineage_generation } = prepare_choice(c, &run, me, w, &spec)? else {
                 continue;
             };
             let inputs = super::results::policy_inputs(&run.policy());
@@ -1745,6 +1761,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
                 inputs,
                 lease_ms: wire::Tuning::default().prepare_lease_ms,
                 checkpoint,
+                lineage_generation,
             });
             match cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at) {
                 Ok(_) => any = true,
@@ -1803,7 +1820,7 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
             PrepareChoice::NoCommit { repo } => {
                 let _ = super::bundles::fail_a3b(&mut shared.lock(), job.me, &format!("no commit specified to bundle for {repo}"));
             }
-            PrepareChoice::NeedBundle { repo, base, head, full, checkpoint } => match super::bundles::make(shared, &repo, base.as_ref(), &head, full).await {
+            PrepareChoice::NeedBundle { repo, base, head, full, checkpoint, lineage_generation } => match super::bundles::make(shared, &repo, base.as_ref(), &head, full).await {
                 Ok(source) => {
                     let pushed = {
                         let mut core = shared.lock();
@@ -1829,6 +1846,7 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
                                 inputs: job.inputs.clone(),
                                 lease_ms: wire::Tuning::default().prepare_lease_ms,
                                 checkpoint,
+                                lineage_generation,
                             });
                             match cs::outbox_push(c, &cs::worker_principal(job.worker), Lane::Run, Some(job.me), Some(job.rev), body, &at) {
                                 Ok(_) => Ok(true),

@@ -15,13 +15,6 @@ use crate::execution::spec::WorkspaceSpec;
 use crate::execution::transition::MAX_SPAWN;
 use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, Offer, Prepare, ReleaseOffer, Settle, Stream, WireCommand, WorkspaceDisposition};
 
-/// Internal `Launch.env` keys stripped by `worker::commands::activate` before
-/// handing the launch to the wrapper: carries M4 result watch specs, docket,
-/// and lineage generation without altering minor-0/minor-1 wire structs.
-pub const ENV_RESULT_SPECS: &str = "__WH_INTERNAL_RESULTS";
-pub const ENV_LINEAGE_GEN: &str = "__WH_INTERNAL_LINEAGE_GEN";
-pub const ENV_DOCKET: &str = "__WH_INTERNAL_DOCKET";
-
 /// What a Prepare's check came to, beyond a refusal.
 enum Prepared {
     /// A Prepare for an offer prepared, or being prepared, already.
@@ -263,6 +256,7 @@ impl Worker {
                         source: p.source.clone(),
                         inputs: p.inputs.clone(),
                         checkpoint: p.checkpoint.clone(),
+                        lineage_generation: p.lineage_generation,
                         lease_ms: p.lease_ms,
                         docket,
                     })))),
@@ -557,34 +551,6 @@ impl Worker {
         if let Some(cwd) = &cwd {
             a.launch.cwd.clone_from(cwd);
         }
-        // Extract and strip internal M4 instruction env keys before storing the
-        // activation so the agent process never sees them.
-        let result_specs_raw = a.launch.env.remove(ENV_RESULT_SPECS);
-        let lineage_gen_raw = a.launch.env.remove(ENV_LINEAGE_GEN);
-        let docket_raw = a.launch.env.remove(ENV_DOCKET);
-        if let Some(raw) = result_specs_raw
-            && let Ok(specs) = serde_json::from_str::<Vec<crate::execution::spec::ResultSpec>>(&raw)
-            && !specs.is_empty()
-            && let Some(ws_cwd) = &cwd
-        {
-            let meta = self.workspace_meta(control, a.attempt);
-            let watch = super::results::WatchSpec {
-                control,
-                attempt: a.attempt,
-                cwd: ws_cwd.clone(),
-                docket: docket_raw.or_else(|| meta.as_ref().map(|m| m.docket.clone())).unwrap_or_default(),
-                base: meta.as_ref().and_then(|m| m.base.clone()),
-                specs,
-            };
-            let _ = super::results::save_watch(self, &watch);
-        }
-        if let Some(gen_s) = lineage_gen_raw
-            && let Ok(g) = gen_s.parse::<u32>()
-            && let Some(mut meta) = self.workspace_meta(control, a.attempt)
-        {
-            meta.generation = Some(g);
-            let _ = self.save_workspace_meta(control, a.attempt, &meta);
-        }
         let a = &a;
         let refused = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -608,6 +574,35 @@ impl Worker {
         if refused {
             self.events.notify_waiters();
         } else {
+            // Save minor-1 result watches and lineage metadata only after the
+            // activation passed all refusal checks (r1-Open1).
+            if !a.results.is_empty()
+                && let Some(ws_cwd) = &cwd
+            {
+                let meta = self.workspace_meta(control, a.attempt);
+                let watch = super::results::WatchSpec {
+                    control,
+                    attempt: a.attempt,
+                    cwd: ws_cwd.clone(),
+                    docket: a.docket.clone().or_else(|| meta.as_ref().map(|m| m.docket.clone())).unwrap_or_default(),
+                    base: meta.as_ref().and_then(|m| m.base.clone()),
+                    specs: a.results.clone(),
+                };
+                let _ = super::results::save_watch(self, &watch);
+            }
+            if (a.lineage_generation.is_some() || a.docket.is_some())
+                && let Some(mut meta) = self.workspace_meta(control, a.attempt)
+            {
+                if let Some(g) = a.lineage_generation {
+                    meta.generation = Some(g);
+                }
+                if let Some(d) = &a.docket
+                    && meta.docket.is_empty()
+                {
+                    meta.docket = d.clone();
+                }
+                let _ = self.save_workspace_meta(control, a.attempt, &meta);
+            }
             self.activations.notify_waiters();
         }
         Ok(())

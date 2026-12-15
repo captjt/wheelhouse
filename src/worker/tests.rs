@@ -238,7 +238,7 @@ impl Harness {
             ttl_ms: 30_000,
         }))
         .await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
         self.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: label.into(), place: Place::Tab }))
             .await;
         Started { a, binding, correlation }
@@ -262,7 +262,7 @@ impl Harness {
             ttl_ms: 30_000,
         }))
         .await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
         a
     }
 
@@ -283,7 +283,7 @@ impl Harness {
             then_deliver: None,
             token: false,
         };
-        self.apply(Command::Activate(Activate { attempt: s.a, activation, binding: s.binding, generation: 1, intent_revision: 3, ttl_ms, launch })).await;
+        self.apply(Command::Activate(Activate { attempt: s.a, activation, binding: s.binding, generation: 1, intent_revision: 3, ttl_ms, launch, results: vec![], docket: None, lineage_generation: None })).await;
         activation
     }
     fn sleep_bin(&self) -> PathBuf {
@@ -917,6 +917,9 @@ async fn an_activation_unconsumed_past_its_ttl_expires() {
         intent_revision: 3,
         ttl_ms: 1,
         launch: Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
     };
     h.w.tx(|t| t.put_activation(h.control, &act, h.w.boot, h.w.mono_ms())).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1054,7 +1057,7 @@ async fn a_cancel_during_the_create_closes_the_pane_it_makes() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     h.world.edit(|w| w["open_delay"] = json!(2));
     let bind =
         h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-19".into(), place: Place::Tab }));
@@ -1157,7 +1160,7 @@ async fn a_worker_restart_keeps_a_live_wrapper_and_its_launch() {
     assert!(w2.read(|t| t.latest_launch(s.binding)).unwrap().unwrap().void.is_none(), "its wrapper is alive: kept");
     // Activated on the new boot, consumed by the poll; polled again: the same Launch.
     let launch = Launch { argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false };
-    let act = Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch };
+    let act = Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None };
     w2.tx(|t| t.put_activation(h.control, &act, w2.boot, w2.mono_ms() + 60_000)).unwrap();
     let first = w2.try_activate(s.correlation).await.unwrap().unwrap();
     let w3 = Worker::open(&dir, h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
@@ -1812,7 +1815,7 @@ async fn r2_c3_an_exec_that_fails_before_admission_ends_the_launch() {
         then_deliver: None,
         token: false,
     };
-    h.apply(Command::Activate(Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch }))
+    h.apply(Command::Activate(Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None }))
         .await;
     h.eventually("the launch ends", async || h.kinds(s.a).iter().any(|k| k == "not_admitted")).await;
     let last = h.events(s.a).last().cloned().unwrap();
@@ -1837,6 +1840,9 @@ fn r2_c4_a_fenced_activation_is_never_consumed() {
         intent_revision: 3,
         ttl_ms: 60_000,
         launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
     };
     j.tx(|t| t.put_activation(c, &act, BootId(random_id()), 60_000)).unwrap();
     j.tx(|t| t.fence(c, a)).unwrap();
@@ -1937,6 +1943,9 @@ async fn r2_c6_the_launch_goes_only_to_its_own_panes_wrapper() {
         intent_revision: 3,
         ttl_ms: 60_000,
         launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
     };
     w.tx(|t| t.put_activation(c, &act, w.boot, w.mono_ms() + 60_000)).unwrap();
     let r = w.try_activate(corr).await.unwrap().unwrap();
@@ -2079,7 +2088,7 @@ async fn r2_c12_a_command_that_fails_to_apply_is_rejected() {
                 ttl_ms: 30_000,
             }),
         ),
-        cmd(2, Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })),
+        cmd(2, Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })),
         cmd(3, bind),
         // The same Bind again under another command ID: it can't be applied.
         dup.clone(),
@@ -2227,7 +2236,7 @@ async fn r3_r2_4_a_cancel_during_the_create_then_a_restart_ends_with_proof() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     h.world.edit(|w| w["open_delay"] = json!(4));
     let bind =
         h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-77".into(), place: Place::Tab }));
@@ -2275,7 +2284,7 @@ async fn r3_r2_3_a_cancel_during_the_last_spawns_refused_create_sends_stopped() 
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     h.world.edit(|w| w["fail_open"] = json!(true));
     // Spawn 1: refused (A8a on the control plane sends spawn 2).
     h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-78".into(), place: Place::Tab })).await;
@@ -2327,7 +2336,7 @@ async fn r3_r2_4_a_cancel_during_a_create_whose_reply_is_lost_closes_its_pane_fi
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     h.world.edit(|w| {
         w["open_delay"] = json!(1);
         w["open_reply"] = json!("lost");
@@ -2405,7 +2414,7 @@ async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     h.world.edit(|w| w["fail_open"] = json!(true));
     h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-91".into(), place: Place::Tab })).await;
     let bind2 = h.cmd(Command::Bind(Bind {
@@ -2463,7 +2472,7 @@ async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_nam
             ttl_ms: 30_000,
         }))
         .await;
-        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
     };
     // Attempt A: its reply lost, canceled while Rex worked.
     let a = AttemptRef { run: RunId(random_id()), n: 1 };
@@ -2670,7 +2679,7 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None }))
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None }))
         .await;
     h.until("the worktree is prepared", || h.kinds(a).iter().any(|k| k == "prepared" || k == "prepare_failed")).await;
     let wt = h.w.ws_path(a);
@@ -2681,7 +2690,7 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     h.registered(&s).await;
     let out = root.0.join("agent.out");
     let launch = Launch { argv: h.agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
-    h.apply(Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch })).await;
+    h.apply(Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None })).await;
     h.until("the agent runs", || out.is_file()).await;
     let line = std::fs::read_to_string(&out).unwrap();
     let real = wt.canonicalize().unwrap();

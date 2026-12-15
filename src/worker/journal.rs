@@ -1318,6 +1318,9 @@ mod tests {
                 intent_revision: 3,
                 ttl_ms: 60_000,
                 launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/w".into(), then_deliver: None, token: false },
+                results: vec![],
+                docket: None,
+                lineage_generation: None,
             };
             j.tx(|t| t.put_activation(c, &act, boot, 60_000)).unwrap();
             b
@@ -1368,6 +1371,9 @@ mod tests {
                 intent_revision: 3,
                 ttl_ms: 60_000,
                 launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/w".into(), then_deliver: None, token: false },
+                results: vec![],
+                docket: None,
+                lineage_generation: None,
             };
             j.tx(|t| t.put_activation(c, &act, act_boot, deadline)).unwrap();
             (a, b)

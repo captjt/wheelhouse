@@ -540,6 +540,7 @@ pub(super) struct GitPrepareReq {
     pub source: Option<CodeSource>,
     pub inputs: Vec<crate::execution::wire::InputRef>,
     pub checkpoint: Option<crate::execution::ids::Digest>,
+    pub lineage_generation: Option<u32>,
     pub lease_ms: u32,
     pub docket: String,
 }
@@ -740,7 +741,7 @@ impl Worker {
             std::fs::create_dir_all(&run_dir).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("creating {}: {e}", run_dir.display())))?;
         }
         for inp in inputs {
-            let (bytes, _) =
+            let bytes =
                 self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
             if bytes.len() as u64 != inp.bytes || crate::execution::ids::Digest::of(&bytes) != inp.digest {
                 return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
@@ -831,7 +832,7 @@ impl Worker {
                     .map_err(|e| anyhow::anyhow!("refresh fetch from local clone: {}", e.text()))?;
             }
             CodeSource::Bundle { digest, bytes, refs, .. } => {
-                let (raw, _) = self.get_blob(control, r.attempt, digest).await?;
+                let raw = self.get_blob(control, r.attempt, digest).await?;
                 anyhow::ensure!(raw.len() as u64 == *bytes && crate::execution::ids::Digest::of(&raw) == *digest, "refresh bundle digest/size mismatch");
                 let tmp = std::env::temp_dir().join(format!("wh-refresh-{}-{}.bundle", r.attempt, super::journal::random_id().short()));
                 std::fs::write(&tmp, &raw)?;
@@ -1044,7 +1045,7 @@ impl Worker {
             let reason = if already_preparing { ReasonCode::CheckpointIncomplete } else { ReasonCode::BundleBad };
             Refusal::new(reason, true, msg)
         };
-        let (bundle_bytes, _) = self.get_blob(control, a, digest).await.map_err(|e| fail_bundle(format!("fetching bundle {digest}: {e:#}")))?;
+        let bundle_bytes = self.get_blob(control, a, digest).await.map_err(|e| fail_bundle(format!("fetching bundle {digest}: {e:#}")))?;
         if bundle_bytes.len() as u64 != expected_bytes || crate::execution::ids::Digest::of(&bundle_bytes) != *digest {
             return Err(fail_bundle(format!("bundle {digest} failed size or digest verification")));
         }
@@ -1194,7 +1195,10 @@ impl Worker {
     /// Prepare a `writable` lineage on its existing home worker (or first attempt):
     /// reuses `<lineages>/<lineage>/<gen>` if already present, else creates it at `head`.
     async fn prepare_writable_live(&self, req: &GitPrepareReq, lin: &str, source: Option<&CodeSource>) -> std::result::Result<PreparedOutcome, Refusal> {
-        let generation: u32 = self.journal(|j| j.meta(&lineage_gen_key(lin))).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let generation: u32 = req
+            .lineage_generation
+            .or_else(|| self.journal(|j| j.meta(&lineage_gen_key(lin))).ok().flatten().and_then(|s| s.parse().ok()))
+            .unwrap_or(1);
         let path = self.lineage_dir(lin, generation);
         if path.is_dir() && path.join(".git").exists() {
             if !self.preparing(req.control, req.offer, req.attempt, req.lease_ms).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("{e:#}")))? {
@@ -1245,13 +1249,13 @@ impl Worker {
         if !self.preparing(req.control, req.offer, req.attempt, req.lease_ms).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("{e:#}")))? {
             return Err(Refusal::new(ReasonCode::OfferExpired, false, "the reservation ended before preparing began"));
         }
-        let (cp_bytes, header_gen) = self
+        let cp_bytes = self
             .get_blob(req.control, req.attempt, cp_digest)
             .await
             .map_err(|e| Refusal::new(ReasonCode::CheckpointIncomplete, true, format!("fetching checkpoint {cp_digest}: {e:#}")))?;
         let cp: crate::execution::workspace::Checkpoint =
             serde_json::from_slice(&cp_bytes).map_err(|e| Refusal::new(ReasonCode::CheckpointIncomplete, true, format!("decoding checkpoint {cp_digest}: {e}")))?;
-        let generation = header_gen.unwrap_or(cp.generation + 1);
+        let generation = req.lineage_generation.unwrap_or(cp.generation + 1);
         let path = self.lineage_dir(lin, generation);
 
         // Prepare clean worktree at `cp.tip` from `req.source` (or checkpoint's own bundle).
@@ -1303,7 +1307,7 @@ impl Worker {
         // Download dirty files tar if present.
         let tar_bytes = match &cp.files {
             Some(fd) => {
-                let (b, _) = self
+                let b = self
                     .get_blob(req.control, req.attempt, fd)
                     .await
                     .map_err(|e| Refusal::new(ReasonCode::CheckpointIncomplete, true, format!("fetching checkpoint tar {fd}: {e:#}")))?;

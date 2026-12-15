@@ -781,7 +781,7 @@ async fn blobs_are_only_what_its_prepare_named() {
         let core = shared.lock();
         let input = wire::InputRef { digest: d.clone(), bytes: bytes.len() as u64, name: "a.png".into(), purpose: "image".into() };
         let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
-        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None });
+        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None, lineage_generation: None });
         cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Run, Some(me), None, body, &crate::time::now_ms()).unwrap();
     }
     let (status, _, got) = send(&shared, c.request("GET", &q, b"")).await;
@@ -884,7 +884,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
             Lane::Run,
             Some(me),
             Some(2),
-            Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![], lease_ms: 1000, checkpoint: Some(Digest::of(b"cp")) }),
+            Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![], lease_ms: 1000, checkpoint: Some(Digest::of(b"cp")), lineage_generation: None }),
             &at,
         )
         .unwrap();

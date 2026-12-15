@@ -155,11 +155,10 @@ pub async fn run(shared: Shared) {
 pub struct HubBlobs(pub Shared);
 
 impl crate::worker::Blobs for HubBlobs {
-    fn get_blob(&self, attempt: crate::execution::ids::AttemptRef, digest: &crate::execution::ids::Digest) -> Result<(Vec<u8>, Option<u32>)> {
+    fn get_blob(&self, _attempt: crate::execution::ids::AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>> {
         let core = self.0.lock();
         let bytes = core.store.blob(digest.hex())?.ok_or_else(|| anyhow::anyhow!("blob {digest} not found"))?;
-        let generation = super::worker_api::attempt_lineage_generation(core.store.conn(), attempt);
-        Ok((bytes, generation))
+        Ok(bytes)
     }
 
     fn put_blob(&self, _attempt: crate::execution::ids::AttemptRef, digest: &crate::execution::ids::Digest, _purpose: &str, bytes: &[u8]) -> Result<()> {

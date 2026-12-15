@@ -156,8 +156,8 @@ pub enum Admission {
 /// Blob access for the embedded worker (and tests), bypassing HTTP while
 /// keeping the same digest and authorization rules (§26.5).
 pub trait Blobs: Send + Sync {
-    /// Fetch `digest` for `attempt`, returning `(bytes, optional lineage generation)`.
-    fn get_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<(Vec<u8>, Option<u32>)>;
+    /// Fetch `digest` for `attempt`.
+    fn get_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>>;
     /// Store `bytes` under `digest` for `attempt` with `purpose`.
     fn put_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest, purpose: &str, bytes: &[u8]) -> Result<()>;
     /// Store `check_output` bytes under `digest` for `(lineage, generation, head)`.
