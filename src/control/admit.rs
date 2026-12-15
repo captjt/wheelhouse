@@ -33,7 +33,8 @@ pub struct End {
     /// blob, named by `run ended` (§6.2).
     pub receipt: Option<(String, WorkerId)>,
     /// R4 may queue the run again: it ended `not_started` for a reason a
-    /// new attempt may not meet (a decline, an expired offer, a new boot).
+    /// new attempt may not meet (a decline, an expired offer, a new boot,
+    /// `activation_expired`).
     pub retryable: bool,
     /// R4 counts the requeue against `MAX_REQUEUES` (§27.2). Uncounted:
     /// `contended`, `withdrawn` (A3w), a grant decline, a decline from a
