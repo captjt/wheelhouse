@@ -831,6 +831,9 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             if let EventBody::Delivered { delivery, disposition } = &body {
                 crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
             }
+            if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
+                return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
+            }
             return Ok((Disposition::Admitted, None, None));
         }
     };
