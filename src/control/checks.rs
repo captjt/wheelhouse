@@ -23,8 +23,8 @@ use super::record_outbox::{self, RunEntry, Written};
 use super::store as cs;
 use crate::build::config::CheckSpec;
 use crate::execution::codes::ReasonCode;
-use crate::execution::ids::{CommandId, Digest, GitOid, Id128, RunId, WorkerId};
-use crate::execution::wire::{CheckReport, Command, Lane, RunChecks, Stream};
+use crate::execution::ids::{AttemptRef, CommandId, Digest, GitOid, Id128, OfferId, RunId, WorkerId};
+use crate::execution::wire::{CheckReport, Command, Lane, ReleaseOffer, RunChecks, Stream, WireCommand};
 use crate::hub::{Shared, Signer};
 use crate::record::{DocketState, Entry};
 use crate::store::Tx;
@@ -112,18 +112,44 @@ pub fn request(c: &Connection, lineage_name: &str, head: &GitOid, specs: &[Check
     }
 }
 
-/// Void pending `RunChecks` commands queued for an old lineage generation when
-/// the lineage moves (§26.5 step 4). Returns how many rows were voided.
+/// Reason written into `exec_outbox.superseded` when a pending `RunChecks` for
+/// an old lineage generation is rewritten in place as a no-op `ReleaseOffer` (V16, r1-B1).
+pub const SUPERSEDED_GENERATION: &str = "generation";
+
+/// Rewrite pending `RunChecks` commands queued for an old lineage generation in
+/// place as the minor-0 no-op `ReleaseOffer` with nil offer/attempt (V16, §26.5
+/// step 4, r1-B1), preserving `cmd_seq`, `command_id` and `state = 'pending'` so
+/// `commands_acked` never stalls on a hole. Returns how many rows were rewritten.
 #[allow(dead_code)] // M4-C calls it during lineage moves (§26.5 step 4).
 pub fn void_pending_for_generation(c: &Connection, worker: WorkerId, lineage_name: &str, generation: u32) -> Result<usize> {
-    Ok(c.execute(
-        "UPDATE exec_outbox SET state = 'void'
+    let principal = cs::worker_principal(worker);
+    let mut st = c.prepare(
+        "SELECT cmd_seq, body FROM exec_outbox
          WHERE principal = ?1 AND state = 'pending'
            AND json_extract(body, '$.body.type') = 'run_checks'
            AND json_extract(body, '$.body.body.lineage') = ?2
-           AND json_extract(body, '$.body.body.generation') = ?3",
-        params![cs::worker_principal(worker), lineage_name, i64::from(generation)],
-    )?)
+           AND json_extract(body, '$.body.body.generation') = ?3
+         ORDER BY cmd_seq",
+    )?;
+    let rows: Vec<(i64, String)> = st.query_map(params![principal, lineage_name, i64::from(generation)], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let nil_offer = OfferId(Id128::from_bytes([0; 16]));
+    let nil_attempt = AttemptRef { run: RunId(Id128::from_bytes([0; 16])), n: 0 };
+    for (seq, body_json) in &rows {
+        let orig: WireCommand = serde_json::from_str(body_json)?;
+        let noop = WireCommand {
+            cmd_seq: orig.cmd_seq,
+            command: orig.command,
+            lane: orig.lane,
+            attempt: orig.attempt,
+            expected_revision: orig.expected_revision,
+            body: Command::ReleaseOffer(ReleaseOffer { offer: nil_offer, attempt: nil_attempt }),
+        };
+        c.execute(
+            "UPDATE exec_outbox SET body = ?3, superseded = ?4, superseded_body = ?5 WHERE principal = ?1 AND cmd_seq = ?2",
+            params![principal, seq, serde_json::to_string(&noop)?, SUPERSEDED_GENERATION, body_json],
+        )?;
+    }
+    Ok(rows.len())
 }
 
 /// Build the `data` payload of an `observed` `check-report` entry (§26.7 item 2, `m4/checks.json`).
@@ -338,7 +364,7 @@ pub fn agent_check_report(
 mod tests {
     use super::*;
     use crate::control::admit;
-    use crate::execution::ids::{AttemptRef, EventId};
+    use crate::execution::ids::EventId;
     use crate::execution::wire::{EventBody, Principal, WireEvent};
     use crate::execution::workspace::{CHECKPOINT_VERSION, Checkpoint, ReturnBundle};
     use crate::hub::{Core, Shared, Who};
@@ -748,7 +774,9 @@ mod tests {
         // Queue RunChecks for generation 1, then move the lineage to generation 2 on new_home.
         assert!(matches!(request(core.store.conn(), "build:D-50", &head, &specs, AT).unwrap(), Requested::Queued { generation: 1, .. }));
         assert_eq!(void_pending_for_generation(core.store.conn(), old_home, "build:D-50", 1).unwrap(), 1);
-        assert!(cs::outbox_pending(core.store.conn(), &cs::worker_principal(old_home)).unwrap().is_empty());
+        let rewritten = cs::outbox_pending(core.store.conn(), &cs::worker_principal(old_home)).unwrap();
+        assert_eq!(rewritten.len(), 1);
+        assert!(matches!(rewritten[0].body, Command::ReleaseOffer(_)), "rewritten in place as no-op ReleaseOffer (V16)");
 
         core.store.conn().execute("UPDATE exec_lineages SET worker_id = ?2, generation = 2, revision = 2 WHERE lineage = ?1", params!["build:D-50", new_home.hex()]).unwrap();
 
@@ -957,5 +985,73 @@ mod tests {
         fake_attempt.n = 1;
         let res = core.commit(&[Who::Hub], |tx, s| take(tx, s, worker, &Stream::Attempt { attempt: fake_attempt }, "build:D-91", 1, &head, false, &[], None)).unwrap().0;
         assert_eq!(res, (Disposition::Refused, Some(ReasonCode::NoEdge), None));
+    }
+
+    /// r1-B1 (V16): superseding an old generation's pending `RunChecks` ahead of
+    /// `ReleaseLineage` rewrites it in place as a no-op `ReleaseOffer` (keeping
+    /// `cmd_seq`, `command_id` and `state = 'pending'`) so the worker receives
+    /// both seq 1 and seq 2 and `commands_acked` advances to 2 with no hole.
+    #[tokio::test]
+    async fn r1_b1_rewriting_old_generation_run_checks_keeps_cmd_seq_contiguous_for_ack() {
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4f-b1-{}", cs::new_id().hex())));
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let w = crate::worker::Worker::open(
+            &tmp.0.join("worker"),
+            crate::worker::Settings::new("/bin/wh".into(), tmp.0.join("w.sock")),
+            Arc::new(crate::worker::observe::Later::default()),
+            crate::worker::rex::RexAdapter::open(Default::default()),
+        )
+        .unwrap();
+        let control = crate::execution::ids::ControlId(cs::new_id());
+        let shared = test_hub();
+        let worker = w.worker;
+        let head = GitOid::parse("4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b").unwrap();
+        let specs = vec![CheckSpec { name: "test".into(), run: "true".into(), required: true, timeout: 60 }];
+
+        let (orig_id, pending_after) = {
+            let mut core = shared.lock();
+            open_docket(&mut core, "D-92");
+            register_remote_worker(&mut core, worker, "mbp-b1", &["activation.exec_gate", "checks.v1", "lineages.v1"]);
+            insert_lineage(&mut core, "build:D-92", "acme/api", "D-92", Some(worker), 1, "live");
+
+            let Requested::Queued { cmd_seq: seq1, command: orig_id, .. } = request(core.store.conn(), "build:D-92", &head, &specs, AT).unwrap() else {
+                panic!("expected Queued");
+            };
+            assert_eq!(seq1, 1);
+            let cmd2 = cs::outbox_push(
+                core.store.conn(),
+                &cs::worker_principal(worker),
+                Lane::Control,
+                None,
+                None,
+                Command::ReleaseLineage(crate::execution::wire::ReleaseLineage { lineage: "build:D-92".into(), generation: 1 }),
+                AT,
+            )
+            .unwrap();
+            assert_eq!(cmd2.cmd_seq, 2);
+
+            assert_eq!(void_pending_for_generation(core.store.conn(), worker, "build:D-92", 1).unwrap(), 1);
+            let pending = cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker)).unwrap();
+            (orig_id, pending)
+        };
+
+        // Seq 1 must still be pending (rewritten in place as nil ReleaseOffer) ahead of seq 2.
+        assert_eq!(pending_after.len(), 2, "seq 1 must stay pending as no-op ReleaseOffer, not leave a hole: {pending_after:?}");
+        assert_eq!((pending_after[0].cmd_seq, pending_after[0].command), (1, orig_id));
+        assert!(matches!(
+            pending_after[0].body,
+            Command::ReleaseOffer(ref ro) if ro.offer == crate::execution::ids::OfferId(Id128::from_bytes([0; 16])) && ro.attempt.run == RunId(Id128::from_bytes([0; 16])) && ro.attempt.n == 0
+        ));
+        assert_eq!(pending_after[1].cmd_seq, 2);
+
+        // Worker applies both commands and its contiguous commands_acked reaches 2.
+        for cmd in &pending_after {
+            w.apply(control, cmd).await.unwrap();
+        }
+        let acked = w.journal(|j| j.commands_acked(control)).unwrap();
+        assert_eq!(acked, 2, "worker must ack through seq 2 with no cmd_seq hole");
+        let core = shared.lock();
+        cs::ack_commands(core.store.conn(), &cs::worker_principal(worker), acked).unwrap();
+        assert!(cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker)).unwrap().is_empty());
     }
 }
