@@ -1305,87 +1305,596 @@ fn v19_producer_defers_unsupported_and_requeues_superseded_when_feature_returns(
     assert!(cs::outbox_superseded(store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
 }
 
-// ---- §25.2 Grep rule (M4r1-S11, M4r1-S12) ------------------------------------------------
+// ---- §25.2 Grep rule (M4r1-S11, M4r1-S12, r1-S3) -----------------------------------------
 
-/// Strip line comments (`//`) and stop scanning at `#[cfg(test)]` modules so
-/// docs, comments, and unit tests never false-positive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+#[derive(Debug, Clone)]
+struct Tok {
+    kind: TokKind,
+    line: usize,
+}
+
+/// Tokenize Rust source into identifiers, string literals (normal, byte, raw),
+/// and punctuation, skipping whitespace, `//` comments, nested `/* ... */`
+/// comments, and char literals.
+fn tokenize_rust(src: &str) -> Vec<Tok> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut out = Vec::new();
+
+    while i < n {
+        let b = bytes[i];
+        // Whitespace
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (supports Rust nesting)
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"..."
+        if let Some((s, next_i, next_line)) = try_lex_raw_string(src, i, line) {
+            out.push(Tok { kind: TokKind::Str(s), line });
+            i = next_i;
+            line = next_line;
+            continue;
+        }
+        // Byte/C string literal prefix: b"...", c"..."
+        if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
+            let (s, next_i, next_line) = lex_quoted_string(src, i + 1, line);
+            out.push(Tok { kind: TokKind::Str(s), line });
+            i = next_i;
+            line = next_line;
+            continue;
+        }
+        // Normal string literal
+        if b == b'"' {
+            let (s, next_i, next_line) = lex_quoted_string(src, i, line);
+            out.push(Tok { kind: TokKind::Str(s), line });
+            i = next_i;
+            line = next_line;
+            continue;
+        }
+        // Char literal vs lifetime: `'x'`, `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`
+        if b == b'\'' {
+            if let Some(next_i) = try_skip_char_lit(bytes, i) {
+                i = next_i;
+                continue;
+            }
+            // Lifetime like `'a` or `'static`: emit `'` as punct.
+            out.push(Tok { kind: TokKind::Punct('\''), line });
+            i += 1;
+            continue;
+        }
+        // Raw identifier `r#ident`
+        if b == b'r' && i + 2 < n && bytes[i + 1] == b'#' && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_') {
+            let start = i + 2;
+            i = start + 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(Tok { kind: TokKind::Ident(src[start..i].to_string()), line });
+            continue;
+        }
+        // Identifier or keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(Tok { kind: TokKind::Ident(src[start..i].to_string()), line });
+            continue;
+        }
+        // Number literal (skip cleanly so `0x` doesn't look like ident)
+        if b.is_ascii_digit() {
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            continue;
+        }
+        // Punctuation (ASCII)
+        if b.is_ascii() {
+            out.push(Tok { kind: TokKind::Punct(b as char), line });
+            i += 1;
+        } else {
+            // Skip non-ASCII UTF-8 char safely.
+            let ch = src[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn try_lex_raw_string(src: &str, start: usize, start_line: usize) -> Option<(String, usize, usize)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut j = start;
+    if (bytes[j] == b'b' || bytes[j] == b'c') && j + 1 < n && bytes[j + 1] == b'r' {
+        j += 2;
+    } else if bytes[j] == b'r' {
+        j += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while j < n && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= n || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    let body_start = j;
+    let mut line = start_line;
+    while j < n {
+        if bytes[j] == b'\n' {
+            line += 1;
+            j += 1;
+        } else if bytes[j] == b'"' {
+            let mut k = 0;
+            while k < hashes && j + 1 + k < n && bytes[j + 1 + k] == b'#' {
+                k += 1;
+            }
+            if k == hashes {
+                let s = src[body_start..j].to_string();
+                return Some((s, j + 1 + hashes, line));
+            }
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some((src[body_start..].to_string(), n, line))
+}
+
+fn lex_quoted_string(src: &str, quote_pos: usize, start_line: usize) -> (String, usize, usize) {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut j = quote_pos + 1;
+    let mut line = start_line;
+    let mut out = String::new();
+    while j < n {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < n {
+            match bytes[j + 1] {
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'\n' => {
+                    line += 1;
+                }
+                other => out.push(other as char),
+            }
+            j += 2;
+            continue;
+        }
+        if b == b'"' {
+            return (out, j + 1, line);
+        }
+        if b == b'\n' {
+            line += 1;
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+            j += 1;
+        } else {
+            let ch = src[j..].chars().next().unwrap();
+            out.push(ch);
+            j += ch.len_utf8();
+        }
+    }
+    (out, n, line)
+}
+
+fn try_skip_char_lit(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if start + 2 >= n {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut j = start + 2;
+        while j < n && j < start + 12 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if bytes[j] == b'\n' {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+    // Single UTF-8 char followed immediately by `'`
+    let mut j = start + 1;
+    if bytes[j] == b'\'' || bytes[j] == b'\n' {
+        return None;
+    }
+    j += 1;
+    while j < n && (bytes[j] & 0b1100_0000) == 0b1000_0000 {
+        j += 1;
+    }
+    if j < n && bytes[j] == b'\'' { Some(j + 1) } else { None }
+}
+
+fn find_matching_delim(toks: &[Tok], open_idx: usize, open: char, close: char) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Punct(c) if c == open => depth += 1,
+            TokKind::Punct(c) if c == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    toks.len().saturating_sub(1)
+}
+
+/// If `toks[i..]` starts with `#[cfg(test)]` (followed optionally by more
+/// attributes and `pub(...)`) AND targets a `mod ... { ... }` (or `mod ...;`),
+/// return the index immediately after that test module so only `#[cfg(test)] mod`
+/// blocks are skipped (never fields or subsequent items, r1-S3).
+fn try_skip_cfg_test_mod(toks: &[Tok], start: usize) -> Option<usize> {
+    if !is_cfg_test_attr(toks, start) {
+        return None;
+    }
+    let mut i = find_matching_delim(toks, start + 1, '[', ']') + 1;
+    // Skip any additional outer attributes before the item.
+    while i + 1 < toks.len() && toks[i].kind == TokKind::Punct('#') && toks[i + 1].kind == TokKind::Punct('[') {
+        i = find_matching_delim(toks, i + 1, '[', ']') + 1;
+    }
+    // Skip optional `pub` / `pub(...)`.
+    if i < toks.len() && matches!(&toks[i].kind, TokKind::Ident(s) if s == "pub") {
+        i += 1;
+        if i < toks.len() && toks[i].kind == TokKind::Punct('(') {
+            i = find_matching_delim(toks, i, '(', ')') + 1;
+        }
+    }
+    // Only skip if the item is `mod`.
+    if i >= toks.len() || !matches!(&toks[i].kind, TokKind::Ident(s) if s == "mod") {
+        return None;
+    }
+    i += 1;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Punct(';') => return Some(i + 1),
+            TokKind::Punct('{') => return Some(find_matching_delim(toks, i, '{', '}') + 1),
+            _ => i += 1,
+        }
+    }
+    Some(toks.len())
+}
+
+fn is_cfg_test_attr(toks: &[Tok], i: usize) -> bool {
+    if i + 6 >= toks.len() {
+        return false;
+    }
+    toks[i].kind == TokKind::Punct('#')
+        && toks[i + 1].kind == TokKind::Punct('[')
+        && matches!(&toks[i + 2].kind, TokKind::Ident(s) if s == "cfg")
+        && toks[i + 3].kind == TokKind::Punct('(')
+        && matches!(&toks[i + 4].kind, TokKind::Ident(s) if s == "test")
+        && toks[i + 5].kind == TokKind::Punct(')')
+        && toks[i + 6].kind == TokKind::Punct(']')
+}
+
+/// Collect string literals inside `toks[start..=end]`, skipping any nested
+/// `json!(...)` macro invocations so JSON keys never false-positive.
+fn collect_strings_skipping_json(toks: &[Tok], start: usize, end: usize) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i <= end && i < toks.len() {
+        if matches!(&toks[i].kind, TokKind::Ident(s) if s == "json")
+            && i + 2 <= end
+            && toks[i + 1].kind == TokKind::Punct('!')
+            && matches!(toks[i + 2].kind, TokKind::Punct('(') | TokKind::Punct('[') | TokKind::Punct('{'))
+        {
+            let (open, close) = match toks[i + 2].kind {
+                TokKind::Punct('(') => ('(', ')'),
+                TokKind::Punct('[') => ('[', ']'),
+                _ => ('{', '}'),
+            };
+            i = find_matching_delim(toks, i + 2, open, close) + 1;
+            continue;
+        }
+        if let TokKind::Str(ref s) = toks[i].kind {
+            out.push((s.clone(), toks[i].line));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_http_write_method(s: &str) -> bool {
+    matches!(s.to_ascii_uppercase().as_str(), "POST" | "PATCH" | "PUT" | "DELETE")
+}
+
+fn is_inline_write_method_flag(s: &str) -> bool {
+    let up = s.to_ascii_uppercase();
+    matches!(up.as_str(), "-XPOST" | "-XPATCH" | "-XPUT" | "-XDELETE" | "--METHOD=POST" | "--METHOD=PATCH" | "--METHOD=PUT" | "--METHOD=DELETE")
+}
+
+fn is_push_arg(s: &str) -> bool {
+    s == "push" || s.starts_with("push ") || s.ends_with(" push") || s.contains(" push ")
+}
+
+/// Token- and item-aware §25.2 scanner (r1-S3):
+/// - Skips ONLY `#[cfg(test)] mod ... { ... }` blocks (never struct fields or later items).
+/// - Inspects full call expressions and array/chain arguments across lines.
+/// - Catches `-X POST`, `--method POST`, `--method=POST`, `-XPOST`, `pr create|edit|comment|review`,
+///   `issue comment`, `git ... push` (in any spelling), and globally banned merge forms.
+/// - Ignores `json!(...)` macro invocations so JSON keys never false-positive.
+/// - Allow-lists `src/control/publisher/` (for non-merge writes) and the three §25.2
+///   legacy functions (`review/post.rs::legacy_run`, `build/steps.rs::legacy_open_pr`,
+///   `build/address.rs::legacy_push`).
 fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<String> {
-    let mut violations = Vec::new();
+    let toks = tokenize_rust(src);
     let is_publisher = rel_path.starts_with("control/publisher/");
     let allowed_fn = match rel_path {
-        "review/post.rs" => Some("fn legacy_run("),
-        "build/steps.rs" => Some("fn legacy_open_pr("),
-        "build/address.rs" => Some("fn legacy_push("),
+        "review/post.rs" => Some("legacy_run"),
+        "build/steps.rs" => Some("legacy_open_pr"),
+        "build/address.rs" => Some("legacy_push"),
         _ => None,
     };
 
-    // Build banned tokens dynamically so this scanner doesn't match itself.
-    let pr_merge = ["\"pr\"", ", \"merge\""].concat();
-    let pr_merge_sp = ["pr ", "merge"].concat();
+    // Build banned merge tokens dynamically so this scanner doesn't match itself.
     let enable_auto_merge = ["enablePullRequest", "AutoMerge"].concat();
-    let put_tok = ["\"PUT\""].concat();
+    let pr_merge_sp = ["pr ", "merge"].concat();
     let slash_merge = ["/merge"].concat();
 
-    let mut in_cfg_test = false;
-    let mut in_allowed_fn = false;
-    let mut brace_depth: i32 = 0;
-    let mut allowed_fn_depth: i32 = 0;
-
-    for (idx, raw_line) in src.lines().enumerate() {
-        let lineno = idx + 1;
-        let line = match raw_line.split_once("//") {
-            Some((code, _)) => code,
-            None => raw_line,
-        };
-        let trimmed = line.trim();
-        if trimmed == "#[cfg(test)]" {
-            in_cfg_test = true;
-        }
-        if in_cfg_test {
+    // First pass: mark token ranges that belong to `#[cfg(test)] mod ...` or the allow-listed legacy fn.
+    let mut skip = vec![false; toks.len()];
+    let mut in_allowed = vec![false; toks.len()];
+    let mut i = 0;
+    while i < toks.len() {
+        if let Some(after) = try_skip_cfg_test_mod(&toks, i) {
+            for slot in &mut skip[i..after.min(toks.len())] {
+                *slot = true;
+            }
+            i = after;
             continue;
         }
-        if let Some(sig) = allowed_fn
-            && line.contains(sig)
+        if let Some(target_fn) = allowed_fn
+            && matches!(&toks[i].kind, TokKind::Ident(s) if s == "fn")
+            && i + 1 < toks.len()
+            && matches!(&toks[i + 1].kind, TokKind::Ident(name) if name == target_fn)
         {
-            in_allowed_fn = true;
-            allowed_fn_depth = brace_depth;
+            // Advance to the function body's `{` (skipping params, generics, return type, where clause).
+            let mut j = i + 2;
+            while j < toks.len() {
+                match toks[j].kind {
+                    TokKind::Punct('(') => j = find_matching_delim(&toks, j, '(', ')') + 1,
+                    TokKind::Punct('[') => j = find_matching_delim(&toks, j, '[', ']') + 1,
+                    TokKind::Punct('{') => {
+                        let close = find_matching_delim(&toks, j, '{', '}');
+                        for slot in &mut in_allowed[j..=close.min(toks.len() - 1)] {
+                            *slot = true;
+                        }
+                        i = close + 1;
+                        break;
+                    }
+                    TokKind::Punct(';') => {
+                        i = j + 1;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut violations = Vec::new();
+    let mut reported_lines: HashSet<(usize, &'static str)> = HashSet::new();
+    let mut push_violation = |line: usize, kind: &'static str, msg: String| {
+        if reported_lines.insert((line, kind)) {
+            violations.push(msg);
+        }
+    };
+
+    // Second pass: scan non-skipped tokens.
+    let mut idx = 0;
+    while idx < toks.len() {
+        if skip[idx] {
+            idx += 1;
+            continue;
+        }
+        // Skip `json!(...)` macro invocations completely.
+        if matches!(&toks[idx].kind, TokKind::Ident(s) if s == "json")
+            && idx + 2 < toks.len()
+            && toks[idx + 1].kind == TokKind::Punct('!')
+            && matches!(toks[idx + 2].kind, TokKind::Punct('(') | TokKind::Punct('[') | TokKind::Punct('{'))
+        {
+            let (open, close) = match toks[idx + 2].kind {
+                TokKind::Punct('(') => ('(', ')'),
+                TokKind::Punct('[') => ('[', ']'),
+                _ => ('{', '}'),
+            };
+            idx = find_matching_delim(&toks, idx + 2, open, close) + 1;
+            continue;
         }
 
-        // Globally banned merge forms (EVERYWHERE, including the publisher, §25.2).
-        if line.contains(&enable_auto_merge) || line.contains(&pr_merge) || line.contains(&pr_merge_sp) || (line.contains(&put_tok) && line.contains(&slash_merge)) {
-            violations.push(format!("{rel_path}:{lineno}: banned merge form: {}", trimmed));
-        }
-
-        // Write forms banned outside `src/control/publisher/` and the 3 named legacy functions.
-        if check_writes && !is_publisher && !in_allowed_fn {
-            let has_gh_write_method = (line.contains("\"-X\"") || line.contains("\"--method\""))
-                && (line.contains("\"POST\"") || line.contains("\"PATCH\"") || line.contains("\"PUT\"") || line.contains("\"DELETE\""));
-            let has_gh_write_subcmd = (line.contains("\"pr\"")
-                && (line.contains("\"create\"") || line.contains("\"edit\"") || line.contains("\"comment\"") || line.contains("\"review\"")))
-                || (line.contains("\"issue\"") && line.contains("\"comment\""))
-                || line.contains("\"pr create\"")
-                || line.contains("\"pr edit\"")
-                || line.contains("\"pr comment\"")
-                || line.contains("\"issue comment\"")
-                || line.contains("\"pr review\"");
-            let has_git_push = (line.contains("git(") || line.contains("\"git\"")) && line.contains("\"push\"");
-
-            if has_gh_write_method || has_gh_write_subcmd || has_git_push {
-                violations.push(format!("{rel_path}:{lineno}: GitHub write outside publisher/legacy: {}", trimmed));
+        // Globally banned string literals (everywhere in non-test code).
+        if let TokKind::Str(ref s) = toks[idx].kind {
+            if s.contains(&enable_auto_merge) || s.contains(&pr_merge_sp) {
+                push_violation(toks[idx].line, "merge", format!("{rel_path}:{}: banned merge form: {s:?}", toks[idx].line));
             }
         }
 
-        for ch in line.chars() {
-            if ch == '{' {
-                brace_depth += 1;
-            } else if ch == '}' {
-                brace_depth -= 1;
-                if in_allowed_fn && brace_depth <= allowed_fn_depth {
-                    in_allowed_fn = false;
+        // Inspect every non-macro call expression `callee(...)` across all lines.
+        if let TokKind::Ident(ref callee) = toks[idx].kind
+            && idx + 1 < toks.len()
+            && toks[idx + 1].kind == TokKind::Punct('(')
+            && (idx == 0 || !matches!(&toks[idx - 1].kind, TokKind::Ident(prev) if prev == "fn"))
+        {
+            let call_line = toks[idx].line;
+            let close = find_matching_delim(&toks, idx + 1, '(', ')');
+            let strs = collect_strings_skipping_json(&toks, idx + 1, close);
+
+            // Check globally banned merge forms in call args.
+            let has_put = strs.iter().any(|(s, _)| {
+                let u = s.to_ascii_uppercase();
+                u == "PUT" || u == "-XPUT" || u == "--METHOD=PUT"
+            });
+            let has_slash_merge = strs.iter().any(|(s, _)| s.contains(&slash_merge));
+            if has_put && has_slash_merge {
+                push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (PUT .../merge) in {callee}(...)"));
+            }
+            for win in strs.windows(2) {
+                if win[0].0 == "pr" && win[1].0 == "merge" {
+                    push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (pr merge) in {callee}(...)"));
+                }
+            }
+
+            if check_writes && !is_publisher && !in_allowed[idx] {
+                let mut found_write: Option<&'static str> = None;
+
+                // 1. Inline method flags: `-XPOST`, `--method=POST`, etc.
+                if strs.iter().any(|(s, _)| is_inline_write_method_flag(s)) {
+                    found_write = Some("gh api write method flag");
+                }
+                // 2. Adjacent `-X` / `--method` + `POST|PATCH|PUT|DELETE`.
+                if found_write.is_none() {
+                    for win in strs.windows(2) {
+                        if (win[0].0 == "-X" || win[0].0 == "--method") && is_http_write_method(&win[1].0) {
+                            found_write = Some("gh api write method");
+                            break;
+                        }
+                    }
+                }
+                // 3. `gh` subcommands: adjacent `"pr"`, `"create"|"edit"|"comment"|"review"` or `"issue"`, `"comment"`,
+                //    or combined strings `"pr create"` etc.
+                if found_write.is_none() {
+                    for (s, _) in &strs {
+                        if matches!(s.as_str(), "pr create" | "pr edit" | "pr comment" | "pr review" | "issue comment") {
+                            found_write = Some("gh write subcommand");
+                            break;
+                        }
+                    }
+                }
+                if found_write.is_none() {
+                    for win in strs.windows(2) {
+                        if (win[0].0 == "pr" && matches!(win[1].0.as_str(), "create" | "edit" | "comment" | "review")) || (win[0].0 == "issue" && win[1].0 == "comment") {
+                            found_write = Some("gh write subcommand");
+                            break;
+                        }
+                    }
+                }
+                // 4. `git ... push` in any spelling (multi-line, `-c` flags, `--force-with-lease`, etc.).
+                let callee_is_git = callee == "git" || callee == "run_git" || callee == "git_push" || callee == "git_push_with";
+                if found_write.is_none() && callee_is_git && strs.iter().any(|(s, _)| is_push_arg(s)) {
+                    found_write = Some("git push");
+                }
+                // 5. `Command::new("git")...` method chain ending at `;` or statement boundary.
+                if found_write.is_none() && callee == "new" && strs.iter().any(|(s, _)| s == "git") {
+                    // Scan the rest of the chained method calls until `;` or unbalanced `}` / `)`.
+                    let mut j = close + 1;
+                    let mut chain_end = close;
+                    while j < toks.len() && !skip[j] {
+                        match toks[j].kind {
+                            TokKind::Punct(';') | TokKind::Punct('}') => break,
+                            TokKind::Punct('(') => {
+                                j = find_matching_delim(&toks, j, '(', ')');
+                                chain_end = j;
+                            }
+                            TokKind::Punct('[') => {
+                                j = find_matching_delim(&toks, j, '[', ']');
+                                chain_end = j;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    let chain_strs = collect_strings_skipping_json(&toks, close + 1, chain_end);
+                    if chain_strs.iter().any(|(s, _)| is_push_arg(s)) {
+                        found_write = Some("Command::new(\"git\") push");
+                    }
+                }
+
+                if let Some(why) = found_write {
+                    push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy ({why}) in {callee}(...)"));
                 }
             }
         }
+
+        // Also inspect standalone array literals `[...]` (e.g. `let args = &["api", "-X", "POST", ...];`).
+        if toks[idx].kind == TokKind::Punct('[') && (idx == 0 || toks[idx - 1].kind != TokKind::Punct('#')) {
+            let arr_line = toks[idx].line;
+            let close = find_matching_delim(&toks, idx, '[', ']');
+            let strs = collect_strings_skipping_json(&toks, idx + 1, close);
+            for win in strs.windows(2) {
+                if win[0].0 == "pr" && win[1].0 == "merge" {
+                    push_violation(arr_line, "merge", format!("{rel_path}:{arr_line}: banned merge form (pr merge) in array"));
+                }
+            }
+            if check_writes && !is_publisher && !in_allowed[idx] {
+                if strs.iter().any(|(s, _)| is_inline_write_method_flag(s)) {
+                    push_violation(arr_line, "write", format!("{rel_path}:{arr_line}: GitHub write outside publisher/legacy (inline method flag)"));
+                } else {
+                    for win in strs.windows(2) {
+                        if ((win[0].0 == "-X" || win[0].0 == "--method") && is_http_write_method(&win[1].0))
+                            || (win[0].0 == "pr" && matches!(win[1].0.as_str(), "create" | "edit" | "comment" | "review"))
+                            || (win[0].0 == "issue" && win[1].0 == "comment")
+                        {
+                            push_violation(arr_line, "write", format!("{rel_path}:{arr_line}: GitHub write outside publisher/legacy in array"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        idx += 1;
     }
+
     violations
 }
 
@@ -1419,16 +1928,47 @@ fn no_merge_forms_anywhere_in_src() {
     assert!(bad.is_empty(), "banned merge forms found in src/:\n{}", bad.join("\n"));
 }
 
-/// Verify the §25.2 grep scanner detects every banned pattern and honors
-/// `src/control/publisher/` and the three named legacy functions.
+/// Verify the §25.2 grep scanner detects every banned pattern (including r1-S3
+/// blind spots: writes after `#[cfg(test)]` fields, rustfmt-wrapped calls,
+/// `--method=POST`, `-XPOST`, `Command::new("git").arg("push")`, and the real
+/// `build/address.rs:841-854` push), does not false-positive on JSON keys or
+/// `review/links.rs:674,688`, and honors `src/control/publisher/` and the three
+/// named legacy functions.
 #[test]
 fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     assert!(!scan_non_test_code("other.rs", r#"gh(&["api", "-X", "POST", "repos/a/b/pulls"]);"#, true).is_empty());
+    assert!(!scan_non_test_code("other.rs", r#"gh(&["api", "--method=POST", &p]);"#, true).is_empty(), "must catch --method=POST");
+    assert!(!scan_non_test_code("other.rs", r#"gh(&["api", "-XPOST", &p]);"#, true).is_empty(), "must catch -XPOST");
     assert!(!scan_non_test_code("other.rs", r#"gh(&["pr", "create", "--repo", "a/b"]);"#, true).is_empty());
     assert!(!scan_non_test_code("other.rs", r#"git(&w, &["push", &url]);"#, true).is_empty());
+    assert!(!scan_non_test_code("other.rs", r#"Command::new("git").arg("push").arg(&url).output();"#, true).is_empty());
     assert!(!scan_non_test_code("control/publisher/mod.rs", r#"gh(&["pr", "merge", "1"]);"#, true).is_empty());
     assert!(scan_non_test_code("control/publisher/mod.rs", r#"gh(&["api", "-X", "POST", "repos/a/b/pulls"]);"#, true).is_empty());
     assert!(scan_non_test_code("review/post.rs", "pub async fn legacy_run() {\n    gh(&[\"api\", \"-X\", \"POST\", \"repos/a/b/pulls/1/reviews\"]);\n}\n", true).is_empty());
+    assert!(scan_non_test_code("build/address.rs", "pub async fn legacy_push() {\n    git(&w, &[\"-c\", \"push\", &url]);\n}\n", true).is_empty());
+
+    // r1-S3 blind spot 1: write after a #[cfg(test)] struct field must be caught.
+    let after_cfg_field =
+        "struct Core {\n    #[cfg(test)]\n    pub test_dir: Option<u8>,\n}\nasync fn post() {\n    gh(&[\"api\", \"-X\", \"POST\", \"repos/a/b/pulls/1/reviews\"]);\n}\n";
+    assert!(!scan_non_test_code("hub.rs", after_cfg_field, true).is_empty(), "must catch writes after #[cfg(test)] field");
+
+    // r1-S3 blind spot 2: rustfmt-wrapped multi-line git push and gh POST must both be caught.
+    let wrapped = "async fn p() {\n    git(\n        &w,\n        &[\n            \"-c\",\n            \"push\",\n            &url,\n        ],\n    )\n    .await?;\n    gh(&[\n        \"api\",\n        \"-X\",\n        \"POST\",\n        &path,\n    ]);\n}\n";
+    let wrapped_hits = scan_non_test_code("other.rs", wrapped, true);
+    assert!(wrapped_hits.len() >= 2, "must catch rustfmt-wrapped git push and gh POST, got: {wrapped_hits:?}");
+
+    // r1-S3 blind spot 3: JSON keys must never false-positive.
+    assert!(scan_non_test_code("other.rs", "let d = json!({\"pr\": 1, \"source\": \"review\"});\n", true).is_empty(), "must not false-positive on JSON");
+
+    // r1-S3 real file checks: review/links.rs has zero hits; build/address.rs:841-854 IS flagged!
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let links_src = std::fs::read_to_string(root.join("review/links.rs")).unwrap();
+    let links_hits = scan_non_test_code("review/links.rs", &links_src, true);
+    assert!(links_hits.is_empty(), "review/links.rs must not false-positive: {links_hits:?}");
+
+    let addr_src = std::fs::read_to_string(root.join("build/address.rs")).unwrap();
+    let addr_hits = scan_non_test_code("build/address.rs", &addr_src, true);
+    assert!(addr_hits.iter().any(|h| h.contains("build/address.rs:841:")), "must catch real --force-with-lease push at build/address.rs:841, got: {addr_hits:?}");
 }
 
 /// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
