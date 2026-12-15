@@ -135,7 +135,7 @@ impl GitFixture {
     fn bundle_settings(&self) -> BundleSettings {
         let mut clones = BTreeMap::new();
         clones.insert("acme/api".to_string(), self.clone.clone());
-        BundleSettings { git: PathBuf::from("git"), env: self.env.clone(), clones: Some(clones) }
+        BundleSettings { git: PathBuf::from("git"), env: self.env.clone(), clones: Some(clones), ..BundleSettings::default() }
     }
 }
 
@@ -3604,4 +3604,94 @@ fn probe_q5_write_dot_git_refused_and_untouched() {
     let d2 = wcp::compute_worktree_tree(&wt).unwrap();
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(d1, d2, "walk_tree must ignore case/Unicode .git components");
+}
+
+/// r2-SF2: `restore_from_branch` must NOT hold `bundles::clone_lock` during `ls-remote`,
+/// and both `ls-remote` and `fetch` must time out if stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_sf2_restore_from_branch_unlocks_ls_remote_and_times_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let git = GitFixture::new("sf2");
+    let shared = hub();
+    let key = Key::generate("test");
+    let me = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-SF2".into()), Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Ended,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-SF2"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-SF2", w, me, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-SF2", me, &at).unwrap();
+        c.execute("UPDATE exec_lineages SET state = 'parked', reason = 'missing_checkpoint' WHERE lineage = 'build:D-SF2'", []).unwrap();
+        me
+    };
+
+    // 1. Fake git that signals `started` on `ls-remote` and stalls for 10s.
+    let started = git.root.join("ls-remote-started");
+    let fake_git = git.root.join("fake-git.sh");
+    std::fs::write(
+        &fake_git,
+        format!("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"ls-remote\" ]; then\n    touch \"{}\"\n    exec sleep 10\n  fi\ndone\nexec git \"$@\"\n", started.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut bsettings = git.bundle_settings();
+    bsettings.git = fake_git.clone();
+    bsettings.network_timeout = Duration::from_millis(350);
+    let req =
+        RestoreBranchReq { expected_revision: None, branch: Some("main".into()), accept_loss: Some(AcceptLoss { lost_attempt: me, checkpoint: None }), reason: "test".into() };
+
+    let t0 = std::time::Instant::now();
+    let shared_c = shared.clone();
+    let bsettings_c = bsettings.clone();
+    let req_c = req.clone();
+    let handle = tokio::spawn(async move { lineages::restore_from_branch_with(&shared_c, &bsettings_c, "build:D-SF2", &req_c).await });
+
+    // Wait until fake `ls-remote` is running, then verify `clone_lock` is NOT held.
+    for _ in 0..100 {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(started.exists(), "ls-remote should have started");
+    let lock = bundles::clone_lock(&git.clone);
+    let acquired = lock.try_lock().is_ok();
+    let res = handle.await.unwrap();
+    assert!(acquired, "bundles::clone_lock must NOT be held during ls-remote");
+    assert!(res.is_err(), "stalled ls-remote must time out");
+    assert!(t0.elapsed() < Duration::from_secs(3), "ls-remote timeout should not wait 10s, took {:?}", t0.elapsed());
+
+    // 2. Fake git where `ls-remote` succeeds and `fetch` stalls for 10s -> times out & releases clone_lock.
+    let fake_fetch = git.root.join("fake-fetch.sh");
+    std::fs::write(
+        &fake_fetch,
+        format!("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"ls-remote\" ]; then\n    printf '{}\\trefs/heads/main\\n'\n    exit 0\n  fi\n  if [ \"$arg\" = \"fetch\" ]; then\n    exec sleep 10\n  fi\ndone\nexec git \"$@\"\n", git.c2),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_fetch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bsettings.git = fake_fetch;
+    let t1 = std::time::Instant::now();
+    let res_fetch = lineages::restore_from_branch_with(&shared, &bsettings, "build:D-SF2", &req).await;
+    assert!(res_fetch.is_err(), "stalled fetch must time out");
+    assert!(t1.elapsed() < Duration::from_secs(3), "fetch timeout should not wait 10s, took {:?}", t1.elapsed());
+    assert!(bundles::clone_lock(&git.clone).try_lock().is_ok(), "clone_lock must be released after fetch timeout");
 }

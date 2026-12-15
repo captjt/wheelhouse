@@ -12,9 +12,11 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use super::admit::{self, Effects, End};
 use super::store as cs;
@@ -30,6 +32,9 @@ use crate::hub::{Core, Shared, Who};
 /// triggers auto-gc, maintenance, or prompts.
 const QUIET: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
+/// Default timeout for control-plane network git operations (`ls-remote`, `fetch`).
+pub const DEFAULT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Clone resolution and git binary for bundle creation. `Default` uses the
 /// host's configured Build/Review clones and `git` on PATH; tests override it.
 #[derive(Clone, Debug)]
@@ -37,11 +42,12 @@ pub struct Settings {
     pub clones: Option<BTreeMap<String, PathBuf>>,
     pub git: PathBuf,
     pub env: Vec<(String, String)>,
+    pub network_timeout: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { clones: None, git: PathBuf::from("git"), env: Vec::new() }
+        Settings { clones: None, git: PathBuf::from("git"), env: Vec::new(), network_timeout: DEFAULT_NETWORK_TIMEOUT }
     }
 }
 
@@ -78,6 +84,61 @@ pub(crate) fn clone_lock(clone: &Path) -> Arc<Mutex<()>> {
 
 /// Run a git command synchronously in `dir`, returning stdout on success.
 pub(crate) fn run_git(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = git_command(git, env, dir, args);
+    let out = cmd.output().with_context(|| format!("running {} in {}", git.display(), dir.display()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.first().copied().unwrap_or_default(), err.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run a git command in `dir` with a hard wall-clock `timeout`, killing and
+/// reaping the child process if it stalls (r2-SF2).
+pub(crate) fn run_git_timeout(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let mut cmd = git_command(git, env, dir, args);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("spawning {} in {}", git.display(), dir.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().with_context(|| format!("waiting on {} in {}", git.display(), dir.display()))? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("git {} timed out after {} ms", args.first().copied().unwrap_or_default(), timeout.as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
+        bail!("git {} failed: {}", args.first().copied().unwrap_or_default(), err.trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn git_command(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(git);
     cmd.arg("-C").arg(dir).args(QUIET).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
@@ -87,12 +148,7 @@ pub(crate) fn run_git(git: &Path, env: &[(String, String)], dir: &Path, args: &[
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().with_context(|| format!("running {} in {}", git.display(), dir.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("git {} failed: {}", args.first().copied().unwrap_or_default(), err.trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd
 }
 
 /// Meta cache key for a bundle `(repo, base, head, full)` (§26.4).

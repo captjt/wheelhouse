@@ -683,18 +683,26 @@ async fn restore_from_branch_inner(
     let at_c = at.clone();
     let creator = row.last_writer.unwrap_or(lost_attempt);
 
-    // Off the lock: ls-remote & fetch branch tip, cut bundle & compute tree digest.
+    // Off the lock: ls-remote without `clone_lock`, then fetch holding `clone_lock`,
+    // both with network timeouts, then cut bundle & compute tree digest (r2-SF2).
     let (cp, cp_bytes, bundle_bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
         let clone = settings.resolve_clone(&repo).ok_or_else(|| anyhow!("control plane has no clone configured for {repo}"))?;
-        let lock = bundles::clone_lock(&clone);
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let full_ref = if branch_c.starts_with("refs/heads/") { branch_c.clone() } else { format!("refs/heads/{branch_c}") };
-        let ls = bundles::run_git(&settings.git, &settings.env, &clone, &["ls-remote", "origin", &full_ref]).context("ls-remote failed")?;
+        let ls = bundles::run_git_timeout(&settings.git, &settings.env, &clone, &["ls-remote", "origin", &full_ref], settings.network_timeout).context("ls-remote failed")?;
         let tip_hex = ls.lines().next().and_then(|l| l.split_whitespace().next()).ok_or_else(|| anyhow!("remote branch {full_ref} not found on origin"))?;
         let tip = GitOid::parse(tip_hex).map_err(|e| anyhow!("invalid remote tip {tip_hex:?}: {e}"))?;
-        bundles::run_git(&settings.git, &settings.env, &clone, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", tip.as_str()])
+        {
+            let lock = bundles::clone_lock(&clone);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            bundles::run_git_timeout(
+                &settings.git,
+                &settings.env,
+                &clone,
+                &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", tip.as_str()],
+                settings.network_timeout,
+            )
             .context("fetching remote branch tip")?;
-        drop(_held);
+        }
         checkpoints::make_branch_checkpoint(&settings, &lineage_s, old_gen, &repo, &tip, &tip, &full_ref, creator, control_worker, &at_c)
     })
     .await
