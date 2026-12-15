@@ -658,9 +658,14 @@ fn lineages(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
             && let Some(age) = age_ms(&updated_at, &f.now).filter(|a| *a >= 10 * 60 * 1000)
         {
             out.push(
-                Check::new("lineages", Level::Warn, format!("{lineage} ({docket}) has been moving for {} without restoring", span(age)), Some(format!("wh lineage show {lineage}")))
-                    .about(format!("lineage:{lineage}"))
-                    .since(Some(updated_at)),
+                Check::new(
+                    "lineages",
+                    Level::Warn,
+                    format!("{lineage} ({docket}) has been moving for {} without restoring", span(age)),
+                    Some(format!("wh lineage show {lineage}")),
+                )
+                .about(format!("lineage:{lineage}"))
+                .since(Some(updated_at)),
             );
         }
     }

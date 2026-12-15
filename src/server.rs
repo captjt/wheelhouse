@@ -5263,14 +5263,7 @@ mod tests {
         // Witnessed check at the same head opens the done gate.
         {
             let mut core = shared.lock();
-            core.append(
-                &id,
-                "check",
-                &Who::Hub,
-                None,
-                json!({ "name": "test", "ok": true, "required": true, "head": "4a5b6c7890123456789012345678901234567890" }),
-            )
-            .unwrap();
+            core.append(&id, "check", &Who::Hub, None, json!({ "name": "test", "ok": true, "required": true, "head": "4a5b6c7890123456789012345678901234567890" })).unwrap();
         }
         let r = set_done().await;
         assert_eq!(r.status(), StatusCode::OK, "witnessed check must satisfy done");

@@ -481,7 +481,9 @@ fn effects_and_lineages_doctor_checks() {
     assert!(fx.iter().any(|x| x.level == Level::Warn && x.text.contains("rate-limited")));
     assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("socket") && x.fix.as_deref().unwrap().contains("http_unix_socket")));
     assert!(fx.iter().any(|x| x.level == Level::Note && x.text.contains("execution.publisher = hold")));
-    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("5ff69b3a") && x.text.contains("unknown for 15 min") && x.fix.as_deref().unwrap().contains("wh effect resolve")));
+    assert!(
+        fx.iter().any(|x| x.level == Level::Bad && x.text.contains("5ff69b3a") && x.text.contains("unknown for 15 min") && x.fix.as_deref().unwrap().contains("wh effect resolve"))
+    );
     assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("7ff69b3a") && x.text.contains("sending for 4 min")));
     assert!(!fx.iter().any(|x| x.text.contains("6ff69b3a")), "5 min unknown must not fire");
 

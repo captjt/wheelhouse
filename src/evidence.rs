@@ -518,11 +518,8 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
                         EffectKind::ReviewersRequest => format!("{docket}'s reviewer request ({target}) may have gone through: GitHub didn't answer. Look, then resolve it."),
                     }
                 };
-                let mut actions = vec![
-                    format!("wh effect show {short}"),
-                    format!("wh effect lookup {short}"),
-                    format!("wh effect resolve {short} --as confirmed|failed --reason TEXT"),
-                ];
+                let mut actions =
+                    vec![format!("wh effect show {short}"), format!("wh effect lookup {short}"), format!("wh effect resolve {short} --as confirmed|failed --reason TEXT")];
                 if at_cap_absent {
                     actions.push(format!("wh effect retry {short}"));
                 }
@@ -1065,10 +1062,7 @@ mod tests {
         );
         // Exact §25.6 wording on Unknown PR > 10 min.
         assert_eq!(fx[0]["text"], format!("{d40}'s PR may have opened: GitHub didn't answer. Look, then resolve it."));
-        assert_eq!(
-            fx[0]["actions"],
-            json!(["wh effect show 10000000", "wh effect lookup 10000000", "wh effect resolve 10000000 --as confirmed|failed --reason TEXT"])
-        );
+        assert_eq!(fx[0]["actions"], json!(["wh effect show 10000000", "wh effect lookup 10000000", "wh effect resolve 10000000 --as confirmed|failed --reason TEXT"]));
         // Unknown at MAX_SENDS + absence_proved includes retry action.
         assert!(fx[1]["actions"].as_array().unwrap().iter().any(|a| a == "wh effect retry 10000000"), "{:?}", fx[1]);
         // Stuck sending row.
@@ -1141,13 +1135,7 @@ mod tests {
                 Box::pin(async { Ok(()) })
             }
             fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
-                Box::pin(async move {
-                    if self.mode.load(Ordering::SeqCst) == 2 {
-                        Err("gh is set to route requests through a socket".into())
-                    } else {
-                        Ok(())
-                    }
-                })
+                Box::pin(async move { if self.mode.load(Ordering::SeqCst) == 2 { Err("gh is set to route requests through a socket".into()) } else { Ok(()) } })
             }
         }
 
