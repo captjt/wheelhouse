@@ -437,6 +437,37 @@ fn reset_failed_lookup(id: EffectId) {
     failed_lookups().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
+// ---- In-process monotonic timestamps for absence waits (r4-nits) -------------------------
+
+fn mono_send_times() -> &'static Mutex<HashMap<(ControlId, EffectId, String), u64>> {
+    static M: OnceLock<Mutex<HashMap<(ControlId, EffectId, String), u64>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mono_restore_times() -> &'static Mutex<HashMap<(ControlId, String), u64>> {
+    static R: OnceLock<Mutex<HashMap<(ControlId, String), u64>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_mono_send(control_id: ControlId, effect_id: EffectId, sent_at: &str, mono_ms: u64) {
+    mono_send_times().lock().unwrap_or_else(|e| e.into_inner()).insert((control_id, effect_id, sent_at.to_string()), mono_ms);
+}
+
+fn record_mono_restore(control_id: ControlId, restored_at: &str, mono_ms: u64) {
+    mono_restore_times().lock().unwrap_or_else(|e| e.into_inner()).insert((control_id, restored_at.to_string()), mono_ms);
+}
+
+fn lookup_mono_start(control_id: ControlId, effect_id: EffectId, eff_sent_at: &str) -> Option<u64> {
+    let send_m = mono_send_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, effect_id, eff_sent_at.to_string())).copied();
+    let rest_m = mono_restore_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, eff_sent_at.to_string())).copied();
+    match (send_m, rest_m) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 // ---- Status classification (§25.5 table) -------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -646,12 +677,16 @@ impl Publisher {
         }
 
         // 3. Boot sweep: E13 (restore) and E8 (publisher_restarted).
-        let moved = {
+        let (moved, restored_wall, restored_mono) = {
             let mut core = shared.lock();
             let at = core.clock.wall();
-            let (moved, _) = core.commit(&[Who::Hub], |tx, s| boot_sweep_tx(tx, s, &at))?;
-            moved
+            let mono = core.clock.mono_ms();
+            let ((moved, did_restore), _) = core.commit(&[Who::Hub], |tx, s| boot_sweep_tx(tx, s, &at))?;
+            (moved, did_restore.then_some(at), mono)
         };
+        if let Some(ref rw) = restored_wall {
+            record_mono_restore(control_id, rw, restored_mono);
+        }
         for id in moved {
             effects::notify(id);
         }
@@ -938,17 +973,34 @@ impl Publisher {
         })
     }
 
+    /// Remaining monotonic wait (ms) before `ABSENCE_AFTER_MS` has elapsed inside this
+    /// process boot (r4-nits). Prevents a forward wall-clock step from shortening the wait
+    /// inside one boot, while keeping the wall clock across boots (when no in-process
+    /// monotonic record exists).
+    fn mono_wait_remaining_ms(&self, row: &EffectRow, eff_sent_at: Option<&str>, mono_now: u64) -> Option<u64> {
+        if row.kind == EffectKind::ReviewersRequest {
+            return None;
+        }
+        let sent = eff_sent_at?;
+        let mono_start = lookup_mono_start(self.control_id, row.effect_id, sent)?;
+        let elapsed = mono_now.saturating_sub(mono_start);
+        (elapsed < ABSENCE_AFTER_MS).then_some(ABSENCE_AFTER_MS - elapsed)
+    }
+
     /// Process one `Unknown` effect's lookup (E9 / E10 / E10p / E11 / `absent_at` / `absence_proved_at`).
     async fn process_unknown(&self, row: EffectRow) -> Result<bool> {
         if !self.is_current_gen_now()? {
             return Ok(false);
         }
         let stamp = RowStamp::of(&row);
-        let started_at = self.shared.lock().clock.wall();
+        let (started_at, mono_started) = {
+            let core = self.shared.lock();
+            (core.clock.wall(), core.clock.mono_ms())
+        };
         let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
         // Whenever `effective_sent_at` is set (after E5, after E13 restore, or inside the
         // post-restore window, r1-S10, r2-N-B1, r4-B1) and kind != ReviewersRequest, defer
-        // the lookup until `effective_sent_at + 2 min`.
+        // the lookup until `effective_sent_at + 2 min` on BOTH wall clock and in-boot monotonic clock.
         if row.kind != EffectKind::ReviewersRequest
             && let Some(ref sent) = eff_sent_at
         {
@@ -966,6 +1018,11 @@ impl Publisher {
                     return Ok(false);
                 }
                 Some(_) => {}
+            }
+            if let Some(rem) = self.mono_wait_remaining_ms(&row, Some(sent), mono_started) {
+                let next = lookup::add_ms(&started_at, rem);
+                let _ = self.update_next_at_fenced(&stamp, &next, None, &started_at)?;
+                return Ok(false);
             }
         }
 
@@ -1071,7 +1128,10 @@ impl Publisher {
             return Ok(false);
         }
         let stamp = RowStamp::of(&row);
-        let started_at = self.shared.lock().clock.wall();
+        let (started_at, mono_started) = {
+            let core = self.shared.lock();
+            (core.clock.wall(), core.clock.mono_ms())
+        };
         let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
         let payload = {
             let core = self.shared.lock();
@@ -1120,6 +1180,11 @@ impl Publisher {
             Lookup::Absent => {
                 reset_failed_lookup(row.effect_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
+                if let Some(rem) = self.mono_wait_remaining_ms(&row, eff_sent_at.as_deref(), mono_started) {
+                    let next = lookup::add_ms(&now, rem);
+                    let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
+                    return Ok(false);
+                }
                 match lookup::evaluate_absence(row.kind, eff_sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
                     lookup::AbsenceVerdict::InvalidTimestamp(why) => {
                         let n = bump_failed_lookup(row.effect_id);
@@ -1247,13 +1312,17 @@ impl Publisher {
         }
 
         // 2. Commit E5 (Authorized -> Sending) BEFORE the request leaves (§25.4).
-        let sent_at = self.shared.lock().clock.wall();
+        let (sent_at, sent_mono) = {
+            let core = self.shared.lock();
+            (core.clock.wall(), core.clock.mono_ms())
+        };
         if !self.commit_e5(&stamp, &sent_at)? {
             if let Some((dir, lref)) = prepared_push_ref {
                 push::cleanup_publish_ref(&dir, &lref).await;
             }
             return Ok(false);
         }
+        record_mono_send(self.control_id, row.effect_id, &sent_at, sent_mono);
         effects::notify(row.effect_id);
 
         // Kill point 1 (§29.4): E5 committed, request not sent yet.
@@ -1796,7 +1865,7 @@ impl Publisher {
 ///   `Authorized` and `Sending` row to `Unknown` (`restored`), leaving `Proposed` alone.
 /// - E8 (`restarted`): move every remaining `Sending` row to `Unknown` (`publisher_restarted`).
 /// - Update `exec.publisher_authority` to `exec.authority`.
-fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, at: &str) -> Result<Vec<EffectId>> {
+fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, at: &str) -> Result<(Vec<EffectId>, bool)> {
     let authority = cs::authority(tx.conn())?;
     let prev_authority: Option<u64> =
         tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_AUTHORITY], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok());
@@ -1871,7 +1940,7 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     }
 
     tx.conn().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![META_PUBLISHER_AUTHORITY, authority.to_string()])?;
-    Ok(moved)
+    Ok((moved, is_restore))
 }
 
 /// The supervised publisher loop spawned by `wh serve` (M4-G's boot line, §25.2, §25.6).

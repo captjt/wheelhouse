@@ -4085,3 +4085,101 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
     assert_eq!(v["all_proxy"], "");
     assert_eq!(v["prompt"], "1");
 }
+
+// ---- Regression test (r4-nits): inside one boot, absence timing also requires the hub's
+// monotonic clock to show ABSENCE_AFTER_MS since the send, so a forward wall-clock step
+// cannot shorten the wait; across boots (no in-process monotonic record), wall clock applies.
+#[tokio::test]
+async fn r4_nits_monotonic_clock_blocks_wall_step_shortening_absence_wait() {
+    use std::sync::atomic::AtomicU64;
+
+    struct SteppedClock {
+        wall_ms: AtomicU64,
+        mono_ms: AtomicU64,
+    }
+    impl SteppedClock {
+        fn at(start: &str) -> Self {
+            let t = crate::time::parse(start).unwrap();
+            let ms = (t.unix_timestamp_nanos() / 1_000_000) as u64;
+            Self { wall_ms: AtomicU64::new(ms), mono_ms: AtomicU64::new(0) }
+        }
+        fn step_wall_only(&self, delta_ms: u64) {
+            self.wall_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        }
+        fn advance_both(&self, delta_ms: u64) {
+            self.wall_ms.fetch_add(delta_ms, Ordering::SeqCst);
+            self.mono_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        }
+    }
+    impl crate::clock::Clock for SteppedClock {
+        fn mono_ms(&self) -> u64 {
+            self.mono_ms.load(Ordering::SeqCst)
+        }
+        fn wall(&self) -> String {
+            crate::time::from_unix_ms(self.wall_ms.load(Ordering::SeqCst) as i64).unwrap()
+        }
+    }
+
+    let w = TestWorld::new("r4-mono", "2026-12-13T12:00:00.000Z");
+    let stepped = Arc::new(SteppedClock::at("2026-12-13T12:00:00.000Z"));
+    w.shared.lock().clock = stepped.clone();
+
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+
+    let op = "build:D-40:a1:mono:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Mono.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // First send drops connection after write -> Unknown (sent_at recorded with mono = 0).
+    std::fs::write(w.gh_dir.join("drop-after-write"), "once").unwrap();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "600").unwrap();
+    p.tick().await.unwrap();
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Unknown);
+    assert_eq!(w.writes_of("comment"), 1);
+
+    // Jump wall clock forward by +5 minutes WITHOUT advancing monotonic clock (NTP jump):
+    // must NOT record absent_at or resend because mono elapsed is still 0 < ABSENCE_AFTER_MS!
+    stepped.step_wall_only(300_000);
+    p.tick().await.unwrap();
+    let r2 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r2.state, EffectState::Unknown);
+    assert!(r2.absent_at.is_none(), "forward wall-clock step must not shorten monotonic ABSENCE_AFTER_MS wait");
+    assert_eq!(w.writes_of("comment"), 1);
+
+    // Now advance monotonic clock by 120 s (ABSENCE_AFTER_MS): first Absent is recorded!
+    stepped.advance_both(120_000);
+    p.tick().await.unwrap();
+    let r3 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert!(r3.absent_at.is_some(), "once monotonic clock shows ABSENCE_AFTER_MS, first Absent is recorded");
+}

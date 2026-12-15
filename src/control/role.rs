@@ -92,19 +92,16 @@ pub fn linked_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
     linked_refusal_from(core, &effective)
 }
 
-/// Refuse restoring a `settings.json` history entry when the restored settings
-/// have `execution.control` set while Review or Build is turned on (in the
-/// restored document or already on in this hub's meta, r2-nits).
+/// Refuse restoring a `settings.json` history entry when it cannot be read or
+/// parsed (fails closed, r4-nits), or when the restored settings have
+/// `execution.control` set while Review or Build is turned on (in the restored
+/// document or already on in this hub's meta, r2-nits).
 pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     if !crate::settings::history::is_settings(id) {
         return Ok(());
     }
-    let Ok(text) = crate::settings::history::read(id) else {
-        return Ok(());
-    };
-    let Ok(restored) = serde_json::from_str::<Value>(&text) else {
-        return Ok(());
-    };
+    let text = crate::settings::history::read(id).map_err(|_| anyhow::anyhow!("History entry {id} can't be read, so restoring it is refused"))?;
+    let restored: Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("History entry {id} can't be parsed, so restoring it is refused"))?;
     let Some(msg) = linked_refusal_from(core, &restored) else {
         return Ok(());
     };
@@ -181,5 +178,12 @@ mod tests {
         );
         std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
         assert!(linked_refusal_for_patch(&core, &json!({ "execution": { "control": "" }, "review": { "enabled": true } })).is_none());
+
+        // r4-nits: refuse_history_restore fails closed on missing or corrupt settings.json history entries.
+        assert!(refuse_history_restore(&core, "settings.json.20261213T000000Z").is_err(), "missing history entry must fail closed");
+        let hist_dir = dir.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        std::fs::write(hist_dir.join("settings.json.20261213T000001Z"), "{corrupt json").unwrap();
+        assert!(refuse_history_restore(&core, "settings.json.20261213T000001Z").is_err(), "unparseable history entry must fail closed");
     }
 }
