@@ -690,6 +690,10 @@ pub struct ApiError {
     pub docket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
 }
 ```
 
@@ -1529,6 +1533,16 @@ pub struct RuntimeInventory {
 #[serde(tag = "coverage", rename_all = "snake_case")]
 pub enum Coverage { Complete, Partial { missing: Vec<String> }, Failed { why: String } }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSeen {
+    pub record: String,
+    pub updated_at: String,
+    pub kind: String,
+    #[serde(default)]
+    pub words: Option<String>,
+    pub digest: Digest,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneSeen {
     pub block: String,
@@ -1542,6 +1556,8 @@ pub struct PaneSeen {
     pub state: Option<String>,                // program status: idle, working, blocked, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<InputReadiness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSeen>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

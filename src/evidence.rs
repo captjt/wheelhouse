@@ -143,6 +143,7 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
             push(5, "word", format!("Closed on your word: {why}"));
         }
     }
+    out.extend(remote_prompts(core, states).into_iter().map(|v| (0, v)));
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
     out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
     // wh doctor's bad fleet lines that need an owner (§23.3, §24.2): a
@@ -155,6 +156,64 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     }
     out.sort_by_key(|(r, _)| *r);
     out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// A remote binding waiting on a permission prompt (`control::live`, M2
+/// Line 1): one attention item per binding, with the Rex record's digest
+/// (`approve::digest_of`) so the owner API's answer route checks against it.
+fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
+    use crate::execution::binding::BindingState;
+    use crate::execution::state::AttemptPhase;
+    let c = core.store.conn();
+    let mut views = core.live.all();
+    views.sort_by_key(|(b, _)| *b);
+    let mut out = Vec::new();
+    for (binding, view) in views {
+        let Some(p) = view.prompt else { continue };
+        let Some(agent) = crate::control::live::agent(c, binding).ok().flatten() else { continue };
+        if !matches!(agent.phase, AttemptPhase::Running | AttemptPhase::Waiting) {
+            continue;
+        }
+        let Some(run) = crate::control::store::run(c, agent.run).ok().flatten() else { continue };
+        if run.current_n != Some(agent.attempt.n) {
+            continue;
+        }
+        let Some(row) = crate::control::store::binding(c, binding).ok().flatten() else { continue };
+        if row.state == BindingState::Released {
+            continue;
+        }
+        let Some(w) = crate::control::store::worker(c, agent.worker).ok().flatten() else { continue };
+        if !matches!(w.state.as_str(), "active" | "draining") {
+            continue;
+        }
+        let Some(st) = states.iter().find(|s| s.id == agent.docket) else { continue };
+        let alias = run.alias();
+        let text = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(words) => format!("{alias} on {} asks: {words}", agent.worker_label),
+            None => format!("{alias} on {} asks for permission", agent.worker_label),
+        };
+        out.push(json!({
+            "kind": "prompt",
+            "docket": agent.docket,
+            "title": st.title,
+            "run": agent.run.hex(),
+            "alias": alias,
+            "binding": binding.hex(),
+            "generation": agent.generation,
+            "worker": agent.worker_label,
+            "prompt": {
+                "record": p.record,
+                "updated_at": p.updated_at,
+                "kind": p.kind,
+                "words": p.words,
+                "digest": p.digest.as_str(),
+            },
+            "text": text,
+            "at": p.updated_at,
+            "actions": ["approve", "deny"],
+        }));
+    }
+    out
 }
 
 /// A quarantined attempt waits on its owner (docs/fleet-v2.md §4.6, V8):

@@ -164,6 +164,10 @@ pub trait Admit: Send + Sync {
     fn exec_failed(&self, s: &ExecStart, why: &str);
 }
 
+/// A managed remote pane's live status and waiting permission prompt, tracked
+/// across ticks so changes wake the remote link's exchange immediately.
+type RemotePaneSeen = (BindingId, Option<String>, Option<crate::execution::wire::PromptSeen>);
+
 /// What the worker keeps in memory for this boot only.
 #[derive(Default)]
 struct Memory {
@@ -185,6 +189,9 @@ struct Memory {
     remote_gone: HashMap<(BindingId, u32), Instant>,
     /// Remote launches whose cancel closes their pane, not proven closed yet.
     remote_close: std::collections::HashSet<(BindingId, u32)>,
+    /// Last seen `(binding, state, prompt)` per remote control plane, so a
+    /// prompt or status change wakes the link's waiting exchange promptly.
+    remote_seen: HashMap<ControlId, Vec<RemotePaneSeen>>,
     draining: bool,
     revoked: bool,
 }

@@ -608,6 +608,7 @@ impl SimWorker {
                             correlation: Some(correlation),
                             state: Some("working".into()),
                             input: None,
+                            prompt: None,
                         },
                     );
                     self.journal.tx(|t| {

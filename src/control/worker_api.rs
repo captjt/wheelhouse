@@ -1301,6 +1301,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     };
     core.runs.outbox.notify_waiters();
     core.runs.wake();
+    apply_inventory_live(&mut core, who.worker, &r.inventory);
     core.live_changed();
     // The host follower looks again: the Rex this worker drives is its
     // worker's, never followed here as a basic host (§11; M2-B r1, S2).
@@ -1661,6 +1662,23 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     Ok((key, who.control, h.session, bytes))
 }
 
+/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`) into
+/// `control::live`, and notify clients: a `docket` event whenever a prompt
+/// appears, changes or clears, and `live_changed` for any state move.
+fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
+    match core.live.apply_inventory(core.store.conn(), worker, inv) {
+        Ok(moved) => {
+            if moved.state_changed || !moved.prompt_dockets.is_empty() {
+                core.live_changed();
+            }
+            for d in moved.prompt_dockets {
+                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
+        }
+        Err(e) => say!("workers: applying live pane inventory for {}: {e:#}", worker.short()),
+    }
+}
+
 /// What an exchange brings, under the hub lock in one commit: commands
 /// acknowledged, events admitted with what's held, the inventory. Returns
 /// the acks, the holes to fill, and whether a snapshot is wanted.
@@ -1707,6 +1725,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                     Ok(())
                 })?;
                 links.took_inventory(w, inv);
+                apply_inventory_live(&mut core, w, inv);
             }
         }
     }

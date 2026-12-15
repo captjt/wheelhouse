@@ -157,6 +157,9 @@ pub struct Shown {
 }
 
 static SHOWN: Mutex<Option<HashMap<DeliveryId, Shown>>> = Mutex::new(None);
+/// Delivered message text, kept from `deliver_in` until `delivered` notes it
+/// on the docket's record (M2 Line 3).
+static SENT_TEXT: Mutex<Option<HashMap<DeliveryId, String>>> = Mutex::new(None);
 
 fn shown_put(id: DeliveryId, s: Shown) {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, s);
@@ -164,6 +167,19 @@ fn shown_put(id: DeliveryId, s: Shown) {
 
 fn shown_take(id: DeliveryId) -> Option<Shown> {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&id))
+}
+
+fn sent_text_put(id: DeliveryId, text: String) {
+    let mut guard = SENT_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 4096 {
+        map.clear();
+    }
+    map.insert(id, text);
+}
+
+fn sent_text_take(id: DeliveryId) -> Option<String> {
+    SENT_TEXT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&id))
 }
 
 // ---- the binding, live -------------------------------------------------------------------
@@ -341,7 +357,7 @@ fn row(c: &Connection, id: DeliveryId) -> Result<Option<Row>> {
 
 /// The delivery that blocks more typing into `b` at `generation`: one that
 /// may have gone in, or whose word hasn't come (T11).
-fn blocking(c: &Connection, b: BindingId, generation: BindingGen) -> Result<Option<(DeliveryId, String)>> {
+pub fn blocking(c: &Connection, b: BindingId, generation: BindingGen) -> Result<Option<(DeliveryId, String)>> {
     let r: Option<(String, String)> = c
         .query_row(
             "SELECT delivery_id, state FROM exec_deliveries WHERE binding_id = ?1 AND generation = ?2 AND kind NOT IN ('approve', 'deny')
@@ -400,6 +416,8 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         let mut e =
             refuse(ErrorCode::InvalidState, format!("The last message to {} ({d}) {what}. Look at its pane, then resolve that one before typing more. Nothing was sent.", t.alias));
         e.docket = Some(t.docket.clone());
+        e.delivery = Some(d);
+        e.binding = Some(b);
         return Err(e);
     }
     let delivery = Delivery { delivery: req.delivery_id, binding: b, generation: req.generation, kind: req.kind, text: text.to_string(), wait_ms, dismiss_safe_dialogs: false };
@@ -411,6 +429,9 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
             Ok(())
         })
         .map_err(store_err)?;
+    if req.kind != DeliveryKind::InitialPrompt {
+        sent_text_put(req.delivery_id, text.to_string());
+    }
     poke(core, &t.principal);
     // An initial prompt with no wait waits for Ready as long as §10.8 gives it.
     let waits = if wait_ms == 0 && req.kind == DeliveryKind::InitialPrompt { crate::worker::deliver::INITIAL_WAIT } else { Duration::from_millis(wait_ms) };
@@ -459,6 +480,9 @@ pub fn deliver(shared: &Shared, b: BindingId, req: &DeliveryRequest) -> std::res
 pub fn expire(shared: &Shared, id: DeliveryId) -> Result<bool> {
     let mut core = shared.lock();
     let done = core.store.write(|tx| expire_in(tx.conn(), id))?;
+    if done {
+        core.live_changed();
+    }
     Ok(done)
 }
 
@@ -566,6 +590,7 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
             Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
+    core.live_changed();
     let mut v = json!({ "delivery": id, "state": "resolved" });
     if taken {
         v["note"] = json!("Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane.");
@@ -624,21 +649,42 @@ fn refused_words(r: &crate::execution::input::InputReadiness, screen: &[String])
 /// second send of it a replay), waited for, and said as the docket's own
 /// send says it. 409: nothing typed. 502: it may have gone in, and it
 /// blocks more typing into that pane until it's resolved (T11).
-pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, String)> {
+pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, Value)> {
     let id = nonce.and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(cs::new_id()));
     let req = DeliveryRequest { delivery_id: id, generation: b.generation, kind: DeliveryKind::Message, text: text.to_string(), wait_ms: SEND_WAIT_MS };
-    let q = deliver(shared, b.binding_id, &req).map_err(|e| (StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT), e.message))?;
+    let q = deliver(shared, b.binding_id, &req).map_err(|e| {
+        let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT);
+        let mut body = json!({ "error": e.message });
+        if let Some(d) = e.delivery {
+            body["delivery"] = json!(d);
+        }
+        if let Some(bind) = e.binding {
+            body["binding"] = json!(bind);
+        }
+        (status, body)
+    })?;
     let (state, d) = if q.state == "queued" {
-        settled(shared, id, Duration::from_millis(SEND_WAIT_MS) + Duration::from_secs(5)).await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?
+        settled(shared, id, Duration::from_millis(SEND_WAIT_MS) + Duration::from_secs(5))
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": format!("{e:#}") })))?
     } else {
         (q.state, q.disposition)
     };
-    let maybe = |why: &str| (StatusCode::BAD_GATEWAY, format!("{why}. It may have gone in: look at the pane. More messages to it wait until you resolve this one."));
+    let maybe = |why: &str| {
+        (
+            StatusCode::BAD_GATEWAY,
+            json!({
+                "error": format!("{why}. It may have gone in: look at the pane. More messages to it wait until you resolve this one."),
+                "delivery": id,
+                "binding": b.binding_id,
+            }),
+        )
+    };
     match (state.as_str(), d.as_ref().map(first_of)) {
         ("delivered", _) => Ok(json!({ "ok": true, "delivery": id, "binding": b.binding_id })),
-        ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, refused_words(readiness, screen))),
-        ("stale", _) => Err((StatusCode::CONFLICT, "That agent moved on: a new session, or its pane closed. Nothing was typed.".into())),
-        ("resolved", _) => Err((StatusCode::CONFLICT, "That message was resolved already.".into())),
+        ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, json!({ "error": refused_words(readiness, screen) }))),
+        ("stale", _) => Err((StatusCode::CONFLICT, json!({ "error": "That agent moved on: a new session, or its pane closed. Nothing was typed." }))),
+        ("resolved", _) => Err((StatusCode::CONFLICT, json!({ "error": "That message was resolved already." }))),
         (_, Some(DeliveryDisposition::Uncertain { why })) => Err(maybe(why.trim_end_matches('.'))),
         _ => Err(maybe("Its Mac hasn't said whether it went in")),
     }
@@ -780,9 +826,10 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
 /// A worker's `Delivered` (§4.2's events beside the table), in its batch's
 /// transaction: the row of a delivery or answer to one of that worker's
 /// bindings takes its disposition, unless it's settled already. A
-/// confirmed answer writes its `approval` entry. Any other ID (another
-/// control plane's, an initial prompt's) changes nothing.
-pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
+/// confirmed answer writes its `approval` entry, and a confirmed message
+/// notes its text on the docket's record as "from Wheelhouse" (Line 3).
+/// Any other ID (another control plane's, an initial prompt's) changes nothing.
+pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
     let c = tx.conn();
     let Some(r) = row(c, id)? else { return Ok(()) };
     let Some(b) = cs::binding(c, r.binding)? else { return Ok(()) };
@@ -795,6 +842,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: Deli
         params![id.hex(), state_of(first), serde_json::to_string(first)?, crate::time::now_ms()],
     )?;
     let shown = shown_take(id);
+    let sent_text = sent_text_take(id);
     if is_answer(&r.kind)
         && let DeliveryDisposition::Delivered { started } = first
         && let Some(run) = cs::run(c, b.run_id)?
@@ -813,6 +861,32 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: Deli
             data["record"] = json!(rec);
         }
         record_outbox::write(tx, s, RunEntry { docket: &run.docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run.run_id, n: Some(b.n) })?;
+    } else if !is_answer(&r.kind)
+        && r.kind != "initial_prompt"
+        && matches!(first, DeliveryDisposition::Delivered { .. })
+        && let Some(text) = sent_text
+        && let Some(run) = cs::run(c, b.run_id)?
+        && s.writable(tx, &run.docket).is_ok()
+        && !live.take_hook_noted(b.binding_id, &text)
+    {
+        let data = json!({
+            "via": "prompt",
+            "session": b.agent_session,
+            "block": b.block,
+            "from": "wheelhouse",
+            "binding": b.binding_id,
+            "delivery": id,
+        });
+        let st = s.sign(tx, &run.docket, "note", &crate::hub::Who::Owner, Some(text.clone()), data, Vec::new())?;
+        tx.append_staged(&st)?;
+        let untitled = tx.state(&run.docket)?.is_some_and(|st| st.title_source == "pane");
+        if untitled && let Some(title) = crate::agents::title_from(&text) {
+            let st = s.sign(tx, &run.docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
+            tx.append_staged(&st)?;
+        }
+        if let Some(agent) = super::live::agent(tx.conn(), b.binding_id)? {
+            live.set_pending_prompt(&agent, text);
+        }
     }
     Ok(())
 }

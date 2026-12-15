@@ -232,3 +232,212 @@ async fn t11_typing_by_binding_through_the_worker() {
     assert_eq!(keys(&b, &block).len(), before, "nothing pressed late");
     assert!(keys(&b, &block).iter().all(|k| k["keys"] != json!(["1"])), "never an approve's key");
 }
+
+/// M2-finish Line 1: a remote pane's permission prompt reaches `/api/state`'s
+/// `attention` with every field of Line 1 and `approve::digest_of`, emits a
+/// `docket` event on appear/change/clear, shows on `GET /api/v1/runs/{run}`'s
+/// `live: {state, prompt}`, and is answered through `/api/v1/bindings/{b}/answer`.
+#[tokio::test]
+async fn m2_finish_line1_remote_prompt_reaches_attention_and_run_live() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("m2f-l1").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    let mut rx = a.shared.lock().events.subscribe();
+    let drain_docket_events = |rx: &mut tokio::sync::broadcast::Receiver<Value>| {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "docket" && ev["docket"] == docket.as_str() {
+                out.push(ev);
+            }
+        }
+        out
+    };
+    let _ = drain_docket_events(&mut rx);
+
+    // 1. Prompt appears on mbp's pane -> Studio attention + docket event + run live.
+    pane(&b, &block, blocked("perm-2", "2099-12-13T10:00:02Z", "Bash: rm -rf build", "claude-code"), None).await;
+    b.until("Studio attention shows the remote permission prompt", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex())
+    })
+    .await;
+    assert!(!drain_docket_events(&mut rx).is_empty(), "prompt appearing emits a docket event");
+
+    let (s, st) = owner(&a.shared, "GET", "/api/state", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let item = st["attention"].as_array().unwrap().iter().find(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex()).expect("prompt attention item");
+    let want_digest = digest("perm-2", "2099-12-13T10:00:02Z", "Bash: rm -rf build");
+    let alias = a.run(bound.run_id).alias();
+    assert_eq!(item["docket"], docket);
+    assert_eq!(item["run"], bound.run_id.hex());
+    assert_eq!(item["alias"], alias);
+    assert_eq!(item["binding"], bound.binding_id.hex());
+    assert_eq!(item["generation"], 1);
+    assert_eq!(item["worker"], "mbp");
+    assert_eq!(item["prompt"]["record"], "perm-2");
+    assert_eq!(item["prompt"]["updated_at"], "2099-12-13T10:00:02Z");
+    assert_eq!(item["prompt"]["kind"], "permission");
+    assert_eq!(item["prompt"]["words"], "Bash: rm -rf build");
+    assert_eq!(item["prompt"]["digest"], want_digest.as_str());
+    assert_eq!(item["text"], format!("{alias} on mbp asks: Bash: rm -rf build"));
+    assert_eq!(item["at"], "2099-12-13T10:00:02Z");
+    assert_eq!(item["actions"], json!(["approve", "deny"]));
+    assert!(item["title"].is_string());
+
+    // GET /api/v1/runs/{run} carries live: {state, prompt}.
+    let (s, rv) = owner(&a.shared, "GET", &format!("/api/v1/runs/{}", bound.run_id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rv["live"]["state"], "blocked", "{rv}");
+    assert_eq!(rv["live"]["prompt"]["digest"], want_digest.as_str(), "{rv}");
+    assert_eq!(rv["live"]["prompt"]["words"], "Bash: rm -rf build", "{rv}");
+
+    // Answering with the digest from the attention item confirms and presses the key once.
+    let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
+    let d_from_att = Digest::parse(item["prompt"]["digest"].as_str().unwrap()).unwrap();
+    let (s, ans) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_from_att, "approve"))).await;
+    assert_eq!((s, ans["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{ans}");
+    assert_eq!(keys(&b, &block).len(), 1);
+    assert_eq!(keys(&b, &block)[0]["keys"], json!(["1"]));
+
+    // 2. Prompt changes to a wordless prompt -> words is null + docket event emitted.
+    let _ = drain_docket_events(&mut rx);
+    pane(&b, &block, json!([{ "id": "perm-3", "state": "blocked", "kind": "permission", "app": "claude-code", "updated_at": "2099-12-13T10:00:03Z" }]), None).await;
+    b.until("Studio attention updates to the wordless prompt", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["prompt"]["record"] == "perm-3")
+    })
+    .await;
+    assert!(!drain_docket_events(&mut rx).is_empty(), "prompt changing emits a docket event");
+    let (s, st) = owner(&a.shared, "GET", "/api/state", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let item = st["attention"].as_array().unwrap().iter().find(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex()).unwrap();
+    assert!(item["prompt"]["words"].is_null(), "wordless prompt carries words: null: {item}");
+
+    // 3. Prompt clears (agent working) -> attention item gone + docket event + run live state is working.
+    let _ = drain_docket_events(&mut rx);
+    pane(&b, &block, json!([{ "id": "", "state": "working", "app": "claude-code", "updated_at": "2099-12-13T10:00:04Z" }]), None).await;
+    b.until("Studio attention clears the prompt", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        !crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex())
+    })
+    .await;
+    assert!(!drain_docket_events(&mut rx).is_empty(), "prompt clearing emits a docket event");
+    let (s, rv) = owner(&a.shared, "GET", &format!("/api/v1/runs/{}", bound.run_id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rv["live"]["state"], "working", "{rv}");
+    assert!(rv["live"]["prompt"].is_null(), "{rv}");
+}
+
+/// M2-finish Line 2: T11's block is structured on `send`'s 502, `deliver_in`'s
+/// 409, and `GET /api/v1/runs/{run}`'s current attempt `binding.blocked_by`.
+#[tokio::test]
+async fn m2_finish_line2_t11_block_is_structured_on_errors_and_run_binding() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("m2f-l2").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    pane(&b, &block, json!([{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2099-12-13T10:00:00Z" }]), Some(READY)).await;
+
+    b.world.edit(|w| w["drop_paste_reply"] = json!(true));
+    let nonce = cs::new_id();
+    let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": "Ship it", "block": bound.binding_id, "nonce": nonce }))).await;
+    b.world.edit(|w| w["drop_paste_reply"] = json!(false));
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["delivery"], nonce.hex(), "502 from send carries delivery: {v}");
+    assert_eq!(v["binding"], bound.binding_id.hex(), "502 from send carries binding: {v}");
+
+    // GET /api/v1/runs/{run} carries blocked_by: {delivery, state} on the current attempt's binding.
+    let (s, rv) = owner(&a.shared, "GET", &format!("/api/v1/runs/{}", bound.run_id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rv["attempts"][0]["binding"]["blocked_by"], json!({ "delivery": nonce.hex(), "state": "uncertain" }), "{rv}");
+
+    // A second send via Chat returns 409 with structured delivery and binding.
+    let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": "Next", "block": bound.binding_id }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["delivery"], nonce.hex(), "409 from send carries delivery: {v}");
+    assert_eq!(v["binding"], bound.binding_id.hex(), "409 from send carries binding: {v}");
+
+    // Direct delivery route returns 409 ApiError with structured delivery and binding.
+    let (s, v) = owner(
+        &a.shared,
+        "POST",
+        &format!("/api/v1/bindings/{}/deliveries", bound.binding_id),
+        Some(json!({ "delivery_id": cs::new_id(), "generation": 1, "kind": "message", "text": "Direct" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["delivery"], nonce.hex(), "409 from deliver_in carries error.delivery: {v}");
+    assert_eq!(v["error"]["binding"], bound.binding_id.hex(), "409 from deliver_in carries error.binding: {v}");
+
+    // Resolving clears blocked_by on GET /api/v1/runs/{run}.
+    let (s, _) = owner(&a.shared, "POST", &format!("/api/v1/bindings/{}/deliveries/{nonce}/resolve", bound.binding_id), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, rv) = owner(&a.shared, "GET", &format!("/api/v1/runs/{}", bound.run_id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rv["attempts"][0]["binding"].get("blocked_by").is_none(), "blocked_by clears once resolved: {rv}");
+}
+
+/// M2-finish Line 3: a delivered remote message's text is noted on the
+/// docket's record as from Wheelhouse, and deduplicated against a remote
+/// `UserPromptSubmit` hook in either order.
+#[tokio::test]
+async fn m2_finish_line3_delivered_remote_message_is_noted_on_record() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("m2f-l3").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    pane(&b, &block, json!([{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2099-12-13T10:00:00Z" }]), Some(READY)).await;
+
+    // 1. Delivered with no hook: noted on the docket's record as Owner, from Wheelhouse.
+    let msg1 = "Run the integration suite";
+    let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": msg1, "block": bound.binding_id }))).await;
+    assert_eq!((s, v["ok"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    let delivery_id = v["delivery"].as_str().unwrap().to_string();
+
+    let notes = |text: &str| {
+        let core = a.shared.lock();
+        core.store
+            .entries(&docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref() == Some(text))
+            .collect::<Vec<_>>()
+    };
+    let found = notes(msg1);
+    assert_eq!(found.len(), 1, "delivered remote message noted once on record");
+    assert_eq!(found[0].actor.typ, "person");
+    assert_eq!(found[0].data["from"], "wheelhouse");
+    assert_eq!(found[0].data["binding"], bound.binding_id.hex());
+    assert_eq!(found[0].data["delivery"], delivery_id);
+
+    // 2. A subsequent UserPromptSubmit hook for the same prompt does not write a duplicate.
+    {
+        let mut core = a.shared.lock();
+        let live_b = core.live.clone();
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            crate::control::live::hook(tx, s, &live_b, bound.attempt_ref(), "UserPromptSubmit", Some("sess-1"), &json!({ "prompt": msg1 }))
+        })
+        .unwrap();
+    }
+    assert_eq!(notes(msg1).len(), 1, "hook after Delivered does not duplicate the note");
+
+    // 3. Reverse order: UserPromptSubmit arrives while delivery is queued, then Delivered arrives -> still one note, from Wheelhouse.
+    let msg2 = "Check the coverage report";
+    let d2 = DeliveryId(cs::new_id());
+    {
+        let mut core = a.shared.lock();
+        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: msg2.into(), wait_ms: 0 };
+        deliver_in(&mut core, bound.binding_id, &req).unwrap();
+        let live_b = core.live.clone();
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            crate::control::live::hook(tx, s, &live_b, bound.attempt_ref(), "UserPromptSubmit", Some("sess-1"), &json!({ "prompt": msg2 }))?;
+            delivered(tx, s, &live_b, pin.worker, d2, &DeliveryDisposition::Delivered { started: true })
+        })
+        .unwrap();
+    }
+    let found2 = notes(msg2);
+    assert_eq!(found2.len(), 1, "Delivered after hook does not duplicate the note");
+    assert_eq!(found2[0].data["from"], "wheelhouse");
+}

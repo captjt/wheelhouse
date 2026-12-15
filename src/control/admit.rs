@@ -745,6 +745,9 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
         }
         Ok(out)
     })?;
+    if !out.taken.is_empty() {
+        core.live_changed();
+    }
     Ok(out)
 }
 
@@ -807,7 +810,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 return Ok((Disposition::Admitted, None, entry));
             }
             if let EventBody::Delivered { delivery, disposition } = &body {
-                crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
+                crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
             }
             return Ok((Disposition::Admitted, None, None));
         }
@@ -1017,6 +1020,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         && matches!(step.to, AttemptPhase::Ended)
     {
         fx.release = Some(json!({ "reason": cs::word(&fx.end.as_ref().map_or(ReasonCode::Other, |e| e.reason)).replace('_', " "), "block": b.block }));
+        live.forget(b.binding_id);
     }
     if step.edge == Edge::A20a && matches!(body, EventBody::Started { .. }) {
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));

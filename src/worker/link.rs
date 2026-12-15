@@ -17,7 +17,7 @@ use super::Worker;
 use crate::execution::ids::{ControlId, EnrollmentGen};
 use crate::execution::journal::ReservationState;
 use crate::execution::wire::{
-    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, Register, RuntimeInventory, Verdict, Welcome,
+    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, PromptSeen, Register, RuntimeInventory, Verdict, Welcome,
 };
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -117,6 +117,28 @@ fn df_available_kib(out: &str) -> Option<u64> {
     words.get(pct.checked_sub(1)?)?.parse().ok()
 }
 
+/// The most urgent non-wrapper status record's state on a pane (matching `Pane::headline`).
+pub(super) fn pane_state(records: &[crate::mirror::Record]) -> Option<String> {
+    records.iter().filter(|r| !r.is_wrapper()).max_by_key(|r| (crate::mirror::urgency(&r.state), r.is_root())).map(|r| r.state.clone())
+}
+
+/// The single waiting permission prompt on a pane, with `approve::digest_of`
+/// so the control plane's answer route checks against the exact Rex record.
+pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
+    let waiting: Vec<&crate::mirror::Record> = records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
+    if waiting.len() != 1 {
+        return None;
+    }
+    let r = waiting[0];
+    if r.kind.as_deref() != Some("permission") || !crate::approve::plain(r.msg.as_deref()) {
+        return None;
+    }
+    let digest = crate::approve::digest_of(r)?;
+    let updated_at = r.updated_at.clone()?;
+    let words = (!crate::approve::wordless(r.msg.as_deref())).then(|| r.msg.clone().unwrap_or_default());
+    Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest })
+}
+
 impl Worker {
     /// A full inventory (§10.4): the local Rex's managed panes and its
     /// coverage, the reservations and launches that haven't ended.
@@ -136,7 +158,8 @@ impl Worker {
         for l in &launches {
             let Some(b) = l.block() else { continue };
             if let Some(p) = panes.iter().find(|p| p.block == b) {
-                let state = p.records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
+                let state = pane_state(&p.records);
+                let prompt = pane_prompt(&p.records);
                 seen.push(PaneSeen {
                     block: p.block.clone(),
                     session: p.session.clone(),
@@ -145,6 +168,7 @@ impl Worker {
                     correlation: Some(l.correlation),
                     state,
                     input: None,
+                    prompt,
                 });
             }
         }
@@ -326,7 +350,7 @@ impl Worker {
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
-            let idle = events.is_empty();
+            let idle = events.is_empty() && inventory.is_none();
             let sent = events.len();
             let first = events.first().map(|e| e.stream.clone());
             let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
