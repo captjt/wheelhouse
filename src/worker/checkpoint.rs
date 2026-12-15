@@ -93,8 +93,44 @@ fn parse_octal(slot: &[u8]) -> Result<u64> {
     u64::from_str_radix(s, 8).with_context(|| format!("invalid octal field {s:?}"))
 }
 
+/// Whether a single path component names `.git` under case-insensitive,
+/// Unicode-decomposed (NFD/NFKC), HFS+-ignorable, or NTFS trailing-dot rules
+/// (r2-SF1).
+pub fn is_dot_git_component(seg: &str) -> bool {
+    let mut norm = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        if matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        let folded = match ch {
+            '\u{0130}' | '\u{0131}' | '\u{FF29}' | '\u{FF49}' => 'i',
+            '\u{FF0E}' | '\u{3002}' | '\u{FF61}' => '.',
+            '\u{FF27}' | '\u{FF47}' => 'g',
+            '\u{FF34}' | '\u{FF54}' => 't',
+            c => c.to_ascii_lowercase(),
+        };
+        norm.push(folded);
+    }
+    let trimmed = norm.trim_end_matches(['.', ' ']);
+    trimmed == ".git" || trimmed == "git~1"
+}
+
 /// Validate a workspace-relative file path strictly against its normalized form
-/// (no leading `/`, no trailing `/` or `/.`, no `//`, no `.` or `..`, no NUL or `\`).
+/// (no leading `/`, no trailing `/` or `/.`, no `//`, no `.` or `..`, no NUL or `\`,
+/// and no `.git` component under any case or Unicode normalization).
 pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
     if path.is_empty() || path.contains('\0') || path.contains('\\') || path.starts_with('/') || path.ends_with('/') {
         bail!("unsafe relative path {path:?}");
@@ -103,6 +139,9 @@ pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
     for seg in path.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             bail!("unsafe relative path {path:?}");
+        }
+        if is_dot_git_component(seg) {
+            bail!("path {path:?} touches .git");
         }
         let mut comps = Path::new(seg).components();
         match (comps.next(), comps.next()) {
@@ -672,10 +711,13 @@ pub fn compute_worktree_tree(worktree: &Path) -> Result<Digest> {
 fn walk_tree(root: &Path, dir: &Path, out: &mut Vec<(u32, Digest, String)>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_dot_git_component) {
+            continue;
+        }
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let rel_str = rel.to_string_lossy();
-        if rel_str == ".git" || rel_str == ".tmp/inputs" || rel_str.starts_with(".tmp/inputs/") {
+        if rel_str == ".tmp/inputs" || rel_str.starts_with(".tmp/inputs/") {
             continue;
         }
         let meta = std::fs::symlink_metadata(&path)?;

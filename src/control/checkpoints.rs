@@ -358,9 +358,10 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
 
     let verified = crate::worker::checkpoint::apply_and_verify(&wt, cp, tar_bytes);
 
-    // Clean up scratch worktree before returning.
+    // Clean up scratch worktree and prune stale admin entries before returning (r2-Nit).
     let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "prune"]);
 
     match verified {
         Ok(_) => Ok(()),
@@ -620,10 +621,12 @@ pub(crate) fn make_branch_checkpoint(
             let t = crate::worker::checkpoint::compute_worktree_tree(&wt);
             let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
             let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "prune"]);
             t?
         }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "prune"]);
             return Err(e);
         }
     };

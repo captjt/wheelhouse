@@ -3562,4 +3562,46 @@ async fn probe_q6_hub_verify_excluded_trailing_dot_refused_and_victim_kept() {
     assert!(matches!(out, checkpoints::VerifyOutcome::Refused(_)), "Q6 must be refused, got {out:?}");
     assert_eq!(ptr, None, "Q6 must never move pointer");
     assert!(victim.join("top.txt").exists() && victim.join("deep/keep.txt").exists(), "Q6 must leave victim files untouched");
+    let wt_list = git_in(&git.clone, &git.env, &["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "scratch worktree must be removed and pruned: {wt_list}");
+}
+
+/// Q5 (r2-SF1): Write, Delete, or excluded targeting `.git`, `.GIT`, Unicode-decomposed `.git`,
+/// or a nested `.git` component must be refused, leaving `.git` untouched and worktrees pruned.
+#[test]
+fn probe_q5_write_dot_git_refused_and_untouched() {
+    for name in [".git", ".GIT", ".Git", ".g\u{200c}it", ".gI\u{0307}t", "sub/.git/hooks/post-checkout", "a/.GIT/config"] {
+        let (root, wt) = q_root("q5");
+        std::fs::write(wt.join(".git"), b"gitdir: /real/admin\n").unwrap();
+        let data: &[u8] = b"gitdir: evil\n";
+        let tar = wcp::pack([(name, 0o100644u32, data)]).unwrap();
+        let mut cp = q_cp(
+            vec![FileChange::Write { path: name.into(), mode: 0o100644, digest: Digest::of(data), bytes: data.len() as u64, untracked: true }],
+            Some(Digest::of(&tar)),
+            vec![],
+        );
+        cp.tree = wcp::compute_worktree_tree(&wt).unwrap();
+        let res = wcp::apply_and_verify(&wt, &cp, Some(&tar));
+        let now = std::fs::read_to_string(wt.join(".git")).unwrap_or_default();
+        assert!(res.is_err(), "Q5 Write [{name}] must be refused");
+        assert_eq!(now, "gitdir: /real/admin\n", "Q5 Write [{name}] must leave .git untouched");
+
+        let cp_del = q_cp(vec![FileChange::Delete { path: name.into() }], None, vec![]);
+        assert!(wcp::apply_and_verify(&wt, &cp_del, None).is_err(), "Q5 Delete [{name}] must be refused");
+        assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap(), "gitdir: /real/admin\n");
+
+        let cp_ex = q_cp(vec![], None, vec![(name,)]);
+        assert!(wcp::apply_and_verify(&wt, &cp_ex, None).is_err(), "Q5 excluded [{name}] must be refused");
+        assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap(), "gitdir: /real/admin\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // `walk_tree` also skips case/Unicode variants of `.git`.
+    let (root, wt) = q_root("q5-walk");
+    std::fs::write(wt.join("ok.txt"), b"ok").unwrap();
+    let d1 = wcp::compute_worktree_tree(&wt).unwrap();
+    std::fs::create_dir_all(wt.join("sub/.GIT")).unwrap();
+    std::fs::write(wt.join("sub/.GIT/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    let d2 = wcp::compute_worktree_tree(&wt).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(d1, d2, "walk_tree must ignore case/Unicode .git components");
 }
