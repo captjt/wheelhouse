@@ -63,6 +63,8 @@ pub mod hooks;
 pub mod lineages;
 pub mod live;
 pub mod liveness;
+#[cfg(test)]
+mod m4_workspace_tests;
 pub mod normalize;
 pub mod placement;
 pub mod pools;
