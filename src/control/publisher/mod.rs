@@ -1385,7 +1385,7 @@ impl Publisher {
             effects::step(Some(row.state), EffectOn::Send, EffectActor::Publisher, &facts).map_err(|e| anyhow!("E5 refused: {e}"))?;
             tx.conn().execute(
                 "UPDATE exec_effects
-                 SET state = 'sending', sends = sends + 1, publisher = ?2, sent_at = ?3, next_at = NULL, revision = revision + 1, updated_at = ?3
+                 SET state = 'sending', sends = sends + 1, publisher = ?2, sent_at = ?3, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?3
                  WHERE effect_id = ?1 AND state = 'authorized'",
                 params![id.hex(), self.generation as i64, at],
             )?;
@@ -1548,7 +1548,7 @@ impl Publisher {
             }
             tx.conn().execute(
                 "UPDATE exec_effects
-                 SET state = 'unknown', reason = 'lookup_needed', detail = ?2, next_at = ?3, revision = revision + 1, updated_at = ?4
+                 SET state = 'unknown', reason = 'lookup_needed', detail = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = ?3, revision = revision + 1, updated_at = ?4
                  WHERE effect_id = ?1 AND state = 'sending' AND publisher = ?5",
                 params![id.hex(), compact_detail(detail), next_at, at, self.generation as i64],
             )?;
@@ -1666,7 +1666,7 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
         for row in rows {
             effects::step(Some(row.state), EffectOn::Restored, EffectActor::Control, &EffectFacts::default()).map_err(|e| anyhow!("E13 refused: {e}"))?;
             tx.conn().execute(
-                "UPDATE exec_effects SET state = 'unknown', reason = 'restored', next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+                "UPDATE exec_effects SET state = 'unknown', reason = 'restored', absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
                 params![row.effect_id.hex(), at],
             )?;
             write_effect_entry(
@@ -1685,7 +1685,7 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     for row in sending {
         effects::step(Some(row.state), EffectOn::Restarted, EffectActor::Publisher, &EffectFacts::default()).map_err(|e| anyhow!("E8 restarted refused: {e}"))?;
         tx.conn().execute(
-            "UPDATE exec_effects SET state = 'unknown', reason = 'publisher_restarted', next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+            "UPDATE exec_effects SET state = 'unknown', reason = 'publisher_restarted', absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
             params![row.effect_id.hex(), at],
         )?;
         write_effect_entry(

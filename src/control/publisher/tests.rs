@@ -1447,3 +1447,123 @@ fn only_publisher_and_legacy_functions_write_to_github() {
     }
     assert!(bad.is_empty(), "GitHub writes found outside publisher and named legacy functions:\n{}", bad.join("\n"));
 }
+
+// ---- Regression test (r1-B1): E5 and E8 clear absent_at and absence_proved_at so a
+// pre-send absence mark never lets one post-send Absent read prove absence and duplicate.
+#[tokio::test]
+async fn r1_b1_stale_absent_at_cleared_on_e5_and_e8() {
+    let w = TestWorld::new("r1-b1-absent", "2026-12-13T12:00:00.000Z");
+    let head_sha = oid("2222222222222222222222222222222222222222");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": head_sha.as_str()},
+            "base": {"ref": "main"},
+            "url": "https://github.com/acme/api/pull/61"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        w.gh_dir.join("comments.json"),
+        json!([{
+            "repo": "acme/api", "pr": 61, "id": 9001, "body": "Please fix this.",
+            "user": {"login": "dana"}, "html_url": "x"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+
+    let op = "review:acme/api#61:r2:reply:9001:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "review",
+                    docket: "D-42".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Fixed.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = 1, sent_at = ?2, reason = 'lookup_needed', next_at = NULL, revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), at],
+            )?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    let g = |w: &TestWorld| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+
+    // Unknown -> first Absent at +2 min sets absent_at.
+    w.clock.advance(120_000);
+    w.sync_fake_gh_now();
+    pub_inst.tick().await.unwrap();
+    assert!(g(&w).absent_at.is_some());
+
+    // Second Absent at +3 min -> E10 -> Authorized, then E5 -> 429 deferral -> E7d back to Authorized.
+    std::fs::write(w.gh_dir.join("rate-limit"), "429 60").unwrap();
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    pub_inst.tick().await.unwrap();
+    let r = g(&w);
+    assert_eq!(r.state, EffectState::Authorized);
+    assert_eq!(w.writes_of("reply"), 0);
+    std::fs::remove_file(w.gh_dir.join("rate-limit")).unwrap();
+
+    // Advance until preflight sets absent_at and the next send lands then drops (E8).
+    for _ in 0..4 {
+        w.clock.advance(60_000);
+        w.sync_fake_gh_now();
+        let pre = g(&w);
+        if pre.state == EffectState::Authorized && pre.absent_at.is_some() {
+            std::fs::write(w.gh_dir.join("drop-after-write"), "once").unwrap();
+            std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+        }
+        pub_inst.tick().await.unwrap();
+        let r = g(&w);
+        if r.state == EffectState::Unknown {
+            break;
+        }
+    }
+    let r = g(&w);
+    assert_eq!(r.state, EffectState::Unknown);
+    assert!(r.absent_at.is_none(), "E5 and E8 must clear absent_at");
+    assert!(r.absence_proved_at.is_none(), "E5 and E8 must clear absence_proved_at");
+    assert_eq!(w.writes_of("reply"), 1, "reply landed once before drop");
+
+    // At sent_at + 2 min (120 s < 150 s list lag): first Absent must record fresh absent_at, NOT prove absence!
+    let sent = r.sent_at.clone().unwrap();
+    let now = w.clock.wall();
+    let d = lookup::diff_ms(&now, &lookup::add_ms(&sent, ABSENCE_AFTER_MS)).unwrap();
+    if d > 0 {
+        w.clock.advance(d as u64);
+    }
+    w.sync_fake_gh_now();
+    pub_inst.tick().await.unwrap();
+    let r2 = g(&w);
+    assert_eq!(r2.state, EffectState::Unknown, "first post-send Absent must keep row Unknown");
+    assert!(r2.absent_at.is_some(), "first post-send Absent must record a fresh absent_at");
+    assert_eq!(w.writes_of("reply"), 1, "must not duplicate reply after one post-send Absent");
+
+    // 60 s later (180 s > 150 s list lag): second lookup sees the reply and confirms via E9.
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    pub_inst.tick().await.unwrap();
+    let r3 = g(&w);
+    assert_eq!(r3.state, EffectState::Confirmed);
+    assert_eq!(w.writes_of("reply"), 1, "reply confirmed without duplication");
+}
