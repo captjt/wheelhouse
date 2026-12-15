@@ -3457,15 +3457,18 @@ fn probe_q1_excluded_trailing_dot_refused_and_victim_untouched() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(res.is_err(), "escaping tracked symlink in worktree must be refused");
 
-    // Removing an in-tree symlink via Delete or excluded is also refused.
+    // `excluded` on a symlink is refused; `Delete` unlinks the symlink itself via `unlinkat` without touching target (r5-SF4).
     let (root, wt) = q_root("q1-rmlink");
     std::fs::write(wt.join("ok.txt"), b"ok").unwrap();
     std::os::unix::fs::symlink("ok.txt", wt.join("inlink")).unwrap();
-    let cp_del = q_cp(vec![FileChange::Delete { path: "inlink".into() }], None, vec![]);
-    assert!(wcp::apply_and_verify(&wt, &cp_del, None).is_err(), "Delete on symlink must be refused");
     let cp_ex = q_cp(vec![], None, vec![("inlink",)]);
     assert!(wcp::apply_and_verify(&wt, &cp_ex, None).is_err(), "excluded on symlink must be refused");
-    assert!(std::fs::symlink_metadata(wt.join("inlink")).is_ok(), "symlink must remain untouched");
+    assert!(std::fs::symlink_metadata(wt.join("inlink")).is_ok(), "symlink must remain untouched after refused excluded");
+    let mut cp_del = q_cp(vec![FileChange::Delete { path: "inlink".into() }], None, vec![]);
+    cp_del.tree = tree_digest([(0o100644, &Digest::of(b"ok"), "ok.txt")]);
+    wcp::apply_and_verify(&wt, &cp_del, None).expect("Delete on tracked symlink must unlink the symlink cleanly");
+    assert!(std::fs::symlink_metadata(wt.join("inlink")).is_err(), "inlink should be unlinked");
+    assert_eq!(std::fs::read(wt.join("ok.txt")).unwrap(), b"ok", "target file must remain untouched");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -4491,4 +4494,57 @@ async fn probe_s5_n6_root_symlink_refused_and_results_pins_root_fd() {
     assert!(shared.lock().store.blob(Digest::of(b"TOP-SECRET\n").hex()).unwrap().is_none(), "secret bytes must never reach hub");
     worker.results.forget(me);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// N3, N3b & N11 (r5-SF4): deleting a tracked symlink, swapping file <-> symlink,
+/// and replacing a tracked folder (`docs/`) with a regular file (`docs`) all scan,
+/// restore, and verify cleanly.
+#[test]
+fn probe_s5_n3_and_n11_ordinary_edits_restore() {
+    // N3: deleting a tracked symlink (`link`).
+    let git = GitFixture::new("s5n3");
+    std::fs::remove_file(git.clone.join("link")).unwrap();
+    let s = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2).unwrap();
+    assert!(s.dirty.iter().any(|c| matches!(c, FileChange::Delete { path } if path == "link")));
+    let rwt = git.root.join("restore-wt");
+    git_in(&git.clone, &git.env, &["worktree", "add", "--quiet", "--detach", rwt.to_str().unwrap(), git.c2.as_str()]);
+    let mut cp = q_cp(s.dirty.clone(), None, vec![]);
+    cp.tree = s.tree.clone();
+    wcp::apply_and_verify(&rwt, &cp, None).expect("N3 delete tracked symlink must restore and verify");
+    assert!(std::fs::symlink_metadata(rwt.join("link")).is_err());
+    assert!(rwt.join("README.md").exists(), "symlink target must remain intact");
+
+    // N3b: tracked symlink replaced by regular file + regular file replaced by symlink.
+    let git2 = GitFixture::new("s5n3b");
+    std::fs::remove_file(git2.clone.join("link")).unwrap();
+    std::fs::write(git2.clone.join("link"), b"now a file\n").unwrap();
+    std::fs::remove_file(git2.clone.join("docs/old.md")).unwrap();
+    std::os::unix::fs::symlink("../README.md", git2.clone.join("docs/old.md")).unwrap();
+    let s2 = wcp::scan_worktree(&git2.clone, Path::new("git"), &git2.env, &git2.c2).unwrap();
+    let ents: Vec<(&str, u32, &[u8])> = s2.write_bytes.iter().map(|(p, (m, b))| (p.as_str(), *m, b.as_slice())).collect();
+    let tar2 = wcp::pack(ents).unwrap();
+    let rwt2 = git2.root.join("restore-wt");
+    git_in(&git2.clone, &git2.env, &["worktree", "add", "--quiet", "--detach", rwt2.to_str().unwrap(), git2.c2.as_str()]);
+    let mut cp2 = q_cp(s2.dirty.clone(), Some(Digest::of(&tar2)), vec![]);
+    cp2.tree = s2.tree.clone();
+    wcp::apply_and_verify(&rwt2, &cp2, Some(&tar2)).expect("N3b file <-> symlink swap must restore and verify");
+    assert_eq!(std::fs::read(rwt2.join("link")).unwrap(), b"now a file\n");
+    assert_eq!(std::fs::read_link(rwt2.join("docs/old.md")).unwrap(), Path::new("../README.md"));
+
+    // N11: tracked folder (`docs/`) replaced by a regular file (`docs`).
+    let git11 = GitFixture::new("s5n11");
+    std::fs::remove_dir_all(git11.clone.join("docs")).unwrap();
+    std::fs::write(git11.clone.join("docs"), b"now a file\n").unwrap();
+    let s11 = wcp::scan_worktree(&git11.clone, Path::new("git"), &git11.env, &git11.c2).unwrap();
+    assert!(s11.excluded.is_empty(), "N11 must not exclude docs/old.md as SymlinkOutside: {:?}", s11.excluded);
+    assert!(s11.dirty.iter().any(|c| matches!(c, FileChange::Delete { path } if path == "docs/old.md")));
+    assert!(s11.dirty.iter().any(|c| matches!(c, FileChange::Write { path, .. } if path == "docs")));
+    let ents11: Vec<(&str, u32, &[u8])> = s11.write_bytes.iter().map(|(p, (m, b))| (p.as_str(), *m, b.as_slice())).collect();
+    let tar11 = wcp::pack(ents11).unwrap();
+    let rwt11 = git11.root.join("restore-wt");
+    git_in(&git11.clone, &git11.env, &["worktree", "add", "--quiet", "--detach", rwt11.to_str().unwrap(), git11.c2.as_str()]);
+    let mut cp11 = q_cp(s11.dirty.clone(), Some(Digest::of(&tar11)), vec![]);
+    cp11.tree = s11.tree.clone();
+    wcp::apply_and_verify(&rwt11, &cp11, Some(&tar11)).expect("N11 dir replaced by file must restore and verify");
+    assert_eq!(std::fs::read(rwt11.join("docs")).unwrap(), b"now a file\n");
 }

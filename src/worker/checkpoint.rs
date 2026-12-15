@@ -119,6 +119,7 @@ fn map_apply_fs_err(err: SafeFsError) -> Refusal {
         SafeFsError::NameTooLong(d) => Refusal { reason: ReasonCode::InvalidInput, permanent: true, detail: d },
         SafeFsError::InvalidPath(d)
         | SafeFsError::SymlinkParent(d)
+        | SafeFsError::NotADirectory(d)
         | SafeFsError::SymlinkLeaf(d)
         | SafeFsError::HardLink(d)
         | SafeFsError::NotRegularFile(d)
@@ -346,6 +347,7 @@ fn read_worktree_entry(root: &safe_fs::Root, rel: &str) -> Result<EntryRead> {
         }
         Ok(safe_fs::ScannedEntry::Regular { mode, bytes }) => Ok(EntryRead::Ok(mode, bytes)),
         Err(SafeFsError::SymlinkParent(_)) => Ok(EntryRead::Excluded(ExcludeWhy::SymlinkOutside)),
+        Err(SafeFsError::NotADirectory(_)) => Ok(EntryRead::Missing),
         Err(SafeFsError::Oversized { .. }) => Ok(EntryRead::Excluded(ExcludeWhy::Oversized)),
         Err(SafeFsError::IsDirectory(_)) => Ok(EntryRead::Missing),
         Err(SafeFsError::HardLink(msg)) => bail!("refusing hard-linked file in worktree: {msg}"),
@@ -439,42 +441,42 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     }
     root.verify_all_symlinks().map_err(map_apply_fs_err)?;
 
-    // Pass 1: apply non-symlink writes and deletions relative to pinned dirfds.
-    let mut deferred_symlinks: Vec<(&str, String)> = Vec::new();
+    // Pass 1a: apply all deletions first (unlinking tracked regular files or
+    // symlinks safely via `unlinkat` and pruning empty ancestor dirs, r5-SF4).
     for change in &cp.dirty {
-        match change {
-            FileChange::Delete { path } => {
-                root.remove_file_no_symlink(path).map_err(map_apply_fs_err)?;
-            }
-            FileChange::Write { path, mode, digest, bytes, .. } => {
-                let Some(data) = extracted.get(path) else {
-                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("checkpoint tar is missing file {path}") });
-                };
-                if data.len() as u64 != *bytes || Digest::of(data) != *digest {
-                    return Err(Refusal {
-                        reason: ReasonCode::CheckpointMismatch,
-                        permanent: true,
-                        detail: format!("file {path} in checkpoint tar does not match manifest digest"),
-                    });
-                }
-                if *mode == 0o120000 {
-                    let target_str =
-                        std::str::from_utf8(data).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink target: {e}") })?;
-                    if safe_fs::target_touches_dot_git(Path::new(target_str)) {
-                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} target touches .git") });
-                    }
-                    deferred_symlinks.push((path.as_str(), target_str.to_string()));
-                    continue;
-                }
-                let perm = if *mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                root.write_file(path, data, perm, false).map_err(map_apply_fs_err)?;
-            }
+        if let FileChange::Delete { path } = change {
+            root.unlink_file_or_symlink(path).map_err(map_apply_fs_err)?;
         }
     }
 
-    // Pass 2: remove excluded paths via dirfd walk (never following symlinks, refusing symlink leaves).
+    // Pass 1b: remove excluded paths via dirfd walk before writes so a tracked
+    // folder replaced by a regular file is cleared confined first (r5-SF4).
     for ex in &cp.excluded {
         root.remove_entry_recursive_no_symlink(&ex.path).map_err(map_apply_fs_err)?;
+    }
+
+    // Pass 2: apply non-symlink writes relative to pinned dirfds.
+    let mut deferred_symlinks: Vec<(&str, String)> = Vec::new();
+    for change in &cp.dirty {
+        if let FileChange::Write { path, mode, digest, bytes, .. } = change {
+            let Some(data) = extracted.get(path) else {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("checkpoint tar is missing file {path}") });
+            };
+            if data.len() as u64 != *bytes || Digest::of(data) != *digest {
+                return Err(Refusal { reason: ReasonCode::CheckpointMismatch, permanent: true, detail: format!("file {path} in checkpoint tar does not match manifest digest") });
+            }
+            if *mode == 0o120000 {
+                let target_str =
+                    std::str::from_utf8(data).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink target: {e}") })?;
+                if safe_fs::target_touches_dot_git(Path::new(target_str)) {
+                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} target touches .git") });
+                }
+                deferred_symlinks.push((path.as_str(), target_str.to_string()));
+                continue;
+            }
+            let perm = if *mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            root.write_file(path, data, perm, false).map_err(map_apply_fs_err)?;
+        }
     }
 
     // Pass 3: apply symlink entries last via `symlinkat`, creating missing parent

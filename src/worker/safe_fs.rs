@@ -50,6 +50,7 @@ pub enum SafeFsError {
     InvalidPath(String),
     NameTooLong(String),
     SymlinkParent(String),
+    NotADirectory(String),
     SymlinkLeaf(String),
     HardLink(String),
     NotRegularFile(String),
@@ -66,6 +67,7 @@ impl fmt::Display for SafeFsError {
             SafeFsError::InvalidPath(msg)
             | SafeFsError::NameTooLong(msg)
             | SafeFsError::SymlinkParent(msg)
+            | SafeFsError::NotADirectory(msg)
             | SafeFsError::SymlinkLeaf(msg)
             | SafeFsError::HardLink(msg)
             | SafeFsError::NotRegularFile(msg)
@@ -440,6 +442,30 @@ impl Root {
         Ok(())
     }
 
+    /// Delete a regular file or symlink at `rel` relative to its pinned parent
+    /// dirfd using `unlinkat` (which never follows symlinks), refusing directories
+    /// and pruning newly-empty ancestor directories up to (not including) root (r5-SF4).
+    pub fn unlink_file_or_symlink(&self, rel: &str) -> Result<(), SafeFsError> {
+        let segs = validate_rel_path(rel)?;
+        let (parent, leaf) = match self.open_parent_dir(&segs, false) {
+            Ok(v) => v,
+            Err(SafeFsError::NotFound | SafeFsError::NotADirectory(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let st = match fstatat_nofollow(parent.as_fd(), &leaf) {
+            Ok(st) => st,
+            Err(SafeFsError::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            return Err(SafeFsError::IsDirectory(format!("delete target {rel} is a directory")));
+        }
+        unlinkat_raw(parent.as_fd(), &leaf, 0)?;
+        drop(parent);
+        self.prune_empty_parents(&segs);
+        Ok(())
+    }
+
     /// Delete a regular file at `rel` relative to its pinned parent dirfd.
     /// Refuses symlinks and directories; ignores `NotFound`.
     pub fn remove_file_no_symlink(&self, rel: &str) -> Result<(), SafeFsError> {
@@ -472,7 +498,7 @@ impl Root {
         let segs = validate_rel_path(rel)?;
         let (parent, leaf) = match self.open_parent_dir(&segs, false) {
             Ok(v) => v,
-            Err(SafeFsError::NotFound) => return Ok(()),
+            Err(SafeFsError::NotFound | SafeFsError::NotADirectory(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
         let st = match fstatat_nofollow(parent.as_fd(), &leaf) {
@@ -488,9 +514,30 @@ impl Root {
             let dir_fd = open_dir_at(parent.as_fd(), &leaf, rel)?;
             remove_dir_contents_at(dir_fd.as_fd_borrowed())?;
             drop(dir_fd);
-            unlinkat_raw(parent.as_fd(), &leaf, libc::AT_REMOVEDIR)
+            unlinkat_raw(parent.as_fd(), &leaf, libc::AT_REMOVEDIR)?;
         } else {
-            unlinkat_raw(parent.as_fd(), &leaf, 0)
+            unlinkat_raw(parent.as_fd(), &leaf, 0)?;
+        }
+        drop(parent);
+        self.prune_empty_parents(&segs);
+        Ok(())
+    }
+
+    /// Best-effort confined removal of newly-empty ancestor directories after
+    /// deleting or removing `segs`, stopping at the first non-empty directory.
+    fn prune_empty_parents(&self, segs: &[String]) {
+        if segs.len() <= 1 {
+            return;
+        }
+        for depth in (1..segs.len()).rev() {
+            let prefix = &segs[..depth];
+            let Ok((parent, leaf)) = self.open_parent_dir(prefix, false) else {
+                break;
+            };
+            // SAFETY: `parent` is a valid dirfd and `leaf` is NUL-terminated.
+            if unsafe { libc::unlinkat(parent.as_fd().as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                break;
+            }
         }
     }
 
@@ -855,7 +902,17 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr, label: &str) -> Result<Owned
         let err = io::Error::last_os_error();
         return Err(match err.raw_os_error() {
             Some(libc::ELOOP) => SafeFsError::SymlinkParent(format!("path {label} traverses a symlink parent")),
-            Some(libc::ENOTDIR) => SafeFsError::SymlinkParent(format!("path {label} has a non-directory parent")),
+            Some(libc::ENOTDIR) => {
+                // Distinguish a symlink-to-file (`SymlinkParent`) from a real regular file
+                // replacing a tracked folder (`NotADirectory`, r5-SF4).
+                if let Ok(st) = fstatat_nofollow(parent, name)
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    SafeFsError::SymlinkParent(format!("path {label} traverses a symlink parent"))
+                } else {
+                    SafeFsError::NotADirectory(format!("path {label} has a non-directory parent"))
+                }
+            }
             Some(libc::ENOENT) => SafeFsError::NotFound,
             Some(libc::ENAMETOOLONG) => SafeFsError::NameTooLong(format!("path component {label} is too long")),
             _ => SafeFsError::Io(err),
