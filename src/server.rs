@@ -147,6 +147,8 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::control::placement::routes())
         .merge(crate::control::health::routes())
         .merge(crate::control::bindings::routes())
+        .merge(crate::control::effects::routes())
+        .merge(crate::control::lineages::routes())
         .merge(crate::control::enroll::routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::control::agent_api::routes(shared.clone()))

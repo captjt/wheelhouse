@@ -1110,6 +1110,7 @@ pub fn enroll_embedded(c: &Connection, worker: WorkerId, label: &str, key: &str,
     }
     let grant = serde_json::json!({
         "revision": 1,
+        "projects": ["*"],
         "roles": [RoleKind::Agent, RoleKind::Reviewer, RoleKind::Checker, RoleKind::Builder, RoleKind::Helper],
         "max_slots": u32::MAX,
         "trust": "owner",

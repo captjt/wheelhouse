@@ -1713,9 +1713,18 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
         }
     }
 
+    // Build's checker and pre-reviewers run from the lineage's verified bundle
+    // (§26.2, §26.9) rather than fetching an unpushed head from LocalClone.
+    if !prev_rev_unavail
+        && let Some(src_val) = run.policy().rest.get("source")
+        && let Ok(src) = serde_json::from_value::<CodeSource>(src_val.clone())
+    {
+        return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: None, lineage_generation });
+    }
+
     // §26.4: owner worker with the repo gets LocalClone; otherwise a Bundle.
     // Keep M3 compatibility when a worker has no caps stored yet or has the repo with owner trust.
-    if (worker_has_repo || caps.is_none()) && trust == TrustClass::Owner {
+    if (worker_has_repo || caps.is_none()) && trust == TrustClass::Owner && !prev_rev_unavail {
         return Ok(PrepareChoice::Ready { source: Some(CodeSource::LocalClone { repo: repo.clone() }), checkpoint: None, lineage_generation });
     }
     let _ = me;
