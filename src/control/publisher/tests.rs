@@ -3987,14 +3987,15 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     let err2 = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &bad_ref_bundle, &bad_ref_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
     assert!(matches!(err2, push::BundleCheckError::BundleBad(_)), "option-like bundle head ref must be refused as BundleBad, got: {err2:?}");
 
-    // 4. Non-0700 directory under <state_dir>/publisher/ is refused!
+    // 4. Non-0700 directory owned by this uid (e.g. 0755 from an older build, probe5_f / r5-N5)
+    //    is repaired to 0700 and succeeds instead of blocking every push forever!
     let pub_root = w.state_dir.join("publisher");
     std::fs::set_permissions(&pub_root, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let err3 = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
-    assert!(err3.to_string().contains("expected 0700"), "non-0700 publisher dir must be refused, got: {err3}");
-    std::fs::set_permissions(&pub_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let tip = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap();
+    assert_eq!(tip, Some(w.base_sha.clone()));
+    assert_eq!(std::fs::symlink_metadata(&pub_root).unwrap().permissions().mode() & 0o777, 0o700, "r5-N5: owned 0755 publisher dir must be repaired to 0700");
 
-    // 5. Symlink under <state_dir>/publisher/ is refused!
+    // 5. Symlink under <state_dir>/publisher/ is still refused (and flagged by boot cleanup)!
     let sym_target = w._dir.0.join("elsewhere");
     std::fs::create_dir_all(&sym_target).unwrap();
     let sym_owner = pub_root.join("symowner");
@@ -4002,6 +4003,32 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     let sym_clone = push::bare_clone_path(&w.state_dir, "symowner/api").unwrap();
     let err4 = push::ls_remote_with(&sym_clone, "symowner/api", "main", &env).await.unwrap_err();
     assert!(err4.to_string().contains("symlink"), "symlink under publisher/ must be refused, got: {err4}");
+    let (_, boot_alerts) = push::cleanup_all_publisher_refs(&w.state_dir).await;
+    assert!(boot_alerts.iter().any(|a| a.contains("symlink")), "r5-N5: boot cleanup must alert on symlink under publisher/");
+    std::fs::remove_file(&sym_owner).unwrap();
+
+    // 6. r5-S3 (probe5_g): bundle head name containing whitespace (`refs/heads/wh/D 40`) ends BundleBad (E5i), NOT Local!
+    let b = &w.bundle_bytes;
+    let i = b.windows(2).position(|x| x == b"\n\n").unwrap();
+    let hdr = String::from_utf8(b[..i].to_vec()).unwrap().replace("refs/heads/wh/D-40", "refs/heads/wh/D 40");
+    let mut spaced = hdr.into_bytes();
+    spaced.extend_from_slice(&b[i..]);
+    let spaced_digest = Digest::of(&spaced);
+    let err5 = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &spaced, &spaced_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
+    assert!(matches!(err5, push::BundleCheckError::BundleBad(_)), "r5-S3: bundle head with space must end BundleBad, got: {err5:?}");
+
+    // 7. r5-N3: rewrite_clone_config preserves safe core.repositoryformatversion & extensions.* while wiping untrusted keys.
+    let canon = env.remote_url("acme/api");
+    std::fs::write(
+        pc.join("config"),
+        format!("[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha1\n\trefstorage = files\n[include]\n\tpath = /tmp/evil\n[remote \"{canon}\"]\n\turl = https://evil.example/a.git\n"),
+    )
+    .unwrap();
+    push::rewrite_clone_config(&pc, &canon).unwrap();
+    let rewritten = std::fs::read_to_string(pc.join("config")).unwrap();
+    assert!(rewritten.contains("repositoryformatversion = 1"), "r5-N3 must preserve repositoryformatversion: {rewritten}");
+    assert!(rewritten.contains("objectformat = sha1") && rewritten.contains("refstorage = files"), "r5-N3 must preserve safe extensions.*: {rewritten}");
+    assert!(!rewritten.contains("evil") && !rewritten.contains("include"), "r5-N3 rewrite must wipe untrusted config: {rewritten}");
 }
 
 // ---- Regression test (r4-S1 & r4-S2, V21):

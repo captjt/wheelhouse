@@ -752,8 +752,12 @@ impl Publisher {
             say!("publisher: failed to prepare gh config dir at boot: {why}");
         }
 
-        // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones (V20).
-        let _ = push::cleanup_all_publisher_refs(&pub_inst.state_dir).await;
+        // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones (V20, r5-N5).
+        let (_, dir_alerts) = push::cleanup_all_publisher_refs(&pub_inst.state_dir).await;
+        if let Some(first_alert) = dir_alerts.first() {
+            let at = pub_inst.shared.lock().clock.wall();
+            raise_alert(pub_inst.control_id, AlertKind::LocalFailure, first_alert.clone(), &at);
+        }
 
         // 5. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
         if let Err(e) = pub_inst.drive_unhandled_hooks().await {

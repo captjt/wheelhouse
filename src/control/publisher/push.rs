@@ -448,7 +448,9 @@ fn publisher_chain(clone_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Check one existing folder under `<WH_STATE>/publisher/`: must not be a symlink,
-/// must be a directory, owned by the hub's uid, and mode `0700` (r4-nits).
+/// must be a directory, owned by the hub's uid, and mode `0700` (r4-nits, r5-N5).
+/// When a directory is owned by the hub's uid with an older non-`0700` mode (e.g.
+/// `0755` from a prior build), repairs it with `chmod 0700` and re-verifies.
 fn check_publisher_dir(path: &Path) -> std::result::Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("lstat {} failed: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -465,7 +467,11 @@ fn check_publisher_dir(path: &Path) -> std::result::Result<(), String> {
         }
         let mode = meta.mode() & 0o777;
         if mode != 0o700 {
-            return Err(format!("publisher dir {} has mode {:04o}, expected 0700", path.display(), mode));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("repairing mode {:04o} -> 0700 on {}: {e}", mode, path.display()))?;
+            let after = std::fs::symlink_metadata(path).map_err(|e| format!("re-lstat {} failed: {e}", path.display()))?;
+            if after.file_type().is_symlink() || !after.is_dir() || after.uid() != uid || (after.mode() & 0o777) != 0o700 {
+                return Err(format!("publisher dir {} mode repair to 0700 did not hold", path.display()));
+            }
         }
     }
     Ok(())
@@ -513,8 +519,49 @@ fn ensure_publisher_parents(clone_dir: &Path) -> std::result::Result<(), String>
     Ok(())
 }
 
-/// Rewrite `<clone_dir>/config` whole from V21's fixed template (canonical `remote.origin.url`
-/// and nothing else) before every network call (V21, r4-B3).
+/// Extract safe repository format settings (`core.repositoryformatversion` and
+/// `extensions.objectformat` / `extensions.refstorage`) from an existing bare clone's
+/// `config` file so V21's whole-file rewrite preserves repository format compatibility
+/// across sha1/sha256 and files/reftable clones without ever preserving untrusted keys (r5-N3).
+fn read_safe_repo_format(cfg_path: &Path) -> (String, Vec<(String, String)>) {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return ("0".to_string(), Vec::new());
+    };
+    let mut section = String::new();
+    let mut format_ver = "0".to_string();
+    let mut extensions = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else { continue };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        if section == "core" && k == "repositoryformatversion" && matches!(v, "0" | "1") {
+            format_ver = v.to_string();
+        } else if section == "extensions"
+            && matches!(k.as_str(), "objectformat" | "refstorage")
+            && !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !extensions.iter().any(|(ek, _): &(String, String)| ek == &k)
+        {
+            extensions.push((k, v.to_string()));
+        }
+    }
+    if extensions.is_empty() && format_ver == "1" {
+        format_ver = "0".to_string();
+    }
+    (format_ver, extensions)
+}
+
+/// Rewrite `<clone_dir>/config` whole from V21's fixed template (canonical `remote.origin.url`,
+/// preserving only safe `core.repositoryformatversion` and `extensions.objectformat`/`refstorage`
+/// per r5-N3, and nothing else) before every network call (V21, r4-B3, r5-N3).
 pub fn rewrite_clone_config(clone_dir: &Path, expected_url: &str) -> std::result::Result<(), String> {
     if expected_url.is_empty() || expected_url.contains(['\n', '\r', '\0', '"']) {
         return Err(format!("invalid canonical remote URL {expected_url:?}"));
@@ -529,7 +576,15 @@ pub fn rewrite_clone_config(clone_dir: &Path, expected_url: &str) -> std::result
         return Err(format!("publisher clone config {} is a symlink", cfg_path.display()));
     }
 
-    let body = format!("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n[remote \"origin\"]\n\turl = {expected_url}\n");
+    let (format_ver, extensions) = read_safe_repo_format(&cfg_path);
+    let mut body = format!("[core]\n\trepositoryformatversion = {format_ver}\n\tfilemode = true\n\tbare = true\n");
+    if !extensions.is_empty() {
+        body.push_str("[extensions]\n");
+        for (k, v) in extensions {
+            body.push_str(&format!("\t{k} = {v}\n"));
+        }
+    }
+    body.push_str(&format!("[remote \"origin\"]\n\turl = {expected_url}\n"));
     let tmp_path = clone_dir.join(format!("config.tmp.{}", cs::new_id().hex()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -688,11 +743,12 @@ async fn validate_bundle_src_ref(src_ref: &str, env: &GitEnv) -> std::result::Re
     Ok(())
 }
 
-/// Classify a failed `git fetch` from a local bundle: malformed/corrupt pack -> `BundleBad` (E5i),
-/// missing prerequisite commits -> `Local` (E7d defer, r1-S5, r4-S3).
+/// Classify a failed `git fetch` from a verified local bundle: malformed/corrupt pack or
+/// missing ref -> `BundleBad` (E5i, r4-S3, r5-S3).
 fn is_malformed_bundle_stderr(stderr: &str) -> bool {
     let low = stderr.to_ascii_lowercase();
-    low.contains("index-pack")
+    low.contains("couldn't find remote ref")
+        || low.contains("index-pack")
         || low.contains("early eof")
         || low.contains("premature end")
         || low.contains("corrupt")
@@ -772,16 +828,16 @@ pub async fn prepare_bundle_ref(
     let tmp_str = tmp.path().to_string_lossy().into_owned();
 
     // 1. Discover and validate the bundle ref pointing at `new_tip` (local check, before any network call).
+    //    Parse each line strictly as `<sha> SP <rest>` (r5-S3) so embedded whitespace in ref names is caught.
     let out = run_git_in(None, &["bundle", "list-heads", "--end-of-options", &tmp_str], env, false).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
     if out.code != Some(0) {
         return Err(BundleCheckError::BundleBad(format!("git bundle list-heads failed: {}", out.stderr.trim())));
     }
     let mut bundle_ref: Option<String> = None;
     for line in out.stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
+        let Some((sha, rest)) = line.split_once(' ') else { continue };
         if sha.eq_ignore_ascii_case(new_tip.as_str()) {
-            bundle_ref = Some(r.to_string());
+            bundle_ref = Some(rest.to_string());
             break;
         }
     }
@@ -811,8 +867,20 @@ pub async fn prepare_bundle_ref(
         return Err(BundleCheckError::Local(format!("git fetch from origin failed: {}", origin_out.stderr.trim())));
     }
 
-    // 4. Fetch the bundle into `refs/wh/publish/<effect>`.
-    //    Malformed/corrupt bundle -> BundleBad (E5i, r4-S3); missing prerequisites -> Local (E7d defer, r1-S5).
+    // 4a. Verify the bundle against the clone's object store (without --quiet so prerequisite
+    //     diagnostics are preserved): missing prerequisite commits defer as Local (E7d, r1-S5);
+    //     any malformed/corrupt bundle ends BundleBad (E5i, r4-S3, r5-S3).
+    let verify_out = run_git(clone_dir, &["bundle", "verify", "--end-of-options", &tmp_str], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    if verify_out.code != Some(0) {
+        let combined = format!("{}\n{}", verify_out.stderr.trim(), verify_out.stdout.trim());
+        let low = combined.to_ascii_lowercase();
+        if low.contains("lacks these prerequisite") || low.contains("requires this ref") {
+            return Err(BundleCheckError::Local(format!("bundle missing prerequisite commits: {}", combined.trim())));
+        }
+        return Err(BundleCheckError::BundleBad(format!("git bundle verify failed: {}", combined.trim())));
+    }
+
+    // 4b. Fetch the verified bundle into `refs/wh/publish/<effect>`.
     let local_ref = format!("refs/wh/publish/{}", effect.hex());
     let refspec = format!("{src_ref}:{local_ref}");
     let fetch_out =
@@ -859,9 +927,12 @@ pub async fn cleanup_publish_ref(clone_dir: &Path, local_ref: &str) {
     let _ = run_git(clone_dir, &["update-ref", "-d", "--end-of-options", local_ref], &GitEnv::default()).await;
 }
 
-/// Prune unreferenced loose objects in the publisher's bare clone after a push (r4-nits).
+/// Repack and prune unreferenced objects in the publisher's bare clone after a push
+/// so bundle packfiles do not accumulate (r4-nits, r5-N4).
 pub async fn prune_unreferenced(clone_dir: &Path) {
-    let _ = run_git(clone_dir, &["prune", "--expire=now"], &GitEnv::default()).await;
+    let env = GitEnv::default();
+    let _ = run_git(clone_dir, &["repack", "-ad", "--quiet"], &env).await;
+    let _ = run_git(clone_dir, &["prune", "--expire=now"], &env).await;
 }
 
 /// Remove any leftover `refs/wh/publish/*` refs in `clone_dir`.
@@ -887,16 +958,41 @@ pub async fn cleanup_all_publish_refs(clone_dir: &Path) -> usize {
     removed
 }
 
-/// Walk `<state_dir>/publisher/*/*.git` at boot and clean up leftover `refs/wh/publish/*` refs.
-pub async fn cleanup_all_publisher_refs(state_dir: &Path) -> usize {
+/// Walk `<state_dir>/publisher/*/*.git` at boot using the same lstat, uid, and mode
+/// checks (repairing `0755` owned folders to `0700`, skipping symlinks/unowned dirs and
+/// returning any alerts) and clean up leftover `refs/wh/publish/*` refs (r5-N5).
+pub async fn cleanup_all_publisher_refs(state_dir: &Path) -> (usize, Vec<String>) {
     let root = state_dir.join("publisher");
+    let mut alerts = Vec::new();
+    if root.symlink_metadata().is_err() {
+        return (0, alerts);
+    }
+    if let Err(why) = check_publisher_dir(&root) {
+        alerts.push(why);
+        return (0, alerts);
+    }
     let Ok(owners) = std::fs::read_dir(&root) else {
-        return 0;
+        return (0, alerts);
     };
     let mut total = 0usize;
     for owner in owners.flatten() {
         let owner_dir = owner.path();
-        if !owner_dir.is_dir() {
+        if owner_dir.file_name().and_then(|n| n.to_str()) == Some("gh") {
+            if let Err(why) = check_publisher_dir(&owner_dir) {
+                alerts.push(why);
+            }
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&owner_dir) else { continue };
+        if meta.file_type().is_symlink() {
+            alerts.push(format!("publisher path {} is a symlink", owner_dir.display()));
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Err(why) = check_publisher_dir(&owner_dir) {
+            alerts.push(why);
             continue;
         }
         let Ok(repos) = std::fs::read_dir(&owner_dir) else {
@@ -904,12 +1000,22 @@ pub async fn cleanup_all_publisher_refs(state_dir: &Path) -> usize {
         };
         for repo in repos.flatten() {
             let p = repo.path();
-            if p.is_dir() && p.join("HEAD").exists() {
-                total += cleanup_all_publish_refs(&p).await;
+            let Ok(rmeta) = std::fs::symlink_metadata(&p) else { continue };
+            if rmeta.file_type().is_symlink() {
+                alerts.push(format!("publisher path {} is a symlink", p.display()));
+                continue;
             }
+            if !rmeta.is_dir() || !p.join("HEAD").exists() {
+                continue;
+            }
+            if let Err(why) = check_publisher_dir(&p) {
+                alerts.push(why);
+                continue;
+            }
+            total += cleanup_all_publish_refs(&p).await;
         }
     }
-    total
+    (total, alerts)
 }
 
 /// Push `local_ref` to `refs/heads/<branch>` with a compare-and-swap lease
