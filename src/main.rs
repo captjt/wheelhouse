@@ -1525,6 +1525,8 @@ fn serve() -> Result<()> {
         supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
+        build::register_hooks();
+        supervise("the publisher", shared.clone(), control::publisher::run);
         supervise("Review", shared.clone(), review::watch::run);
         supervise("Build", shared.clone(), build::watch::run);
         supervise("logs", shared.clone(), service::trim_logs);

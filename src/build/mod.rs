@@ -9,11 +9,17 @@ pub mod address;
 pub mod agents;
 pub mod config;
 pub mod decide;
+pub mod effects;
 pub mod intake;
 pub mod plan;
 pub mod prereview;
 pub mod steps;
+pub mod v2;
+#[cfg(test)]
+mod v2_tests;
 pub mod watch;
+
+pub use effects::register as register_hooks;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -161,6 +167,10 @@ pub struct Task {
     /// non_blocking, findings}}`, once it's run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prereview: Option<Value>,
+    /// Execution engine: `"legacy"` (M1 attached runs and local worktree) or
+    /// `"v2"` (dispatched runs, writable lineage and publisher effects, §25.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -172,6 +182,25 @@ impl Task {
 
     pub fn phase(&self) -> &str {
         self.phase.as_deref().unwrap_or("")
+    }
+
+    /// The effective execution engine for this Build (`"legacy"` or `"v2"`,
+    /// §25.1, M4r1-S11): missing `engine` reads as `v2`, except `legacy` when
+    /// the hub's spawn runtime is Herdr (D8).
+    pub fn effective_engine(&self) -> &'static str {
+        let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+        crate::control::store::effective_engine(self.engine.as_deref(), herdr_spawn)
+    }
+
+    /// True when this Build runs on the M4 v2 engine (dispatched roles,
+    /// writable lineage, M4-F checks, and publisher effects).
+    pub fn is_v2(&self) -> bool {
+        self.effective_engine() == crate::control::store::ENGINE_V2
+    }
+
+    /// This Build's writable workspace lineage name (`build:<docket>`, §26.5).
+    pub fn lineage(&self) -> String {
+        format!("build:{}", self.docket)
     }
 
     /// A pane label for a role: `d-41`, `d-41-check`, `d-41-codex` for a
@@ -273,6 +302,7 @@ pub fn all(core: &Core) -> Result<Vec<Task>> {
 pub fn summary(t: &Task) -> Value {
     json!({
         "docket": t.docket, "key": t.key, "title": t.title, "url": t.url, "source": t.source, "repo": t.repo,
+        "engine": t.effective_engine(),
         "state": t.state, "phase": t.phase, "branch": t.branch, "base": t.base,
         "plan_version": t.plan_version, "check_n": t.check_n, "fix_used": t.fix_used,
         "last_check": t.last_check, "checked_head": t.checked_head, "pushed_head": t.pushed_head,

@@ -1,0 +1,1284 @@
+//! Build's outward effects, `build::on_effect` hook, and `RetryHandler`
+//! (docs/fleet-v2.md §25.3, §25.8, §25.9, §26.9, M4-E):
+//!
+//! - Opening a PR proposes a chain in one transaction: `push` -> `pr_create` ->
+//!   `reviewers_request` (using `ParentRef` for the PR number). Approving the
+//!   open gate authorizes the whole chain with one `Basis` after Build's E2 checks.
+//! - Pushing an address round proposes a chain: `push` (with `lease` on
+//!   `pushed_head` and `rewrite: true` after a rebase) -> each `comment_reply`
+//!   -> `issue_comment` -> `reviewers_request`. Approving the push gate
+//!   authorizes the whole chain with one `Basis`.
+//! - [`on_effect`] / [`BuildEffectHook`] handles every settled effect idempotently
+//!   with no hub lock held across awaits, implementing §25.8 and §25.9.
+//! - [`BuildRetryHandler`] handles owner `retry` (including E14 from `Unknown`
+//!   at `MAX_SENDS`) inside the same transaction.
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::address;
+use super::config::Config;
+use super::steps::{self, att, short};
+use super::{Attention, Task, plan, prereview, v2};
+use crate::control::effects::{self, Proposal, RetryHandler};
+use crate::control::hooks::{self, BoxFuture, EffectHook};
+use crate::control::store as cs;
+use crate::execution::codes::ReasonCode;
+use crate::execution::effect::{Basis, BasisKind, EffectKind, EffectState, EffectView, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
+use crate::execution::ids::{Digest, EffectId, GitOid, RunId};
+use crate::hub::{Shared, Signer, Who};
+use crate::review::github;
+use crate::store::Tx;
+
+/// Tracked open-PR effect chain stored in `Task.extra["v2_open_chain"]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenChain {
+    pub version: u32,
+    pub head: String,
+    pub branch: String,
+    pub push: EffectId,
+    pub push_digest: Digest,
+    pub pr_create: EffectId,
+    pub pr_body_digest: Digest,
+    pub pr_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers_request: Option<EffectId>,
+}
+
+/// Tracked address-round effect chain stored in `Task.extra["v2_address_chain"]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddressChain {
+    pub round: i64,
+    pub version: u32,
+    pub head: String,
+    pub branch: String,
+    pub root: EffectId,
+    pub root_digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<EffectId>,
+    #[serde(default)]
+    pub replies: Vec<EffectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_comment: Option<EffectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers_request: Option<EffectId>,
+    #[serde(default)]
+    pub confirmed: BTreeSet<String>,
+}
+
+impl AddressChain {
+    /// Blocking effects that must confirm before the round finishes (everything
+    /// except `reviewers_request`, which §25.9 says never blocks).
+    fn blocking_ids(&self) -> Vec<EffectId> {
+        let mut out = Vec::new();
+        if let Some(p) = self.push {
+            out.push(p);
+        }
+        out.extend(self.replies.iter().copied());
+        if let Some(ic) = self.issue_comment {
+            out.push(ic);
+        }
+        out
+    }
+
+    fn contains(&self, id: EffectId) -> bool {
+        self.push == Some(id) || self.replies.contains(&id) || self.issue_comment == Some(id) || self.reviewers_request == Some(id)
+    }
+
+    fn all_blocking_confirmed(&self) -> bool {
+        let ids = self.blocking_ids();
+        if ids.is_empty() {
+            // Reviewers-only round: finish once reviewers_request settles.
+            return self.reviewers_request.is_none_or(|r| self.confirmed.contains(&r.hex()));
+        }
+        ids.iter().all(|id| self.confirmed.contains(&id.hex()))
+    }
+}
+
+fn open_chain(t: &Task) -> Option<OpenChain> {
+    t.extra.get("v2_open_chain").and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+fn set_open_chain(t: &mut Task, c: Option<&OpenChain>) {
+    match c {
+        Some(v) => {
+            t.extra.insert("v2_open_chain".into(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+        None => {
+            t.extra.remove("v2_open_chain");
+        }
+    }
+}
+
+fn address_chain(t: &Task) -> Option<AddressChain> {
+    t.extra.get("v2_address_chain").and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+fn set_address_chain(t: &mut Task, c: Option<&AddressChain>) {
+    match c {
+        Some(v) => {
+            t.extra.insert("v2_address_chain".into(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+        None => {
+            t.extra.remove("v2_address_chain");
+        }
+    }
+}
+
+fn handled_effect_set(t: &Task) -> BTreeSet<String> {
+    t.extra.get("v2_handled_effects").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn mark_effect_recorded(t: &mut Task, key: &str) -> bool {
+    let mut set = handled_effect_set(t);
+    if !set.insert(key.to_string()) {
+        return false;
+    }
+    t.extra.insert("v2_handled_effects".into(), json!(set.into_iter().collect::<Vec<_>>()));
+    true
+}
+
+/// Find the next unused version `v<n>` for an `op_key` base in `exec_effects`.
+fn next_version(c: &Connection, base: &str) -> Result<u32> {
+    let pat = format!("{base}:v%");
+    let mut st = c.prepare("SELECT op_key FROM exec_effects WHERE op_key LIKE ?1")?;
+    let keys: Vec<String> = st.query_map([pat], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut max_v = 0u32;
+    for k in keys {
+        if let Some((b, v)) = effects::parse_op_key(&k)
+            && b == base
+            && v > max_v
+        {
+            max_v = v;
+        }
+    }
+    Ok(max_v + 1)
+}
+
+fn builder_run_id(t: &Task) -> Option<RunId> {
+    t.extra.get("v2_builder_run").and_then(Value::as_str).and_then(|s| RunId::parse(s).ok())
+}
+
+fn agent_display(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "pi" => "Pi",
+        _ => "Agent",
+    }
+}
+
+/// Render the full PR body (`closes` + draft body + plan block + footer),
+/// matching `legacy_open_pr`.
+fn render_pr_body(shared: &Shared, cfg: &Config, t: &Task, body: &str, login: &str) -> Result<String> {
+    let mode = cfg.repos.get(&t.repo).and_then(|r| r.plan.clone()).unwrap_or_else(|| "full".into());
+    let mut full = String::new();
+    if let Some(c) = steps::closes(t)
+        && !body.contains(&c)
+    {
+        full.push_str(&format!("{c}\n\n"));
+    }
+    full.push_str(body);
+    if mode != "off" {
+        let intent = {
+            let core = shared.lock();
+            core.store.state(&t.docket)?.and_then(|s| s.intent.map(|i| i.body)).unwrap_or_default()
+        };
+        let p = plan::parse(t.plan.as_deref().unwrap_or(""));
+        let decided: Vec<plan::Decided> = t
+            .decisions
+            .iter()
+            .map(|(id, d)| plan::Decided {
+                id: id.clone(),
+                question: d.question.clone(),
+                answer: d
+                    .answer
+                    .as_ref()
+                    .and_then(|a| a["label"].as_str().map(str::to_string))
+                    .map(|l| if l == "Another answer" { d.answer.as_ref().and_then(|a| a["text"].as_str()).unwrap_or("").to_string() } else { l }),
+                by: d.answer.as_ref().map(|a| if a["stood"] == true { "stood".into() } else { "you".into() }),
+                note: d.answer.as_ref().and_then(|a| a["text"].as_str().map(str::to_string)),
+            })
+            .collect();
+        full.push_str("\n\n");
+        full.push_str(&plan::block(&t.key, &crate::images::for_github(&intent), p.get("Notes"), &decided, &format!("@{login}"), &mode));
+    }
+    let record = shared.lock().store.state(&t.docket)?.map(|s| s.head.chars().take(8).collect::<String>()).unwrap_or_default();
+    full.push_str(&format!(
+        "\n\n---\n\n<div align=\"right\"><sub><i>{} on behalf of @{login} · checked by {} · Wheelhouse {} @ {record}</i></sub></div>",
+        agent_display(&t.builder.agent),
+        agent_display(&t.checker.agent),
+        t.docket
+    ));
+    Ok(full)
+}
+
+// ---- Open PR effect chain (§25.8, §26.9) ----
+
+/// Propose the open-PR effect chain (`push` -> `pr_create` -> optional
+/// `reviewers_request` with `ParentRef`), then either authorize immediately
+/// (when `gates.open == "auto"` and witnessed checks pass) or ask the owner.
+pub async fn propose_and_ask_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    let branch = t.branch.clone().unwrap_or_default();
+    let base = t.base.clone().unwrap_or_else(|| "main".into());
+    if branch.is_empty() || branch == base {
+        bail!("the Build's branch is its base; nothing was proposed");
+    }
+    let head = t.checked_head.clone().ok_or_else(|| anyhow!("no checked head to open"))?;
+    let head_oid = GitOid::parse(&head).map_err(|e| anyhow!("invalid head {head:?}: {e}"))?;
+    let rb = v2::built_bundle(t).ok_or_else(|| anyhow!("no verified return bundle for {head}"))?;
+    let pr_text = t.extra.get("v2_pr_json_text").and_then(Value::as_str).unwrap_or("");
+    let prj: Value = serde_json::from_str(pr_text).unwrap_or_default();
+    let title = prj["title"].as_str().unwrap_or("").trim().to_string();
+    let draft_body = plan::strip(prj["body"].as_str().unwrap_or(""));
+    if title.is_empty() || draft_body.is_empty() {
+        bail!(".tmp/pr.json has no title and body; nothing was proposed");
+    }
+    let fp = crate::review::post::first_person(&json!({ "verdict": title, "checked": draft_body }));
+    if !fp.is_empty() {
+        bail!("the PR draft speaks in the first person ({}); nothing was proposed", fp.join(" · "));
+    }
+
+    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let full_body = render_pr_body(shared, cfg, t, &draft_body, &login)?;
+    let pr_body_bytes = full_body.as_bytes().to_vec();
+    let pr_body_digest = Digest::of(&pr_body_bytes);
+    let lease = t.pushed_head.as_deref().and_then(|s| GitOid::parse(s).ok());
+    let run_id = builder_run_id(t);
+    let reviewers = cfg.pr_reviewers.clone();
+    let pr_draft = cfg.pr_draft;
+
+    // Propose push -> pr_create -> reviewers_request in ONE transaction.
+    let chain = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let (chain, _) = core.commit(&[Who::Hub], |tx, s| {
+            tx.put_blob(pr_body_digest.hex(), &pr_body_bytes, &at)?;
+            let push_base = format!("build:{}:open:push:{branch}:{head}", t.docket);
+            let pr_base = format!("build:{}:open:pr:{branch}", t.docket);
+            let rr_base = format!("build:{}:open:rerequest", t.docket);
+            let v = next_version(tx.conn(), &push_base)?.max(next_version(tx.conn(), &pr_base)?).max(next_version(tx.conn(), &rr_base)?);
+
+            let push_payload =
+                Payload::Push { repo: t.repo.clone(), branch: branch.clone(), new: head_oid.clone(), bundle: rb.digest.clone(), lease: lease.clone(), rewrite: false };
+            let push_digest = push_payload.digest();
+            let push_id = effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("{push_base}:v{v}"),
+                    controller: "build",
+                    docket: t.docket.clone(),
+                    run: run_id,
+                    repo: t.repo.clone(),
+                    target: format!("{} refs/heads/{branch}", t.repo.to_ascii_lowercase()),
+                    payload: push_payload,
+                    parent: None,
+                },
+                &at,
+            )?;
+
+            let pr_payload = Payload::PrCreate {
+                repo: t.repo.clone(),
+                base: base.clone(),
+                branch: branch.clone(),
+                head: head_oid.clone(),
+                title: title.clone(),
+                body: pr_body_digest.clone(),
+                draft: pr_draft,
+            };
+            let pr_id = effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("{pr_base}:v{v}"),
+                    controller: "build",
+                    docket: t.docket.clone(),
+                    run: run_id,
+                    repo: t.repo.clone(),
+                    target: format!("{} ({branch})", t.repo.to_ascii_lowercase()),
+                    payload: pr_payload,
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+
+            let rr_id = if !reviewers.is_empty() {
+                let rr_payload =
+                    Payload::ReviewersRequest { repo: t.repo.clone(), pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }), reviewers: reviewers.clone() };
+                Some(effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: format!("{rr_base}:v{v}"),
+                        controller: "build",
+                        docket: t.docket.clone(),
+                        run: run_id,
+                        repo: t.repo.clone(),
+                        target: String::new(),
+                        payload: rr_payload,
+                        parent: Some(pr_id),
+                    },
+                    &at,
+                )?)
+            } else {
+                None
+            };
+
+            Ok(OpenChain {
+                version: v,
+                head: head.clone(),
+                branch: branch.clone(),
+                push: push_id,
+                push_digest,
+                pr_create: pr_id,
+                pr_body_digest: pr_body_digest.clone(),
+                pr_title: title.clone(),
+                reviewers_request: rr_id,
+            })
+        })?;
+        chain
+    };
+
+    set_open_chain(t, Some(&chain));
+    t.extra.insert("asked_pr".into(), json!(chain.pr_body_digest.as_str()));
+
+    if cfg.gate("open") == "auto" && steps::checks_ok(shared, cfg, t, &head).is_ok() {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let basis = Basis { kind: BasisKind::Policy, entry: None, detail: "gates.open = auto in build.lua".into() };
+            effects::authorize_checked(tx, s, chain.push, basis, Some(&chain.push_digest), &at)
+        })?;
+        drop(core);
+        effects::wake_publisher();
+        t.approved_head = Some(head);
+        t.phase = Some("opening".into());
+        return Ok(());
+    }
+
+    // Build the open-gate ask message.
+    let commits = t.extra.get("v2_commits_log").and_then(Value::as_str).unwrap_or("");
+    let n = commits.lines().count();
+    let c = t.last_check.clone().unwrap_or_default();
+    let left: Vec<String> = c["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| format!("- {} ({}): {}", f["id"].as_str().unwrap_or("?"), f["severity"].as_str().unwrap_or("?"), f["what"].as_str().unwrap_or("")))
+        .collect();
+    let mut subject = format!("{} · ready to open · {n} commit{}, checked", t.key, if n == 1 { "" } else { "s" });
+    if !left.is_empty() && c["verdict"] == "fix" {
+        subject.push_str(&format!(", {} finding{} left", left.len(), if left.len() == 1 { "" } else { "s" }));
+    }
+    let mut body = format!("{title}\n\n{draft_body}\n\nCommits:\n");
+    for l in commits.lines() {
+        body.push_str(&format!("- {l}\n"));
+    }
+    if let Some(s) = c["summary"].as_str() {
+        body.push_str(&format!("\nThe checker: {s}\n"));
+    }
+    if !left.is_empty() {
+        body.push_str(&format!("\nFindings:\n{}\n", left.join("\n")));
+    }
+    if let Some(p) = prereview::summary(t) {
+        body.push_str(&p);
+    }
+    if !steps::specs(cfg, t).is_empty() {
+        match steps::checks_ok(shared, cfg, t, &head) {
+            Ok(()) => body.push_str(&format!("\nWitnessed checks: passed at {} (the hub ran them itself).\n", short(&head))),
+            Err(why) => body.push_str(&format!("\nWitnessed checks: {why} at {}. Open PR opens it anyway, on your word, and the record says so.\n", short(&head))),
+        }
+    }
+    body.push_str(&format!(
+        "\nOpen PR authorizes pushing {branch} at {} and opening it {}on {} with the plan attached. Needs changes sends your words to the builder.",
+        short(&head),
+        if cfg.pr_draft { "as a draft " } else { "" },
+        t.repo
+    ));
+    t.phase = Some("open_gate".into());
+    steps::send_ask(shared, t, "open", &subject, &body, &["Open PR", "Needs changes", "Discard"])
+}
+
+/// Build's E2 checks and whole-chain authorization when the owner clicks "Open PR" (§25.8).
+pub async fn authorize_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    let chain = open_chain(t).ok_or_else(|| anyhow!("no proposed open-PR effect chain for {}", t.docket))?;
+    let head = t.checked_head.clone().ok_or_else(|| anyhow!("no checked head"))?;
+    if head != chain.head || t.built_head.as_deref() != Some(head.as_str()) {
+        bail!("approved head {} does not match proposed push tip {}", short(&head), short(&chain.head));
+    }
+    if let Some(pr_text) = t.extra.get("v2_pr_json_text").and_then(Value::as_str)
+        && let Ok(pr_val) = serde_json::from_str::<Value>(pr_text)
+        && let Some(cur_title) = pr_val["title"].as_str()
+    {
+        if !crate::review::post::first_person(&json!({ "verdict": cur_title })).is_empty() {
+            bail!("PR title speaks in the first person");
+        }
+        if cur_title.trim() != chain.pr_title {
+            bail!("PR title changed since the open ask");
+        }
+    }
+    let over = steps::checks_ok(shared, cfg, t, &head).err();
+    if over.is_some() {
+        t.extra.insert("checks_override".into(), json!(head));
+    }
+
+    // Verify stored push and pr_create payloads inside the authorizing transaction (§25.8 E2 checks).
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Owner, Who::Hub], |tx, s| {
+            let push_row = effects::get(tx.conn(), chain.push)?.ok_or_else(|| anyhow!("push effect missing"))?;
+            let pr_row = effects::get(tx.conn(), chain.pr_create)?.ok_or_else(|| anyhow!("pr_create effect missing"))?;
+            let push_p = effects::payload_of(tx.conn(), &push_row.payload)?;
+            let pr_p = effects::payload_of(tx.conn(), &pr_row.payload)?;
+            match &push_p {
+                Payload::Push { new, .. } if new.as_str() == head => {}
+                _ => bail!("push payload tip does not match approved head {}", short(&head)),
+            }
+            match &pr_p {
+                Payload::PrCreate { title, body, .. } if title == &chain.pr_title && body == &chain.pr_body_digest => {
+                    let fp = crate::review::post::first_person(&json!({ "verdict": title }));
+                    if !fp.is_empty() {
+                        bail!("PR title speaks in the first person");
+                    }
+                }
+                _ => bail!("PR payload title or body digest changed since the open ask"),
+            }
+
+            let approval = s.sign(
+                tx,
+                &t.docket,
+                "approval",
+                &Who::Owner,
+                None,
+                json!({
+                    "what": "open-pr",
+                    "gate": "open",
+                    "head": head,
+                    "branch": chain.branch,
+                    "over_checks": over,
+                    "effect": chain.push.hex(),
+                    "seen": chain.push_digest.as_str(),
+                }),
+                Vec::new(),
+            )?;
+            let stored = tx.append_staged(&approval)?;
+            let approval_id = stored.id;
+
+            let basis = Basis { kind: BasisKind::Approval, entry: Some(approval_id), detail: "you approved opening the PR".into() };
+            effects::authorize_checked(tx, s, chain.push, basis, Some(&chain.push_digest), &at)?;
+            Ok(())
+        })?;
+    }
+    effects::wake_publisher();
+    t.approved_head = Some(head);
+    t.phase = Some("opening".into());
+    Ok(())
+}
+
+/// Invalidate any pending open-PR effect chain (cascades `parent_failed` to children).
+pub fn invalidate_open(shared: &Shared, t: &mut Task, why: ReasonCode) {
+    let Some(chain) = open_chain(t) else { return };
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let _ = core.commit(&[Who::Hub], |tx, s| {
+        if let Ok(Some(row)) = effects::get(tx.conn(), chain.push)
+            && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+        {
+            let _ = effects::invalidate_at(tx, s, chain.push, why, &at);
+        }
+        Ok(())
+    });
+}
+
+/// Step while `phase == "opening"`: wait for the publisher to confirm the chain
+/// and drive `on_effect`. Surface attention if an effect is Unknown past 10 min.
+pub async fn step_opening(shared: &Shared, _cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
+    let Some(chain) = open_chain(t) else {
+        return Ok(None);
+    };
+    let core = shared.lock();
+    let c = core.store.conn();
+    if let Ok(Some(pr_row)) = effects::get(c, chain.pr_create)
+        && pr_row.state == EffectState::Unknown
+    {
+        return Ok(att("effect-unknown", format!("{}'s PR may have opened: GitHub didn't answer. Look, then resolve it.", t.docket)));
+    }
+    if let Ok(Some(push_row)) = effects::get(c, chain.push)
+        && push_row.state == EffectState::Unknown
+    {
+        return Ok(att("effect-unknown", format!("{}'s push to {} is unknown: GitHub didn't answer.", t.docket, chain.branch)));
+    }
+    Ok(None)
+}
+
+// ---- Address round effect chain (§25.8, §26.9) ----
+
+/// Propose the address-round effect chain (`push` -> `comment_reply`... ->
+/// `issue_comment` -> `reviewers_request`), then either auto-authorize or ask
+/// the owner at the push gate.
+pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    let branch = t.branch.clone().unwrap_or_default();
+    let head = t.checked_head.clone().ok_or_else(|| anyhow!("no checked head for address round"))?;
+    let head_oid = GitOid::parse(&head).map_err(|e| anyhow!("invalid head {head:?}: {e}"))?;
+    let rb = v2::built_bundle(t).ok_or_else(|| anyhow!("no verified return bundle for address round"))?;
+    let open = t.round.as_ref().and_then(|r| r.get("open")).cloned().unwrap_or_default();
+    let replies_text = t.extra.get("v2_replies_text").and_then(Value::as_str).unwrap_or("{}");
+    let d: Value = serde_json::from_str(replies_text).unwrap_or_default();
+    if let Some(p) = address::check_replies(&open, &d) {
+        bail!("the replies don't hold up ({p}); nothing was proposed");
+    }
+    let pr_num = t.pr_number.ok_or_else(|| anyhow!("{} has no PR number", t.docket))? as u64;
+    let round_n = t.rounds;
+    let rebased = t.round.as_ref().and_then(|r| r["update"].as_str()) == Some("rebase");
+    let needs_push = t.pushed_head.as_deref() != Some(head.as_str()) || rebased;
+    let lease = t.pushed_head.as_deref().and_then(|s| GitOid::parse(s).ok());
+    let run_id = builder_run_id(t);
+    let by_label = agent_display(&t.builder.agent);
+    let (replies, comment, rerequest) = address::render(&open, &d, by_label);
+
+    if !needs_push && replies.is_empty() && comment.is_none() && rerequest.is_empty() {
+        // Nothing outward to do: finish the round.
+        finish_address_round_in_task(shared, t, "no-effects");
+        return Ok(());
+    }
+
+    let chain = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let (chain, _) = core.commit(&[Who::Hub], |tx, s| {
+            let push_base = format!("build:{}:a{round_n}:push:{branch}:{head}", t.docket);
+            let ans_base = format!("build:{}:a{round_n}:answers", t.docket);
+            let rr_base = format!("build:{}:a{round_n}:rerequest", t.docket);
+            let mut v = next_version(tx.conn(), &push_base)?.max(next_version(tx.conn(), &ans_base)?).max(next_version(tx.conn(), &rr_base)?);
+            for (cid, _) in &replies {
+                let rb_key = format!("build:{}:a{round_n}:reply:{cid}", t.docket);
+                v = v.max(next_version(tx.conn(), &rb_key)?);
+            }
+
+            let mut parent: Option<EffectId> = None;
+            let mut root: Option<(EffectId, Digest)> = None;
+
+            let push_id = if needs_push {
+                let payload =
+                    Payload::Push { repo: t.repo.clone(), branch: branch.clone(), new: head_oid.clone(), bundle: rb.digest.clone(), lease: lease.clone(), rewrite: rebased };
+                let pd = payload.digest();
+                let id = effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: format!("{push_base}:v{v}"),
+                        controller: "build",
+                        docket: t.docket.clone(),
+                        run: run_id,
+                        repo: t.repo.clone(),
+                        target: format!("{} refs/heads/{branch}", t.repo.to_ascii_lowercase()),
+                        payload,
+                        parent: None,
+                    },
+                    &at,
+                )?;
+                parent = Some(id);
+                root = Some((id, pd));
+                Some(id)
+            } else {
+                None
+            };
+
+            let mut reply_ids = Vec::new();
+            for (cid_str, body) in &replies {
+                let cid: u64 = cid_str.parse().map_err(|_| anyhow!("invalid comment_id {cid_str:?}"))?;
+                let op_key = format!("build:{}:a{round_n}:reply:{cid}:v{v}", t.docket);
+                let marked = format!("{body}\n\n{}", effect_marker(&op_key));
+                let payload = Payload::CommentReply { repo: t.repo.clone(), pr: pr_num, reply_to: cid, body: marked };
+                let pd = payload.digest();
+                let id = effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key,
+                        controller: "build",
+                        docket: t.docket.clone(),
+                        run: run_id,
+                        repo: t.repo.clone(),
+                        target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
+                        payload,
+                        parent,
+                    },
+                    &at,
+                )?;
+                if root.is_none() {
+                    root = Some((id, pd));
+                }
+                parent = Some(id);
+                reply_ids.push(id);
+            }
+
+            let ic_id = if let Some(ref cbody) = comment {
+                let op_key = format!("{ans_base}:v{v}");
+                let marked = format!("{cbody}\n\n{}", effect_marker(&op_key));
+                let payload = Payload::IssueComment { repo: t.repo.clone(), number: pr_num, body: marked };
+                let pd = payload.digest();
+                let id = effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key,
+                        controller: "build",
+                        docket: t.docket.clone(),
+                        run: run_id,
+                        repo: t.repo.clone(),
+                        target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
+                        payload,
+                        parent,
+                    },
+                    &at,
+                )?;
+                if root.is_none() {
+                    root = Some((id, pd));
+                }
+                parent = Some(id);
+                Some(id)
+            } else {
+                None
+            };
+
+            let rr_id = if !rerequest.is_empty() {
+                let op_key = format!("{rr_base}:v{v}");
+                let payload = Payload::ReviewersRequest { repo: t.repo.clone(), pr: PrRef::Number(pr_num), reviewers: rerequest.clone() };
+                let pd = payload.digest();
+                let id = effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key,
+                        controller: "build",
+                        docket: t.docket.clone(),
+                        run: run_id,
+                        repo: t.repo.clone(),
+                        target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
+                        payload,
+                        parent,
+                    },
+                    &at,
+                )?;
+                if root.is_none() {
+                    root = Some((id, pd));
+                }
+                Some(id)
+            } else {
+                None
+            };
+
+            let (root_id, root_digest) = root.ok_or_else(|| anyhow!("empty address effect chain"))?;
+            Ok(AddressChain {
+                round: round_n,
+                version: v,
+                head: head.clone(),
+                branch: branch.clone(),
+                root: root_id,
+                root_digest,
+                push: push_id,
+                replies: reply_ids,
+                issue_comment: ic_id,
+                reviewers_request: rr_id,
+                confirmed: BTreeSet::new(),
+            })
+        })?;
+        chain
+    };
+
+    set_address_chain(t, Some(&chain));
+    t.extra.insert("asked_replies".into(), json!(chain.root_digest.as_str()));
+
+    if cfg.gate("push") == "auto" && steps::checks_ok(shared, cfg, t, &head).is_ok() {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let basis = Basis { kind: BasisKind::Policy, entry: None, detail: "gates.push = auto in build.lua".into() };
+            effects::authorize_checked(tx, s, chain.root, basis, Some(&chain.root_digest), &at)
+        })?;
+        drop(core);
+        effects::wake_publisher();
+        t.approved_head = Some(head);
+        t.phase = Some("pushing".into());
+        return Ok(());
+    }
+
+    // Build the push-gate ask showing every reply with its footer.
+    let commits = t.extra.get("v2_commits_log").and_then(Value::as_str).unwrap_or("");
+    let k = commits.lines().count();
+    let update = t.round.as_ref().and_then(|r| r["update"].as_str()).map(str::to_string);
+    let mut subject =
+        format!("{} · round {round_n} ready · {k} commit{}, {} repl{}", t.key, if k == 1 { "" } else { "s" }, replies.len(), if replies.len() == 1 { "y" } else { "ies" });
+    if let Some(u) = &update {
+        subject.push_str(if u == "rebase" { ", rebased" } else { ", base merged" });
+    }
+    let mut body = String::new();
+    if k > 0 {
+        body.push_str("Commits:\n");
+        for l in commits.lines() {
+            body.push_str(&format!("- {l}\n"));
+        }
+        body.push('\n');
+    }
+    if let Some(c) = t.last_check.as_ref().filter(|_| k > 0)
+        && let Some(s) = c["summary"].as_str()
+    {
+        body.push_str(&format!("The checker: {s}\n\n"));
+    }
+    for (i, (id, text)) in replies.iter().enumerate() {
+        let th = open["threads"].as_array().into_iter().flatten().find(|x| x["comment_id"].to_string().as_str() == id.as_str()).cloned().unwrap_or_default();
+        body.push_str(&format!("**Reply {} of {}**, on {}:{}:\n\n{}\n\n", i + 1, replies.len(), th["path"].as_str().unwrap_or("?"), th["line"], text));
+    }
+    if let Some(c) = &comment {
+        body.push_str(&format!("**A comment on the PR**, answering its reviews and comments:\n\n{c}\n\n"));
+    }
+    if !rerequest.is_empty() {
+        body.push_str(&format!("Then a review is requested again from {}.\n\n", rerequest.join(", ")));
+    }
+    body.push_str(&format!(
+        "Push and reply {} {branch}, then posts these from your account. Needs changes sends your words to the builder. Drop the round throws its commits away.",
+        if update.as_deref() == Some("rebase") { "pushes the rebased" } else { "pushes" },
+    ));
+    t.phase = Some("push_gate".into());
+    steps::send_ask(shared, t, "push", &subject, &body, &["Push and reply", "Needs changes", "Drop the round"])
+}
+
+/// Authorize the proposed address-round effect chain when the owner clicks "Push and reply".
+pub async fn authorize_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    let chain = address_chain(t).ok_or_else(|| anyhow!("no proposed address effect chain for {}", t.docket))?;
+    let head = t.checked_head.clone().ok_or_else(|| anyhow!("no checked head for address round"))?;
+    if head != chain.head {
+        bail!("approved head {} does not match proposed round tip {}", short(&head), short(&chain.head));
+    }
+    let over = steps::checks_ok(shared, cfg, t, &head).err();
+    if over.is_some() {
+        t.extra.insert("checks_override".into(), json!(head));
+    }
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Owner, Who::Hub], |tx, s| {
+            let approval = s.sign(
+                tx,
+                &t.docket,
+                "approval",
+                &Who::Owner,
+                None,
+                json!({
+                    "what": "push-round",
+                    "gate": "push",
+                    "round": chain.round,
+                    "head": head,
+                    "effect": chain.root.hex(),
+                    "seen": chain.root_digest.as_str(),
+                    "over_checks": over,
+                }),
+                Vec::new(),
+            )?;
+            let stored = tx.append_staged(&approval)?;
+            let approval_id = stored.id;
+            let basis = Basis { kind: BasisKind::Approval, entry: Some(approval_id), detail: format!("you approved pushing round {}", chain.round) };
+            effects::authorize_checked(tx, s, chain.root, basis, Some(&chain.root_digest), &at)?;
+            Ok(())
+        })?;
+    }
+    effects::wake_publisher();
+    t.approved_head = Some(head);
+    t.phase = Some("pushing".into());
+    Ok(())
+}
+
+/// Invalidate any pending address-round effect chain.
+pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) {
+    let Some(chain) = address_chain(t) else { return };
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let _ = core.commit(&[Who::Hub], |tx, s| {
+        if let Ok(Some(row)) = effects::get(tx.conn(), chain.root)
+            && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+        {
+            let _ = effects::invalidate_at(tx, s, chain.root, why, &at);
+        }
+        Ok(())
+    });
+}
+
+pub async fn step_pushing(shared: &Shared, _cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
+    let Some(chain) = address_chain(t) else {
+        return Ok(None);
+    };
+    let core = shared.lock();
+    let c = core.store.conn();
+    for id in chain.blocking_ids() {
+        if let Ok(Some(row)) = effects::get(c, id)
+            && row.state == EffectState::Unknown
+        {
+            return Ok(att("effect-unknown", format!("{}'s round {} effect {} is unknown: GitHub didn't answer.", t.docket, chain.round, id.short())));
+        }
+    }
+    Ok(None)
+}
+
+fn finish_address_round_in_task(shared: &Shared, t: &mut Task, record_key: &str) {
+    let round = t.rounds;
+    let head = t.checked_head.clone().or_else(|| t.pushed_head.clone()).unwrap_or_default();
+    let branch = t.branch.clone().unwrap_or_default();
+    let ids: Vec<String> = t.round.as_ref().and_then(|r| serde_json::from_value(r["items"].clone()).ok()).unwrap_or_default();
+    for id in ids {
+        if !t.seen.contains(&id) {
+            t.seen.push(id);
+        }
+    }
+    let replies_count = address_chain(t).map(|c| c.replies.len()).unwrap_or(0);
+    let has_comment = address_chain(t).is_some_and(|c| c.issue_comment.is_some());
+    let has_rerequest = address_chain(t).is_some_and(|c| c.reviewers_request.is_some());
+    if mark_effect_recorded(t, record_key) {
+        let mut core = shared.lock();
+        if let Some(raw) = t.extra.get("v2_replies_text").and_then(Value::as_str) {
+            steps::keep(
+                &mut core,
+                t,
+                format!("Round {round}'s replies"),
+                "replies.json".into(),
+                raw.as_bytes().to_vec(),
+                &format!("Round {round}"),
+                json!({ "role": "replies", "round": round }),
+            );
+        }
+        let _ = super::event(
+            &mut core,
+            &t.docket,
+            "pushed-round",
+            format!(
+                "Round {round}: pushed {branch} at {}, {replies_count} repl{} posted{}{}.",
+                short(&head),
+                if replies_count == 1 { "y" } else { "ies" },
+                if has_comment { ", with a comment answering the reviews" } else { "" },
+                if has_rerequest { ", and reviewers asked again" } else { "" },
+            ),
+            json!({ "round": round, "head": head, "replies": replies_count }),
+        );
+    }
+    t.round = None;
+    t.state = "open".into();
+    t.phase = None;
+    t.extra.remove("asked_replies");
+}
+
+// ---- `build::on_effect` (`EffectHook` for `"build"`, §25.8, §25.9) ----
+
+/// Durable idempotent hook called by the publisher whenever a `"build"` effect
+/// settles (`Confirmed`, `Failed`, `Invalidated`, `Denied`), with no hub lock held.
+pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
+    let lock = super::lock(shared, &e.docket);
+    let _g = lock.lock().await;
+
+    let mut t = {
+        let core = shared.lock();
+        match super::get(&core, &e.docket)? {
+            Some(task) => task,
+            None => return Ok(()),
+        }
+    };
+
+    let mut attention: Option<Attention> = None;
+    let is_open_chain = open_chain(&t).is_some_and(|c| c.push == e.effect || c.pr_create == e.effect || c.reviewers_request == Some(e.effect));
+    let is_addr_chain = address_chain(&t).is_some_and(|c| c.contains(e.effect));
+
+    match e.state {
+        EffectState::Confirmed => match e.kind {
+            EffectKind::Push => {
+                if let Some(ProviderReceipt::Pushed { sha, .. }) = &e.receipt {
+                    t.pushed_head = Some(sha.as_str().to_string());
+                }
+                if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                    ac.confirmed.insert(e.effect.hex().to_string());
+                    let done = ac.all_blocking_confirmed();
+                    let rk = format!("pushed-round:{}", ac.root.hex());
+                    set_address_chain(&mut t, Some(&ac));
+                    if done {
+                        finish_address_round_in_task(shared, &mut t, &rk);
+                    }
+                }
+            }
+            EffectKind::PrCreate => {
+                let (number, url) = match &e.receipt {
+                    Some(ProviderReceipt::Pr { number, url, .. }) => (Some(*number as i64), Some(url.clone())),
+                    _ => (t.pr_number, t.pr_url.clone()),
+                };
+                if t.pr_number.is_none() {
+                    t.pr_number = number;
+                }
+                if t.pr_url.is_none() {
+                    t.pr_url = url.clone();
+                }
+                t.state = "open".into();
+                t.phase = None;
+                v2::cancel_live_runs(shared, &t, ReasonCode::CanceledByOwner);
+                let opened_key = format!("opened:{}", e.effect.hex());
+                if mark_effect_recorded(&mut t, &opened_key) {
+                    let branch = t.branch.clone().unwrap_or_default();
+                    let head = t.pushed_head.clone().or_else(|| t.checked_head.clone()).unwrap_or_default();
+                    let num = t.pr_number.unwrap_or(0);
+                    let mut core = shared.lock();
+                    let _ = core.append(&t.docket, "link", &Who::Hub, None, json!({ "kind": "github-pr", "url": t.pr_url, "key": format!("{}#{num}", t.repo) }));
+                    let _ = super::event(
+                        &mut core,
+                        &t.docket,
+                        "opened",
+                        format!("Opened {}#{num} from {branch} at {}.", t.repo.rsplit('/').next().unwrap_or(&t.repo), short(&head)),
+                        json!({ "pr": num, "url": t.pr_url, "head": head, "effect": e.effect.hex() }),
+                    );
+                }
+            }
+            EffectKind::CommentReply | EffectKind::IssueComment => {
+                if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                    ac.confirmed.insert(e.effect.hex().to_string());
+                    let done = ac.all_blocking_confirmed();
+                    let rk = format!("pushed-round:{}", ac.root.hex());
+                    set_address_chain(&mut t, Some(&ac));
+                    if done {
+                        finish_address_round_in_task(shared, &mut t, &rk);
+                    }
+                }
+            }
+            EffectKind::ReviewersRequest => {
+                if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                    ac.confirmed.insert(e.effect.hex().to_string());
+                    let done = ac.all_blocking_confirmed();
+                    let rk = format!("pushed-round:{}", ac.root.hex());
+                    set_address_chain(&mut t, Some(&ac));
+                    if done {
+                        finish_address_round_in_task(shared, &mut t, &rk);
+                    }
+                }
+            }
+            EffectKind::ReviewPost => {}
+        },
+        EffectState::Failed => {
+            let detail = e.detail.as_deref().unwrap_or("GitHub refused the request");
+            match e.kind {
+                EffectKind::Push => {
+                    // §25.9: Build's step stays at its gate; attention with GitHub's words.
+                    let branch = t.branch.clone().unwrap_or_default();
+                    if is_open_chain && t.phase() == "opening" {
+                        t.phase = Some("open_gate".into());
+                    } else if is_addr_chain && t.phase() == "pushing" {
+                        t.phase = Some("push_gate".into());
+                    }
+                    let msg = if e.reason == Some(ReasonCode::BranchMoved)
+                        || detail.to_ascii_lowercase().contains("stale")
+                        || detail.to_ascii_lowercase().contains("non-fast-forward")
+                        || detail.to_ascii_lowercase().contains("rejected")
+                    {
+                        format!("{branch} moved on GitHub: {detail}")
+                    } else {
+                        format!("Pushing {branch} failed: {detail}")
+                    };
+                    attention = att("effect-failed", msg);
+                }
+                EffectKind::PrCreate => {
+                    // §25.9: Build stays `opening`; attention.
+                    if is_open_chain && !t.finished() && t.state != "open" {
+                        t.phase = Some("opening".into());
+                    }
+                    attention = att("effect-failed", format!("Opening the PR failed: {detail}"));
+                }
+                EffectKind::CommentReply => {
+                    // §25.9: earlier effects stand; attention per reply.
+                    attention = att("effect-failed", format!("GitHub refused the reply on {}: {detail}", e.target));
+                }
+                EffectKind::IssueComment => {
+                    // §25.9: attention; the round's replies stand.
+                    attention = att("effect-failed", format!("GitHub refused the answers comment on {}: {detail}", e.target));
+                }
+                EffectKind::ReviewersRequest => {
+                    // §25.9: attention, nothing blocks.
+                    attention = att("effect-failed", format!("GitHub refused requesting reviewers on {}: {detail}", e.target));
+                    if is_addr_chain
+                        && let Some(ac) = address_chain(&t)
+                        && ac.all_blocking_confirmed()
+                    {
+                        let rk = format!("pushed-round:{}", ac.root.hex());
+                        finish_address_round_in_task(shared, &mut t, &rk);
+                    }
+                }
+                EffectKind::ReviewPost => {}
+            }
+        }
+        EffectState::Invalidated => {
+            let reason = e.reason;
+            if matches!(reason, Some(ReasonCode::NewerVersion | ReasonCode::ParentFailed | ReasonCode::DraftChanged | ReasonCode::DocketClosed)) {
+                // Superseded by newer version, parent already reported, or owner canceled/revised.
+            } else {
+                match e.kind {
+                    EffectKind::Push => {
+                        let branch = t.branch.clone().unwrap_or_default();
+                        if is_open_chain && t.phase() == "opening" {
+                            t.phase = Some("open_gate".into());
+                        } else if is_addr_chain && t.phase() == "pushing" {
+                            t.phase = Some("push_gate".into());
+                        }
+                        let msg = if reason == Some(ReasonCode::BranchMoved) {
+                            format!("{branch} moved on GitHub: look, then retry on the new tip")
+                        } else {
+                            format!("Push of {branch} invalidated ({})", reason.map(|r| cs::word(&r)).unwrap_or_else(|| "stale".into()))
+                        };
+                        attention = att("effect-invalidated", msg);
+                    }
+                    EffectKind::PrCreate => {
+                        if is_open_chain && !t.finished() && t.state != "open" {
+                            t.phase = Some("opening".into());
+                        }
+                        let msg = if reason == Some(ReasonCode::BranchMoved) {
+                            format!("{} moved on GitHub after push: re-check and retry opening the PR", t.branch.clone().unwrap_or_default())
+                        } else {
+                            format!("Opening the PR was invalidated ({})", reason.map(|r| cs::word(&r)).unwrap_or_else(|| "stale".into()))
+                        };
+                        attention = att("effect-invalidated", msg);
+                    }
+                    EffectKind::CommentReply | EffectKind::IssueComment => {
+                        attention = att("effect-invalidated", format!("Reply effect on {} was invalidated", e.target));
+                    }
+                    EffectKind::ReviewersRequest => {
+                        attention = att("effect-invalidated", format!("Reviewer request on {} was invalidated", e.target));
+                    }
+                    EffectKind::ReviewPost => {}
+                }
+            }
+        }
+        EffectState::Denied => match e.kind {
+            EffectKind::Push => {
+                // §25.9: Build's step stays at its gate.
+                if is_open_chain && t.phase() == "opening" {
+                    t.phase = Some("open_gate".into());
+                } else if is_addr_chain && t.phase() == "pushing" {
+                    t.phase = Some("push_gate".into());
+                }
+            }
+            EffectKind::PrCreate => {
+                // §25.9: stays `opening`.
+                if is_open_chain && !t.finished() && t.state != "open" {
+                    t.phase = Some("opening".into());
+                }
+            }
+            EffectKind::CommentReply | EffectKind::IssueComment | EffectKind::ReviewersRequest | EffectKind::ReviewPost => {}
+        },
+        _ => {}
+    }
+
+    let mut core = shared.lock();
+    super::save(&mut core, &mut t)?;
+    if let Some(a) = attention {
+        core.build.attention.insert(t.docket.clone(), a.clone());
+        let _ = core.append(&t.docket, "observed", &Who::Hub, Some(a.text), json!({ "what": "build-attention", "kind": a.kind, "effect": e.effect.hex() }));
+    } else if e.state == EffectState::Confirmed && (e.kind == EffectKind::PrCreate || (is_addr_chain && t.state == "open")) {
+        core.build.attention.remove(&t.docket);
+    }
+    core.build.check_now.notify_one();
+    core.live_changed();
+    Ok(())
+}
+
+/// [`EffectHook`] implementation for `"build"` (§25.8).
+pub struct BuildEffectHook;
+
+impl EffectHook for BuildEffectHook {
+    fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { on_effect(shared, e).await })
+    }
+}
+
+// ---- `RetryHandler` for `"build"` (§25.4 E14, §25.9) ----
+
+/// Re-propose `v<n+1>` for a failed, invalidated, or E14-retried Build effect
+/// inside `effects::retry_in`'s transaction.
+pub struct BuildRetryHandler;
+
+impl RetryHandler for BuildRetryHandler {
+    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId> {
+        let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
+        let mut task: Option<Task> =
+            tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&old.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok());
+
+        let (new_payload, new_parent, new_target) = match &old_payload {
+            Payload::Push { repo, branch, new, bundle, lease, rewrite } => {
+                // Use an updated lease if the Build recorded a newer remote tip.
+                let fresh_lease = task
+                    .as_ref()
+                    .and_then(|t| t.extra.get("v2_retry_lease").and_then(Value::as_str).or(t.pushed_head.as_deref()))
+                    .and_then(|s| GitOid::parse(s).ok())
+                    .or_else(|| lease.clone());
+                (
+                    Payload::Push { repo: repo.clone(), branch: branch.clone(), new: new.clone(), bundle: bundle.clone(), lease: fresh_lease, rewrite: *rewrite },
+                    None,
+                    format!("{} refs/heads/{branch}", repo.to_ascii_lowercase()),
+                )
+            }
+            Payload::PrCreate { .. } => {
+                // Keep parent only if it exists and isn't terminally failed/invalidated.
+                let parent = old.parent.filter(|pid| {
+                    effects::get(tx.conn(), *pid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| matches!(r.state, EffectState::Confirmed | EffectState::Proposed | EffectState::Authorized | EffectState::Sending | EffectState::Unknown))
+                });
+                (old_payload.clone(), parent, old.target.clone())
+            }
+            Payload::CommentReply { .. } | Payload::IssueComment { .. } => {
+                let bumped = effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?;
+                let parent = old.parent.filter(|pid| effects::get(tx.conn(), *pid).ok().flatten().is_some_and(|r| r.state == EffectState::Confirmed));
+                (bumped, parent, old.target.clone())
+            }
+            Payload::ReviewersRequest { repo, pr, reviewers } => {
+                if let Some(num) = task.as_ref().and_then(|t| t.pr_number) {
+                    (
+                        Payload::ReviewersRequest { repo: repo.clone(), pr: PrRef::Number(num as u64), reviewers: reviewers.clone() },
+                        None,
+                        format!("{}#{num}", repo.to_ascii_lowercase()),
+                    )
+                } else {
+                    let parent = old.parent.filter(|pid| effects::get(tx.conn(), *pid).ok().flatten().is_some_and(|r| r.state == EffectState::Confirmed));
+                    (Payload::ReviewersRequest { repo: repo.clone(), pr: *pr, reviewers: reviewers.clone() }, parent, old.target.clone())
+                }
+            }
+            Payload::ReviewPost { .. } => {
+                let bumped = effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?;
+                (bumped, old.parent, old.target.clone())
+            }
+        };
+
+        let new_digest = new_payload.digest();
+        let new_id = effects::propose_at(
+            tx,
+            s,
+            &Proposal {
+                op_key: next_op_key.to_string(),
+                controller: "build",
+                docket: old.docket.clone(),
+                run: old.run,
+                repo: old.repo.clone(),
+                target: new_target,
+                payload: new_payload,
+                parent: new_parent,
+            },
+            at,
+        )?;
+
+        // Update tracked chain pointers on `build_tasks` inside the same transaction.
+        if let Some(ref mut t) = task {
+            let mut changed = false;
+            if let Some(mut oc) = open_chain(t) {
+                if oc.push == old.effect {
+                    oc.push = new_id;
+                    oc.push_digest = new_digest.clone();
+                    oc.version = effects::parse_op_key(next_op_key).map(|(_, v)| v).unwrap_or(oc.version + 1);
+                    // Re-propose invalidated pr_create (and reviewers_request) children under the retried push.
+                    if let Ok(Some(old_pr)) = effects::get(tx.conn(), oc.pr_create)
+                        && old_pr.state == EffectState::Invalidated
+                        && let Some(next_pr_key) = effects::next_op_key(&old_pr.op_key)
+                        && let Ok(pr_p) = effects::payload_of(tx.conn(), &old_pr.payload)
+                        && let Ok(new_pr) = effects::propose_at(
+                            tx,
+                            s,
+                            &Proposal {
+                                op_key: next_pr_key,
+                                controller: "build",
+                                docket: t.docket.clone(),
+                                run: old_pr.run_id,
+                                repo: old_pr.repo.clone(),
+                                target: old_pr.target.clone(),
+                                payload: pr_p,
+                                parent: Some(new_id),
+                            },
+                            at,
+                        )
+                    {
+                        oc.pr_create = new_pr;
+                        if let Some(old_rr_id) = oc.reviewers_request
+                            && let Ok(Some(old_rr)) = effects::get(tx.conn(), old_rr_id)
+                            && old_rr.state == EffectState::Invalidated
+                            && let Some(next_rr_key) = effects::next_op_key(&old_rr.op_key)
+                            && let Ok(rr_p) = effects::payload_of(tx.conn(), &old_rr.payload)
+                            && let Ok(new_rr) = effects::propose_at(
+                                tx,
+                                s,
+                                &Proposal {
+                                    op_key: next_rr_key,
+                                    controller: "build",
+                                    docket: t.docket.clone(),
+                                    run: old_rr.run_id,
+                                    repo: old_rr.repo.clone(),
+                                    target: String::new(),
+                                    payload: rr_p,
+                                    parent: Some(new_pr),
+                                },
+                                at,
+                            )
+                        {
+                            oc.reviewers_request = Some(new_rr);
+                        }
+                    }
+                    set_open_chain(t, Some(&oc));
+                    changed = true;
+                } else if oc.pr_create == old.effect {
+                    oc.pr_create = new_id;
+                    set_open_chain(t, Some(&oc));
+                    changed = true;
+                } else if oc.reviewers_request == Some(old.effect) {
+                    oc.reviewers_request = Some(new_id);
+                    set_open_chain(t, Some(&oc));
+                    changed = true;
+                }
+            }
+            if let Some(mut ac) = address_chain(t) {
+                if ac.root == old.effect {
+                    ac.root = new_id;
+                    ac.root_digest = new_digest;
+                    changed = true;
+                }
+                if ac.push == Some(old.effect) {
+                    ac.push = Some(new_id);
+                    changed = true;
+                }
+                for rid in &mut ac.replies {
+                    if *rid == old.effect {
+                        *rid = new_id;
+                        changed = true;
+                    }
+                }
+                if ac.issue_comment == Some(old.effect) {
+                    ac.issue_comment = Some(new_id);
+                    changed = true;
+                }
+                if ac.reviewers_request == Some(old.effect) {
+                    ac.reviewers_request = Some(new_id);
+                    changed = true;
+                }
+                if changed {
+                    set_address_chain(t, Some(&ac));
+                }
+            }
+            if changed {
+                tx.conn().execute("UPDATE build_tasks SET body = ?2 WHERE docket = ?1", rusqlite::params![t.docket, serde_json::to_string(t)?])?;
+            }
+        }
+
+        Ok(new_id)
+    }
+}
+
+/// Register Build's [`EffectHook`] and [`RetryHandler`] on the process-wide
+/// registries (§25.8, §25.9). Safe to call multiple times (idempotent).
+pub fn register() {
+    hooks::register("build", Arc::new(BuildEffectHook));
+    effects::register_retry("build", Arc::new(BuildRetryHandler));
+}

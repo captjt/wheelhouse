@@ -19,6 +19,48 @@ pub struct Repo {
     pub plan: Option<String>,
     /// The repo's own checks, which the hub runs itself and witnesses.
     pub checks: Vec<CheckSpec>,
+    /// Per-repo placement: `auto`, `pool:<name>`, or `pin:<label>` (§26.2).
+    pub placement: Option<String>,
+    /// Per-repo worker requirements (labels/tools, §26.2).
+    pub requires: Vec<String>,
+}
+
+impl Repo {
+    /// Resolve this repo's `placement` and `requires` into a [`RawPlacement`]
+    /// for Build's dispatched roles (§26.2).
+    pub fn raw_placement(&self, c: &rusqlite::Connection) -> Result<crate::execution::spec::RawPlacement> {
+        use crate::execution::ids::WorkerId;
+        use crate::execution::spec::RawPlacement;
+        use rusqlite::OptionalExtension;
+
+        let reqs = self.requires.clone();
+        match self.placement.as_deref() {
+            None | Some("auto") => Ok(RawPlacement::Auto { requires: reqs }),
+            Some(s) if s.starts_with("pool:") => {
+                let pool = s.strip_prefix("pool:").unwrap_or_default().to_string();
+                if pool.is_empty() {
+                    bail!("placement {s:?} names no pool");
+                }
+                Ok(RawPlacement::Pool { pool, requires: reqs })
+            }
+            Some(s) if s.starts_with("pin:") => {
+                let target = s.strip_prefix("pin:").unwrap_or_default();
+                let worker = if let Ok(id) = WorkerId::parse(target) {
+                    id
+                } else {
+                    let found: Option<String> = c
+                        .query_row("SELECT worker_id FROM exec_workers WHERE label = ?1 AND state <> 'revoked' ORDER BY created_at DESC LIMIT 1", [target], |r| r.get(0))
+                        .optional()?;
+                    let Some(hex) = found else {
+                        bail!("no active worker labelled {target:?} for placement {s:?}");
+                    };
+                    WorkerId::parse(&hex).map_err(|e| anyhow::anyhow!("worker id {hex:?}: {e}"))?
+                };
+                Ok(RawPlacement::Pin { worker, requires: reqs })
+            }
+            Some(other) => bail!("{other:?} isn't a placement: use auto, pool:<name>, or pin:<label>"),
+        }
+    }
 }
 
 /// A check the hub runs in a worktree, at a commit (`checks` in a repo's
@@ -138,7 +180,10 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
     let mut repos = BTreeMap::new();
     if let Some(rc) = review {
         for (slug, r) in &rc.repos {
-            repos.insert(slug.clone(), Repo { checkout: r.checkout.clone(), notes: r.notes.clone(), base: None, plan: None, checks: Vec::new() });
+            repos.insert(
+                slug.clone(),
+                Repo { checkout: r.checkout.clone(), notes: r.notes.clone(), base: None, plan: None, checks: Vec::new(), placement: None, requires: Vec::new() },
+            );
         }
     }
     for (slug, r) in raw["repos"].as_object().into_iter().flatten() {
@@ -161,6 +206,18 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
             Value::Null => None,
             other => bail!("repos[\"{slug}\"].plan is full, summary, off or false, not {other}"),
         };
+        let placement = match &r["placement"] {
+            Value::Null => prev.as_ref().and_then(|p| p.placement.clone()),
+            Value::String(s) => {
+                let s = s.trim();
+                if !crate::settings::registry::placement_setting_ok(s) {
+                    bail!("repos[\"{slug}\"].placement {s:?} isn't valid: use auto, pool:<name>, or pin:<label>");
+                }
+                Some(s.to_string())
+            }
+            other => bail!("repos[\"{slug}\"].placement must be a string, not {other}"),
+        };
+        let requires = if r["requires"].is_array() { strings(&r["requires"]) } else { prev.as_ref().map(|p| p.requires.clone()).unwrap_or_default() };
         repos.insert(
             slug.clone(),
             Repo {
@@ -169,6 +226,8 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
                 base: r["base"].as_str().map(str::to_string),
                 plan,
                 checks: checks(&r["checks"]).map_err(|e| anyhow::anyhow!("repos[\"{slug}\"].{e}"))?,
+                placement,
+                requires,
             },
         );
     }

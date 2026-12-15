@@ -40,7 +40,7 @@ pub(super) fn wt(t: &Task) -> PathBuf {
     PathBuf::from(t.worktree.clone().unwrap_or_default())
 }
 
-fn slug(s: &str, max: usize) -> String {
+pub(super) fn slug(s: &str, max: usize) -> String {
     let mut out = String::new();
     for w in s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
         if out.len() + w.len() + 1 > max {
@@ -154,6 +154,8 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         bail!("{} already has a Build ({})", t.docket, old.state);
     }
     t.state = "queued".into();
+    let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+    t.engine = Some(crate::control::store::effective_engine(None, herdr_spawn).to_string());
     t.created_at = Some(now());
     super::save(&mut core, &mut t)?;
     super::event(&mut core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;
@@ -318,7 +320,7 @@ pub(super) fn vars(cfg: &Config, t: &Task, login: &str) -> crate::review::briefs
     v
 }
 
-fn closes(t: &Task) -> Option<String> {
+pub(super) fn closes(t: &Task) -> Option<String> {
     match t.source.as_str() {
         "linear" => Some(format!("Closes {}", t.key)),
         "github" => Some(if t.key.rsplit_once('#').map(|x| x.0) == Some(t.repo.as_str()) {
@@ -330,7 +332,7 @@ fn closes(t: &Task) -> Option<String> {
     }
 }
 
-fn app_of(agent: &str) -> &'static str {
+pub(super) fn app_of(agent: &str) -> &'static str {
     match agent {
         "claude" => "claude-code",
         "agy" => "agy",
@@ -452,6 +454,9 @@ pub(super) async fn open_role(shared: &Shared, cfg: &Config, t: &mut Task, role:
 
 /// Prep, write the briefs, and start the builder on the plan.
 pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::start(shared, cfg, t).await;
+    }
     prep(shared, cfg, t).await?;
     let taken: Vec<i64> = super::all(&shared.lock())?.iter().filter(|x| !x.finished() && x.docket != t.docket).filter_map(|x| x.port).collect();
     t.port = (4310..4400).find(|p| !taken.contains(p));
@@ -503,7 +508,7 @@ pub(super) fn close_ask(shared: &Shared, t: &mut Task, what: &str, why: &str) {
     }
 }
 
-fn close_asks(shared: &Shared, t: &mut Task) {
+pub(super) fn close_asks(shared: &Shared, t: &mut Task) {
     let mut core = shared.lock();
     for a in t.asks.values() {
         let _ = core.store.set_message_status(a.message, "done", Some("the Build moved on"));
@@ -542,6 +547,9 @@ fn idle_for(at: Option<&str>) -> Option<i64> {
 
 /// One step of an active Build. Returns what needs you beyond its asks.
 pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
+    if t.is_v2() {
+        return super::v2::step(shared, cfg, t).await;
+    }
     // Your answers first.
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();
@@ -611,7 +619,7 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
         "prereview" => return super::prereview::step(shared, cfg, t).await,
         "verifying" => return verifying(shared, cfg, t).await,
         "pushing" => {
-            if let Err(e) = super::address::push(shared, cfg, t).await.and_then(|a| a.map_or(Ok(()), |a| Err(anyhow!(a.text)))) {
+            if let Err(e) = super::address::legacy_push(shared, cfg, t).await.and_then(|a| a.map_or(Ok(()), |a| Err(anyhow!(a.text)))) {
                 let e = format!("{e:#}");
                 if t.phase() == "pushing" {
                     super::address::ask_push(shared, t)?;
@@ -639,7 +647,7 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
             }
         }
         "opening" => {
-            if let Err(e) = open_pr(shared, cfg, t).await {
+            if let Err(e) = legacy_open_pr(shared, cfg, t).await {
                 let e = format!("{e:#}");
                 if t.phase() == "opening" {
                     t.phase = Some("open_gate".into());
@@ -1055,7 +1063,7 @@ async fn after_check(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> 
 }
 
 /// The repo's witnessed checks, as Build's config has them.
-fn specs(cfg: &Config, t: &Task) -> Vec<super::config::CheckSpec> {
+pub(super) fn specs(cfg: &Config, t: &Task) -> Vec<super::config::CheckSpec> {
     cfg.repos.get(&t.repo).map(|r| r.checks.clone()).unwrap_or_default()
 }
 
@@ -1262,8 +1270,9 @@ fn ask_open(shared: &Shared, t: &mut Task, failed: Option<&str>) -> Result<()> {
 
 // ---- Opening the PR ----
 
-/// Push the checked head and open the PR, with the plan and the footer.
-pub async fn open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+/// Push the checked head and open the PR on M1's legacy path (renamed
+/// `legacy_open_pr` for §25.2's GitHub-write grep rule).
+pub async fn legacy_open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let w = wt(t);
     let branch = t.branch.clone().unwrap_or_default();
     let base = t.base.clone().unwrap_or_default();
@@ -1408,6 +1417,9 @@ pub(super) async fn close_panes(shared: &Shared, t: &mut Task) {
 
 /// Stop a Build: its panes close and its worktree goes; its branch stays.
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::discard(shared, t, why).await;
+    }
     close_panes(shared, t).await;
     close_asks(shared, t);
     remove_worktree(shared, t, false).await;
@@ -1435,6 +1447,9 @@ async fn remove_worktree(shared: &Shared, t: &Task, branch_too: bool) {
 
 /// An open PR merged or closed: clean up.
 pub(super) async fn ended(shared: &Shared, t: &mut Task, merged: bool) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::ended(shared, t, merged).await;
+    }
     close_asks(shared, t);
     remove_worktree(shared, t, merged).await;
     t.state = if merged { "merged" } else { "closed" }.into();

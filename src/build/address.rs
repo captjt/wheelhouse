@@ -233,7 +233,7 @@ impl Open {
 }
 
 /// Words for a list of things: "2 review threads, a failing check, behind main".
-fn sum(o: &Open) -> String {
+pub(super) fn sum(o: &Open) -> String {
     let n = |k: usize, one: &str, many: &str| if k == 1 { format!("a {one}") } else { format!("{k} {many}") };
     let mut parts = Vec::new();
     if !o.threads.is_empty() {
@@ -287,7 +287,7 @@ pub fn feedback(v: &Value) -> Vec<(String, Value, String)> {
 
 /// Reviews come home: each person's review, comment and thread comment on
 /// the PR goes on the docket once, as it reads on GitHub (checkable there).
-fn record_feedback(shared: &Shared, t: &mut Task, n: i64, v: &Value) -> Result<()> {
+pub(super) fn record_feedback(shared: &Shared, t: &mut Task, n: i64, v: &Value) -> Result<()> {
     let mut done: Vec<String> = t.extra.get("recorded").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
     let fresh: Vec<(String, Value, String)> = feedback(v).into_iter().filter(|(id, ..)| !done.contains(id)).collect();
     if fresh.is_empty() {
@@ -345,7 +345,7 @@ pub async fn follow(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Optio
     }
     t.extra.insert("pending".into(), json!({ "ids": ids, "open": o.json() }));
     if cfg.gate("address") == "auto" {
-        return start(shared, cfg, t, o).await.map(|_| None);
+        return if t.is_v2() { super::v2::address_start(shared, cfg, t, o).await.map(|_| None) } else { start(shared, cfg, t, o).await.map(|_| None) };
     }
     let mut body = format!("#{n}, {}, has {}:\n\n", t.title, sum(&o));
     for (_, line) in &items {
@@ -381,13 +381,13 @@ pub async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, r: Reply) -> Re
     if !r.text.trim().is_empty() {
         o.comments.push(json!({ "author": o.me, "bot": false, "url": null, "body": r.text.trim(), "note": "from the PR's owner, with the go-ahead: not on GitHub, so no answer is posted for it" }));
     }
-    start(shared, cfg, t, o).await
+    if t.is_v2() { super::v2::address_start(shared, cfg, t, o).await } else { start(shared, cfg, t, o).await }
 }
 
 // ---- A round ----
 
 /// The base, brought up to date how `update` says.
-fn update_words(cfg: &Config, o: &Open) -> String {
+pub(super) fn update_words(cfg: &Config, o: &Open) -> String {
     match (&o.base_state, cfg.update.as_str()) {
         (None, _) => format!("{} hasn't moved on in a way that matters: leave the base alone.", o.base),
         (Some(_), "rebase") => format!(
@@ -481,7 +481,7 @@ fn replies_path(t: &Task) -> std::path::PathBuf {
 }
 
 /// Short commit ids a text names: hex with a digit and a letter, 7 to 40.
-fn shas(text: &str) -> Vec<String> {
+pub(super) fn shas(text: &str) -> Vec<String> {
     let prose = strip_fences(text);
     prose
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -627,7 +627,7 @@ pub async fn built(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
 }
 
 /// The footer, as the PR's and the review's: who wrote it, for whom.
-fn footer(by: &str, me: &str) -> String {
+pub(super) fn footer(by: &str, me: &str) -> String {
     format!("---\n\n<div align=\"right\"><sub><i>{by} on behalf of @{me}</i></sub></div>")
 }
 
@@ -793,8 +793,9 @@ async fn end_round(shared: &Shared, t: &mut Task) {
     t.extra.remove("asked_replies");
 }
 
-/// Push the approved round, then post its replies from your account.
-pub async fn push(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
+/// Push the approved round, then post its replies on M1's legacy path
+/// (renamed `legacy_push` for §25.2's GitHub-write grep rule).
+pub async fn legacy_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
     let w = wt(t);
     let branch = t.branch.clone().unwrap_or_default();
     let head = git(&w, &["rev-parse", "HEAD"]).await?.trim().to_string();

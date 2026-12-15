@@ -1,0 +1,1383 @@
+#![cfg(test)]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcCommand;
+use std::time::Duration;
+
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use super::agents as wall;
+use super::config::Config;
+use super::effects as befx;
+use super::v2;
+use super::{Task, get, save};
+use crate::control::checks as cchecks;
+use crate::control::dispatch;
+use crate::control::effects as cefx;
+use crate::control::lineages::{self, MoveReq};
+use crate::control::store as cs;
+use crate::control::views as cviews;
+use crate::execution::effect::{EffectKind, EffectState, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
+use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, RunId, WorkerId};
+use crate::execution::spec::{AgentApp, IsolationMode, Marker, RawPlacement, ResultSpec, RoleKind, RoleSpec, WorkspaceSpec};
+use crate::execution::views::LineageState;
+use crate::execution::worker::{AgentCap, Capabilities, CreateIdempotency, Grant, InputCaps, Limits, ProtocolRange, RuntimeCap, RuntimeKind, TrustClass, WorkspaceCaps};
+use crate::execution::workspace::{Checkpoint, CodeSource, ReturnBundle};
+use crate::fleet::controllers::Ctl;
+use crate::hub::{Core, Shared, TestDir, Who};
+use crate::record::keys::Keyring;
+use crate::store::Store;
+use crate::worker::journal::random_id;
+
+fn hermetic_env(home: &Path) -> Vec<(String, String)> {
+    vec![
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("HOME".into(), home.display().to_string()),
+        ("GIT_AUTHOR_NAME".into(), "Wheelhouse Test".into()),
+        ("GIT_AUTHOR_EMAIL".into(), "test@acme.test".into()),
+        ("GIT_COMMITTER_NAME".into(), "Wheelhouse Test".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "test@acme.test".into()),
+        ("GIT_AUTHOR_DATE".into(), "1700000000 +0000".into()),
+        ("GIT_COMMITTER_DATE".into(), "1700000000 +0000".into()),
+    ]
+}
+
+fn git_cmd(dir: &Path, env: &[(String, String)], args: &[&str]) -> String {
+    let mut cmd = ProcCommand::new("git");
+    cmd.arg("-C").arg(dir).args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]).args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("git ran");
+    assert!(out.status.success(), "git {args:?} in {} failed: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct TestRepo {
+    _dir: TestDir,
+    clone: PathBuf,
+    env: Vec<(String, String)>,
+    base: GitOid,
+}
+
+impl TestRepo {
+    fn new(tag: &str) -> Self {
+        let dir = TestDir(std::env::temp_dir().join(format!("wh-build-v2-{tag}-{}", random_id().short())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let root = dir.0.clone();
+        let home = root.join("home");
+        let origin = root.join("git/acme/api.git");
+        let clone = root.join("clone");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        let env = hermetic_env(&home);
+
+        git_cmd(&origin, &env, &["init", "--bare", "-b", "main"]);
+        let mut init = ProcCommand::new("git");
+        init.args(["clone", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        for (k, v) in &env {
+            init.env(k, v);
+        }
+        assert!(init.output().unwrap().status.success());
+
+        std::fs::write(clone.join("README.md"), "# api\n").unwrap();
+        std::fs::write(clone.join("pass.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        git_cmd(&clone, &env, &["add", "."]);
+        git_cmd(&clone, &env, &["commit", "-m", "chore: init"]);
+        let base = GitOid::parse(&git_cmd(&clone, &env, &["rev-parse", "HEAD"])).unwrap();
+        git_cmd(&origin, &env, &["fetch", clone.to_str().unwrap(), "refs/heads/main:refs/heads/main"]);
+        git_cmd(&clone, &env, &["fetch", "origin"]);
+        TestRepo { _dir: dir, clone, env, base }
+    }
+
+    fn make_bundle(&self, branch: &str, file: &str, contents: &str, msg: &str) -> (GitOid, ReturnBundle, Vec<u8>) {
+        let wt = self._dir.0.join(format!("wt-{}", random_id().short()));
+        git_cmd(&self.clone, &self.env, &["worktree", "add", "-b", branch, wt.to_str().unwrap(), self.base.as_str()]);
+        let p = wt.join(file);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, contents).unwrap();
+        git_cmd(&wt, &self.env, &["add", file]);
+        git_cmd(&wt, &self.env, &["commit", "-m", msg]);
+        let tip = GitOid::parse(&git_cmd(&wt, &self.env, &["rev-parse", "HEAD"])).unwrap();
+        let ref_name = format!("refs/heads/{branch}");
+        let settings = crate::control::bundles::current_settings();
+        let (bytes, refs, _) = crate::control::bundles::cut_bundle(&wt, &settings.git, &settings.env, Some(&self.base), &tip, false, &ref_name).unwrap();
+        let digest = Digest::of(&bytes);
+        let rb = ReturnBundle { digest, bytes: bytes.len() as u64, base: self.base.clone(), refs };
+        let _ = git_cmd(&self.clone, &self.env, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        (tip, rb, bytes)
+    }
+}
+
+fn put_blob(core: &mut Core, bytes: &[u8]) {
+    let at = core.clock.wall();
+    core.store.put_blob(Digest::of(bytes).hex(), bytes, &at).unwrap();
+}
+
+fn test_hub(tag: &str) -> (Shared, TestDir) {
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-build-hub-{tag}-{}", random_id().short())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let store = Store::open(&dir.0.join("wh.db")).expect("open store");
+    let keys = Keyring::open(&dir.0.join("keys")).expect("open keys");
+    let core = Core::new(store, keys, "alice").expect("new core");
+    (Shared::new(core), dir)
+}
+
+fn test_cfg(clone: &Path) -> Config {
+    super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": clone.display().to_string(),
+                    "base": "main",
+                    "plan": "full"
+                }
+            },
+            "pr": { "reviewers": ["dana"] },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" },
+            "fix_loops": 2,
+            "update": "merge"
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+fn enroll_worker(shared: &Shared, label: &str, kind: &str, trust: TrustClass, features: &[&str], repos: &[&str]) -> WorkerId {
+    let wid = WorkerId(cs::new_id());
+    let grant = Grant {
+        revision: 1,
+        projects: ["acme/*".to_string()].into_iter().collect(),
+        roles: [RoleKind::Agent, RoleKind::Builder, RoleKind::Checker, RoleKind::Reviewer].into_iter().collect(),
+        pools: BTreeSet::new(),
+        max_slots: 4,
+        trust,
+        labels: BTreeSet::new(),
+    };
+    let caps = Capabilities {
+        protocol: ProtocolRange { major: 1, minor_min: 0, minor_max: 1 },
+        features: features.iter().map(|s| s.to_string()).collect(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        runtimes: vec![RuntimeCap {
+            kind: RuntimeKind::Rex,
+            version: "0.9".into(),
+            instance: format!("rex-{label}"),
+            boot: format!("boot-{label}"),
+            create_idempotency: CreateIdempotency::ServerLifetime,
+            coverage: true,
+            input: InputCaps { readiness: true, paste: true, keys: true, answers: Vec::new() },
+        }],
+        agents: [AgentApp::ClaudeCode, AgentApp::Codex, AgentApp::Pi, AgentApp::Agy]
+            .into_iter()
+            .map(|app| AgentCap { app, version: Some("1.0".into()), hooks: true, models: Vec::new() })
+            .collect(),
+        tools: ["git", "rust", "node"].into_iter().map(String::from).collect(),
+        workspace: WorkspaceCaps {
+            folder: true,
+            modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into_iter().collect(),
+            local_clone: true,
+            bundles: true,
+            repos: repos.iter().map(|s| s.to_string()).collect(),
+        },
+        limits: Limits { slots: 4, disk_free_mb: 10000, max_bundle_mb: 100 },
+        ephemeral: false,
+    };
+    let core = shared.lock();
+    let at = core.clock.wall();
+    core.store
+        .conn()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, capabilities, minor, last_seen_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 1, 'active', ?4, ?5, 1, ?6, ?6, ?6)",
+            params![wid.hex(), if kind == "embedded" { "embedded" } else { "host" }, label, serde_json::to_string(&grant).unwrap(), serde_json::to_string(&caps).unwrap(), at,],
+        )
+        .unwrap();
+    wid
+}
+
+fn open_build_docket(shared: &Shared, title: &str) -> String {
+    let mut core = shared.lock();
+    let d = core.open(&Who::Owner, title, json!({ "protocol": "build" })).unwrap();
+    core.append(&d, "intent", &Who::Owner, Some("Add retry backoff.".into()), json!({})).unwrap();
+    d
+}
+
+fn make_task(docket: &str, base: &GitOid) -> Task {
+    Task {
+        docket: docket.into(),
+        key: docket.into(),
+        title: "Add retry backoff".into(),
+        source: "docket".into(),
+        trigger: "manual".into(),
+        repo: "acme/api".into(),
+        state: "active".into(),
+        phase: Some("building".into()),
+        branch: Some(format!("wh/{docket}-retry")),
+        base: Some("main".into()),
+        base_head: Some(base.as_str().to_string()),
+        engine: Some("v2".into()),
+        ..Default::default()
+    }
+}
+
+fn run_build_retry(shared: &Shared, old_id: EffectId) -> cefx::EffectRow {
+    let h = cefx::retry_handler("build").expect("build retry handler registered");
+    let new_id = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let (nid, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).unwrap();
+        nid
+    };
+    cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
+}
+
+#[test]
+fn engine_defaults_to_v2_for_rex_legacy_for_herdr_and_keeps_existing_legacy() {
+    assert_eq!(cs::effective_engine(None, false), "v2");
+    assert_eq!(cs::effective_engine(None, true), "legacy");
+    assert_eq!(cs::effective_engine(Some("legacy"), false), "legacy");
+    assert_eq!(cs::effective_engine(Some("v2"), true), "v2");
+
+    let mut t = Task { docket: "D-1".into(), engine: Some("legacy".into()), ..Default::default() };
+    assert!(!t.is_v2());
+    assert_eq!(t.effective_engine(), "legacy");
+    assert_eq!(t.lineage(), "build:D-1");
+    assert_eq!(super::summary(&t)["engine"], "legacy");
+
+    t.engine = Some("v2".into());
+    assert!(t.is_v2());
+    assert_eq!(t.effective_engine(), "v2");
+    assert_eq!(super::summary(&t)["engine"], "v2");
+}
+
+#[test]
+fn per_repo_placement_and_requires_parse_and_normalize() {
+    let (shared, _dir) = test_hub("placement");
+    let mbp = enroll_worker(&shared, "mbp", "remote", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": "/tmp/api",
+                    "placement": "pin:mbp",
+                    "requires": ["rust", "node"]
+                },
+                "acme/web": {
+                    "checkout": "/tmp/web",
+                    "placement": "pool:ci",
+                    "requires": ["node"]
+                }
+            }
+        }),
+        None,
+    )
+    .unwrap();
+
+    let api = &cfg.repos["acme/api"];
+    assert_eq!(api.placement.as_deref(), Some("pin:mbp"));
+    assert_eq!(api.requires, vec!["rust", "node"]);
+    let p_api = api.raw_placement(shared.lock().store.conn()).unwrap();
+    assert_eq!(serde_json::to_value(&p_api).unwrap(), serde_json::to_value(RawPlacement::Pin { worker: mbp, requires: vec!["rust".into(), "node".into()] }).unwrap());
+
+    let web = &cfg.repos["acme/web"];
+    let p_web = web.raw_placement(shared.lock().store.conn()).unwrap();
+    assert_eq!(serde_json::to_value(&p_web).unwrap(), serde_json::to_value(RawPlacement::Pool { pool: "ci".into(), requires: vec!["node".into()] }).unwrap());
+
+    let bad = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": { "checkout": "/tmp/api", "placement": "bogus:thing" }
+            }
+        }),
+        None,
+    );
+    assert!(bad.is_err());
+}
+
+#[tokio::test]
+async fn intake_gate_blocks_when_execution_control_is_set() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("intake-gate");
+    let settings_path = dir.0.join("settings.json");
+    let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(&dir.0)), ("WH_SETTINGS", Some(&settings_path))]);
+
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "build": { "repos": { "acme/api": { "checkout": "/tmp/api" } }, "sources": { "github": { "label": "build" } } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = super::config(&shared).unwrap();
+    assert!(crate::control::role::may_intake(&shared, Ctl::Build).await);
+
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "execution": { "control": "https://hub.example.test" },
+            "build": { "repos": { "acme/api": { "checkout": "/tmp/api" } }, "sources": { "github": { "label": "build" } } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = super::config(&shared).unwrap();
+    assert!(!crate::control::role::may_intake(&shared, Ctl::Build).await);
+}
+
+#[test]
+fn dispatched_launch_strips_credentials_and_blocks_git_push() {
+    let cfg = test_cfg(Path::new("/tmp/api"));
+    let l = wall::dispatched_launch(&cfg, "claude", &[], Some("high"), "D-1 builder");
+    assert_eq!(l.argv[0], "claude", "argv[0] must be the agent binary, never env");
+    assert_eq!(l.env.get("GH_TOKEN").map(String::as_str), Some(crate::review::agentcli::NO_TOKEN));
+    assert_eq!(l.env.get("GIT_SSH_COMMAND").map(String::as_str), Some("false"));
+    assert_eq!(l.env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("remote.origin.pushurl"));
+    for var in ["GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK", "GIT_ASKPASS", "LINEAR_API_KEY"] {
+        assert!(l.unset.iter().any(|u| u == var), "dispatched launch must unset {var}");
+    }
+}
+
+#[tokio::test]
+async fn v2_role_submission_sets_minor1_features_result_specs_and_bundle_source() {
+    let (shared, _dir) = test_hub("submit-roles");
+    let repo = TestRepo::new("submit-roles");
+    let cfg = test_cfg(&repo.clone);
+    let worker = enroll_worker(&shared, "local", "host", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build D-1");
+    let mut t = make_task(&d, &repo.base);
+
+    // 1. Submit writable builder role with bundle=true and WRITABLE_FEATURES.
+    let builder_ws =
+        WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(repo.base.clone()), head: repo.base.clone(), mode: IsolationMode::Writable, lineage: Some(t.lineage()) };
+    let builder_role = RoleSpec { kind: RoleKind::Builder, instance: Some(format!("build:{d}/builder")), label: Some("Build builder".into()), round: None };
+    let builder_results = vec![ResultSpec {
+        name: "built".into(),
+        files: vec![".tmp/pr.json".into()],
+        marker: Marker { file: ".tmp/status.txt".into(), prefix: "BUILT".into() },
+        required: true,
+        bundle: true,
+    }];
+    let builder_run = v2::submit_role(
+        &shared,
+        &cfg,
+        &mut t,
+        "builder",
+        builder_role,
+        builder_ws,
+        &cfg.builder,
+        None,
+        "Build it.",
+        &[("brief", "build.md", b"build brief".to_vec())],
+        builder_results,
+        v2::WRITABLE_FEATURES,
+        None,
+        None,
+    )
+    .unwrap();
+
+    {
+        let core = shared.lock();
+        let row = cs::run(core.store.conn(), builder_run).unwrap().unwrap();
+        let policy = row.policy();
+        let results: Vec<ResultSpec> = serde_json::from_value(policy.rest.get("results").cloned().unwrap()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].bundle, "builder built ResultSpec must request a ReturnBundle");
+        let feats: BTreeSet<String> = serde_json::from_value(policy.rest.get("features").cloned().unwrap()).unwrap();
+        for f in v2::WRITABLE_FEATURES {
+            assert!(feats.contains(*f), "builder must require {f}");
+        }
+        let inputs: Vec<crate::execution::wire::InputRef> = serde_json::from_value(policy.rest.get("inputs").cloned().unwrap()).unwrap();
+        assert!(inputs.iter().any(|i| i.purpose == "brief" && i.name == "build.md"));
+    }
+
+    // Transition attempt 1 to running with an admitted required result and live binding,
+    // then call Build's production caller `v2::finish_run` -> queues `Command::Finish`!
+    dispatch::pass(&shared);
+    {
+        let core = shared.lock();
+        let at = core.clock.wall();
+        core.store.conn().execute("UPDATE exec_attempts SET phase = 'running', updated_at = ?2 WHERE run_id = ?1 AND n = 1", params![builder_run.hex(), at]).unwrap();
+        core.store.conn().execute("UPDATE exec_runs SET status = 'running', updated_at = ?2 WHERE run_id = ?1", params![builder_run.hex(), at]).unwrap();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'built', 1, 'BUILT', '[]', NULL, 'admitted', ?2)",
+                params![builder_run.hex(), at],
+            )
+            .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, label, activation, state, created_at, updated_at) \
+                 VALUES (?1, ?2, 1, 1, ?3, 'rex', 'rex-local', 'D-1 builder', 'not_required', 'live', ?4, ?4)",
+                params![cs::new_id().hex(), builder_run.hex(), worker.hex(), at],
+            )
+            .unwrap();
+    }
+    v2::finish_run(&shared, builder_run);
+    {
+        let core = shared.lock();
+        let finish_req: Option<String> = core.store.conn().query_row("SELECT finish_requested_at FROM exec_runs WHERE run_id = ?1", [builder_run.hex()], |r| r.get(0)).unwrap();
+        assert!(finish_req.is_some(), "v2::finish_run must set finish_requested_at via dispatch::finish");
+        let queued: i64 =
+            core.store.conn().query_row("SELECT COUNT(*) FROM exec_outbox WHERE run_id = ?1 AND body LIKE '%\"type\":\"finish\"%'", [builder_run.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 1, "dispatch::finish must enqueue Command::Finish");
+    }
+
+    // 2. Submit isolated checker role backed by the verified ReturnBundle (never builder worktree).
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-1-retry", "src.txt", "ok\n", "feat: add retry");
+    put_blob(&mut shared.lock(), &rb_bytes);
+    let checker_ws = WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(repo.base.clone()), head: tip.clone(), mode: IsolationMode::Isolated, lineage: None };
+    let checker_role = RoleSpec { kind: RoleKind::Checker, instance: Some(format!("build:{d}/checker")), label: Some("Build checker".into()), round: None };
+    let source = CodeSource::Bundle { digest: rb.digest.clone(), bytes: rb.bytes, refs: rb.refs.clone(), base: Some(rb.base.clone()) };
+    let checker_run = v2::submit_role(
+        &shared,
+        &cfg,
+        &mut t,
+        "checker",
+        checker_role,
+        checker_ws,
+        &cfg.checker,
+        None,
+        "Check it.",
+        &[("brief", "check.md", b"check brief".to_vec())],
+        vec![ResultSpec {
+            name: "verdict".into(),
+            files: vec![".tmp/check/check-1.json".into()],
+            marker: Marker { file: ".tmp/checker-status.txt".into(), prefix: "CHECKED".into() },
+            required: true,
+            bundle: false,
+        }],
+        v2::ISOLATED_FEATURES,
+        Some(source.clone()),
+        None,
+    )
+    .unwrap();
+
+    {
+        let core = shared.lock();
+        let row = cs::run(core.store.conn(), checker_run).unwrap().unwrap();
+        let policy = row.policy();
+        let stored_src: CodeSource = serde_json::from_value(policy.rest.get("source").cloned().unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&stored_src).unwrap(), serde_json::to_value(&source).unwrap(), "checker policy must pin ReturnBundle as CodeSource::Bundle");
+        let feats: BTreeSet<String> = serde_json::from_value(policy.rest.get("features").cloned().unwrap()).unwrap();
+        for f in v2::ISOLATED_FEATURES {
+            assert!(feats.contains(*f));
+        }
+    }
+
+    // Verify verify_and_inspect_bundle validates SHA-256, fetches refs/wh/build/<d>, and counts commits.
+    let inspected = v2::verify_and_inspect_bundle(&shared, &cfg, &t, &rb, repo.base.as_str(), &[]).await.unwrap();
+    assert_eq!(inspected.head, tip);
+    assert_eq!(inspected.commit_count, 1);
+    assert!(inspected.tmp_files.is_empty());
+
+    // Tampered bundle digest is refused before git touches it.
+    let mut bad_rb = rb.clone();
+    bad_rb.digest = Digest::of(b"not the bundle");
+    assert!(v2::verify_and_inspect_bundle(&shared, &cfg, &t, &bad_rb, repo.base.as_str(), &[]).await.is_err());
+
+    // Production caller: lineages::end marks the dispatch-created lineage ended on discard.
+    let lin_before = lineages::get(shared.lock().store.conn(), &t.lineage()).unwrap().expect("dispatch::pass created the writable lineage");
+    assert_eq!(lin_before.state, LineageState::Live);
+    v2::discard(&shared, &mut t, "test done").await.unwrap();
+    let lin = lineages::get(shared.lock().store.conn(), &t.lineage()).unwrap().unwrap();
+    assert_eq!(lin.state, LineageState::Ended);
+}
+
+#[tokio::test]
+async fn t15_remote_check_report_never_opens_gate_and_repeat_opens_gate() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("t15");
+    let settings_path = dir.0.join("settings.json");
+    let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(&dir.0)), ("WH_SETTINGS", Some(&settings_path))]);
+    let repo = TestRepo::new("t15");
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": repo.clone.display().to_string(),
+                    "base": "main",
+                    "checks": { "unit": { "run": "sh pass.sh", "timeout": 30, "required": true } }
+                }
+            },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" }
+        }),
+        None,
+    )
+    .unwrap();
+    let remote = enroll_worker(&shared, "mbp", "remote", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build T15");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/t15", "change.txt", "v1\n", "feat: t15 change");
+
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add retry", "body": "Adds retry backoff." })).unwrap()));
+
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&json!({
+                "review": { "repos": { "acme/api": { "checkout": repo.clone.display().to_string() } } },
+                "build": {
+                    "repos": {
+                        "acme/api": {
+                            "checkout": repo.clone.display().to_string(),
+                            "checks": { "unit": { "run": "sh pass.sh", "timeout": 30, "required": true } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, created_at, updated_at) \
+                 VALUES (?1, 'acme/api', ?2, ?3, 1, 'live', ?4, ?4)",
+                params![t.lineage(), d, remote.hex(), at],
+            )
+            .unwrap();
+        drop(core);
+        let lin = t.lineage();
+        let run_id = v2::submit_role(
+            &shared,
+            &cfg,
+            &mut t,
+            "builder",
+            RoleSpec { kind: RoleKind::Builder, instance: Some(format!("build:{d}/builder")), label: Some("Build builder".into()), round: None },
+            WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(repo.base.clone()), head: tip.clone(), mode: IsolationMode::Writable, lineage: Some(lin) },
+            &cfg.builder,
+            None,
+            "Build it.",
+            &[],
+            Vec::new(),
+            v2::WRITABLE_FEATURES,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'built', 1, 'BUILT', '[]', ?2, 'admitted', ?3)",
+                params![run_id.hex(), serde_json::to_string(&rb).unwrap(), at],
+            )
+            .unwrap();
+        save(&mut core, &mut t).unwrap();
+    }
+
+    // Step 1: start_checks queues RunChecks on the remote worker.
+    v2::start_checks(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "verifying");
+    assert_eq!(t.extra.get("v2_check_mode").and_then(Value::as_str), Some("remote_report"));
+    {
+        let core = shared.lock();
+        let queued: i64 =
+            core.store.conn().query_row("SELECT COUNT(*) FROM exec_outbox WHERE state = 'pending' AND body LIKE '%\"type\":\"run_checks\"%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 1, "start_checks must enqueue Command::RunChecks for remote worker");
+    }
+
+    // Step 2: Remote worker reports passing check-report -> gate MUST STILL BE CLOSED (T15)!
+    {
+        let mut core = shared.lock();
+        core.append(
+            &d,
+            "observed",
+            &Who::Hub,
+            Some("unit passed on mbp".into()),
+            json!({
+                "what": "check-report",
+                "name": "unit",
+                "head": tip.as_str(),
+                "ok": true,
+                "exit": 0,
+                "dirty": false,
+                "digest": crate::checks::def_digest("unit", "sh pass.sh", 30),
+                "worker_label": "mbp",
+            }),
+        )
+        .unwrap();
+        let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+        let specs = super::steps::specs(&cfg, &t);
+        assert!(crate::checks::passed_at(&specs, &entries, tip.as_str()).is_err(), "T15: remote check-report alone must NOT satisfy checks::passed_at");
+        assert!(cchecks::should_repeat(&specs, &entries, tip.as_str()), "T15: passing remote reports trigger control-plane repeat");
+    }
+
+    // Step 3: v2::step triggers control-plane spawn_repeat.
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.extra.get("v2_check_mode").and_then(Value::as_str), Some("repeating"));
+
+    for _ in 0..80 {
+        if !crate::checks::running(&d) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!crate::checks::running(&d));
+
+    // Control plane's witnessed `check` entry now opens the gate!
+    {
+        let core = shared.lock();
+        let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+        let specs = super::steps::specs(&cfg, &t);
+        assert!(crate::checks::passed_at(&specs, &entries, tip.as_str()).is_ok(), "T15: control-plane repeat opens the gate");
+    }
+
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "open_gate");
+}
+
+#[tokio::test]
+async fn t13_build_lineage_handoff_between_two_workers() {
+    let (shared, _dir) = test_hub("t13");
+    let repo = TestRepo::new("t13");
+    let cfg = test_cfg(&repo.clone);
+    let worker_a = enroll_worker(&shared, "worker-a", "remote", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let worker_b = enroll_worker(&shared, "worker-b", "remote", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build T13");
+    let mut t = make_task(&d, &repo.base);
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/t13", "plan.txt", "plan done\n", "feat: t13 step 1");
+
+    let cp_digest = {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        let creator = AttemptRef { run: RunId(cs::new_id()), n: 1 };
+        let cp = Checkpoint {
+            v: 1,
+            lineage: t.lineage(),
+            generation: 1,
+            repo: "acme/api".into(),
+            base: repo.base.clone(),
+            tip: tip.clone(),
+            bundle: rb.clone(),
+            dirty: Vec::new(),
+            files: None,
+            excluded: Vec::new(),
+            tree: Digest::of(b"tree"),
+            creator,
+            worker: worker_a,
+            at: core.clock.wall(),
+        };
+        let cp_bytes = serde_json::to_vec(&cp).unwrap();
+        let cp_digest = Digest::of(&cp_bytes);
+        put_blob(&mut core, &cp_bytes);
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, checkpoint, state, created_at, updated_at) \
+                 VALUES (?1, 'acme/api', ?2, ?3, 1, ?4, 'live', ?5, ?5)",
+                params![t.lineage(), d, worker_a.hex(), cp_digest.as_str(), at],
+            )
+            .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, at) \
+                 VALUES (?1, ?2, 1, ?3, 1, ?4, ?5, ?6, NULL, 'verified', ?7)",
+                params![cp_digest.as_str(), t.lineage(), creator.run.hex(), worker_a.hex(), tip.as_str(), Digest::of(b"tree").as_str(), at,],
+            )
+            .unwrap();
+        cp_digest
+    };
+
+    // Move lineage build:<d> away from worker A via M4-C's move_lineage.
+    let moved = lineages::move_lineage(
+        &mut shared.lock(),
+        &t.lineage(),
+        &MoveReq { to: None, expected_checkpoint: Some(cp_digest.clone()), accept_loss: None, expected_revision: None, reason: "handoff test".into() },
+    )
+    .unwrap();
+    assert_eq!(moved.state, LineageState::Moving);
+    assert_eq!(moved.generation, 2);
+    assert_eq!(moved.checkpoint.as_ref().map(|c| &c.digest), Some(&cp_digest));
+
+    let ws = WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(repo.base.clone()), head: tip.clone(), mode: IsolationMode::Writable, lineage: Some(t.lineage()) };
+    let role = RoleSpec { kind: RoleKind::Builder, instance: Some(format!("build:{d}/builder")), label: Some("Build builder".into()), round: None };
+    let run_b = v2::submit_role(
+        &shared,
+        &cfg,
+        &mut t,
+        "builder",
+        role,
+        ws,
+        &cfg.builder,
+        None,
+        "Continue on worker B.",
+        &[],
+        vec![ResultSpec {
+            name: "built".into(),
+            files: vec![".tmp/pr.json".into()],
+            marker: Marker { file: ".tmp/status.txt".into(), prefix: "BUILT".into() },
+            required: true,
+            bundle: true,
+        }],
+        v2::WRITABLE_FEATURES,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Scheduler pass must place attempt 1 on worker B (excluding prev_worker A)!
+    dispatch::pass(&shared);
+    let placed_worker = {
+        let core = shared.lock();
+        cs::attempt(core.store.conn(), AttemptRef { run: run_b, n: 1 }).unwrap().and_then(|a| a.worker_id)
+    };
+    assert_eq!(placed_worker, Some(worker_b), "T13: moving Build lineage must place next builder run on worker B");
+}
+
+#[tokio::test]
+async fn open_effect_chain_e2_checks_whole_chain_approval_and_t12_idempotency() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("open-chain");
+    let repo = TestRepo::new("open-chain");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build Open Chain");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-open", "f.txt", "hello\n", "feat: add f");
+
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    let pr_json = json!({ "title": "Add retry backoff", "body": "Adds retry backoff to webhook delivery.", "reviewers": ["dana"] });
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&pr_json).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "open_gate");
+    assert!(t.asks.contains_key("open"));
+
+    let chain_val = t.extra.get("v2_open_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain_val["push"].as_str().unwrap()).unwrap();
+    let pr_id = EffectId::parse(chain_val["pr_create"].as_str().unwrap()).unwrap();
+    let rev_id = EffectId::parse(chain_val["reviewers_request"].as_str().unwrap()).unwrap();
+
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let e_push = cefx::get(c, push_id).unwrap().unwrap();
+        let e_pr = cefx::get(c, pr_id).unwrap().unwrap();
+        let e_rev = cefx::get(c, rev_id).unwrap().unwrap();
+        assert_eq!(e_push.state, EffectState::Proposed);
+        assert_eq!(e_pr.state, EffectState::Proposed);
+        assert_eq!(e_pr.parent, Some(push_id));
+        assert_eq!(e_rev.state, EffectState::Proposed);
+        assert_eq!(e_rev.parent, Some(pr_id));
+        match cefx::payload_of(c, &e_rev.payload).unwrap() {
+            Payload::ReviewersRequest { pr, reviewers, .. } => {
+                assert_eq!(pr, PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }));
+                assert_eq!(reviewers, vec!["dana".to_string()]);
+            }
+            other => panic!("expected ReviewersRequest, got {other:?}"),
+        }
+    }
+
+    // E2 check: refuse approval if built_head changed after preview!
+    let saved_head = t.built_head.clone();
+    t.built_head = Some(repo.base.as_str().to_string());
+    assert!(befx::authorize_open(&shared, &cfg, &mut t).await.is_err(), "E2 must refuse changed head");
+    t.built_head = saved_head;
+
+    // E2 check: refuse approval if PR title is first-person!
+    let saved_pr = t.extra.get("v2_pr_json_text").cloned().unwrap();
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "I added retry", "body": "desc" })).unwrap()));
+    assert!(befx::authorize_open(&shared, &cfg, &mut t).await.is_err(), "E2 must refuse first-person title");
+    t.extra.insert("v2_pr_json_text".into(), saved_pr);
+
+    // Whole-chain approval authorizes push, pr_create, and reviewers_request in one transaction.
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "opening");
+    {
+        let mut core = shared.lock();
+        save(&mut core, &mut t).unwrap();
+        let c = core.store.conn();
+        assert_eq!(cefx::get(c, push_id).unwrap().unwrap().state, EffectState::Authorized);
+        assert_eq!(cefx::get(c, pr_id).unwrap().unwrap().state, EffectState::Authorized);
+        assert_eq!(cefx::get(c, rev_id).unwrap().unwrap().state, EffectState::Authorized);
+    }
+
+    let confirm_effect = |id: EffectId, receipt: ProviderReceipt| {
+        let core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1",
+                params![id.hex(), serde_json::to_string(&receipt).unwrap(), at],
+            )
+            .unwrap();
+        cviews::effect_view(core.store.conn(), id).unwrap().unwrap()
+    };
+
+    let push_view = confirm_effect(push_id, ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() });
+    befx::on_effect(&shared, &push_view).await.unwrap();
+    assert_eq!(get(&shared.lock(), &d).unwrap().unwrap().pushed_head.as_deref(), Some(tip.as_str()));
+
+    let pr_view = confirm_effect(pr_id, ProviderReceipt::Pr { number: 42, url: "https://github.com/acme/api/pull/42".into(), reused: false });
+    befx::on_effect(&shared, &pr_view).await.unwrap();
+    // Call on_effect a second time for the same pr_create (crash/replay idempotency, T12)!
+    befx::on_effect(&shared, &pr_view).await.unwrap();
+
+    let rev_view = confirm_effect(rev_id, ProviderReceipt::Requested { reviewers: vec!["dana".into()] });
+    befx::on_effect(&shared, &rev_view).await.unwrap();
+
+    let core = shared.lock();
+    let final_t = get(&core, &d).unwrap().unwrap();
+    assert_eq!(final_t.pr_number, Some(42));
+    assert_eq!(final_t.pr_url.as_deref(), Some("https://github.com/acme/api/pull/42"));
+    assert_eq!(final_t.state, "open");
+    assert_eq!(final_t.phase, None);
+    let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+    let pr_links = entries.iter().filter(|e| e.kind == "link" && e.data["kind"] == "github-pr").count();
+    let opened_events = entries.iter().filter(|e| e.kind == "observed" && e.data["what"] == "build-event" && e.data["event"] == "opened").count();
+    assert_eq!(pr_links, 1, "T12: duplicate on_effect must record PR link once");
+    assert_eq!(opened_events, 1, "T12: duplicate on_effect must record opened event once");
+}
+
+#[tokio::test]
+async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("failures-retry");
+    let repo = TestRepo::new("failures-retry");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build Failure & Retry");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-fail", "x.txt", "hi\n", "feat: x");
+
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add x", "body": "Adds x." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    let chain = t.extra.get("v2_open_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let pr_id = EffectId::parse(chain["pr_create"].as_str().unwrap()).unwrap();
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    // 1. §25.9: push Failed with branch_moved (and its pr_create child Invalidated by parent_failed)
+    // -> stays at open_gate with "moved on GitHub" attention.
+    let fail_view = {
+        let core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'branch_moved', detail = 'remote ref moved', revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+                params![push_id.hex(), at],
+            )
+            .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'invalidated', reason = 'parent_failed', revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+                params![pr_id.hex(), at],
+            )
+            .unwrap();
+        cviews::effect_view(core.store.conn(), push_id).unwrap().unwrap()
+    };
+    befx::on_effect(&shared, &fail_view).await.unwrap();
+    let core_after = shared.lock();
+    let after_fail = get(&core_after, &d).unwrap().unwrap();
+    assert_eq!(after_fail.phase(), "open_gate");
+    assert!(after_fail.pushed_head.is_none());
+    assert!(core_after.build.attention.get(&d).is_some_and(|a| a.text.contains("moved on GitHub")));
+    drop(core_after);
+
+    // 2. BuildRetryHandler proposes v2 for push AND re-proposes its pr_create child in one transaction!
+    let v2_push = run_build_retry(&shared, push_id);
+    assert_ne!(v2_push.effect_id, push_id);
+    assert!(v2_push.op_key.ends_with(":v2"), "expected :v2 op_key, got {}", v2_push.op_key);
+    assert_eq!(v2_push.state, EffectState::Proposed);
+    {
+        let core = shared.lock();
+        let (all, _) = cefx::list_effects(core.store.conn(), Some(&d), None, 50, None).unwrap();
+        let v2_pr = all.iter().find(|e| e.parent == Some(v2_push.effect_id) && e.kind == EffectKind::PrCreate);
+        assert!(v2_pr.is_some(), "retry of push must re-propose its pr_create child");
+        assert!(v2_pr.unwrap().op_key.ends_with(":v2"));
+    }
+
+    // 3. E14 retry: Unknown at MAX_SENDS (3) with absence_proved_at set -> proposes v2!
+    {
+        let core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'unknown', sends = 3, absence_proved_at = ?2, updated_at = ?2 WHERE effect_id = ?1", params![pr_id.hex(), at])
+            .unwrap();
+    }
+    let v2_pr_e14 = run_build_retry(&shared, pr_id);
+    assert!(v2_pr_e14.op_key.ends_with(":v2") || v2_pr_e14.op_key.ends_with(":v3"));
+    assert_eq!(v2_pr_e14.state, EffectState::Proposed);
+    assert_eq!(cefx::get(shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Failed);
+}
+
+#[tokio::test]
+async fn address_chain_rebase_lease_and_comment_effects() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("addr-rebase");
+    let repo = TestRepo::new("addr-rebase");
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": { "checkout": repo.clone.display().to_string(), "base": "main" }
+            },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" },
+            "update": "rebase"
+        }),
+        None,
+    )
+    .unwrap();
+    let d = open_build_docket(&shared, "Build Address Rebase");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-addr", "fix.txt", "fixed\n", "fix: review feedback");
+
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(77);
+    t.pr_url = Some("https://github.com/acme/api/pull/77".into());
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1,
+        "items": ["thread:101", "review:202"],
+        "update": "rebase",
+        "from": repo.base.as_str(),
+        "summary": "1 thread, 1 review",
+        "open": {
+            "me": "alice",
+            "head": repo.base.as_str(),
+            "base": "main",
+            "base_oid": repo.base.as_str(),
+            "threads": [{ "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "Fix typo.", "comments": [{ "id": 101, "author": "dana", "body": "Fix typo." }] }],
+            "reviews": [{ "id": 202, "author": "dana", "state": "CHANGES_REQUESTED", "body": "Please fix.", "url": "https://github.com/acme/api/pull/77#pullrequestreview-202" }],
+            "comments": [],
+            "rerequest": ["dana"],
+            "checks": [],
+            "base_state": "behind"
+        }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(
+            serde_json::to_string(&json!({
+                "replies": [{ "comment_id": 101, "body": "Fixed typo in fix.txt." }],
+                "answers": [{ "kind": "review", "id": 202, "author": "dana", "url": "https://github.com/acme/api/pull/77#pullrequestreview-202", "body": "Fixed the typo." }],
+                "rerequest": ["dana"],
+                "summary": "Fixed typo and rebased onto main."
+            }))
+            .unwrap()
+        ),
+    );
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "push_gate");
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let reply_id = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let issue_id = EffectId::parse(chain["issue_comment"].as_str().unwrap()).unwrap();
+    let rev_id = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        match cefx::payload_of(c, &cefx::get(c, push_id).unwrap().unwrap().payload).unwrap() {
+            Payload::Push { rewrite, lease, new, .. } => {
+                assert!(rewrite, "rebase address round must set rewrite: true");
+                assert_eq!(lease.as_ref().map(|o| o.as_str()), Some(repo.base.as_str()));
+                assert_eq!(new, tip);
+            }
+            other => panic!("expected Push, got {other:?}"),
+        }
+        match cefx::payload_of(c, &cefx::get(c, reply_id).unwrap().unwrap().payload).unwrap() {
+            Payload::CommentReply { reply_to, body, .. } => {
+                assert_eq!(reply_to, 101);
+                assert!(body.contains("<!-- wh-effect "));
+            }
+            other => panic!("expected CommentReply, got {other:?}"),
+        }
+        match cefx::payload_of(c, &cefx::get(c, issue_id).unwrap().unwrap().payload).unwrap() {
+            Payload::IssueComment { number, body, .. } => {
+                assert_eq!(number, 77);
+                assert!(body.contains("<!-- wh-effect "));
+            }
+            other => panic!("expected IssueComment, got {other:?}"),
+        }
+    }
+
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "pushing");
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    for (id, receipt) in [
+        (push_id, ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }),
+        (reply_id, ProviderReceipt::Comment { id: 501, url: "https://github.com/acme/api/pull/77#discussion_r501".into() }),
+        (issue_id, ProviderReceipt::Comment { id: 502, url: "https://github.com/acme/api/pull/77#issuecomment-502".into() }),
+        (rev_id, ProviderReceipt::Requested { reviewers: vec!["dana".into()] }),
+    ] {
+        let view = {
+            let core = shared.lock();
+            let at = core.clock.wall();
+            core.store
+                .conn()
+                .execute(
+                    "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1",
+                    params![id.hex(), serde_json::to_string(&receipt).unwrap(), at],
+                )
+                .unwrap();
+            cviews::effect_view(core.store.conn(), id).unwrap().unwrap()
+        };
+        befx::on_effect(&shared, &view).await.unwrap();
+    }
+
+    let final_t = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(final_t.state, "open");
+    assert_eq!(final_t.phase, None);
+    assert!(final_t.round.is_none());
+    assert_eq!(final_t.pushed_head.as_deref(), Some(tip.as_str()));
+    assert!(final_t.seen.contains(&"thread:101".to_string()));
+    assert!(final_t.seen.contains(&"review:202".to_string()));
+}
+
+#[test]
+fn retry_of_comment_reply_updates_wh_effect_marker() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("reply-marker");
+    let d = open_build_docket(&shared, "Build Reply Marker");
+    let old_key = format!("build:{d}:comment_reply:1:101:v1");
+    let old_body = format!("Fixed it.\n\n{}", effect_marker(&old_key));
+    let e1_id = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let (eid, _) = core
+            .commit(&[Who::Hub], |tx, s| {
+                cefx::propose_at(
+                    tx,
+                    s,
+                    &cefx::Proposal {
+                        op_key: old_key.clone(),
+                        controller: "build",
+                        docket: d.clone(),
+                        run: None,
+                        repo: "acme/api".into(),
+                        target: "pr#77/comment#101".into(),
+                        parent: None,
+                        payload: Payload::CommentReply { repo: "acme/api".into(), pr: 77, reply_to: 101, body: old_body },
+                    },
+                    &at,
+                )
+            })
+            .unwrap();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_transient' WHERE effect_id = ?1", [eid.hex()]).unwrap();
+        eid
+    };
+
+    let e2 = run_build_retry(&shared, e1_id);
+    let new_key = format!("build:{d}:comment_reply:1:101:v2");
+    assert_eq!(e2.op_key, new_key);
+    let core = shared.lock();
+    match cefx::payload_of(core.store.conn(), &e2.payload).unwrap() {
+        Payload::CommentReply { body, .. } => {
+            assert!(body.contains(&effect_marker(&new_key)), "retry must rewrite wh-effect marker to v2");
+            assert!(!body.contains(&effect_marker(&old_key)), "old v1 marker must be replaced");
+        }
+        other => panic!("expected CommentReply, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn t15_disagreement_keeps_gate_closed_and_triggers_fix_round() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("t15-disagree");
+    let settings_path = dir.0.join("settings.json");
+    let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(&dir.0)), ("WH_SETTINGS", Some(&settings_path))]);
+    let repo = TestRepo::new("t15-disagree");
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": repo.clone.display().to_string(),
+                    "base": "main",
+                    "checks": { "unit": { "run": "false", "timeout": 30, "required": true } }
+                }
+            },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" },
+            "fix_loops": 2
+        }),
+        None,
+    )
+    .unwrap();
+    let remote = enroll_worker(&shared, "mbp", "remote", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build T15 Disagreement");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/t15-dis", "change.txt", "v1\n", "feat: t15 disagree");
+
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&json!({
+                "review": { "repos": { "acme/api": { "checkout": repo.clone.display().to_string() } } },
+                "build": {
+                    "repos": {
+                        "acme/api": {
+                            "checkout": repo.clone.display().to_string(),
+                            "checks": { "unit": { "run": "false", "timeout": 30, "required": true } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, created_at, updated_at) \
+                 VALUES (?1, 'acme/api', ?2, ?3, 1, 'live', ?4, ?4)",
+                params![t.lineage(), d, remote.hex(), at],
+            )
+            .unwrap();
+        drop(core);
+        let lin = t.lineage();
+        let run_id = v2::submit_role(
+            &shared,
+            &cfg,
+            &mut t,
+            "builder",
+            RoleSpec { kind: RoleKind::Builder, instance: Some(format!("build:{d}/builder")), label: Some("Build builder".into()), round: None },
+            WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(repo.base.clone()), head: tip.clone(), mode: IsolationMode::Writable, lineage: Some(lin) },
+            &cfg.builder,
+            None,
+            "Build it.",
+            &[],
+            Vec::new(),
+            v2::WRITABLE_FEATURES,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'built', 1, 'BUILT', '[]', ?2, 'admitted', ?3)",
+                params![run_id.hex(), serde_json::to_string(&rb).unwrap(), at],
+            )
+            .unwrap();
+        // Remote worker reports PASS even though control-plane command (`false`) fails!
+        core.append(
+            &d,
+            "observed",
+            &Who::Hub,
+            Some("unit passed on mbp".into()),
+            json!({
+                "what": "check-report",
+                "name": "unit",
+                "head": tip.as_str(),
+                "ok": true,
+                "exit": 0,
+                "dirty": false,
+                "digest": crate::checks::def_digest("unit", "false", 30),
+                "worker_label": "mbp",
+            }),
+        )
+        .unwrap();
+        save(&mut core, &mut t).unwrap();
+    }
+
+    v2::start_checks(&shared, &cfg, &mut t).await.unwrap();
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.extra.get("v2_check_mode").and_then(Value::as_str), Some("repeating"));
+    for _ in 0..80 {
+        if !crate::checks::running(&d) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!crate::checks::running(&d));
+
+    // Control-plane repeat failed -> gate stays closed and builder gets a fix round!
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "building");
+    assert_eq!(t.fix_used, 1);
+    let entries: Vec<_> = shared.lock().store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+    let specs = super::steps::specs(&cfg, &t);
+    assert!(crate::checks::passed_at(&specs, &entries, tip.as_str()).is_err(), "T15: failed repeat keeps gate closed");
+}
+
+#[tokio::test]
+async fn pr_reuse_and_unknown_recovery_and_nonblocking_reviewers_failure() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("reuse-and-25-9");
+    let repo = TestRepo::new("reuse-and-25-9");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build Reuse and 25.9");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-reuse", "a.txt", "ok\n", "feat: reuse");
+
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Reuse PR", "body": "Body." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    let chain = t.extra.get("v2_open_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let pr_id = EffectId::parse(chain["pr_create"].as_str().unwrap()).unwrap();
+    let rev_id = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    // 1. push confirms, then pr_create drops reply -> Unknown sets attention while staying `opening`.
+    {
+        let view = {
+            let core = shared.lock();
+            let at = core.clock.wall();
+            let receipt = ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() };
+            core.store
+                .conn()
+                .execute(
+                    "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, updated_at = ?3 WHERE effect_id = ?1",
+                    params![push_id.hex(), serde_json::to_string(&receipt).unwrap(), at],
+                )
+                .unwrap();
+            cviews::effect_view(core.store.conn(), push_id).unwrap().unwrap()
+        };
+        befx::on_effect(&shared, &view).await.unwrap();
+
+        let unk_view = {
+            let core = shared.lock();
+            let at = core.clock.wall();
+            core.store
+                .conn()
+                .execute("UPDATE exec_effects SET state = 'unknown', reason = 'lookup_needed', updated_at = ?2 WHERE effect_id = ?1", params![pr_id.hex(), at])
+                .unwrap();
+            cviews::effect_view(core.store.conn(), pr_id).unwrap().unwrap()
+        };
+        befx::on_effect(&shared, &unk_view).await.unwrap();
+        let core = shared.lock();
+        assert_eq!(get(&core, &d).unwrap().unwrap().phase(), "opening");
+        assert_eq!(core.build.attention.get(&d).map(|a| a.kind.as_str()), Some("effect-unknown"));
+    }
+
+    // 2. E9 lookup confirms PR with reused: true -> clears attention and opens Build!
+    {
+        let reuse_view = {
+            let core = shared.lock();
+            let at = core.clock.wall();
+            let receipt = ProviderReceipt::Pr { number: 88, url: "https://github.com/acme/api/pull/88".into(), reused: true };
+            core.store
+                .conn()
+                .execute(
+                    "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, updated_at = ?3 WHERE effect_id = ?1",
+                    params![pr_id.hex(), serde_json::to_string(&receipt).unwrap(), at],
+                )
+                .unwrap();
+            cviews::effect_view(core.store.conn(), pr_id).unwrap().unwrap()
+        };
+        befx::on_effect(&shared, &reuse_view).await.unwrap();
+        let core = shared.lock();
+        let opened = get(&core, &d).unwrap().unwrap();
+        assert_eq!(opened.state, "open");
+        assert_eq!(opened.pr_number, Some(88));
+        assert!(!core.build.attention.contains_key(&d), "confirming PR clears unknown attention");
+    }
+
+    // 3. §25.9: reviewers_request Failed sets attention, does NOT revert open PR!
+    {
+        let rev_fail = {
+            let core = shared.lock();
+            let at = core.clock.wall();
+            core.store
+                .conn()
+                .execute(
+                    "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = 'not a collaborator', updated_at = ?2 WHERE effect_id = ?1",
+                    params![rev_id.hex(), at],
+                )
+                .unwrap();
+            cviews::effect_view(core.store.conn(), rev_id).unwrap().unwrap()
+        };
+        befx::on_effect(&shared, &rev_fail).await.unwrap();
+        let core = shared.lock();
+        assert_eq!(get(&core, &d).unwrap().unwrap().state, "open");
+        assert!(core.build.attention.get(&d).is_some_and(|a| a.text.contains("not a collaborator")));
+    }
+}
+
+#[test]
+fn build_sources_pass_25_2_grep_rule() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/build");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") || path.file_name().and_then(|s| s.to_str()) == Some("v2_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let non_test = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name != "steps.rs" && name != "address.rs" {
+            assert!(!non_test.contains("git(") || !non_test.contains("&[\"push\""), "{name} must not call git push");
+            assert!(!non_test.contains("pr\", \"create"), "{name} must not call gh pr create");
+            assert!(!non_test.contains("\"-X\", \"POST\""), "{name} must not call gh api -X POST");
+        }
+    }
+}
