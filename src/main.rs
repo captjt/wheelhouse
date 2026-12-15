@@ -1260,6 +1260,67 @@ fn enc(s: &str) -> String {
     out
 }
 
+/// Register controller effect hooks and retry handlers at boot (docs/fleet-v2.md §25.8, M4r1-S12).
+/// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
+/// finds every registered controller. M4-D (`review`) and M4-E (`build`) plug in here once merged.
+fn register_effect_hooks() {
+    // M4-D (Review):
+    //   control::hooks::register("review", std::sync::Arc::new(review::EffectHandler));
+    //   control::effects::register_retry("review", std::sync::Arc::new(review::EffectHandler));
+    // M4-E (Build):
+    //   control::hooks::register("build", std::sync::Arc::new(build::EffectHandler));
+    //   control::effects::register_retry("build", std::sync::Arc::new(build::EffectHandler));
+}
+
+/// Boot the publisher before controllers start proposing effects (M4-B note N1, §25.6),
+/// then supervise its tick loop. If the hub is its own control plane (`control::role::intake`),
+/// `Publisher::boot` finishes synchronously here so `exec.publisher_authority` and the boot
+/// sweeps commit before Review or Build can propose any first-boot effect. On a supervisor
+/// restart after a panic, `control::publisher::run` boots a fresh generation.
+async fn boot_and_supervise_publisher(shared: hub::Shared) {
+    let is_control = {
+        let core = shared.lock();
+        control::role::intake(&core)
+    };
+    let initial = if is_control {
+        match control::publisher::Publisher::boot(shared.clone(), std::sync::Arc::new(control::publisher::GhCredential::new())).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                say!("publisher: failed to boot: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    supervise("the publisher", shared, move |shared| {
+        let slot = slot.clone();
+        async move {
+            let booted = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(publisher) = booted {
+                let wake = control::effects::publisher_notify();
+                let step_ms: u64 = std::env::var("WH_LOOP_STEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000).max(50);
+                loop {
+                    let is_control = {
+                        let core = shared.lock();
+                        control::role::intake(&core)
+                    };
+                    if is_control && let Err(e) = publisher.tick().await {
+                        say!("publisher: tick error: {e:#}");
+                    }
+                    tokio::select! {
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(step_ms)) => {}
+                    }
+                }
+            } else {
+                control::publisher::run(shared).await;
+            }
+        }
+    });
+}
+
 /// Run one of the hub's loops, and start it again if it panics: a bug in
 /// one loop is logged and survives, instead of silently stopping, say, the
 /// Rex mirror while the rest of the hub carries on.
@@ -1525,6 +1586,10 @@ fn serve() -> Result<()> {
         supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
+        // Register controller effect hooks and boot the publisher before
+        // Review and Build start proposing effects (M4-B note N1, §25.6).
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone()).await;
         supervise("Review", shared.clone(), review::watch::run);
         supervise("Build", shared.clone(), build::watch::run);
         supervise("logs", shared.clone(), service::trim_logs);
@@ -2462,5 +2527,77 @@ mod cli_tests {
         assert_eq!(enc("herdr:t2h"), "herdr:t2h");
         assert_eq!(enc("b&docket=D-1"), "b%26docket%3DD-1");
         assert_eq!(enc("é"), "%C3%A9");
+    }
+
+    /// M4-G (§25.6, M4-B note N1): `boot_and_supervise_publisher` boots the
+    /// publisher synchronously before controllers propose, persisting
+    /// `exec.publisher_gen` and `exec.publisher_authority` so first-boot
+    /// effects are never treated as restored. Also checks that `server::router`
+    /// serves `/api/v1/effects` and `/api/v1/lineages/{lineage}`.
+    #[tokio::test]
+    async fn publisher_boots_before_controllers_and_router_merges_m4_routes() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4g-boot-{}", control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let prev_state = std::env::var_os("WH_STATE");
+        let prev_settings = std::env::var_os("WH_SETTINGS");
+        let prev_step = std::env::var_os("WH_LOOP_STEP_MS");
+        unsafe {
+            std::env::set_var("WH_STATE", &dir.0);
+            std::env::set_var("WH_SETTINGS", &settings_file);
+            std::env::set_var("WH_LOOP_STEP_MS", "60000");
+        }
+
+        let shared = hub::Shared::new(hub::test_core());
+        // Seed control_id as `Store::open` / `control::embedded::install_booted` does.
+        {
+            let mut core = shared.lock();
+            core.store.meta_set(control::store::META_CONTROL, "c9f0f895fb98ab9159f51fd0297e236d").unwrap();
+            core.store.meta_set(control::store::META_AUTHORITY, "1").unwrap();
+        }
+
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone()).await;
+
+        // Immediately on return (before any controller runs), generation == 1 and
+        // publisher_authority == 1 are already committed.
+        {
+            let core = shared.lock();
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_GEN).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_AUTHORITY).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_RESTORED_AT).unwrap(), None);
+        }
+
+        // Router serves both merged M4 route modules.
+        let app = server::router(shared.clone());
+        let res = app.clone().oneshot(Request::builder().uri("/api/v1/effects").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["effects"], json!([]));
+
+        let res = app.oneshot(Request::builder().uri("/api/v1/lineages/build:D-99").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("WH_STATE", v),
+                None => std::env::remove_var("WH_STATE"),
+            }
+            match prev_settings {
+                Some(v) => std::env::set_var("WH_SETTINGS", v),
+                None => std::env::remove_var("WH_SETTINGS"),
+            }
+            match prev_step {
+                Some(v) => std::env::set_var("WH_LOOP_STEP_MS", v),
+                None => std::env::remove_var("WH_LOOP_STEP_MS"),
+            }
+        }
     }
 }
