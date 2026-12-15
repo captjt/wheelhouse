@@ -2177,7 +2177,8 @@ async fn blob_get(
                 // SQLite `substr(blob, start_1_based, length)` slices directly in storage without loading the whole blob.
                 let len = (end - start + 1) as i64;
                 let offset = (start + 1) as i64;
-                let Some(slice) = c.query_row("SELECT substr(bytes, ?2, ?3) FROM blobs WHERE digest = ?1", params![hex, offset, len], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                let Some(slice) = c.query_row("SELECT substr(bytes, ?2, ?3) FROM blobs WHERE digest = ?1", params![hex, offset, len], |r| r.get::<_, Vec<u8>>(0)).optional()?
+                else {
                     return Ok(BlobRead::Missing);
                 };
                 Ok(BlobRead::Partial { start, end, total, slice })
@@ -2231,7 +2232,14 @@ enum PutTarget {
 /// Check PUT authorization (§26.5): live attempt, ended within `blob_grace`,
 /// lineage's current home uploading its latest checkpoint's blobs with no time
 /// limit, or lineage's current home uploading `check_output` with a valid `head`.
-fn authorize_blob_put(core: &crate::hub::Core, worker: WorkerId, q: &BlobPutQuery, purpose: &str, digest: &Digest, manifest_body: Option<&[u8]>) -> std::result::Result<PutTarget, Response> {
+fn authorize_blob_put(
+    core: &crate::hub::Core,
+    worker: WorkerId,
+    q: &BlobPutQuery,
+    purpose: &str,
+    digest: &Digest,
+    manifest_body: Option<&[u8]>,
+) -> std::result::Result<PutTarget, Response> {
     let c = core.store.conn();
     if purpose == "check_output" && q.lineage.is_some() {
         let lineage = q.lineage.as_deref().unwrap_or_default();

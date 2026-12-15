@@ -283,7 +283,19 @@ impl Harness {
             then_deliver: None,
             token: false,
         };
-        self.apply(Command::Activate(Activate { attempt: s.a, activation, binding: s.binding, generation: 1, intent_revision: 3, ttl_ms, launch, results: vec![], docket: None, lineage_generation: None })).await;
+        self.apply(Command::Activate(Activate {
+            attempt: s.a,
+            activation,
+            binding: s.binding,
+            generation: 1,
+            intent_revision: 3,
+            ttl_ms,
+            launch,
+            results: vec![],
+            docket: None,
+            lineage_generation: None,
+        }))
+        .await;
         activation
     }
     fn sleep_bin(&self) -> PathBuf {
@@ -1160,7 +1172,18 @@ async fn a_worker_restart_keeps_a_live_wrapper_and_its_launch() {
     assert!(w2.read(|t| t.latest_launch(s.binding)).unwrap().unwrap().void.is_none(), "its wrapper is alive: kept");
     // Activated on the new boot, consumed by the poll; polled again: the same Launch.
     let launch = Launch { argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false };
-    let act = Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None };
+    let act = Activate {
+        attempt: s.a,
+        activation: ActivationId(random_id()),
+        binding: s.binding,
+        generation: 1,
+        intent_revision: 3,
+        ttl_ms: 60_000,
+        launch,
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
+    };
     w2.tx(|t| t.put_activation(h.control, &act, w2.boot, w2.mono_ms() + 60_000)).unwrap();
     let first = w2.try_activate(s.correlation).await.unwrap().unwrap();
     let w3 = Worker::open(&dir, h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
@@ -1815,8 +1838,19 @@ async fn r2_c3_an_exec_that_fails_before_admission_ends_the_launch() {
         then_deliver: None,
         token: false,
     };
-    h.apply(Command::Activate(Activate { attempt: s.a, activation: ActivationId(random_id()), binding: s.binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None }))
-        .await;
+    h.apply(Command::Activate(Activate {
+        attempt: s.a,
+        activation: ActivationId(random_id()),
+        binding: s.binding,
+        generation: 1,
+        intent_revision: 3,
+        ttl_ms: 60_000,
+        launch,
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
+    }))
+    .await;
     h.eventually("the launch ends", async || h.kinds(s.a).iter().any(|k| k == "not_admitted")).await;
     let last = h.events(s.a).last().cloned().unwrap();
     assert_eq!((last["type"].as_str(), last["reason"].as_str()), (Some("not_admitted"), Some("exec_failed")));
@@ -2679,8 +2713,16 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None }))
-        .await;
+    h.apply(Command::Prepare(Prepare {
+        offer,
+        attempt: a,
+        source: Some(CodeSource::LocalClone { repo: "acme/api".into() }),
+        inputs: vec![],
+        lease_ms: 120_000,
+        checkpoint: None,
+        lineage_generation: None,
+    }))
+    .await;
     h.until("the worktree is prepared", || h.kinds(a).iter().any(|k| k == "prepared" || k == "prepare_failed")).await;
     let wt = h.w.ws_path(a);
     let prepared = h.events(a).into_iter().find(|e| e["type"] == "prepared").expect("prepared");
@@ -2690,7 +2732,19 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     h.registered(&s).await;
     let out = root.0.join("agent.out");
     let launch = Launch { argv: h.agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
-    h.apply(Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch, results: vec![], docket: None, lineage_generation: None })).await;
+    h.apply(Command::Activate(Activate {
+        attempt: a,
+        activation: ActivationId(random_id()),
+        binding,
+        generation: 1,
+        intent_revision: 3,
+        ttl_ms: 60_000,
+        launch,
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
+    }))
+    .await;
     h.until("the agent runs", || out.is_file()).await;
     let line = std::fs::read_to_string(&out).unwrap();
     let real = wt.canonicalize().unwrap();

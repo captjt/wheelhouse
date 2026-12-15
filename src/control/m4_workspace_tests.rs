@@ -457,7 +457,15 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 2,
                 Lane::Run,
                 Some(a_full),
-                Command::Prepare(wire::Prepare { offer: offer_full, attempt: a_full, source: Some(full_src), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
+                Command::Prepare(wire::Prepare {
+                    offer: offer_full,
+                    attempt: a_full,
+                    source: Some(full_src),
+                    inputs: vec![],
+                    lease_ms: 60_000,
+                    checkpoint: None,
+                    lineage_generation: None,
+                }),
             ),
         )
         .await
@@ -501,7 +509,15 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 5,
                 Lane::Run,
                 Some(a_thin),
-                Command::Prepare(wire::Prepare { offer: offer_thin, attempt: a_thin, source: Some(thin_src.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
+                Command::Prepare(wire::Prepare {
+                    offer: offer_thin,
+                    attempt: a_thin,
+                    source: Some(thin_src.clone()),
+                    inputs: vec![],
+                    lease_ms: 60_000,
+                    checkpoint: None,
+                    lineage_generation: None,
+                }),
             ),
         )
         .await
@@ -547,7 +563,15 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                 4,
                 Lane::Run,
                 Some(a_miss),
-                Command::Prepare(wire::Prepare { offer: offer_miss, attempt: a_miss, source: Some(thin_src), inputs: vec![], lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
+                Command::Prepare(wire::Prepare {
+                    offer: offer_miss,
+                    attempt: a_miss,
+                    source: Some(thin_src),
+                    inputs: vec![],
+                    lease_ms: 60_000,
+                    checkpoint: None,
+                    lineage_generation: None,
+                }),
             ),
         )
         .await
@@ -667,7 +691,15 @@ async fn m4_inputs_valid_purposes_and_invalid_refused_a6r() {
             2,
             Lane::Run,
             Some(a),
-            Command::Prepare(wire::Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs, lease_ms: 60_000, checkpoint: None, lineage_generation: None }),
+            Command::Prepare(wire::Prepare {
+                offer,
+                attempt: a,
+                source: Some(CodeSource::LocalClone { repo: "acme/api".into() }),
+                inputs,
+                lease_ms: 60_000,
+                checkpoint: None,
+                lineage_generation: None,
+            }),
         ),
     )
     .await
@@ -950,8 +982,15 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
         .unwrap();
         c.execute("UPDATE exec_runs SET status = 'placing', current_n = 1 WHERE run_id = ?1", [run2.hex()]).unwrap();
         // Record Prepare in outbox so A5 sees `checkpoint: Some(cp_digest)`!
-        let prep_cmd =
-            Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip.clone()), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()), lineage_generation: Some(2) });
+        let prep_cmd = Command::Prepare(wire::Prepare {
+            offer: offer2,
+            attempt: me2,
+            source: Some(full_tip.clone()),
+            inputs: vec![],
+            lease_ms: 60_000,
+            checkpoint: Some(cp_digest.clone()),
+            lineage_generation: Some(2),
+        });
         cs::outbox_push(c, &cs::worker_principal(studio_id), Lane::Run, Some(me2), Some(1), prep_cmd, &at).unwrap();
         (run2, me2, offer2)
     };
@@ -987,7 +1026,15 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
                 2,
                 Lane::Run,
                 Some(me2),
-                Command::Prepare(wire::Prepare { offer: offer2, attempt: me2, source: Some(full_tip), inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_digest.clone()), lineage_generation: Some(2) }),
+                Command::Prepare(wire::Prepare {
+                    offer: offer2,
+                    attempt: me2,
+                    source: Some(full_tip),
+                    inputs: vec![],
+                    lease_ms: 60_000,
+                    checkpoint: Some(cp_digest.clone()),
+                    lineage_generation: Some(2),
+                }),
             ),
         )
         .await
@@ -1114,8 +1161,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
     };
 
     // 1. Blocked handoff: old writer still active -> LineageBusy (409).
-    let busy_err =
-        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap_err();
+    let busy_err = lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap_err();
     assert_eq!(busy_err.code, ErrorCode::InvalidState, "active writer blocks move: {}", busy_err.message);
     assert!(busy_err.message.contains("active") || busy_err.message.contains("writer") || busy_err.message.contains("attempt"), "unexpected busy message: {}", busy_err.message);
 
@@ -1124,8 +1170,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         let core = shared.lock();
         core.store.conn().execute("UPDATE exec_attempts SET phase = 'ended', outcome = 'exited' WHERE run_id = ?1 AND n = 1", [run1.hex()]).unwrap();
     }
-    let moved =
-        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap();
+    let moved = lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap();
     assert_eq!((moved.state, moved.generation), (LineageState::Moving, 2));
     assert_eq!(lineages::get(shared.lock().store.conn(), "build:D-41").unwrap().unwrap().prev_worker, Some(mbp_id));
 
@@ -1301,7 +1346,15 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
             Lane::Run,
             Some(me_mm),
             Some(1),
-            Command::Prepare(wire::Prepare { offer: offer_mm, attempt: me_mm, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: Some(cp_good.clone()), lineage_generation: Some(2) }),
+            Command::Prepare(wire::Prepare {
+                offer: offer_mm,
+                attempt: me_mm,
+                source: None,
+                inputs: vec![],
+                lease_ms: 60_000,
+                checkpoint: Some(cp_good.clone()),
+                lineage_generation: Some(2),
+            }),
             &at,
         )
         .unwrap();
@@ -2475,11 +2528,8 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
             })
             .unwrap();
         dispatch::drive(&mut core).unwrap();
-        let prep_raw: String = core
-            .store
-            .conn()
-            .query_row("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = 1 AND body LIKE '%\"type\":\"prepare\"%'", [run_move.hex()], |r| r.get(0))
-            .unwrap();
+        let prep_raw: String =
+            core.store.conn().query_row("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = 1 AND body LIKE '%\"type\":\"prepare\"%'", [run_move.hex()], |r| r.get(0)).unwrap();
         let wc: WireCommand = serde_json::from_str(&prep_raw).unwrap();
         let Command::Prepare(p) = wc.body else { panic!("expected Prepare after restart") };
         assert_eq!(p.checkpoint, Some(cp_d), "Prepare after lineage.move crash carries restored checkpoint");
@@ -2548,10 +2598,8 @@ fn probe_p1_symlink_chain_does_not_escape_worktree_in_apply_and_verify() {
 
     let entries: Vec<(&str, u32, &[u8])> = vec![("sub/b", 0o120000, b".."), ("sub/c", 0o120000, b"b/.."), ("sub/c/escaped.txt", 0o100644, b"pwned\n")];
     let tar = wcp::pack(entries.iter().map(|(p, m, b)| (*p, *m, *b))).unwrap();
-    let mut dirty: Vec<FileChange> = entries
-        .iter()
-        .map(|(p, m, b)| FileChange::Write { path: p.to_string(), mode: *m, digest: Digest::of(b), bytes: b.len() as u64, untracked: true })
-        .collect();
+    let mut dirty: Vec<FileChange> =
+        entries.iter().map(|(p, m, b)| FileChange::Write { path: p.to_string(), mode: *m, digest: Digest::of(b), bytes: b.len() as u64, untracked: true }).collect();
     dirty.push(FileChange::Delete { path: "sub/c/victim_file.txt".into() });
     let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
     let cp = Checkpoint {
@@ -2602,7 +2650,17 @@ async fn probe_p2_cross_lineage_checkpoint_is_refused_and_leaves_pointer_unchang
         for (me, key_s) in [(me_a, "git:acme/api:writable:build:D-A"), (me_b, "git:acme/api:writable:build:D-B")] {
             cs::insert_attempt(
                 c,
-                &cs::NewAttempt { run_id: me.run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some(key_s), placement: None, at: &at },
+                &cs::NewAttempt {
+                    run_id: me.run,
+                    n: 1,
+                    worker_id: w_id,
+                    kind: AttemptKind::Remote,
+                    phase: AttemptPhase::Running,
+                    offer_id: Some(OfferId(cs::new_id())),
+                    workspace_key: Some(key_s),
+                    placement: None,
+                    at: &at,
+                },
             )
             .unwrap();
         }
@@ -2676,7 +2734,17 @@ async fn probe_p3_stale_generation_checkpoint_never_moves_pointer() {
         let c = core.store.conn();
         cs::insert_attempt(
             c,
-            &cs::NewAttempt { run_id: run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-P3"), placement: None, at: &at },
+            &cs::NewAttempt {
+                run_id: run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-P3"),
+                placement: None,
+                at: &at,
+            },
         )
         .unwrap();
         lineages::on_a5(c, "build:D-P3", w_id, me, false, &at).unwrap();
@@ -2740,7 +2808,17 @@ async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
         let at = core.clock.wall();
         cs::insert_attempt(
             core.store.conn(),
-            &cs::NewAttempt { run_id: run, n: 1, worker_id: other, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-P4"), placement: None, at: &at },
+            &cs::NewAttempt {
+                run_id: run,
+                n: 1,
+                worker_id: other,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-P4"),
+                placement: None,
+                at: &at,
+            },
         )
         .unwrap();
         AttemptRef { run, n: 1 }
@@ -2759,6 +2837,7 @@ async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
 /// inside `commit_move`, records `command_id` in the same transaction so two
 /// concurrent identical commands make one move, and never revives an `ended` lineage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
 async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands() {
     let git = GitFixture::new("b3");
     let shared = hub();
@@ -2776,7 +2855,17 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
         let c = core.store.conn();
         cs::insert_attempt(
             c,
-            &cs::NewAttempt { run_id: run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Ended, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-B3"), placement: None, at: &at },
+            &cs::NewAttempt {
+                run_id: run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Ended,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-B3"),
+                placement: None,
+                at: &at,
+            },
         )
         .unwrap();
         lineages::on_a5(c, "build:D-B3", w_id, me1, false, &at).unwrap();
@@ -2787,7 +2876,12 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
         &shared,
         &bsettings,
         "build:D-B3",
-        &RestoreBranchReq { branch: Some("main".into()), accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), expected_revision: None, reason: "must fail live".into() },
+        &RestoreBranchReq {
+            branch: Some("main".into()),
+            accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }),
+            expected_revision: None,
+            reason: "must fail live".into(),
+        },
     )
     .await;
     assert!(live_err.is_err(), "restore_from_branch on a live lineage must be refused");
@@ -2798,7 +2892,10 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
         let at = core.clock.wall();
         core.store
             .write(|tx| {
-                tx.conn().execute("UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'", [&at])?;
+                tx.conn().execute(
+                    "UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'",
+                    [&at],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -2812,7 +2909,12 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
             &shared_c,
             &bsettings_c,
             "build:D-B3",
-            &RestoreBranchReq { branch: Some("main".into()), accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), expected_revision: None, reason: "raced with home".into() },
+            &RestoreBranchReq {
+                branch: Some("main".into()),
+                accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }),
+                expected_revision: None,
+                reason: "raced with home".into(),
+            },
         )
         .await
     });
@@ -2834,7 +2936,10 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
         let at = core.clock.wall();
         core.store
             .write(|tx| {
-                tx.conn().execute("UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'", [&at])?;
+                tx.conn().execute(
+                    "UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'",
+                    [&at],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -2910,10 +3015,7 @@ async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_
             launch: Some(wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp/wt".into(), then_deliver: None, token: false }),
             ..Policy::default()
         };
-        policy.rest.insert(
-            "results".into(),
-            json!([{"name": "built", "files": ["out.txt"], "marker": {"file": "DONE", "prefix": "DONE"}, "required": true}]),
-        );
+        policy.rest.insert("results".into(), json!([{"name": "built", "files": ["out.txt"], "marker": {"file": "DONE", "prefix": "DONE"}, "required": true}]));
         let run_id = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-open1".into()), policy);
         let me = AttemptRef { run: run_id, n: 1 };
         let at = core.clock.wall();
@@ -2987,11 +3089,314 @@ async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_
         intent_revision: 1,
         ttl_ms: 60_000,
         launch: wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
-        results: vec![ResultSpec { name: "built".into(), files: vec!["out.txt".into()], marker: crate::execution::spec::Marker { file: "DONE".into(), prefix: "DONE".into() }, required: true, bundle: false }],
+        results: vec![ResultSpec {
+            name: "built".into(),
+            files: vec!["out.txt".into()],
+            marker: crate::execution::spec::Marker { file: "DONE".into(), prefix: "DONE".into() },
+            required: true,
+            bundle: false,
+        }],
         docket: Some("D-open1".into()),
         lineage_generation: Some(7),
     };
     w.apply(control, &wire_cmd(1, Lane::Control, Some(me), Command::Activate(refused_act))).await.unwrap();
     assert!(worker::results::load_watch(&w, control, me).unwrap().is_none(), "refused Activate must not save result watch");
     let _ = w_id;
+}
+
+/// Round 1 review SF1..SF12 and Nits regressions:
+/// - SF1: retryable PrepareFailed (RevisionUnavailable) on restore does not park;
+/// - SF3: Finish for unknown generation answers CommandRejected;
+/// - SF5: chunked uploads cap open sessions per worker and charge quota per chunk;
+/// - SF7: Results marks finished on admit ack (`on_acks`) and forgets on end;
+/// - SF9: step-2 park lifts when verified checkpoint advances pointer while home is online;
+/// - SF10: `on_a5` ignores `Ended` and `lineage_demand_fields` refuses `Ended`;
+/// - SF12: row 11 requires `checkpoints.v1` for moving lineage; `Refresh` uses `Lane::Run`;
+/// - Nits: `check_output` validates `head`, `wj_results` A->B->A is v3, `cut_bundle` uses
+///   `refs/wh/cut/*` and cleans up, `lineage_dir` encodes `/`, `all_required_admitted` true
+///   when no required results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_should_fix_and_nits_regressions() {
+    let git = GitFixture::new("r1sf");
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+
+    // Nit: `cut_bundle` uses private `refs/wh/cut/*`, never moves `refs/heads/*`, and cleans up.
+    let head_before = git_in(&git.clone, &git.env, &["rev-parse", "refs/heads/main"]);
+    let (_, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/main").unwrap();
+    let only_ref = refs.keys().next().unwrap();
+    assert!(only_ref.starts_with("refs/wh/cut/"), "cut_bundle must use refs/wh/cut/*, got {only_ref}");
+    assert_eq!(git_in(&git.clone, &git.env, &["rev-parse", "refs/heads/main"]), head_before);
+    let leftover = git_in(&git.clone, &git.env, &["for-each-ref", "refs/wh/cut/"]);
+    assert!(leftover.trim().is_empty(), "private cut ref must be cleaned up: {leftover}");
+
+    // Nit: `wj_results` versions by sequence (A -> B -> A becomes v3, unchanged A stays v3).
+    {
+        let w = standin_worker(&git.root.join("w-seq"), "seq", None, git.env.clone(), &shared);
+        let control = ControlId(random_id());
+        let me = AttemptRef { run: RunId(random_id()), n: 1 };
+        let (v1, s1) = w.tx(|t| t.record_result(control, me, "draft", "digest-A")).unwrap();
+        assert_eq!((v1, s1), (1, false));
+        w.tx(|t| t.mark_result_sent(control, me, "draft", 1)).unwrap();
+        let (v1_again, s1_again) = w.tx(|t| t.record_result(control, me, "draft", "digest-A")).unwrap();
+        assert_eq!((v1_again, s1_again), (1, true));
+        let (v2, s2) = w.tx(|t| t.record_result(control, me, "draft", "digest-B")).unwrap();
+        assert_eq!((v2, s2), (2, false));
+        let (v3, s3) = w.tx(|t| t.record_result(control, me, "draft", "digest-A")).unwrap();
+        assert_eq!((v3, s3), (3, false), "A -> B -> A must allocate v3");
+
+        // Nit: `lineage_dir` encodes `/` so lineage names cannot nest.
+        let p = w.lineage_dir("wh/D-40", 2);
+        let parent_name = p.parent().unwrap().file_name().unwrap().to_string_lossy();
+        assert_eq!(parent_name, "wh%2FD-40", "slash in lineage name must be encoded: {}", p.display());
+
+        // SF3: `Finish` for a generation with no launch answers `CommandRejected`.
+        let fin_cmd = wire_cmd(1, Lane::Control, Some(me), Command::Finish(wire::Finish { attempt: me, generation: 9 }));
+        w.apply(control, &fin_cmd).await.unwrap();
+        let evs = w.journal(|j| j.unacked(control)).unwrap();
+        assert!(
+            evs.iter().any(|e| matches!(serde_json::from_str::<EventBody>(&e.bytes), Ok(EventBody::CommandRejected { command, .. }) if command == fin_cmd.command)),
+            "Finish with no matching launch must emit CommandRejected"
+        );
+
+        // SF7: `Results` waits for admit ack (`on_acks`), then forgets on end.
+        w.results_handle().mark_awaiting_ack(control, me, 3);
+        assert!(!w.results_handle().finished(me));
+        w.results_handle().on_acks(control, &[wire::StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 2 }]);
+        assert!(!w.results_handle().finished(me), "ack below target seq must not mark finished");
+        w.results_handle().on_acks(control, &[wire::StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 3 }]);
+        assert!(w.results_handle().finished(me), "ack at target seq must mark finished");
+        w.results_handle().forget(me);
+        assert!(!w.results_handle().finished(me), "forget must clear finished state");
+    }
+
+    // SF1, SF9, SF10, SF12, and Nit `all_required_admitted`:
+    let home_caller = Caller::new(&shared, "home", Key::generate("test"));
+    let mut home_reg = home_caller.register_body(BootId(random_id()), "host-home");
+    home_reg.minor_max = 1;
+    if let Some(caps) = home_reg.capabilities.as_mut() {
+        caps.features = full_features();
+        caps.workspace.modes = [IsolationMode::Writable].into();
+        caps.workspace.bundles = true;
+    }
+    let (st_home, _, _) = send(&shared, home_caller.request("POST", "/worker/v1/register", &serde_json::to_vec(&home_reg).unwrap())).await;
+    assert_eq!(st_home, StatusCode::OK);
+    let w1 = home_caller.worker;
+    let (w_no_cp, run_mv, me_mv, run_park, me_park) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let k2 = Key::generate("test");
+        let mut no_cp = full_features();
+        no_cp.remove("checkpoints.v1");
+        let w_no_cp = register_worker_caps(&mut core, "nocp", &k2, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, no_cp);
+
+        // Nit: `all_required_admitted` returns true when a run has no required results.
+        let run_noreq = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &git.c1, None, None, Policy::default());
+        let row_noreq = cs::run(core.store.conn(), run_noreq).unwrap().unwrap();
+        assert!(results::all_required_admitted(core.store.conn(), &row_noreq, AttemptRef { run: run_noreq, n: 1 }).unwrap());
+
+        // SF1: PrepareFailed(RevisionUnavailable) on a restore leaves lineage `Moving` (does not park).
+        let run_mv = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-sf1".into()), Policy::default());
+        let me_mv = AttemptRef { run: run_mv, n: 1 };
+        let at = core.clock.wall();
+        let cp_stub = Digest::of(b"cp-sf1");
+        core.store
+            .write(|tx| {
+                let c = tx.conn();
+                c.execute(
+                    "UPDATE exec_lineages SET state = 'moving', worker_id = NULL, prev_worker = ?1, generation = 2, checkpoint = ?2 WHERE lineage = 'build:D-sf1'",
+                    params![w1.hex(), cp_stub.as_str()],
+                )?;
+                cs::insert_attempt(
+                    c,
+                    &cs::NewAttempt {
+                        run_id: run_mv,
+                        n: 1,
+                        worker_id: w1,
+                        kind: AttemptKind::Remote,
+                        phase: AttemptPhase::Preparing,
+                        offer_id: Some(OfferId(cs::new_id())),
+                        workspace_key: Some("git:acme/api:writable:build:D-sf1"),
+                        placement: None,
+                        at: &at,
+                    },
+                )?;
+                c.execute("UPDATE exec_runs SET status = 'running', current_n = 1 WHERE run_id = ?1", [run_mv.hex()])?;
+                let prep = Command::Prepare(wire::Prepare {
+                    offer: OfferId(cs::new_id()),
+                    attempt: me_mv,
+                    source: None,
+                    inputs: vec![],
+                    lease_ms: 60_000,
+                    checkpoint: Some(cp_stub.clone()),
+                    lineage_generation: Some(2),
+                });
+                cs::outbox_push(c, &cs::worker_principal(w1), Lane::Run, Some(me_mv), Some(1), prep, &at)?;
+                Ok(())
+            })
+            .unwrap();
+        let p = Principal::Worker { worker: w1, enrollment: 1 };
+        let ev = wire_event(
+            Stream::Attempt { attempt: me_mv },
+            1,
+            &EventBody::PrepareFailed { reason: ReasonCode::RevisionUnavailable, permanent: false, detail: "thin base missing".into() },
+        );
+        admit::batch(&mut core, &p, &[ev]).unwrap();
+        let lin_after = lineages::get(core.store.conn(), "build:D-sf1").unwrap().unwrap();
+        assert_eq!(lin_after.state, LineageState::Moving, "RevisionUnavailable on restore must not park lineage");
+
+        // SF12: row 11 rejects worker lacking `checkpoints.v1` when lineage is `moving`.
+        let f = dispatch::facts(&core);
+        let (mut snap, _) = dispatch::snapshot_on(core.store.conn(), &f, &dispatch::Settings::last()).unwrap();
+        for w in &mut snap.workers {
+            w.reachable = true;
+        }
+        let spec_mv = cs::run(core.store.conn(), run_mv).unwrap().unwrap().spec().unwrap();
+        let (lh, le, lp, lm) = dispatch::lineage_demand_fields(core.store.conn(), Some("git:acme/api:writable:build:D-sf1")).unwrap();
+        let dem = Demand {
+            run: run_mv,
+            revision: 1,
+            docket: docket.clone(),
+            spec: spec_mv,
+            project: ProjectKey("acme/api".into()),
+            queue_seq: 1,
+            waited_ms: 0,
+            origin: None,
+            lineage_home: lh,
+            lineage_exclude: le,
+            lineage_parked: lp,
+            lineage_moving: lm,
+            needs: BTreeSet::new(),
+            declined: vec![],
+            writer_key: Some("git:acme/api:writable:build:D-sf1".into()),
+        };
+        let exp = scheduler::preview(&snap, &dem, &Fair::default());
+        let nocp_cand = exp.candidates.iter().find(|c| c.worker == Some(w_no_cp)).unwrap();
+        assert!(nocp_cand.reasons.contains(&ReasonCode::MissingFeature), "worker lacking checkpoints.v1 must fail row 11 for moving lineage: {:?}", nocp_cand.reasons);
+
+        // SF9: step-2 parked lineage lifts back to `live` when a verified checkpoint moves pointer while home is online.
+        let run_park = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-sf9".into()), Policy::default());
+        let me_park = AttemptRef { run: run_park, n: 1 };
+        core.store
+            .write(|tx| {
+                let c = tx.conn();
+                cs::insert_attempt(
+                    c,
+                    &cs::NewAttempt {
+                        run_id: run_park,
+                        n: 1,
+                        worker_id: w1,
+                        kind: AttemptKind::Remote,
+                        phase: AttemptPhase::Ended,
+                        offer_id: Some(OfferId(cs::new_id())),
+                        workspace_key: Some("git:acme/api:writable:build:D-sf9"),
+                        placement: None,
+                        at: &at,
+                    },
+                )?;
+                lineages::on_a5(c, "build:D-sf9", w1, me_park, false, &at)?;
+                lineages::on_a11(c, "build:D-sf9", me_park, &at)?;
+                c.execute("UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete' WHERE lineage = 'build:D-sf9'", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // SF10: `on_a5` never revives/stamps an `Ended` lineage, and `lineage_demand_fields` refuses `Ended`.
+        let _ = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-sf10".into()), Policy::default());
+        lineages::end(&mut core, "build:D-sf10").unwrap();
+        let seq = lineages::on_a5(core.store.conn(), "build:D-sf10", w1, me_mv, true, &at).unwrap();
+        assert_eq!(seq, 0, "on_a5 must not stamp an ended lineage");
+        assert_eq!(lineages::get(core.store.conn(), "build:D-sf10").unwrap().unwrap().state, LineageState::Ended);
+        let (_, _, lp_ended, _) = dispatch::lineage_demand_fields(core.store.conn(), Some("git:acme/api:writable:build:D-sf10")).unwrap();
+        assert!(lp_ended.is_some(), "Ended lineage must fail row 11 for every candidate");
+
+        (w_no_cp, run_mv, me_mv, run_park, me_park)
+    };
+    let _ = (w_no_cp, run_mv, run_park);
+
+    // Finish SF9 proof: verify a real checkpoint for `build:D-sf9` while home `w1` is online -> lifts `parked -> live`!
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/wh/D-sf9").unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    let cp9 = Checkpoint {
+        v: 1,
+        lineage: "build:D-sf9".into(),
+        generation: 1,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: git.c2.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![],
+        files: None,
+        excluded: vec![],
+        tree,
+        creator: me_park,
+        worker: w1,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let cp9_raw = serde_json::to_vec(&cp9).unwrap();
+    let cp9_d = Digest::of(&cp9_raw);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(cp9_d.hex(), &cp9_raw, &at)?;
+                let (d, _) = checkpoints::take(tx, w1, me_park, &cp9_d, &at)?;
+                assert_eq!(d, Disposition::Admitted);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let vout = checkpoints::verify_with(&shared, &bsettings, &cp9_d).await.unwrap();
+    assert_eq!(vout, checkpoints::VerifyOutcome::Verified { pointer_moved: true });
+    let lin9 = lineages::get(shared.lock().store.conn(), "build:D-sf9").unwrap().unwrap();
+    assert_eq!(lin9.state, LineageState::Live, "step-2 park must lift when verified checkpoint moves pointer while home is online");
+
+    // SF5 & Nit (`check_output` validates `head` + bounded chunk sessions per worker):
+    let caller = Caller::new(&shared, "chunker", laptop_key());
+    let mut reg = caller.register_body(BootId(random_id()), "host-chunker");
+    reg.minor_max = 1;
+    let (st, _, _) = send(&shared, caller.request("POST", "/worker/v1/register", &serde_json::to_vec(&reg).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let me_c = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-chk".into()), Policy::default());
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: run,
+                n: 1,
+                worker_id: caller.worker,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-chk"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        c.execute("UPDATE exec_lineages SET worker_id = ?1 WHERE lineage = 'build:D-chk'", [caller.worker.hex()]).unwrap();
+        AttemptRef { run, n: 1 }
+    };
+    // Nit: `check_output` with invalid/missing `head` is refused 400.
+    let bd = Digest::of(b"out");
+    let (st_bad_head, _, _) =
+        send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{bd}?lineage=build:D-chk&generation=1&head=not-a-sha&purpose=check_output"), b"out")).await;
+    assert_eq!(st_bad_head, StatusCode::BAD_REQUEST, "invalid check_output head must be refused 400");
+
+    // SF5: opening more than `MAX_CHUNK_SESSIONS_PER_WORKER` (4) chunked uploads is refused (429).
+    for i in 0..crate::control::worker_api::MAX_CHUNK_SESSIONS_PER_WORKER {
+        let d_i = Digest::of(format!("full-blob-{i}").as_bytes());
+        let (st_c, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_i}/chunks/0?total=2&attempt={me_c}&purpose=return_bundle"), b"part0")).await;
+        assert_eq!(st_c, StatusCode::ACCEPTED, "session {i} must open");
+    }
+    let d_over = Digest::of(b"full-blob-overflow");
+    let (st_over, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_over}/chunks/0?total=2&attempt={me_c}&purpose=return_bundle"), b"part0")).await;
+    assert_eq!(st_over, StatusCode::TOO_MANY_REQUESTS, "exceeding MAX_CHUNK_SESSIONS_PER_WORKER must be refused");
+    let _ = me_mv;
 }

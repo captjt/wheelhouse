@@ -586,9 +586,16 @@ impl Worker {
         self.journal(|j| Ok(j.path().parent().map(|d| d.join(LINEAGES)))).ok().flatten().unwrap_or_default()
     }
 
-    /// `<WH_STATE>/worker/lineages/<lineage>/<generation>` (§26.4, M4r1-S4).
+    /// Encode a lineage name for a single path segment (`/` -> `%2F`, `%` -> `%25`)
+    /// so lineage paths never nest (r1-Nit).
+    pub fn encode_lineage_segment(lineage: &str) -> String {
+        lineage.replace('%', "%25").replace('/', "%2F")
+    }
+
+    /// `<WH_STATE>/worker/lineages/<encoded-lineage>/<generation>` (§26.4, M4r1-S4, r1-Nit).
+    /// Exported for M4-F (`worker::checks`).
     pub fn lineage_dir(&self, lineage: &str, generation: u32) -> PathBuf {
-        self.lineages_root().join(lineage).join(generation.to_string())
+        self.lineages_root().join(Self::encode_lineage_segment(lineage)).join(generation.to_string())
     }
 
     /// `<WH_STATE>/worker/bundle-cache/<owner>/<name>.git`: bare repo cache for full bundles.
@@ -616,12 +623,9 @@ impl Worker {
             let Some(rest) = k.strip_prefix(META_PREFIX) else { continue };
             let mut parts = rest.splitn(3, '.');
             let (Some(c_s), Some(r_s), Some(n_s)) = (parts.next(), parts.next(), parts.next()) else { continue };
-            let (Ok(cid), Ok(rid), Ok(n), Ok(meta)) = (
-                crate::execution::ids::Id128::parse(c_s),
-                crate::execution::ids::RunId::parse(r_s),
-                n_s.parse::<u32>(),
-                serde_json::from_str::<AttemptWorkspaceMeta>(&v),
-            ) else {
+            let (Ok(cid), Ok(rid), Ok(n), Ok(meta)) =
+                (crate::execution::ids::Id128::parse(c_s), crate::execution::ids::RunId::parse(r_s), n_s.parse::<u32>(), serde_json::from_str::<AttemptWorkspaceMeta>(&v))
+            else {
                 continue;
             };
             out.push((ControlId(cid), AttemptRef { run: rid, n }, meta));
@@ -762,8 +766,7 @@ impl Worker {
             std::fs::create_dir_all(&run_dir).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("creating {}: {e}", run_dir.display())))?;
         }
         for inp in inputs {
-            let bytes =
-                self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
+            let bytes = self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
             if bytes.len() as u64 != inp.bytes || crate::execution::ids::Digest::of(&bytes) != inp.digest {
                 return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
             }
@@ -776,10 +779,10 @@ impl Worker {
                 (run_dir.as_path(), rel)
             };
             let dest = super::checkpoint::ensure_no_symlink_ancestors(root, &rel, true).map_err(|r| Refusal::new(ReasonCode::InvalidInput, true, r.detail))?;
-            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if meta.file_type().is_symlink() || meta.is_dir() {
-                    return Err(Refusal::new(ReasonCode::InvalidInput, true, format!("input target {} is a symlink or directory", rel.display())));
-                }
+            if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                && (meta.file_type().is_symlink() || meta.is_dir())
+            {
+                return Err(Refusal::new(ReasonCode::InvalidInput, true, format!("input target {} is a symlink or directory", rel.display())));
             }
             std::fs::write(&dest, &bytes).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("writing {}: {e}", dest.display())))?;
         }
@@ -1216,10 +1219,7 @@ impl Worker {
     /// Prepare a `writable` lineage on its existing home worker (or first attempt):
     /// reuses `<lineages>/<lineage>/<gen>` if already present, else creates it at `head`.
     async fn prepare_writable_live(&self, req: &GitPrepareReq, lin: &str, source: Option<&CodeSource>) -> std::result::Result<PreparedOutcome, Refusal> {
-        let generation: u32 = req
-            .lineage_generation
-            .or_else(|| self.journal(|j| j.meta(&lineage_gen_key(lin))).ok().flatten().and_then(|s| s.parse().ok()))
-            .unwrap_or(1);
+        let generation: u32 = req.lineage_generation.or_else(|| self.journal(|j| j.meta(&lineage_gen_key(lin))).ok().flatten().and_then(|s| s.parse().ok())).unwrap_or(1);
         let path = self.lineage_dir(lin, generation);
         if path.is_dir() && path.join(".git").exists() {
             if !self.preparing(req.control, req.offer, req.attempt, req.lease_ms).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("{e:#}")))? {

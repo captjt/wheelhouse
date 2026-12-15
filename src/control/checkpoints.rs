@@ -122,8 +122,7 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
             return mark_refused(shared, digest, ReasonCode::IdentityConflict);
         };
         let creator = AttemptRef { run: run_id, n };
-        let lin_row: Option<(String, u32)> =
-            c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&row_lin], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let lin_row: Option<(String, u32)> = c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&row_lin], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let Some((lin_repo, lin_gen)) = lin_row else {
             return mark_refused(shared, digest, ReasonCode::IdentityConflict);
         };
@@ -171,7 +170,8 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
         let (cp_bytes, bundle_bytes, tar_bytes) = match mem_fallback {
             Some(v) => v,
             None => {
-                let read_res = readers.read(|rc| -> Result<Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>> {
+                type LoadedBlobs = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+                let read_res = readers.read(|rc| -> Result<Option<LoadedBlobs>> {
                     let Some(cp_bytes) = rc.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest_c.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
                         return Ok(None);
                     };
@@ -431,9 +431,8 @@ fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str, h
     }
     // Lift a step-2 park (`state = 'parked'` with `worker_id IS NOT NULL`) when
     // the pointer moves to a verified checkpoint while its home is online (r1-SF9).
-    let lift_park = lin_state == "parked"
-        && (is_last_writer || last_writer.is_none())
-        && lin_worker_s.as_deref().and_then(|s| WorkerId::parse(s).ok()).is_some_and(|w| home_online(c, w));
+    let lift_park =
+        lin_state == "parked" && (is_last_writer || last_writer.is_none()) && lin_worker_s.as_deref().and_then(|s| WorkerId::parse(s).ok()).is_some_and(|w| home_online(c, w));
     if lift_park {
         c.execute(
             "UPDATE exec_lineages SET checkpoint = ?2, state = 'live', reason = NULL, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1",
@@ -561,6 +560,32 @@ pub fn gc_blobs(c: &Connection, older_than: &str) -> Result<usize> {
         }
     }
     Ok(removed)
+}
+
+/// Periodic hourly blob GC task, supervised beside compaction in `main.rs`
+/// (§26.5, r1-S2, r1-Nit). Removes unpinned blobs older than 24 h while always
+/// keeping every lineage's current checkpoint manifest and referenced blobs.
+pub async fn run_gc(shared: Shared) {
+    const FIRST_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+    const MAX_AGE_MS: i64 = 24 * 3600 * 1000;
+
+    tokio::time::sleep(FIRST_AFTER).await;
+    let mut t = tokio::time::interval(EVERY);
+    loop {
+        t.tick().await;
+        let res = {
+            let mut core = shared.lock();
+            let now = core.clock.wall();
+            let cutoff = crate::time::parse(&now).and_then(|dt| crate::time::from_unix_ms((dt.unix_timestamp_nanos() / 1_000_000) as i64 - MAX_AGE_MS)).unwrap_or(now);
+            core.store.write(|tx| gc_blobs(tx.conn(), &cutoff))
+        };
+        match res {
+            Ok(n) if n > 0 => say!("blobs: gc removed {n} unpinned blob(s)"),
+            Ok(_) => {}
+            Err(e) => say!("blobs: gc stopped for this hour: {e:#}"),
+        }
+    }
 }
 
 /// Build a `Checkpoint` manifest for `restore_from_branch` (clean tree at `tip`,

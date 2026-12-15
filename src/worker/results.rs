@@ -99,10 +99,7 @@ impl Results {
 /// (r1-SF7). If none are unacked, marks finished immediately.
 pub fn finish_when_acked(worker: &Worker, control: ControlId, attempt: AttemptRef) {
     let stream = Stream::Attempt { attempt };
-    let max_unacked = worker
-        .journal(|j| j.unacked(control))
-        .ok()
-        .and_then(|evs| evs.into_iter().filter(|e| e.stream == stream).map(|e| e.seq).max());
+    let max_unacked = worker.journal(|j| j.unacked(control)).ok().and_then(|evs| evs.into_iter().filter(|e| e.stream == stream).map(|e| e.seq).max());
     match max_unacked {
         Some(seq) => worker.results.mark_awaiting_ack(control, attempt, seq),
         None => worker.results.mark_finished(attempt),

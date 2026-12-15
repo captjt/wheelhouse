@@ -1729,7 +1729,8 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
 }
 
 fn say_prepare_deferred_once(me: AttemptRef, worker: WorkerId, feature: &'static str) {
-    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(AttemptRef, WorkerId, &'static str)>>> = std::sync::OnceLock::new();
+    type DeferredKey = (AttemptRef, WorkerId, &'static str);
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<DeferredKey>>> = std::sync::OnceLock::new();
     let mut seen = SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() > 1024 {
         seen.clear();

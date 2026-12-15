@@ -114,9 +114,10 @@ pub fn cache_key(repo: &str, base: Option<&GitOid>, head: &GitOid, full: bool) -
 /// Output of [`cut_bundle`]: `(bundle_bytes, refs_map, effective_base)`.
 pub type CutBundle = (Vec<u8>, BTreeMap<String, GitOid>, Option<GitOid>);
 
-/// Cut a git bundle (full or thin) from `clone` into bytes, leaving no
-/// temporary refs behind in `clone` (§26.4).
-pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Option<&GitOid>, head: &GitOid, full: bool, ref_name: &str) -> Result<CutBundle> {
+/// Cut a git bundle (full or thin) from `clone` into bytes using a private
+/// `refs/wh/cut/*` ref (cleaned up on return) so shared owner branches under
+/// `refs/heads/*` are never moved (§26.4, r1-Nit).
+pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Option<&GitOid>, head: &GitOid, full: bool, _ref_name: &str) -> Result<CutBundle> {
     let lock = clone_lock(clone);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -133,30 +134,23 @@ pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Opti
         None
     };
 
-    // Remember any pre-existing ref so we leave the clone's refs untouched.
-    let prior_ref = run_git(git, env, clone, &["rev-parse", "--verify", "--quiet", ref_name]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    run_git(git, env, clone, &["update-ref", ref_name, head.as_str()])?;
+    // Use an isolated private ref under `refs/wh/cut/*` so shared owner
+    // branches (`refs/heads/wh/*`, `refs/heads/main`, etc.) are never moved.
+    let private_ref = format!("refs/wh/cut/{}", cs::new_id().hex());
+    run_git(git, env, clone, &["update-ref", &private_ref, head.as_str()])?;
 
-    struct RestoreRef<'a> {
+    struct DeleteRef<'a> {
         git: &'a Path,
         env: &'a [(String, String)],
         clone: &'a Path,
         ref_name: &'a str,
-        prior: Option<String>,
     }
-    impl Drop for RestoreRef<'_> {
+    impl Drop for DeleteRef<'_> {
         fn drop(&mut self) {
-            match &self.prior {
-                Some(old) => {
-                    let _ = run_git(self.git, self.env, self.clone, &["update-ref", self.ref_name, old]);
-                }
-                None => {
-                    let _ = run_git(self.git, self.env, self.clone, &["update-ref", "-d", self.ref_name]);
-                }
-            }
+            let _ = run_git(self.git, self.env, self.clone, &["update-ref", "-d", self.ref_name]);
         }
     }
-    let _guard = RestoreRef { git, env, clone, ref_name, prior: prior_ref };
+    let _guard = DeleteRef { git, env, clone, ref_name: &private_ref };
 
     let tmp_dir = std::env::temp_dir().join(format!("wh-bundle-{}", cs::new_id().hex()));
     std::fs::create_dir_all(&tmp_dir)?;
@@ -164,8 +158,8 @@ pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Opti
     let bundle_str = bundle_path.to_string_lossy().into_owned();
 
     let res = match &eff_base {
-        Some(b) => run_git(git, env, clone, &["bundle", "create", &bundle_str, &format!("^{b}"), ref_name]),
-        None => run_git(git, env, clone, &["bundle", "create", &bundle_str, ref_name]),
+        Some(b) => run_git(git, env, clone, &["bundle", "create", &bundle_str, &format!("^{b}"), &private_ref]),
+        None => run_git(git, env, clone, &["bundle", "create", &bundle_str, &private_ref]),
     };
     let bytes = match res {
         Ok(_) => std::fs::read(&bundle_path).context("reading created bundle")?,
@@ -176,8 +170,9 @@ pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Opti
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
+    drop(_guard);
     let mut refs = BTreeMap::new();
-    refs.insert(ref_name.to_string(), head.clone());
+    refs.insert(private_ref, head.clone());
     Ok((bytes, refs, eff_base))
 }
 

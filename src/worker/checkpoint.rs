@@ -150,11 +150,7 @@ pub fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, create_parents: bool
                     }
                 }
                 _ => {
-                    return Err(Refusal {
-                        reason: ReasonCode::CheckpointIncomplete,
-                        permanent: true,
-                        detail: format!("path {} contains disallowed component", rel.display()),
-                    });
+                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} contains disallowed component", rel.display()) });
                 }
             }
         }
@@ -539,11 +535,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
                 let full = ensure_no_symlink_ancestors(worktree, &rel, false)?;
                 if let Ok(meta) = std::fs::symlink_metadata(&full) {
                     if meta.is_dir() && !meta.file_type().is_symlink() {
-                        return Err(Refusal {
-                            reason: ReasonCode::CheckpointIncomplete,
-                            permanent: true,
-                            detail: format!("delete target {path} is a directory"),
-                        });
+                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("delete target {path} is a directory") });
                     }
                     let _ = std::fs::remove_file(&full);
                 }
@@ -569,11 +561,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
                 let full = ensure_no_symlink_ancestors(worktree, &rel, true)?;
                 if let Ok(meta) = std::fs::symlink_metadata(&full) {
                     if meta.is_dir() && !meta.file_type().is_symlink() {
-                        return Err(Refusal {
-                            reason: ReasonCode::CheckpointIncomplete,
-                            permanent: true,
-                            detail: format!("write target {path} collides with a directory"),
-                        });
+                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("write target {path} collides with a directory") });
                     }
                     std::fs::remove_file(&full).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
                 }
@@ -608,11 +596,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
         let full = ensure_no_symlink_ancestors(worktree, rel, true)?;
         if let Ok(meta) = std::fs::symlink_metadata(&full) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
-                return Err(Refusal {
-                    reason: ReasonCode::CheckpointIncomplete,
-                    permanent: true,
-                    detail: format!("symlink {path} collides with a directory"),
-                });
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} collides with a directory") });
             }
             std::fs::remove_file(&full).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
         }

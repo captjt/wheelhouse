@@ -1106,33 +1106,38 @@ impl Tx<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record or look up a result snapshot by its combined `digest` (§26.6):
-    /// - If `digest` already has a row for `(control, attempt, name)`, returns
-    ///   `(existing_version, already_sent)` so content keeps its version after a crash.
-    /// - Otherwise allocates `max(version) + 1` (starting at 1), inserts with `sent = 0`,
-    ///   and returns `(new_version, false)`.
+    /// Record or look up a result snapshot by sequence (§26.6, r1-Nit):
+    /// - If the latest recorded version for `(control, attempt, name)` already
+    ///   has `digest`, returns `(latest_version, already_sent)` so unchanged
+    ///   content keeps its version across polls and restarts.
+    /// - Otherwise allocates `latest_version + 1` (starting at 1), inserts with
+    ///   `sent = 0`, and returns `(new_version, false)`. Returning to an older
+    ///   digest (A -> B -> A) therefore becomes v3, never re-using v1.
     pub fn record_result(&self, control: ControlId, attempt: AttemptRef, name: &str, digest: &str) -> Result<(u32, bool)> {
-        let existing: Option<(u32, i64)> = self
+        let latest: Option<(u32, String, i64)> = self
             .tx
             .query_row(
-                "SELECT version, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 AND digest = ?5 ORDER BY version LIMIT 1",
-                params![control.hex(), attempt.run.hex(), attempt.n, name, digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT version, digest, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 ORDER BY version DESC LIMIT 1",
+                params![control.hex(), attempt.run.hex(), attempt.n, name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((ver, sent)) = existing {
-            return Ok((ver, sent != 0));
+        if let Some((ver, last_digest, sent)) = latest {
+            if last_digest == digest {
+                return Ok((ver, sent != 0));
+            }
+            let next = ver + 1;
+            self.tx.execute(
+                "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                params![control.hex(), attempt.run.hex(), attempt.n, name, next, digest],
+            )?;
+            return Ok((next, false));
         }
-        let next: u32 = self.tx.query_row(
-            "SELECT COALESCE(MAX(version), 0) + 1 FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4",
-            params![control.hex(), attempt.run.hex(), attempt.n, name],
-            |r| r.get(0),
-        )?;
         self.tx.execute(
-            "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-            params![control.hex(), attempt.run.hex(), attempt.n, name, next, digest],
+            "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, 1, ?5, 0)",
+            params![control.hex(), attempt.run.hex(), attempt.n, name, digest],
         )?;
-        Ok((next, false))
+        Ok((1, false))
     }
 
     /// Mark `(control, attempt, name, version)` as sent after journaling `ResultReady`.

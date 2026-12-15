@@ -391,14 +391,14 @@ struct BranchCommit<'a> {
 }
 
 enum CommitOutcome {
-    Applied(LineageView),
+    Applied(Box<LineageView>),
     Replayed(String),
 }
 
 /// Move `lineage` to a new home (§26.5 steps 1–4).
 pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::result::Result<LineageView, ApiError> {
     match move_lineage_inner(core, lineage, req, None)? {
-        CommitOutcome::Applied(v) => Ok(v),
+        CommitOutcome::Applied(v) => Ok(*v),
         CommitOutcome::Replayed(s) => serde_json::from_str(&s).map_err(|e| api_error(ErrorCode::Unavailable, format!("replayed lineage view: {e}"))),
     }
 }
@@ -476,10 +476,8 @@ fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: 
             },
         };
         // Step 3: `expected_checkpoint` from `preview_move` is required (§26.5 step 3, r1-SF8).
-        let want_cp = req
-            .expected_checkpoint
-            .as_ref()
-            .ok_or_else(|| api_error(ErrorCode::InvalidSpec, format!("Moving {lineage} requires expected_checkpoint from preview_move.")))?;
+        let want_cp =
+            req.expected_checkpoint.as_ref().ok_or_else(|| api_error(ErrorCode::InvalidSpec, format!("Moving {lineage} requires expected_checkpoint from preview_move.")))?;
         let latest_known =
             current_checkpoint_ok(c, &row).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?.or_else(|| newest_verified_checkpoint(c, lineage).ok().flatten());
         if latest_known.as_ref() != Some(want_cp) && *want_cp != chosen {
@@ -603,7 +601,7 @@ fn commit_move(
                 params![oc.command_id.hex(), oc.subject, oc.body_digest.as_str(), resp_json, at],
             )?;
         }
-        Ok(CommitOutcome::Applied(view))
+        Ok(CommitOutcome::Applied(Box::new(view)))
     });
     let outcome = match res {
         Ok((o, _)) => o,
@@ -634,7 +632,7 @@ pub async fn restore_from_branch(shared: &Shared, lineage: &str, req: &RestoreBr
 /// `restore_from_branch` with explicit clone [`BundleSettings`].
 pub async fn restore_from_branch_with(shared: &Shared, settings: &BundleSettings, lineage: &str, req: &RestoreBranchReq) -> std::result::Result<LineageView, ApiError> {
     match restore_from_branch_inner(shared, settings, lineage, req, None).await? {
-        CommitOutcome::Applied(v) => Ok(v),
+        CommitOutcome::Applied(v) => Ok(*v),
         CommitOutcome::Replayed(s) => serde_json::from_str(&s).map_err(|e| api_error(ErrorCode::Unavailable, format!("replayed lineage view: {e}"))),
     }
 }
