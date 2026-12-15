@@ -401,11 +401,13 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
         serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m4/checkpoint.json")).unwrap()).unwrap();
     let cp_bytes = f["checkpoint_bytes"].as_str().unwrap();
     let cp_digest = f["checkpoint_digest"].as_str().unwrap();
+    let cp_hex = crate::execution::ids::Digest::parse(cp_digest).unwrap().hex().to_string();
     let tip = f["checkpoint"]["tip"].as_str().unwrap();
     let tree = f["checkpoint"]["tree"].as_str().unwrap();
     let run_id = f["checkpoint"]["creator"]["run"].as_str().unwrap();
 
-    c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![cp_digest, cp_bytes.len() as i64, cp_bytes.as_bytes(), AT]).unwrap();
+    // r1-S2 (probe P2): real blob store keys blobs by bare hex (`d.hex()`), as `worker_api::blob_put` writes them.
+    c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![cp_hex, cp_bytes.len() as i64, cp_bytes.as_bytes(), AT]).unwrap();
     c.execute(
         "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, checkpoint, last_writer_run, last_writer_n, writer_seq, state, revision, created_at, updated_at)
          VALUES ('build:D-40', 'acme/api', 'D-40', ?1, 1, ?2, ?3, 1, 3, 'live', 4, ?4, ?4)",
@@ -434,4 +436,10 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
     assert_eq!(cp.excluded[0].path, ".env");
     assert_eq!(cp.excluded[1].path, "vendor/model.bin");
     assert!(lineage_view(c, "build:D-999").unwrap().is_none());
+
+    // r1-S2: corrupt or missing manifest blob surfaces an error instead of hiding exclusions as [].
+    c.execute("UPDATE blobs SET bytes = ?2 WHERE digest = ?1", params![cp_hex, b"not json".as_slice()]).unwrap();
+    assert!(lineage_view(c, "build:D-40").is_err(), "corrupt manifest blob must surface an error");
+    c.execute("DELETE FROM blobs WHERE digest = ?1", [&cp_hex]).unwrap();
+    assert!(lineage_view(c, "build:D-40").is_err(), "missing manifest blob must surface an error");
 }

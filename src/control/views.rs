@@ -530,13 +530,15 @@ fn checkpoint_summary(c: &Connection, digest_str: &str) -> Result<Option<Lineage
     let tip = GitOid::parse(&tip).map_err(|e| anyhow!("{tip:?}: {e}"))?;
     let tree = Digest::parse(&tree).map_err(|e| anyhow!("{tree:?}: {e}"))?;
     let creator = AttemptRef { run: RunId::parse(&run_id).map_err(|e| anyhow!("{run_id:?}: {e}"))?, n };
-    // Exclusions come from the checkpoint manifest blob when present.
-    let excluded = c
-        .query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest_str], |r| r.get::<_, Vec<u8>>(0))
+    // Exclusions come from the checkpoint manifest blob (keyed by bare hex as
+    // `worker_api::blob_put` stores it); surface a missing or corrupt blob as
+    // an error rather than hiding exclusions as an empty list (r1-S2).
+    let bytes: Vec<u8> = c
+        .query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get(0))
         .optional()?
-        .and_then(|bytes| serde_json::from_slice::<Checkpoint>(&bytes).ok())
-        .map(|cp| cp.excluded)
-        .unwrap_or_default();
+        .ok_or_else(|| anyhow!("checkpoint {digest}'s manifest blob is missing"))?;
+    let cp: Checkpoint = serde_json::from_slice(&bytes).with_context(|| format!("checkpoint {digest}'s manifest blob"))?;
+    let excluded = cp.excluded;
     Ok(Some(LineageCheckpoint { digest, tip, tree, excluded, creator, at }))
 }
 
