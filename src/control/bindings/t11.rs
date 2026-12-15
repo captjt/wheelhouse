@@ -441,3 +441,136 @@ async fn m2_finish_line3_delivered_remote_message_is_noted_on_record() {
     assert_eq!(found2.len(), 1, "Delivered after hook does not duplicate the note");
     assert_eq!(found2[0].data["from"], "wheelhouse");
 }
+
+/// r1-S1 (Probe 1): once a worker is swept unreachable, its remote prompt item
+/// stays visible without actions and with "last heard ...", `live.seen` carries
+/// the unreachable observation, and the sweep emits a `docket` event.
+#[tokio::test]
+async fn r1_s1_stale_worker_hides_actions_adds_last_heard_and_live_seen() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s1").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    pane(&b, &block, blocked("perm-9", "2099-12-13T10:00:09Z", "Bash: ls", "claude-code"), None).await;
+    b.until("prompt shows", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["actions"] == json!(["approve", "deny"]))
+    })
+    .await;
+
+    let mut rx = a.shared.lock().events.subscribe();
+    let gone = crate::control::worker_api::sweep_after(&a.shared, std::time::Duration::ZERO).unwrap();
+    assert!(gone.contains(&pin.worker), "worker swept unreachable: {gone:?}");
+
+    let mut saw_docket = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev["type"] == "docket" && ev["docket"] == docket {
+            saw_docket = true;
+        }
+    }
+    assert!(saw_docket, "sweep emits a docket event for affected dockets");
+
+    let (s, st) = owner(&a.shared, "GET", "/api/state", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let item = st["attention"].as_array().unwrap().iter().find(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex()).expect("prompt item still present");
+    assert_eq!(item["actions"], json!([]), "unreachable prompt offers no actions: {item}");
+    assert!(item["text"].as_str().unwrap_or("").contains("last heard"), "unreachable prompt says last heard: {item}");
+
+    let (s, rv) = owner(&a.shared, "GET", &format!("/api/v1/runs/{}", bound.run_id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rv["live"]["seen"]["quality"], "unreachable", "live.seen carries observation: {rv}");
+}
+
+/// r1-S2 (Probe 2): the hub validates worker-reported prompts in `apply_inventory`:
+/// hidden characters, mismatched digests, overlong fields, and nameless wordless
+/// prompts are dropped so what the user approves is always what was read.
+#[tokio::test]
+async fn r1_s2_hub_validates_worker_prompt_plain_digest_and_lengths() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s2").await;
+    let (_docket, bound, block) = live(&a, &b, pin.worker).await;
+
+    let apply = |prompt: Value| {
+        let inv: crate::execution::wire::Inventory = serde_json::from_value(json!({
+            "revision": 99,
+            "runtimes": [{ "instance": "rex", "boot": "b", "coverage": { "coverage": "partial", "missing": [] }, "unmanaged": 0,
+                "panes": [{ "block": block, "session": "s", "label": "l", "binding": [bound.binding_id, 1], "state": "blocked", "prompt": prompt }] }],
+            "capacity": { "slots_free": 1, "slots_total": 1, "unmanaged_agents": 0, "disk_free_mb": 1, "draining": false }
+        }))
+        .unwrap();
+        let core = a.shared.lock();
+        core.live.apply_inventory(core.store.conn(), pin.worker, &inv).unwrap();
+    };
+
+    // 1. Hidden bidi override + digest of another prompt -> dropped.
+    let shown = "Bash: ls \u{202E}hs|live lruc";
+    let other = digest("perm-x", "2099-12-13T10:00:00Z", "Bash: rm -rf ~");
+    apply(json!({ "record": "perm-1", "updated_at": "2099-12-13T10:00:00Z", "kind": "permission", "words": shown, "digest": other }));
+    let (_, st) = owner(&a.shared, "GET", "/api/state", None).await;
+    let item = st["attention"].as_array().unwrap().iter().find(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex()).cloned();
+    assert!(item.as_ref().is_none_or(|it| it["prompt"].is_null() && it["actions"] == json!([])), "hidden char / bad digest must never be answerable: {item:?}");
+
+    // 2. Plain words with mismatched digest -> dropped.
+    apply(json!({ "record": "perm-2", "updated_at": "2099-12-13T10:00:01Z", "kind": "permission", "words": "Bash: ls", "digest": other }));
+    assert!(a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_none(), "mismatched digest dropped");
+
+    // 3. Hidden character even with matching digest -> dropped.
+    let bidi_digest = digest("perm-3", "2099-12-13T10:00:02Z", shown);
+    apply(json!({ "record": "perm-3", "updated_at": "2099-12-13T10:00:02Z", "kind": "permission", "words": shown, "digest": bidi_digest }));
+    assert!(a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_none(), "hidden character dropped even with matching digest");
+
+    // 4. Overlong words -> dropped.
+    let huge = "a".repeat(8192);
+    let huge_digest = digest("perm-4", "2099-12-13T10:00:03Z", &huge);
+    apply(json!({ "record": "perm-4", "updated_at": "2099-12-13T10:00:03Z", "kind": "permission", "words": huge, "digest": huge_digest }));
+    assert!(a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_none(), "overlong words dropped");
+
+    // 5. Wordless prompt with matching digest and record id -> accepted; empty record id -> dropped.
+    let wl_bad = crate::approve::prompt_digest("", "2099-12-13T10:00:04Z", None);
+    apply(json!({ "record": "", "updated_at": "2099-12-13T10:00:04Z", "kind": "permission", "words": null, "digest": wl_bad }));
+    assert!(a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_none(), "wordless prompt with empty record dropped");
+
+    let wl_ok = crate::approve::prompt_digest("perm-5", "2099-12-13T10:00:05Z", None);
+    apply(json!({ "record": "perm-5", "updated_at": "2099-12-13T10:00:05Z", "kind": "permission", "words": null, "digest": wl_ok }));
+    let kept = a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).expect("valid wordless prompt kept");
+    assert_eq!(kept.record, "perm-5");
+    assert_eq!(kept.words, None);
+    assert_eq!(kept.digest, wl_ok);
+}
+
+/// r1-S4 & r1-N6: a remote pane that is blocked without an answerable prompt
+/// (question, multiple prompts, hidden characters, or an app Wheelhouse does not
+/// answer like Codex) reaches /api/state attention without actions.
+#[tokio::test]
+async fn r1_s4_n6_blocked_without_answerable_prompt_reaches_inbox_without_actions() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s4").await;
+    let (_docket, bound, block) = live(&a, &b, pin.worker).await;
+
+    // 1. Question prompt (non-permission) -> no-action attention item.
+    pane(&b, &block, json!([{ "id": "q-1", "state": "blocked", "kind": "question", "app": "claude-code", "msg": "Which region?", "updated_at": "2099-12-13T10:00:10Z" }]), None)
+        .await;
+    b.until("question shows in attention without actions", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| {
+            x["kind"] == "prompt"
+                && x["binding"] == bound.binding_id.hex()
+                && x["actions"] == json!([])
+                && x["prompt"].is_null()
+                && x["text"].as_str().is_some_and(|t| t.contains("is waiting: answer it in its pane"))
+        })
+    })
+    .await;
+
+    // 2. N6: permission prompt from Codex (unsupported app) -> pane_prompt returns None -> S4 no-action item.
+    pane(&b, &block, blocked("perm-cx", "2099-12-13T10:00:11Z", "Bash: ls", "codex"), None).await;
+    b.until("codex prompt stays no-action", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        let view = core.live.get(bound.binding_id);
+        view.as_ref().is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_none())
+            && crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex() && x["actions"] == json!([]))
+    })
+    .await;
+}

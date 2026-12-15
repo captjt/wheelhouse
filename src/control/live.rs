@@ -160,10 +160,47 @@ pub struct View {
 }
 
 impl View {
-    /// `GET /api/v1/runs/{run}`'s `live: {state, prompt}` object.
-    pub fn live_json(&self) -> Value {
-        json!({ "state": self.state, "prompt": self.prompt })
+    /// `GET /api/v1/runs/{run}`'s `live: {state, prompt, seen}` object.
+    pub fn live_json(&self, seen: Value) -> Value {
+        json!({ "state": self.state, "prompt": self.prompt, "seen": seen })
     }
+}
+
+const PROMPT_RECORD_MAX: usize = 256;
+const PROMPT_TIME_MAX: usize = 64;
+const PROMPT_WORDS_MAX: usize = 4096;
+
+/// Verify a worker-reported permission prompt before the hub ever displays it
+/// (r1-S2): plain characters only, bounded lengths, permission kind, and exact
+/// digest match (`approve::prompt_digest`) over `(record, updated_at, words)`.
+fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
+    if p.kind != "permission" {
+        return None;
+    }
+    if p.record.len() > PROMPT_RECORD_MAX || p.updated_at.is_empty() || p.updated_at.len() > PROMPT_TIME_MAX {
+        return None;
+    }
+    if !crate::approve::plain(Some(&p.record)) || !crate::approve::plain(Some(&p.updated_at)) {
+        return None;
+    }
+    if let Some(w) = &p.words
+        && (w.len() > PROMPT_WORDS_MAX || !crate::approve::plain(Some(w)))
+    {
+        return None;
+    }
+    let wordless = crate::approve::wordless(p.words.as_deref());
+    if wordless {
+        p.words = None;
+    }
+    let words_hash = p.words.as_deref().map(crate::approve::prompt_sha256);
+    if words_hash.is_none() && p.record.is_empty() {
+        return None;
+    }
+    let expected = crate::approve::prompt_digest(&p.record, &p.updated_at, words_hash.as_deref());
+    if p.digest != expected {
+        return None;
+    }
+    Some(p)
 }
 
 /// What changed when a worker's inventory updated [`Bindings`].
@@ -198,12 +235,6 @@ impl Bindings {
     /// Forget a binding that ended.
     pub fn forget(&self, b: BindingId) {
         self.with(|m| m.remove(&b));
-    }
-
-    /// Forget a binding that ended, returning its docket and whether it had a
-    /// waiting prompt (so the caller can emit a `docket` event).
-    pub fn forget_notifying(&self, b: BindingId) -> Option<(String, bool)> {
-        self.with(|m| m.remove(&b).map(|v| (v.docket, v.prompt.is_some())))
     }
 
     /// Clear waiting prompts for every binding held by `worker` (e.g. on revoke),
@@ -261,7 +292,8 @@ impl Bindings {
                 if a.worker != worker || !a.live() {
                     continue;
                 }
-                updates.push((a, p.state.clone(), p.prompt.clone()));
+                let prompt = if crate::approve::answers(&a.app) { p.prompt.clone().and_then(valid_prompt) } else { None };
+                updates.push((a, p.state.clone(), prompt));
             }
         }
         let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete));
@@ -285,7 +317,9 @@ impl Bindings {
                 } else if v.state.as_deref() == Some("blocked") && v.prompt.is_none() {
                     v.state = None;
                 }
-                if v.prompt != old_prompt && !out.prompt_dockets.contains(&a.docket) {
+                let was_blocked = old_state.as_deref() == Some("blocked");
+                let now_blocked = v.state.as_deref() == Some("blocked");
+                if (v.prompt != old_prompt || was_blocked != now_blocked) && !out.prompt_dockets.contains(&a.docket) {
                     out.prompt_dockets.push(a.docket.clone());
                 }
                 if v.state != old_state {
@@ -294,13 +328,17 @@ impl Bindings {
             }
             if complete {
                 for (bid, v) in m.iter_mut() {
-                    if v.worker_id == Some(worker) && !seen.contains(bid) && v.prompt.take().is_some() {
-                        if v.state.as_deref() == Some("blocked") {
-                            v.state = None;
-                        }
-                        out.state_changed = true;
-                        if !out.prompt_dockets.contains(&v.docket) {
-                            out.prompt_dockets.push(v.docket.clone());
+                    if v.worker_id == Some(worker) && !seen.contains(bid) {
+                        let had_prompt = v.prompt.take().is_some();
+                        let was_blocked = v.state.as_deref() == Some("blocked");
+                        if had_prompt || was_blocked {
+                            if was_blocked {
+                                v.state = None;
+                            }
+                            out.state_changed = true;
+                            if !out.prompt_dockets.contains(&v.docket) {
+                                out.prompt_dockets.push(v.docket.clone());
+                            }
                         }
                     }
                 }

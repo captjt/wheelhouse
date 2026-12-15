@@ -365,12 +365,13 @@ fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispa
     Ok(v)
 }
 
-/// Add a live remote binding's `live: {state, prompt}` (B6) and any T11
-/// `blocked_by: {delivery, state}` on the current attempt's binding.
+/// Add a live remote binding's `live: {state, prompt, seen}` (B6, r1-S1) and
+/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
 fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Result<()> {
     let current = v["current"].as_u64();
     let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
     let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
+    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
     let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
     if binding.get("state").and_then(Value::as_str) == Some("released") {
         return Ok(());
@@ -386,9 +387,19 @@ fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Re
         && let Some(agent) = super::live::agent(c, bid)?
         && agent.live()
     {
+        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
+            && let Some((w_obs, last_seen)) = c
+                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            && w_obs == "unreachable"
+        {
+            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
+        }
         v["live"] = match live.get(bid) {
-            Some(view) => view.live_json(),
-            None => json!({ "state": null, "prompt": null }),
+            Some(view) => view.live_json(seen),
+            None => json!({ "state": null, "prompt": null, "seen": seen }),
         };
     }
     Ok(())

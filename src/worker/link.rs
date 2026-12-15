@@ -124,6 +124,8 @@ pub(super) fn pane_state(records: &[crate::mirror::Record]) -> Option<String> {
 
 /// The single waiting permission prompt on a pane, with `approve::digest_of`
 /// so the control plane's answer route checks against the exact Rex record.
+/// Surfaced only for apps Wheelhouse answers (r1-N6); others take S4's
+/// no-action attention item.
 pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
     let waiting: Vec<&crate::mirror::Record> = records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
     if waiting.len() != 1 {
@@ -131,6 +133,15 @@ pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSee
     }
     let r = waiting[0];
     if r.kind.as_deref() != Some("permission") || !crate::approve::plain(r.msg.as_deref()) {
+        return None;
+    }
+    let app = r
+        .effective_app
+        .as_deref()
+        .or(r.app.as_deref())
+        .or_else(|| records.iter().filter(|x| !x.is_wrapper()).find_map(|x| x.effective_app.as_deref().or(x.app.as_deref())))
+        .map(crate::mirror::canonical_app);
+    if !app.is_some_and(crate::approve::answers) {
         return None;
     }
     let digest = crate::approve::digest_of(r)?;
