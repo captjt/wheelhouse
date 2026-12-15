@@ -1895,7 +1895,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
 pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> Result<Value> {
     // First (B6, §11): a pane this Mac's worker holds for another control
     // plane is never a docket's here. The hook route hands it to the
-    // worker (`worker::Worker::hook_remote`) before it takes this lock;
+    // worker (`worker::Worker::remote_hook`) before it takes this lock;
     // here, nothing is written for it.
     if let Some(h) = served_elsewhere(core, block) {
         return Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }));

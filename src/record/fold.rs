@@ -379,7 +379,10 @@ impl DocketState {
                     self.shared_as = Some(to);
                 }
             }
-            "check" => {
+            // A check a remote run's worker reported (`reported_by`) is said,
+            // not witnessed: never in the witnessed set, never the done
+            // rule's or "Failing"'s (M2-C r1, S1).
+            "check" if d.get("reported_by").is_none_or(Value::is_null) => {
                 if let Some(n) = s(&d["name"]) {
                     let c = CheckBrief { ok: d["ok"] == true, head: s(&d["head"]).unwrap_or_default(), at: e.at.clone(), required: d["required"] != false };
                     self.checks.insert(n, c);
@@ -613,7 +616,8 @@ impl DocketState {
 /// 4: agents keyed by node (fleet phase 3).
 /// 5: another Mac's message, as its agent took it, isn't a second prompt.
 /// 6: the pen (fleet phase 6).
-pub const VERSION: u32 = 6;
+/// 7: a reported check (`reported_by`) isn't a witnessed one (M2-C r1).
+pub const VERSION: u32 = 7;
 
 /// Fold a whole docket from its entries: (node, seq, chain, entry).
 pub fn fold<'a>(id: &str, entries: impl IntoIterator<Item = (&'a str, i64, &'a str, &'a Entry)>) -> DocketState {

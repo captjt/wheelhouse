@@ -107,7 +107,7 @@ Every entry shows how it's known, worked out from its actor and kind:
 | --- | --- |
 | **witnessed** | The hub wrote it: it saw this happen. |
 | **checkable** | A `link` or an `observed` read from a source anyone can read again (later). |
-| **said** | A person or an agent wrote it. True if you trust them. |
+| **said** | A person or an agent wrote it, or it rests on another Mac's worker's report (`reported_by`, whatever its actor). True if you trust them. |
 
 ## Kinds
 
@@ -124,7 +124,7 @@ Verify adds. The protocols write others (`question`, `decision`,
 | `observed` | hub | Something the hub saw in the pane's runtime: `what` (`blocked`, `error`), `kind`, `record`, `block` |
 | `set` | person, hub | Any of `title`, `title_source`, `status`, `hold`. Done on your word, without evidence: `on: "word"` and `reason` (docs/verify.md). `hold` is the reason it's held, or `null` to resume |
 | `release` | hub | One agent left the docket: `block` (its pane) and `reason`. An older `release` with no `block` means every agent left |
-| `check` | hub | A witnessed check (docs/verify.md): `name`, `command`, `required`, `repo`, `head` (the commit it ran at), `base`, `dirty`, `patch` (`sha256:` of the diff it covered), `exit` (null when it timed out), `ok`, `ms`, `output` (`sha256:` of its output), `run`, `why`. `blobs` names the output and the patch |
+| `check` | hub | A witnessed check (docs/verify.md): `name`, `command`, `required`, `repo`, `head` (the commit it ran at), `base`, `dirty`, `patch` (`sha256:` of the diff it covered), `exit` (null when it timed out), `ok`, `ms`, `output` (`sha256:` of its output), `run`, `why`. `blobs` names the output and the patch. One with `reported_by {worker, label}` ran on a remote run's worker (Fleet v2): it's said, not witnessed, and folds into no check (it never satisfies the done rule or makes a docket "Failing") |
 | `verdict` | agent | A checker's judgment of a Build: `role`, `n`, `verdict`, `findings`, `head`, `round`, `independent` (its session and pane differ from the builder's), and the builder's `session` and `block` |
 | `standing` | person | A decision made standing for a repo: `repo`, `key`, `question`, `answer`; `body` is the rule as it went into the repo's notes |
 | `memory` | person, agent, hub | Something later work on a repo should know (`crate::memory`). `body` is the memory; `data`: `repo` (`owner/name`), `subject`, `summary`, `type` (`convention`, `gotcha`, `decision`, `preference`, `reference`, or Claude Code's `feedback`, `project`, `user`), `cites` (where it comes from: `file@sha`, a PR, a Linear issue, `D-12#4`), `taint` (untrusted input its writer read first), `source` (`{file, sha256}` when imported from a memory folder). `aka`: its writer's other words for it (how someone who hasn't read it would ask), searched but never handed out. Words a model writes for it, and its embedding, are derived and kept off the record. A newer version sets `replaces` to the one it supersedes; `forget: true` with no `body` retires one, with `why`; `accepts` when a person accepts an agent's. Who wrote it sets how far it goes: a person's is accepted; an agent's own is handed out at once, labelled as an agent's; an agent's that replaces an accepted one names it in `proposes` and waits for a person, as does one with `taint` (quarantined). Kept on the repo's memory docket (`Memory: owner/name`) |

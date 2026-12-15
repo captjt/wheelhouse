@@ -17,14 +17,13 @@
 
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use super::Worker;
 use super::journal::Launch;
 use crate::execution::ids::{AttemptRef, ControlId};
-use crate::execution::wire::{EventBody, Lane, Stream};
+use crate::execution::wire::Stream;
 
 /// Whom the worker holds a block for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,15 +160,6 @@ impl Worker {
             }
         }
     }
-
-    /// A hook from a pane held for a remote control plane that reached the
-    /// legacy hub's socket (its pane lost `WH_SOCKET`, say after a Rex
-    /// restore): a `Hook` event on its attempt's stream, never a docket
-    /// here (§10.7 step 3, B6). Called with no hub lock held.
-    pub fn hook_remote(&self, h: Held, event: &str, agent: &str, payload: &Value) -> Result<Value> {
-        self.emit(h.control, h.attempt, Lane::Run, hook_event(event, agent, payload))?;
-        Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }))
-    }
 }
 
 /// Whether `l` is still open as `t` reads it: its binding's newest spawn,
@@ -179,43 +169,6 @@ fn still_open(t: &super::journal::Tx<'_>, l: &Launch) -> Result<bool> {
     let newest = t.latest_launch(l.binding)?.is_some_and(|x| x.spawn == l.spawn && x.void.is_none());
     let held = t.reservation_of(l.control, l.attempt)?.is_none_or(|r| matches!(r.state, Kept | Preparing | Launched));
     Ok(newest && held)
-}
-
-/// The most a hook's payload takes of an event (§10.8's 64 KiB, with room
-/// for the rest of it).
-const HOOK_DATA_MAX: usize = 48 << 10;
-
-/// A hook as an attempt's `Hook` event: its event name, the agent's
-/// session, and `data: {agent, payload}`, the payload as `wh hook` sent it.
-/// A payload too large for an event keeps its short fields, and its long
-/// strings cut, so the stream never waits on an event it can't send.
-pub fn hook_event(event: &str, agent: &str, payload: &Value) -> EventBody {
-    let session = payload["session_id"].as_str().or_else(|| payload["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-    let mut p = payload.clone();
-    if serde_json::to_vec(&p).map_or(0, |v| v.len()) > HOOK_DATA_MAX {
-        cut(&mut p, 4 << 10);
-        if serde_json::to_vec(&p).map_or(0, |v| v.len()) > HOOK_DATA_MAX {
-            p = json!({ "session_id": session, "cwd": payload["cwd"], "cut": true });
-        }
-    }
-    EventBody::Hook { event: event.to_string(), session, data: json!({ "agent": agent, "payload": p }) }
-}
-
-/// Every string in `v` longer than `max` bytes, cut to it (at a character).
-fn cut(v: &mut Value, max: usize) {
-    match v {
-        Value::String(s) if s.len() > max => {
-            let mut end = max;
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            s.truncate(end);
-            s.push('…');
-        }
-        Value::Array(a) => a.iter_mut().for_each(|x| cut(x, max)),
-        Value::Object(o) => o.values_mut().for_each(|x| cut(x, max)),
-        _ => {}
-    }
 }
 
 /// A run another control plane placed on this Mac, as the worker's journal
@@ -296,29 +249,5 @@ mod tests {
         assert_eq!(p.remotes().len(), 1);
         p.remove("block:1");
         assert!(p.remote("block:1").is_none());
-    }
-
-    /// A hook's event keeps what it said; one too large for an event is cut
-    /// to fit, its session kept.
-    #[test]
-    fn a_hook_event_fits_an_event() {
-        let small = json!({ "session_id": "s-1", "prompt": "Fix it", "cwd": "/w" });
-        match hook_event("UserPromptSubmit", "claude-code", &small) {
-            EventBody::Hook { event, session, data } => {
-                assert_eq!((event.as_str(), session.as_deref()), ("UserPromptSubmit", Some("s-1")));
-                assert_eq!(data, json!({ "agent": "claude-code", "payload": small }));
-            }
-            other => panic!("{other:?}"),
-        }
-        let big = json!({ "session_id": "s-2", "prompt": "x".repeat(200_000), "cwd": "/w" });
-        let ev = hook_event("UserPromptSubmit", "claude-code", &big);
-        let bytes = serde_json::to_vec(&ev).unwrap();
-        assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
-        let EventBody::Hook { session, data, .. } = ev else { panic!() };
-        assert_eq!(session.as_deref(), Some("s-2"));
-        assert!(data["payload"]["prompt"].as_str().unwrap().len() < 5000);
-        let many = json!({ "session_id": "s-3", "list": vec!["y".repeat(4000); 40] });
-        let EventBody::Hook { data, .. } = hook_event("Stop", "codex", &many) else { panic!() };
-        assert_eq!(data["payload"], json!({ "session_id": "s-3", "cwd": null, "cut": true }));
     }
 }

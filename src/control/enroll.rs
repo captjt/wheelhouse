@@ -642,6 +642,8 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 archive(c, worker, n as EnrollmentGen)?;
                 // M3r1-B2: its keys by enrollment, the old one retired.
                 worker_keys(c, worker, Some((n as EnrollmentGen, None)), enrollment, &req.key, &at)?;
+                // V15 (B2): the earlier enrollment's run tokens die with it.
+                crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 (worker, enrollment)
             }
             None => {
@@ -784,6 +786,8 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     )?;
     worker_keys(c, worker, Some((n, Some(&old))), n + 1, &req.key, at)?;
     move_enrollment(c, worker, n, n + 1, true, at)?;
+    // V15 (B2): the earlier enrollment's run tokens die with the rotation.
+    crate::control::agent_api::revoke_worker(c, worker, at)?;
     audit(c, &cs::worker_principal(worker), "rotate", &cs::worker_principal(worker), None, at)?;
     Ok(Ok(Done { control, authority, worker, enrollment: n + 1, grant, rotated: true }))
 }
@@ -996,6 +1000,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&principal])?;
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+                // Its runs' tokens die with it (M2-C r1, B2).
+                crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 // Its rotation invite dies with it (review r1 N7).
                 c.execute("UPDATE exec_invites SET used_at = ?2, used_by = 'revoked' WHERE rotates = ?1 AND used_at IS NULL", params![worker.hex(), at])?;
                 revoked(tx, s, worker)?;

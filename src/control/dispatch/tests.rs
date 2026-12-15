@@ -99,7 +99,7 @@ fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
     match base {
         "sleep" | "claude" => true,
         "wh" => args.split_whitespace().any(|a| a == "__activate"),
-        "sh" => args.contains("sleep") || args.contains("/bin/claude"),
+        "sh" | "bash" => args.contains("sleep") || args.contains("/bin/claude"),
         _ => false,
     }
 }
@@ -219,9 +219,9 @@ impl Scratch {
         .unwrap();
         crate::control::embedded::install(&shared, &w).unwrap();
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let app = crate::worker::local::router(w.clone());
+        let app = crate::worker::local::router(w.clone()).layer(axum::Extension(crate::peer::OnSocket));
         tasks.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = crate::worker::local::serve(listener, app).await;
         }));
         let h = Scratch { dir, _env: env, work, world: World(world_path), shared, w, tasks };
         h.until("the follower reads fake-rex", || h.w.observe.coverage() == crate::mirror::Coverage::Complete).await;

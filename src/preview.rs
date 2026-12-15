@@ -36,9 +36,12 @@ pub struct Live {
     pub block: Option<String>,
     pub misses: u32,
     task: tokio::task::JoinHandle<()>,
+    /// Shared from a remote run's pane (M2-C): its message is on the run's
+    /// control plane, not here, and the worker's own sweep watches it.
+    pub remote: bool,
 }
 
-async fn answers(port: u16) -> bool {
+pub async fn answers(port: u16) -> bool {
     tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.is_ok_and(|r| r.is_ok())
 }
 
@@ -53,8 +56,60 @@ async fn tailscale(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// A preview's message: its title, its body with the address, and its
+/// options, the same from a local pane and a remote run's (M2-C).
+pub fn words(app_port: u16, url: &str, title: Option<String>, ask: Option<String>, options: Vec<String>) -> (String, String, Vec<String>) {
+    let options = if options.is_empty() { vec!["Looks right".to_string(), "Needs work".to_string()] } else { options };
+    let title = title.unwrap_or_else(|| format!("Preview of :{app_port}"));
+    let body = format!("{}\n\n{url}", ask.as_deref().unwrap_or("Have a look."));
+    (title, body, options)
+}
+
+/// A preview opened, its message not sent yet.
+pub struct Opened {
+    pub https_port: u16,
+    pub url: String,
+    pub local: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// Share an app the caller's pane serves on `app_port`.
 pub async fn share(shared: &Shared, from: &Caller, app_port: u16, title: Option<String>, ask: Option<String>, options: Vec<String>) -> Result<Value> {
+    let o = open(shared, app_port).await?;
+    let (title, body, options) = words(app_port, &o.url, title, ask, options);
+    let mut core = shared.lock();
+    let m = crate::messages::send(&mut core, from, crate::messages::ME, Some(title), &body, options)?;
+    let preview = json!({ "url": o.url, "local": o.local, "https_port": o.https_port, "app_port": app_port });
+    core.store.set_message_preview(m.id, &preview)?;
+    core.previews.insert(o.https_port, Live { message: m.id, app_port, block: from.block.clone(), misses: 0, task: o.task, remote: false });
+    core.live_changed();
+    Ok(json!({ "message": m.id, "url": o.url, "local": o.local }))
+}
+
+/// Keep a preview a remote run's control plane sent its message for
+/// (`message` is that control plane's): up until the worker's sweep, or
+/// this hub's, takes it down.
+pub fn keep_remote(shared: &Shared, o: Opened, app_port: u16, block: Option<String>, message: i64) {
+    let mut core = shared.lock();
+    core.previews.insert(o.https_port, Live { message, app_port, block, misses: 0, task: o.task, remote: true });
+    core.live_changed();
+}
+
+/// Take down a preview whose message couldn't be sent.
+pub async fn abandon(o: Opened) {
+    o.task.abort();
+    if let Err(e) = tailscale(&["serve", &format!("--https={}", o.https_port), "off"]).await {
+        say!("preview {}: {e:#}", o.https_port);
+    }
+}
+
+/// Whether the preview on `https_port` is still up.
+pub fn is_up(shared: &Shared, https_port: u16) -> bool {
+    shared.lock().previews.contains_key(&https_port)
+}
+
+/// Open a preview of `app_port`: its proxy, and its tailnet port.
+pub async fn open(shared: &Shared, app_port: u16) -> Result<Opened> {
     if !answers(app_port).await {
         bail!("nothing answers on 127.0.0.1:{app_port}: start the app first");
     }
@@ -79,19 +134,10 @@ pub async fn share(shared: &Shared, from: &Caller, app_port: u16, title: Option<
     }
     let url = format!("https://{host}:{https_port}/");
     let local = format!("http://127.0.0.1:{app_port}/");
-    let options = if options.is_empty() { vec!["Looks right".to_string(), "Needs work".to_string()] } else { options };
-    let title = title.unwrap_or_else(|| format!("Preview of :{app_port}"));
-    let body = format!("{}\n\n{url}", ask.as_deref().unwrap_or("Have a look."));
-    let mut core = shared.lock();
-    let m = crate::messages::send(&mut core, from, crate::messages::ME, Some(title), &body, options)?;
-    let preview = json!({ "url": url, "local": local, "https_port": https_port, "app_port": app_port });
-    core.store.set_message_preview(m.id, &preview)?;
-    core.previews.insert(https_port, Live { message: m.id, app_port, block: from.block.clone(), misses: 0, task });
-    core.live_changed();
-    Ok(json!({ "message": m.id, "url": url, "local": local }))
+    Ok(Opened { https_port, url, local, task })
 }
 
-async fn take_down(shared: &Shared, https_port: u16, why: &str) {
+pub async fn take_down(shared: &Shared, https_port: u16, why: &str) {
     let live = shared.lock().previews.remove(&https_port);
     let Some(live) = live else { return };
     live.task.abort();
@@ -99,7 +145,10 @@ async fn take_down(shared: &Shared, https_port: u16, why: &str) {
         say!("preview {https_port}: {e:#}");
     }
     let mut core = shared.lock();
-    let _ = core.store.set_message_preview_down(live.message, why);
+    // A remote run's message is on its control plane: the worker says so there.
+    if !live.remote {
+        let _ = core.store.set_message_preview_down(live.message, why);
+    }
     core.live_changed();
 }
 
@@ -119,11 +168,13 @@ pub async fn stop(shared: &Shared, from: &Caller, app_port: Option<u16>) -> Resu
 pub async fn sweep(shared: Shared) {
     loop {
         tokio::time::sleep(SWEEP).await;
-        let checks: Vec<(u16, i64, u16, Option<String>)> = shared.lock().previews.iter().map(|(k, p)| (*k, p.message, p.app_port, p.block.clone())).collect();
-        for (https_port, msg, app_port, block) in checks {
+        let checks: Vec<(u16, i64, u16, Option<String>, bool)> = shared.lock().previews.iter().map(|(k, p)| (*k, p.message, p.app_port, p.block.clone(), p.remote)).collect();
+        for (https_port, msg, app_port, block, remote) in checks {
             let why = {
                 let core = shared.lock();
-                let status = core.store.message(msg).ok().flatten().map(|m| m.status);
+                // A remote run's message is its control plane's: its worker
+                // asks there whether you answered.
+                let status = if remote { Some("open".to_string()) } else { core.store.message(msg).ok().flatten().map(|m| m.status) };
                 if !matches!(status.as_deref(), Some("open")) {
                     Some("you answered it")
                 } else if block.as_ref().is_some_and(|b| !core.mirror.panes.contains_key(b) && core.mirror.seen(b) == crate::mirror::Seen::Gone) {

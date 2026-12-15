@@ -77,34 +77,62 @@ run_is() { # dir status [phase]
 # lead): the new boot declines the reservation (A3 `new_boot`), and the run
 # is placed again on attempt 2, with nothing on the record.
 recovered_running() { # dir request-id cwd [attempts]
-  local d=$1 attempts=${4:-1} run docket
-  check "the run is running again after the restart: $(runs "$d")" until_s "running" 90 run_is "$d" running running || return 1
+  local d=$1 attempts=${4:-1} run docket expect_creates=1 expect_acts=1
+  until_s "running" 90 run_is "$d" running running || { echo "FAIL: the run is running again after the restart: $(runs "$d")" >&2; return 1; }
   run=$(runs "$d" | jq -r '.[0].run')
   docket=$(runs "$d" | jq -r '.[0].docket')
-  check "one pane made (creates)" eq "$(creates "$d")" 1 || return 1
-  check "one claim on $docket" eq "$(count_kind "$d" "$docket" claim)" 1 || return 1
-  check "no release on $docket" eq "$(count_kind "$d" "$docket" release)" 0 || return 1
-  check "one run requested on $docket" eq "$(count_run "$d" "$docket" requested)" 1 || return 1
-  check "no run ended on $docket" eq "$(count_run "$d" "$docket" ended)" 0 || return 1
-  if [ "$attempts" = 2 ]; then
+  if [ "$attempts" = 1_or_2 ]; then
+    # r5-S-C: launch.created may recover on attempt 1 (1 pane, 1 activation),
+    # or if Activate was journaled before the kill and unconsumed, boot
+    # recovery fences attempt 1 ActivationExpired (closing pane 1 with proof)
+    # and R4 places attempt 2 (2 creates, 1 live pane, 2 activations issued,
+    # 1 activation consumed).
+    local summary
+    summary=$(db "$d" "SELECT group_concat(n || ':' || phase || ':' || COALESCE(outcome, '') || ':' || COALESCE(end_reason, ''), ' ') FROM (SELECT * FROM exec_attempts ORDER BY n)")
+    case "$summary" in
+      "1:running::") ;;
+      "1:ended:not_started:activation_expired 2:running::")
+        expect_creates=2
+        expect_acts=2
+        check "requeues is 1 after activation_expired" eq "$(db "$d" "SELECT requeues FROM exec_runs WHERE run_id = '$run'")" 1 || return 1
+        ;;
+      *)
+        echo "FAIL: launch.created expected attempt 1 running or activation_expired -> attempt 2 running; found $summary" >&2
+        return 1
+        ;;
+    esac
+  elif [ "$attempts" = 2 ]; then
     check "attempt 1 ended not_started (new_boot); attempt 2 runs" eq "$(db "$d" "SELECT group_concat(n || ':' || phase || ':' || COALESCE(outcome, '') || ':' || COALESCE(end_reason, ''), ' ') FROM (SELECT * FROM exec_attempts ORDER BY n)")" "1:ended:not_started:new_boot 2:running::" || return 1
   else
     check "one attempt" eq "$(db "$d" "SELECT count(*) FROM exec_attempts WHERE run_id = '$run'")" 1 || return 1
   fi
-  check "one activation issued" eq "$(db "$d" "SELECT count(*) FROM exec_activations WHERE run_id = '$run'")" 1 || return 1
+  check "expected pane creates ($expect_creates)" eq "$(creates "$d")" "$expect_creates" || return 1
+  check "one claim on $docket" eq "$(count_kind "$d" "$docket" claim)" 1 || return 1
+  check "no release on $docket" eq "$(count_kind "$d" "$docket" release)" 0 || return 1
+  check "one run requested on $docket" eq "$(count_run "$d" "$docket" requested)" 1 || return 1
+  check "no run ended on $docket" eq "$(count_run "$d" "$docket" ended)" 0 || return 1
+  check "expected activations issued ($expect_acts)" eq "$(db "$d" "SELECT count(*) FROM exec_activations WHERE run_id = '$run'")" "$expect_acts" || return 1
   check "one activation consumed in the worker's journal" eq "$(jdb "$d" "SELECT count(*) FROM wj_activations WHERE consumed_at IS NOT NULL")" 1 || return 1
   check "the stand-in agent runs in its pane: $(panes "$d")" until_s "claude" 30 sh -c "jq -e '[.sessions[].windows[].blocks[] | select(.process == \"claude\")] | length == 1' '$d/rex.json'" || return 1
+  check "one pane total in Rex (no stray pane): $(panes "$d")" eq "$(jq '[.sessions[].windows[].blocks[]] | length' "$d/rex.json")" 1 || return 1
   local replay
   replay=$(start_req "$d" "$2" "$3" "T05")
   check "the request replays to the same run ($(cat "$d/status") $replay)" eq "$(cat "$d/status") $(jq -r .run <<<"$replay")" "200 $run" || return 1
   check "the binding has its pane" eq "$(db "$d" "SELECT count(*) FROM exec_bindings WHERE run_id = '$run' AND state = 'live' AND session IS NOT NULL AND block IS NOT NULL")" 1 || return 1
-  check "the replay made nothing" eq "$(creates "$d")" 1 || return 1
-  echo "  recovered: $(runs "$d" | jq -c '.[0] | {alias, status, attempt: .current, phase: .attempts[-1].phase}'), 1 pane, 1 claim, 1 activation, no run ended; the replay names $run"
+  check "the replay made nothing" eq "$(creates "$d")" "$expect_creates" || return 1
+  echo "  recovered: $(runs "$d" | jq -c '.[0] | {alias, status, attempt: .current, phase: .attempts[-1].phase}'), $expect_creates pane(s) made (1 live), 1 claim, $expect_acts activation(s) issued, no run ended; the replay names $run"
 }
 
 # M1's reading (one process, M1-F, lead) of the rows whose reservation the
-# new boot declines.
-attempts_of() { case ${1%@*} in reserve.journal | admit.commit) [ "$1" = admit.commit@3 ] && echo 1 || echo 2 ;; *) echo 1 ;; esac; }
+# new boot declines, plus launch.created (r5-S-C: attempt 1 running, or
+# activation_expired then attempt 2 running).
+attempts_of() {
+  case ${1%@*} in
+    reserve.journal | admit.commit) [ "$1" = admit.commit@3 ] && echo 1 || echo 2 ;;
+    launch.created) echo 1_or_2 ;;
+    *) echo 1 ;;
+  esac
+}
 
 # Kill the hub at `point` during a start, then start it again.
 row() { # point index
@@ -226,7 +254,9 @@ row() { # point index
       # §8.6 row 2: spawn 1 never made, then a new spawn, made once.
       check "spawn 1 not created, spawn 2 created" eq "$(jdb "$d" "SELECT group_concat(spawn || ':' || create_state, ' ') FROM (SELECT * FROM wj_launches ORDER BY spawn)")" "1:not_created 2:created" || return 1
       ;;
-    launch.created) check "one launch, found by its wrapper" eq "$(jdb "$d" "SELECT count(*) FROM wj_launches")" 1 || return 1 ;;
+    launch.created)
+      check "launch count matches attempts" eq "$(jdb "$d" "SELECT count(*) FROM wj_launches")" "$(db "$d" "SELECT count(*) FROM exec_attempts")" || return 1
+      ;;
   esac
 }
 
