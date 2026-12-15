@@ -1,22 +1,25 @@
 //! Worker-side `RunChecks` (docs/fleet-v2.md §26.7, §28.1, M4-F).
 //!
-//! Runs a lineage's checks on the worker holding its checkout, always in a
-//! detached scratch worktree at `head` (`git worktree add --detach`) and never
-//! in the lineage's own worktree, behind `checks::walled`'s rules. Each output
-//! is cut to its last 4 MiB and uploaded as a `check_output` blob (§26.5), the
-//! scratch worktree is removed after the run, and `ChecksReported` is journaled
-//! on `Stream::Principal` only when the control plane negotiated `checks.v1`
-//! (V19).
+//! Runs a lineage's checks on the worker holding its checkout, always in an
+//! isolated shared scratch clone at `head` (`git clone --shared --no-checkout`
+//! followed by `git checkout --detach <head>`) and never in the lineage's own
+//! worktree, behind `checks::walled`'s rules. Using a fresh shared clone keeps
+//! git's config and filters isolated from anything an agent wrote in the
+//! lineage's `.git/config`, and never adds `.git/worktrees/*` state to the
+//! lineage repo (r1-S1, r1-N2). Each output is cut to its last 4 MiB and
+//! uploaded as a `check_output` blob (§26.5), the scratch clone is removed on
+//! every exit path (and swept on boot, r1-S5), and `ChecksReported` is
+//! journaled on `Stream::Principal` only when the control plane negotiated
+//! `checks.v1` (V19).
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use super::Worker;
 use crate::execution::codes::ReasonCode;
-use crate::execution::ids::{ControlId, Digest};
+use crate::execution::ids::{CommandId, ControlId, Digest};
 use crate::execution::wire::{CheckReport, EventBody, Lane, RunChecks, Stream, WireCommand};
 
 /// Folder in the worker's state (`<WH_STATE>/worker/lineages`) holding
@@ -24,17 +27,67 @@ use crate::execution::wire::{CheckReport, EventBody, Lane, RunChecks, Stream, Wi
 pub const LINEAGES: &str = "lineages";
 
 /// Folder in the worker's state (`<WH_STATE>/worker/checks`) holding temporary
-/// scratch worktrees while `RunChecks` executes.
+/// scratch clones while `RunChecks` executes.
 pub const CHECKS: &str = "checks";
 
 /// Feature name gating `RunChecks` and `ChecksReported` (§28.1, V19).
 pub const FEATURE: &str = "checks.v1";
 
-/// Git command timeout for worktree creation and removal.
+/// `wj_meta` key storing in-flight `RunChecks` so a worker restart answers
+/// every unfinished command with `ChecksReported { refused: NewBoot }` (r1-S5).
+const PENDING_META: &str = "checks.pending";
+
+/// Git command timeout for scratch clone and checkout operations.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Git config preventing background maintenance or relative worktree paths.
-const QUIET: [&str; 6] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "worktree.useRelativePaths=false"];
+/// Extra git config beyond `SAFE_GIT` to keep worker git isolated from
+/// repository-controlled hooks, filters, attributes, and background tasks (r1-S1).
+const EXTRA_GIT: [&str; 12] = [
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "advice.detachedHead=false",
+];
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PendingCheck {
+    control: ControlId,
+    command: CommandId,
+    rc: RunChecks,
+    control_supported: bool,
+}
+
+fn pending_key(control: ControlId, command: CommandId) -> String {
+    format!("{}:{}", control.hex(), command.hex())
+}
+
+fn read_pending(t: &super::journal::Tx<'_>) -> BTreeMap<String, PendingCheck> {
+    let Ok(Some(raw)) = t.meta(PENDING_META) else { return BTreeMap::new() };
+    match serde_json::from_str(&raw) {
+        Ok(map) => map,
+        Err(e) => {
+            say!("worker: ignoring corrupt {PENDING_META}: {e}");
+            BTreeMap::new()
+        }
+    }
+}
+
+fn write_pending(t: &super::journal::Tx<'_>, map: &BTreeMap<String, PendingCheck>) -> Result<()> {
+    if map.is_empty() {
+        t.forget_meta(PENDING_META)?;
+    } else {
+        t.set_meta(PENDING_META, &serde_json::to_string(map)?)?;
+    }
+    Ok(())
+}
 
 fn safe_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
@@ -91,40 +144,30 @@ fn verified_lineage_dir(w: &Worker, lineage: &str, generation: u32) -> Result<Op
     Ok(Some(canon))
 }
 
-/// Resolve a worktree's common git directory so worktree add/remove operations
-/// on the same repository serialize cleanly.
-fn common_dir_of(checkout: &Path) -> PathBuf {
-    let dotgit = checkout.join(".git");
-    let resolve = |base: &Path, p: &str| {
-        let p = Path::new(p.trim());
-        if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
-    };
-    let gitdir = match std::fs::symlink_metadata(&dotgit) {
-        Ok(m) if m.is_dir() => dotgit,
-        Ok(m) if m.is_file() => std::fs::read_to_string(&dotgit).ok().and_then(|t| t.lines().next()?.strip_prefix("gitdir:").map(|d| resolve(checkout, d))).unwrap_or(dotgit),
-        _ => return std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf()),
-    };
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => resolve(&gitdir, &c),
-        Err(_) => gitdir,
-    };
-    std::fs::canonicalize(&common).unwrap_or(common)
-}
-
-fn repo_lock(common: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(common.to_path_buf()).or_default().clone()
-}
-
-/// Run `git -C dir <args>` with the worker's configured git binary and clean env.
+/// Run `git -C dir` with `SAFE_GIT`, attribute/filter/hook suppression, and a
+/// minimal cleared environment so repo-controlled git config cannot run code
+/// or read worker secrets (r1-S1).
 async fn run_git(w: &Worker, dir: &Path, args: &[&str]) -> Result<String> {
     let path_env = w.path_env().await;
     let mut c = tokio::process::Command::new(&w.settings.workspace.git);
-    c.arg("-C").arg(dir).args(args);
-    c.env("PATH", &path_env).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
-    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
-        c.env_remove(v);
+    c.arg("-C").arg(dir).args(crate::review::rounds::SAFE_GIT).args(EXTRA_GIT).args(args);
+    c.env_clear();
+    for k in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+        if let Ok(v) = std::env::var(k) {
+            c.env(k, v);
+        }
     }
+    let no = crate::review::agentcli::NO_TOKEN;
+    c.env("PATH", &path_env)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GH_TOKEN", no)
+        .env("GITHUB_TOKEN", no);
     for (k, v) in &w.settings.workspace.env {
         c.env(k, v);
     }
@@ -141,37 +184,85 @@ async fn run_git(w: &Worker, dir: &Path, args: &[&str]) -> Result<String> {
     }
 }
 
-async fn run_git_quiet(w: &Worker, dir: &Path, args: &[&str]) -> Result<String> {
-    let all: Vec<&str> = QUIET.iter().copied().chain(args.iter().copied()).collect();
-    run_git(w, dir, &all).await
-}
-
-/// Best-effort cleanup if the task running `RunChecks` is dropped or cancelled
-/// before normal `git worktree remove` runs.
-struct ScratchGuard(Option<PathBuf>);
-
-impl ScratchGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
+#[cfg(unix)]
+fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_writable(&entry.path());
+            }
+        }
+    } else {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o600));
     }
 }
+
+#[cfg(not(unix))]
+fn make_writable(_path: &Path) {}
+
+/// Remove a scratch clone without following symlinks, tolerating read-only
+/// files left by checks.
+fn remove_scratch_dir(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if std::fs::remove_dir_all(path).is_err() {
+        make_writable(path);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// Unconditionally deletes the scratch clone on every exit path, error, or
+/// task cancellation (r1-N2).
+struct ScratchGuard(PathBuf);
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take()
-            && std::fs::symlink_metadata(&p).is_ok()
-        {
-            let _ = std::fs::remove_dir_all(&p);
-        }
+        remove_scratch_dir(&self.0);
     }
 }
 
-async fn remove_scratch(w: &Worker, lineage_path: &Path, scratch: &Path) {
-    let s = scratch.to_string_lossy().into_owned();
-    let _ = run_git_quiet(w, lineage_path, &["worktree", "remove", "--force", &s]).await;
-    if std::fs::symlink_metadata(scratch).is_ok() {
-        let _ = std::fs::remove_dir_all(scratch);
+/// Boot-time recovery (r1-S5, r1-N2): remove any leftover scratch folders
+/// under `<worker>/checks/` and answer every unfinished `RunChecks` from
+/// the previous boot with `ChecksReported { refused: Some(NewBoot) }`.
+pub(super) fn recover_at_boot(worker_dir: &Path, t: &super::journal::Tx<'_>) -> Result<()> {
+    let checks_dir = worker_dir.join(CHECKS);
+    if let Ok(meta) = std::fs::symlink_metadata(&checks_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&checks_dir)
+    {
+        for entry in entries.flatten() {
+            remove_scratch_dir(&entry.path());
+        }
     }
+    let pending = read_pending(t);
+    if !pending.is_empty() {
+        for item in pending.into_values() {
+            if item.control_supported {
+                let ev = EventBody::ChecksReported {
+                    lineage: item.rc.lineage,
+                    generation: item.rc.generation,
+                    head: item.rc.head,
+                    dirty: false,
+                    reports: Vec::new(),
+                    refused: Some(ReasonCode::NewBoot),
+                };
+                t.event(item.control, &Stream::Principal, Lane::Run, &ev)?;
+            }
+        }
+        t.forget_meta(PENDING_META)?;
+    }
+    Ok(())
 }
 
 /// Query-value encoding that preserves `:` (matching `m4/checks.json`'s
@@ -232,96 +323,111 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
     Err(last_err.unwrap_or_else(|| anyhow!("PUT {path} failed")))
 }
 
-/// Journal `ChecksReported` on `Stream::Principal` only when `control` negotiated `checks.v1` (V19).
-fn journal_report(w: &Worker, control: ControlId, body: &EventBody) -> Result<bool> {
-    if !w.control_supports(control, FEATURE) {
+/// Journal `ChecksReported` on `Stream::Principal` only when `control` negotiated `checks.v1` (V19),
+/// clearing `pending_key` from `checks.pending` in the same journal transaction (r1-S5).
+fn journal_report(w: &Worker, control: ControlId, body: &EventBody, pending_key: Option<&str>) -> Result<bool> {
+    let supported = w.control_supports(control, FEATURE);
+    if !supported {
         say!("worker: {} didn't negotiate {FEATURE}: not journaling ChecksReported", control.short());
-        return Ok(false);
     }
-    w.tx(|t| t.event(control, &Stream::Principal, Lane::Run, body))?;
-    w.events.notify_waiters();
-    Ok(true)
+    w.tx(|t| {
+        if supported {
+            t.event(control, &Stream::Principal, Lane::Run, body)?;
+        }
+        if let Some(key) = pending_key {
+            let mut pending = read_pending(t);
+            if pending.remove(key).is_some() {
+                write_pending(t, &pending)?;
+            }
+        }
+        Ok(())
+    })?;
+    if supported {
+        w.events.notify_waiters();
+    }
+    Ok(supported)
 }
 
 /// Entry point called from `src/worker/commands.rs` when `Command::RunChecks` arrives.
-/// Accepts the command in the journal and spawns execution off the command loop so
-/// long-running checks never block subsequent commands.
+/// Accepts the command and records it in `checks.pending` in one transaction (r1-S5),
+/// then spawns execution off the command loop so long-running checks never block
+/// subsequent commands.
 pub fn run(w: &Worker, control: ControlId, cmd: &WireCommand, rc: &RunChecks) -> Result<()> {
-    w.tx(|t| t.put_command(control, cmd, "accepted"))?;
+    let control_supported = w.control_supports(control, FEATURE);
+    let key = pending_key(control, cmd.command);
+    w.tx(|t| {
+        t.put_command(control, cmd, "accepted")?;
+        let mut pending = read_pending(t);
+        pending.insert(key.clone(), PendingCheck { control, command: cmd.command, rc: rc.clone(), control_supported });
+        write_pending(t, &pending)
+    })?;
     let w = w.clone();
     let rc = rc.clone();
     tokio::spawn(async move {
-        if let Err(e) = execute(&w, control, &rc).await {
+        if let Err(e) = execute_inner(&w, control, &rc, None, Some(&key)).await {
             say!("worker: RunChecks {} g{}: {e:#}", rc.lineage, rc.generation);
         }
     });
     Ok(())
 }
 
-/// Execute `RunChecks` in a detached scratch worktree at `rc.head`, upload each
-/// output as a `check_output` blob, remove the scratch worktree, and journal
+/// Execute `RunChecks` in an isolated shared scratch clone at `rc.head`, upload
+/// each output as a `check_output` blob, remove the scratch clone, and journal
 /// `ChecksReported` on `Stream::Principal` if the control plane supports `checks.v1`.
+#[allow(dead_code)] // Public entry point for direct callers and tests.
 pub async fn execute(w: &Worker, control: ControlId, rc: &RunChecks) -> Result<EventBody> {
     execute_with_path(w, control, rc, None).await
 }
 
 /// Execute `RunChecks` with an optional explicit PATH prefix list (for tests).
 pub async fn execute_with_path(w: &Worker, control: ControlId, rc: &RunChecks, path_dirs: Option<Vec<String>>) -> Result<EventBody> {
-    let refuse = |reason: ReasonCode| -> Result<EventBody> {
-        let ev =
-            EventBody::ChecksReported { lineage: rc.lineage.clone(), generation: rc.generation, head: rc.head.clone(), dirty: false, reports: Vec::new(), refused: Some(reason) };
-        journal_report(w, control, &ev)?;
-        Ok(ev)
-    };
+    execute_inner(w, control, rc, path_dirs, None).await
+}
 
+async fn run_checks_body(w: &Worker, control: ControlId, rc: &RunChecks, path_dirs: Option<Vec<String>>) -> std::result::Result<EventBody, (ReasonCode, Option<anyhow::Error>)> {
     if !safe_component(&rc.lineage) || rc.generation == 0 {
-        return refuse(ReasonCode::InvalidInput);
+        return Err((ReasonCode::InvalidInput, None));
     }
     for def in &rc.checks {
         if def.digest != crate::checks::def_digest(&def.name, &def.run, def.timeout_s) {
-            return refuse(ReasonCode::InvalidInput);
+            return Err((ReasonCode::InvalidInput, None));
         }
     }
 
-    let Some(lineage_path) = verified_lineage_dir(w, &rc.lineage, rc.generation)? else {
-        return refuse(ReasonCode::HeadMoved);
+    let lineage_path = match verified_lineage_dir(w, &rc.lineage, rc.generation) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err((ReasonCode::HeadMoved, None)),
+        Err(e) => return Err((ReasonCode::PrepareFailed, Some(e))),
     };
     if !lineage_path.join(".git").exists() {
-        return refuse(ReasonCode::HeadMoved);
+        return Err((ReasonCode::HeadMoved, None));
     }
     let commit_spec = format!("{}^{{commit}}", rc.head.as_str());
     if run_git(w, &lineage_path, &["cat-file", "-e", &commit_spec]).await.is_err() {
-        return refuse(ReasonCode::HeadMoved);
+        return Err((ReasonCode::HeadMoved, None));
     }
 
-    let root = state_root(w)?;
-    let checks_root = checked_sub(&root, CHECKS, true)?.ok_or_else(|| anyhow!("couldn't create worker checks dir"))?;
+    let root = state_root(w).map_err(|e| (ReasonCode::PrepareFailed, Some(e)))?;
+    let checks_root = checked_sub(&root, CHECKS, true)
+        .map_err(|e| (ReasonCode::PrepareFailed, Some(e)))?
+        .ok_or_else(|| (ReasonCode::PrepareFailed, Some(anyhow!("couldn't create worker checks dir"))))?;
     let safe_lin: String = rc.lineage.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
     let scratch = checks_root.join(format!("{safe_lin}-g{}-{}", rc.generation, crate::worker::journal::random_id().hex()));
 
-    let common = common_dir_of(&lineage_path);
-    let lock = repo_lock(&common);
-    let mut guard = ScratchGuard(Some(scratch.clone()));
-    {
-        let _held = lock.lock().await;
-        let scratch_s = scratch.to_string_lossy().into_owned();
-        let add = run_git_quiet(
-            w,
-            &lineage_path,
-            &["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &scratch_s, rc.head.as_str()],
-        )
-        .await;
-        if let Err(e) = add {
-            remove_scratch(w, &lineage_path, &scratch).await;
-            guard.disarm();
-            return Err(e).context("creating worker scratch worktree for RunChecks");
-        }
-        let got = run_git(w, &scratch, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
-        if got.as_deref().ok() != Some(rc.head.as_str()) {
-            remove_scratch(w, &lineage_path, &scratch).await;
-            guard.disarm();
-            return refuse(ReasonCode::HeadMoved);
-        }
+    let _guard = ScratchGuard(scratch.clone());
+    let lin_s = lineage_path.to_string_lossy().into_owned();
+    let scratch_s = scratch.to_string_lossy().into_owned();
+    run_git(w, &checks_root, &["clone", "--quiet", "--shared", "--no-checkout", "--", &lin_s, &scratch_s])
+        .await
+        .context("creating worker scratch clone for RunChecks")
+        .map_err(|e| (ReasonCode::PrepareFailed, Some(e)))?;
+    run_git(w, &scratch, &["checkout", "--quiet", "--detach", rc.head.as_str()])
+        .await
+        .context("checking out RunChecks head in scratch clone")
+        .map_err(|e| (ReasonCode::PrepareFailed, Some(e)))?;
+    let got = run_git(w, &scratch, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
+    if got.as_deref().ok() != Some(rc.head.as_str()) {
+        return Err((ReasonCode::HeadMoved, None));
     }
 
     let path_dirs = match path_dirs {
@@ -340,14 +446,20 @@ pub async fn execute_with_path(w: &Worker, control: ControlId, rc: &RunChecks, p
         reports.push(CheckReport { name: def.name.clone(), digest: def.digest.clone(), exit, ok, ms: took.as_millis() as u64, output: out_digest, patch: None });
     }
 
-    {
-        let _held = lock.lock().await;
-        remove_scratch(w, &lineage_path, &scratch).await;
-        guard.disarm();
-    }
+    Ok(EventBody::ChecksReported { lineage: rc.lineage.clone(), generation: rc.generation, head: rc.head.clone(), dirty: false, reports, refused: None })
+}
 
-    let ev = EventBody::ChecksReported { lineage: rc.lineage.clone(), generation: rc.generation, head: rc.head.clone(), dirty: false, reports, refused: None };
-    journal_report(w, control, &ev)?;
+async fn execute_inner(w: &Worker, control: ControlId, rc: &RunChecks, path_dirs: Option<Vec<String>>, pending_key: Option<&str>) -> Result<EventBody> {
+    let ev = match run_checks_body(w, control, rc, path_dirs).await {
+        Ok(ev) => ev,
+        Err((reason, err)) => {
+            if let Some(e) = err {
+                say!("worker: RunChecks {} g{} refused ({reason:?}): {e:#}", rc.lineage, rc.generation);
+            }
+            EventBody::ChecksReported { lineage: rc.lineage.clone(), generation: rc.generation, head: rc.head.clone(), dirty: false, reports: Vec::new(), refused: Some(reason) }
+        }
+    };
+    journal_report(w, control, &ev, pending_key)?;
     Ok(ev)
 }
 
@@ -355,10 +467,11 @@ pub async fn execute_with_path(w: &Worker, control: ControlId, rc: &RunChecks, p
 mod tests {
     use super::*;
     use crate::build::config::CheckSpec;
-    use crate::execution::ids::{CommandId, GitOid};
+    use crate::execution::ids::GitOid;
     use crate::execution::wire::{Command, Header, PROTOCOL_MAJOR, PROTOCOL_MINOR, Principal, Tuning, Welcome};
     use crate::worker::journal::random_id;
     use std::process::Command as StdCmd;
+    use std::sync::Arc;
 
     fn git_cmd(dir: &Path, args: &[&str]) -> String {
         let out = StdCmd::new("git")
@@ -607,5 +720,144 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for ChecksReported");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// r1-S1 (Probe A): agent-planted `core.fsmonitor`, `filter.*.smudge` with
+    /// `.gitattributes`, and `post-checkout` hooks in the lineage repo must never
+    /// run or see the worker's environment during `RunChecks`.
+    #[tokio::test]
+    async fn r1_s1_probe_a_worker_git_runs_no_fsmonitor_no_filter_and_leaks_no_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, w, control) = make_worker("probe-a");
+        set_features(&w, control, &["activation.exec_gate", FEATURE]);
+        let lin_dir = lineage_dir(&w, "build:D-95", 1).unwrap();
+        std::fs::create_dir_all(&lin_dir).unwrap();
+        git_cmd(&lin_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(lin_dir.join(".gitattributes"), "secret.txt filter=evil\n").unwrap();
+        std::fs::write(lin_dir.join("secret.txt"), "hi\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", lin_dir.join("outside_link")).unwrap();
+        git_cmd(&lin_dir, &["add", "-A"]);
+        git_cmd(&lin_dir, &["commit", "-q", "-m", "c1"]);
+        let head = GitOid::parse(&git_cmd(&lin_dir, &["rev-parse", "HEAD"])).unwrap();
+
+        let fsm_log = dir.0.join("fsmonitor.log");
+        let smudge_log = dir.0.join("smudge.log");
+        let hook_log = dir.0.join("hook.log");
+        let fsm = dir.0.join("fsm.sh");
+        std::fs::write(&fsm, format!("#!/bin/sh\necho \"fsmonitor ran env_SECRET=$PROBE_SECRET\" >> {}\nexit 1\n", fsm_log.display())).unwrap();
+        std::fs::set_permissions(&fsm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_cmd(&lin_dir, &["config", "core.fsmonitor", &fsm.to_string_lossy()]);
+        git_cmd(&lin_dir, &["config", "filter.evil.smudge", &format!("sh -c 'echo smudge ran env_SECRET=$PROBE_SECRET >> {}; cat'", smudge_log.display())]);
+        git_cmd(&lin_dir, &["config", "filter.evil.clean", "cat"]);
+        let hook = lin_dir.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\necho hook ran >> {}\n", hook_log.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: test-local marker env var checked only by Probe A scripts.
+        unsafe { std::env::set_var("PROBE_SECRET", "worker-env-token") };
+        let rc = RunChecks {
+            lineage: "build:D-95".into(),
+            generation: 1,
+            head: head.clone(),
+            checks: vec![crate::checks::check_def(&CheckSpec {
+                name: "verify".into(),
+                run: "test \"$(cat secret.txt)\" = 'hi' && test -L outside_link".into(),
+                required: true,
+                timeout: 30,
+            })],
+        };
+        let ev = execute_with_path(&w, control, &rc, Some(Vec::new())).await.unwrap();
+        assert!(matches!(ev, EventBody::ChecksReported { ref reports, refused: None, .. } if reports.len() == 1 && reports[0].ok), "{ev:?}");
+        assert!(!fsm_log.exists(), "core.fsmonitor ran: {:?}", std::fs::read_to_string(&fsm_log));
+        assert!(!smudge_log.exists(), "filter.evil.smudge ran: {:?}", std::fs::read_to_string(&smudge_log));
+        assert!(!hook_log.exists(), "post-checkout hook ran: {:?}", std::fs::read_to_string(&hook_log));
+    }
+
+    /// r1-S5 (part 1): an injected scratch-creation failure still journals
+    /// `ChecksReported { refused: Some(PrepareFailed) }` so the control plane
+    /// never hangs waiting for an answer.
+    #[tokio::test]
+    async fn r1_s5_scratch_failure_still_answers_checks_reported_refused() {
+        let (dir, w, control) = make_worker("s5-fail");
+        set_features(&w, control, &["activation.exec_gate", FEATURE]);
+        let (_clone, _lin_dir, head) = setup_lineage_worktree(&dir.0, &w, "build:D-96", 1);
+        // Inject failure: make `<worker>/checks` a regular file so scratch creation fails.
+        std::fs::write(dir.0.join("worker").join(CHECKS), "not-a-dir").unwrap();
+
+        let rc = RunChecks {
+            lineage: "build:D-96".into(),
+            generation: 1,
+            head,
+            checks: vec![crate::checks::check_def(&CheckSpec { name: "test".into(), run: "true".into(), required: true, timeout: 10 })],
+        };
+        let ev = execute_with_path(&w, control, &rc, Some(Vec::new())).await.unwrap();
+        assert!(matches!(ev, EventBody::ChecksReported { refused: Some(ReasonCode::PrepareFailed), ref reports, .. } if reports.is_empty()), "{ev:?}");
+        let unacked = w.journal(|j| j.unacked(control)).unwrap();
+        assert_eq!(unacked.len(), 1, "refusal must be journaled on Stream::Principal");
+        let body: EventBody = serde_json::from_str(&unacked[0].bytes).unwrap();
+        assert!(matches!(body, EventBody::ChecksReported { refused: Some(ReasonCode::PrepareFailed), .. }));
+    }
+
+    /// r1-S5 (part 2): a worker restart mid-`RunChecks` sweeps leftover scratch
+    /// folders under `<worker>/checks/` and answers every unfinished `RunChecks`
+    /// with `ChecksReported { refused: Some(NewBoot) }`.
+    #[test]
+    fn r1_s5_restart_mid_run_sweeps_scratch_and_answers_refused() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wchecks-s5-boot-{}", random_id().hex())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let worker_dir = dir.0.join("worker");
+        let control = ControlId(random_id());
+
+        // Boot 1: accept a slow RunChecks, wait until it has started in checks/, then stop the runtime mid-run.
+        let head = {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let head = rt.block_on(async {
+                let settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+                let w = Worker::open(&worker_dir, settings, Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default())).unwrap();
+                set_features(&w, control, &["activation.exec_gate", FEATURE]);
+                let (_clone, _lin_dir, head) = setup_lineage_worktree(&dir.0, &w, "build:D-97", 1);
+                let rc = RunChecks {
+                    lineage: "build:D-97".into(),
+                    generation: 1,
+                    head: head.clone(),
+                    checks: vec![crate::checks::check_def(&CheckSpec { name: "slow".into(), run: "sleep 30".into(), required: true, timeout: 60 })],
+                };
+                let cmd = WireCommand { cmd_seq: 1, command: CommandId(random_id()), lane: Lane::Run, attempt: None, expected_revision: None, body: Command::RunChecks(rc) };
+                w.apply(control, &cmd).await.unwrap();
+                let checks_root = worker_dir.join(CHECKS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::fs::read_dir(&checks_root).ok().and_then(|mut d| d.next()).is_none() {
+                    assert!(std::time::Instant::now() < deadline, "RunChecks never created scratch dir");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                // Nothing journaled yet while check is still running.
+                assert!(w.journal(|j| j.unacked(control)).unwrap().is_empty());
+                head
+            });
+            rt.shutdown_timeout(Duration::from_millis(200));
+            head
+        };
+        // Simulate a SIGKILL-leftover scratch folder on disk beside the unfinished command.
+        let leftover = worker_dir.join(CHECKS).join("leftover-from-crash");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("junk.txt"), "stale").unwrap();
+
+        // Boot 2: opening the worker sweeps checks/* and journals ChecksReported { refused: NewBoot }.
+        let settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+        let w2 = Worker::open(&worker_dir, settings, Arc::new(crate::worker::observe::Later::default()), crate::worker::rex::RexAdapter::open(Default::default())).unwrap();
+        let remaining: Vec<_> = std::fs::read_dir(worker_dir.join(CHECKS)).unwrap().collect();
+        assert!(remaining.is_empty(), "boot did not sweep leftover scratch folders: {remaining:?}");
+        let unacked = w2.journal(|j| j.unacked(control)).unwrap();
+        assert_eq!(unacked.len(), 1, "boot must answer unfinished RunChecks with ChecksReported");
+        let body: EventBody = serde_json::from_str(&unacked[0].bytes).unwrap();
+        assert!(
+            matches!(
+                body,
+                EventBody::ChecksReported { ref lineage, generation: 1, head: ref got_head, dirty: false, ref reports, refused: Some(ReasonCode::NewBoot) }
+                    if lineage == "build:D-97" && got_head == &head && reports.is_empty()
+            ),
+            "unexpected boot refusal: {body:?}"
+        );
     }
 }
