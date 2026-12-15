@@ -1,0 +1,1448 @@
+use super::*;
+
+use std::collections::BTreeSet;
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+use crate::clock::{Clock, FakeClock};
+use crate::control::effects::{Proposal, authorize_checked, propose_at, retry_in};
+use crate::control::hooks::{EffectHook, Registry};
+use crate::execution::effect::{Basis, BasisKind, EffectView, ParentField, ParentRef, effect_marker};
+use crate::execution::ids::{AttemptRef, Digest, Id128, RunId, WorkerId};
+use crate::execution::wire::{CheckDef, Command as WireCmd, Finish, Lane, ReleaseLineage, RunChecks};
+use crate::hub::{TestDir, test_core};
+use crate::store::Store;
+
+fn fake_gh_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-gh")
+}
+
+fn oid(s: &str) -> GitOid {
+    GitOid::parse(s).unwrap()
+}
+
+fn approval(detail: &str) -> Basis {
+    Basis { kind: BasisKind::Approval, entry: None, detail: detail.into() }
+}
+
+fn policy_basis(detail: &str) -> Basis {
+    Basis { kind: BasisKind::Policy, entry: None, detail: detail.into() }
+}
+
+fn git_sync(cwd: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@acme.test")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@acme.test")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Stand up an isolated test world: FakeClock, Shared hub, `$WH_FAKE_GH` dir,
+/// bare repo at `$WH_GIT_BASE/acme/api.git`, a trusted publishing clone, and a
+/// verified git bundle with a real commit on `wh/D-40`.
+struct TestWorld {
+    _dir: TestDir,
+    gh_dir: PathBuf,
+    git_base: PathBuf,
+    checkout: PathBuf,
+    bare: PathBuf,
+    clock: Arc<FakeClock>,
+    shared: Shared,
+    cred: Arc<GhCredential>,
+    base_sha: GitOid,
+    tip_sha: GitOid,
+    bundle_bytes: Vec<u8>,
+    bundle_digest: Digest,
+}
+
+impl TestWorld {
+    fn new(tag: &str, start_wall: &str) -> Self {
+        let dir = TestDir(std::env::temp_dir().join(format!("wh-pub-{tag}-{}", cs::new_id().hex())));
+        let gh_dir = dir.join("gh");
+        let git_base = dir.join("origin");
+        let bare = git_base.join("acme/api.git");
+        let work = dir.join("work");
+        let checkout = dir.join("publish-clone");
+        std::fs::create_dir_all(&gh_dir).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(gh_dir.join("login"), "you\n").unwrap();
+
+        // Bare remote + initial main commit.
+        git_sync(&bare, &["init", "--bare", "-b", "main"]);
+        git_sync(&work, &["init", "-b", "main"]);
+        std::fs::write(work.join("README.md"), "hello\n").unwrap();
+        git_sync(&work, &["add", "README.md"]);
+        git_sync(&work, &["commit", "-m", "init"]);
+        let base_sha = oid(&git_sync(&work, &["rev-parse", "HEAD"]));
+        git_sync(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_sync(&work, &["push", "origin", "main"]);
+
+        // Trusted publishing clone (cloned from bare remote).
+        git_sync(&dir.0, &["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()]);
+
+        // Feature commit on `wh/D-40` packed into a bundle (never pushed yet).
+        git_sync(&work, &["checkout", "-b", "wh/D-40"]);
+        std::fs::write(work.join("retry.rs"), "pub fn bound() {}\n").unwrap();
+        git_sync(&work, &["add", "retry.rs"]);
+        git_sync(&work, &["commit", "-m", "fix(pay): bound the retry"]);
+        let tip_sha = oid(&git_sync(&work, &["rev-parse", "HEAD"]));
+        let bundle_path = dir.join("feature.bundle");
+        git_sync(&work, &["bundle", "create", bundle_path.to_str().unwrap(), "wh/D-40"]);
+        let bundle_bytes = std::fs::read(&bundle_path).unwrap();
+        let bundle_digest = Digest::of(&bundle_bytes);
+
+        let clock = Arc::new(FakeClock::at(start_wall));
+        let mut core = test_core();
+        core.clock = clock.clone();
+        // Store the bundle blob in the hub store (bare hex key).
+        core.store.put_blob(bundle_digest.hex(), &bundle_bytes, start_wall).unwrap();
+        let shared = Shared::new(core);
+
+        let cred = Arc::new(GhCredential {
+            gh_override: Some(fake_gh_path()),
+            extra_env: vec![("WH_FAKE_GH".into(), gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
+        });
+
+        TestWorld { _dir: dir, gh_dir, git_base, checkout, bare, clock, shared, cred, base_sha, tip_sha, bundle_bytes, bundle_digest }
+    }
+
+    fn checkouts(&self) -> HashMap<String, PathBuf> {
+        let mut m = HashMap::new();
+        m.insert("acme/api".into(), self.checkout.clone());
+        m
+    }
+
+    fn writes(&self) -> Vec<Value> {
+        let p = self.gh_dir.join("writes.jsonl");
+        let Ok(raw) = std::fs::read_to_string(p) else { return Vec::new() };
+        raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn writes_of(&self, kind: &str) -> usize {
+        self.writes().iter().filter(|v| v["kind"].as_str() == Some(kind)).count()
+    }
+
+    fn bare_ref(&self, branch: &str) -> Option<String> {
+        let out = StdCommand::new("git").args(["--git-dir", self.bare.to_str().unwrap(), "rev-parse", &format!("refs/heads/{branch}")]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn sync_fake_gh_now(&self) {
+        let wall = self.clock.wall();
+        let dt = crate::time::parse(&wall).unwrap();
+        std::fs::write(self.gh_dir.join("now"), format!("{}", dt.unix_timestamp())).unwrap();
+    }
+
+    async fn boot_publisher(&self, kill_switch: Option<Arc<AtomicBool>>, reg: Option<Arc<Registry>>) -> Publisher {
+        Publisher::boot_with(self.shared.clone(), self.cred.clone(), self.checkouts(), kill_switch, reg).await.unwrap()
+    }
+}
+
+struct CountingHook {
+    calls: AtomicUsize,
+    seen: Mutex<Vec<(EffectId, EffectState)>>,
+}
+
+impl CountingHook {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { calls: AtomicUsize::new(0), seen: Mutex::new(Vec::new()) })
+    }
+}
+
+impl EffectHook for CountingHook {
+    fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Confirm no hub lock is held across hooks (§25.8).
+            let _g = shared.lock();
+            drop(_g);
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.seen.lock().unwrap().push((e.effect, e.state));
+            Ok(())
+        })
+    }
+}
+
+/// §29.4 M4-B: replay `m4/effects.json`'s `t15` scenario end-to-end against
+/// `scripts/fake-gh` and a local bare repo (`WH_GIT_BASE`), including the
+/// `publisher.sent` kill point, 2 min absence deferral, E9 confirmation,
+/// `ParentRef` resolution at send (r2-N2b), and durable hook execution.
+#[tokio::test]
+async fn m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo() {
+    let fx: Value = serde_json::from_str(include_str!("../../../tests/fixtures/execution/v1/m4/effects.json")).unwrap();
+    let pr_body = fx["payloads"][6]["bytes"].as_str().unwrap();
+    let pr_body_digest = Digest::parse(fx["payloads"][6]["digest"].as_str().unwrap()).unwrap();
+    assert_eq!(Digest::of(pr_body.as_bytes()), pr_body_digest);
+
+    let w = TestWorld::new("t15", "2026-12-13T11:30:00.000Z");
+    std::fs::write(w.gh_dir.join("next_pr_number"), "88\n").unwrap();
+    w.shared.lock().store.put_blob(pr_body_digest.hex(), pr_body.as_bytes(), &w.clock.wall()).unwrap();
+
+    let reg = Arc::new(Registry::new());
+    let build_hook = CountingHook::new();
+    reg.register("build", build_hook.clone());
+
+    let p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg.clone())).await;
+
+    // Step 1: E1 x3 + E2 x3 (chain: push -> pr_create -> reviewers_request with ParentRef).
+    let (push_id, pr_id, rev_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix(pay): bound the retry".into(),
+                        body: pr_body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            let rev_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: String::new(),
+                    payload: Payload::ReviewersRequest {
+                        repo: "acme/api".into(),
+                        pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                        reviewers: vec!["dana".into()],
+                    },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("you approved opening the PR"), None, &at)?;
+            Ok((push_id, pr_id, rev_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // Tick 1: Push goes out and confirms (E5 -> E6); PR waits for parent.
+    assert_eq!(p1.tick().await.unwrap(), 1);
+    assert_eq!(w.bare_ref("wh/D-40").as_deref(), Some(w.tip_sha.as_str()));
+    let push_row = effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap();
+    assert_eq!(push_row.state, EffectState::Confirmed);
+    assert!(push_row.handled_at.is_some());
+
+    // Advance 3s to 11:30:03; arm kill point `publisher.sent` so process dies right after GitHub creates #88.
+    w.clock.advance(3_000);
+    let p1_kill = p1.clone();
+    let kill_res = tokio::spawn(async move {
+        let _arm = crate::fault::arm_test_kill("publisher.sent");
+        let _ = p1_kill.tick().await;
+    })
+    .await;
+    assert!(kill_res.is_err() && kill_res.unwrap_err().is_panic(), "publisher.sent kill point must fire");
+    assert_eq!(w.writes_of("pr"), 1, "GitHub created PR #88 before crash");
+    let pr_crashed = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(pr_crashed.state, EffectState::Sending, "E6 did not commit before crash");
+
+    // Reboot: new publisher generation runs E8 (`publisher_restarted`).
+    let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg.clone())).await;
+    assert_eq!(p2.generation(), p1.generation() + 1);
+    let pr_boot = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(pr_boot.state, EffectState::Unknown);
+    assert_eq!(pr_boot.reason, Some(ReasonCode::PublisherRestarted));
+
+    // At 11:31:00 (< 2 min after sent_at 11:30:03): put off to 11:32:03.
+    w.clock.advance(57_000);
+    assert_eq!(p2.tick().await.unwrap(), 0);
+    let pr_wait = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(pr_wait.state, EffectState::Unknown);
+    assert_eq!(pr_wait.next_at.as_deref(), Some("2026-12-13T11:32:03.000Z"));
+
+    // At 11:32:03: lookup finds PR #88 by head (E9, reused: false), resolves child ReviewersRequest target,
+    // and then next tick sends ReviewersRequest resolving ParentRef at send (r2-N2b).
+    w.clock.advance(63_000);
+    assert!(p2.tick().await.unwrap() >= 1);
+    let pr_done = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(pr_done.state, EffectState::Confirmed);
+    assert_eq!(pr_done.receipt, Some(ProviderReceipt::Pr { number: 88, url: "https://github.com/acme/api/pull/88".into(), reused: false }));
+    let rev_done = effects::get(w.shared.lock().store.conn(), rev_id).unwrap().unwrap();
+    assert_eq!(rev_done.target, "acme/api#88");
+    assert_eq!(rev_done.state, EffectState::Confirmed);
+    assert_eq!(rev_done.receipt, Some(ProviderReceipt::Requested { reviewers: vec!["dana".into()] }));
+    assert!(rev_done.handled_at.is_some());
+
+    // writes.jsonl: exactly 1 PR and 1 rerequest (never a second PR!).
+    assert_eq!(w.writes_of("pr"), 1);
+    assert_eq!(w.writes_of("rerequest"), 1);
+    assert_eq!(build_hook.calls.load(AtomicOrdering::SeqCst), 3);
+}
+
+/// §29.4 M4-B: `m4/effects.json`'s `t14_lost_reply` + `lookup_fails` + `retry_at_cap`
+/// replayed against `scripts/fake-gh` with `drop-after-write` and `list-5xx`.
+#[tokio::test]
+async fn m4_effects_fixture_t14_lookup_fails_absence_rules_and_e14() {
+    let w = TestWorld::new("t14", "2026-12-13T12:00:00.000Z");
+    let head_sha = oid("2222222222222222222222222222222222222222");
+    // Seed PR #61 and parent review comment 9001 in fake-gh.
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": head_sha.as_str()}, "base": {"ref": "main"},
+            "url": "https://github.com/acme/api/pull/61"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        w.gh_dir.join("comments.json"),
+        json!([{
+            "repo": "acme/api", "pr": 61, "id": 9001, "body": "Please fix this.",
+            "user": {"login": "dana"}, "html_url": "https://github.com/acme/api/pull/61#discussion_r9001"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let reg = Arc::new(Registry::new());
+    let rev_hook = CountingHook::new();
+    reg.register("review", rev_hook.clone());
+    let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg)).await;
+
+    // ---- Scenario 2 (t14_lost_reply): drop-after-write -> E8 -> 2 min -> E9 Found ----
+    let review_op = format!("review:acme/api#61:r2:post:{head_sha}:v1");
+    let marker = format!("round=2 head={head_sha} v=1");
+    let review_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: review_op.clone(),
+                    controller: "review",
+                    docket: "D-42".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::ReviewPost {
+                        repo: "acme/api".into(),
+                        pr: 61,
+                        head: head_sha.clone(),
+                        marker: marker.clone(),
+                        review: json!({
+                            "event": "COMMENT",
+                            "commit_id": head_sha.as_str(),
+                            "body": format!("Two findings.\n\n<!-- pr-review {marker} -->"),
+                            "comments": []
+                        }),
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("post = \"auto\" in review.lua for acme/api"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    std::fs::write(w.gh_dir.join("drop-after-write"), "once").unwrap();
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let r_unk = effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap();
+    assert_eq!(r_unk.state, EffectState::Unknown);
+    assert_eq!(r_unk.reason, Some(ReasonCode::LookupNeeded));
+    assert_eq!(w.writes_of("review"), 1);
+
+    // Advance 2 min -> E9 finds review 5001 by marker (with v=1), never posts twice.
+    w.clock.advance(120_000);
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let r_done = effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap();
+    assert_eq!(r_done.state, EffectState::Confirmed);
+    assert_eq!(r_done.receipt, Some(ProviderReceipt::Review { id: 5001, url: "https://github.com/acme/api/pull/61#pullrequestreview-5001".into(), state: "COMMENTED".into() }));
+    assert_eq!(w.writes_of("review"), 1);
+
+    // ---- Scenario 3 (lookup_fails): 502 is never absence; two Absent reads 60 s apart -> E10 -> E5 -> E6 ----
+    w.clock.advance(180_000); // 12:05:00
+    let reply_op = "review:acme/api#61:r2:reply:9001:v1";
+    let reply_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: reply_op.into(),
+                    controller: "review",
+                    docket: "D-42".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Fixed in 4a5b6c7.\n\n{}", effect_marker(reply_op)) },
+                    parent: Some(review_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            // Simulate E8 at 12:05:00 with nothing written on GitHub.
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = 1, sent_at = ?2, reason = 'lookup_needed', next_at = ?3, revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), at, lookup::add_ms(&at, ABSENCE_AFTER_MS)],
+            )?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // 12:07:00: list-5xx -> 502 (Failed lookup is never absence; next_at +1 min -> 12:08:00).
+    w.clock.advance(120_000);
+    std::fs::write(w.gh_dir.join("list-5xx"), "1").unwrap();
+    assert_eq!(pub_inst.tick().await.unwrap(), 0);
+    let st_502 = effects::get(w.shared.lock().store.conn(), reply_id).unwrap().unwrap();
+    assert_eq!(st_502.state, EffectState::Unknown);
+    assert!(st_502.absent_at.is_none());
+    assert_eq!(st_502.next_at.as_deref(), Some("2026-12-13T12:08:00.000Z"));
+
+    // 12:08:00: remove list-5xx -> 1st Absent read records absent_at (bumping revision) and sets next_at +60 s.
+    std::fs::remove_file(w.gh_dir.join("list-5xx")).unwrap();
+    w.clock.advance(60_000);
+    let rev_before = st_502.revision;
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let st_abs1 = effects::get(w.shared.lock().store.conn(), reply_id).unwrap().unwrap();
+    assert_eq!(st_abs1.state, EffectState::Unknown);
+    assert_eq!(st_abs1.absent_at.as_deref(), Some("2026-12-13T12:08:00.000Z"));
+    assert_eq!(st_abs1.next_at.as_deref(), Some("2026-12-13T12:09:00.000Z"));
+    assert_eq!(st_abs1.revision, rev_before + 1, "writing absent_at must raise revision");
+
+    // 12:09:00: 2nd Absent read 60 s later proves absence -> E10 -> Authorized -> immediately sent (E5/E6)!
+    w.clock.advance(60_000);
+    assert!(pub_inst.tick().await.unwrap() >= 1);
+    let st_done = effects::get(w.shared.lock().store.conn(), reply_id).unwrap().unwrap();
+    assert_eq!(st_done.state, EffectState::Confirmed);
+    assert_eq!(st_done.sends, 2);
+    assert!(st_done.absent_at.is_none());
+    assert!(st_done.absence_proved_at.is_none());
+    assert_eq!(w.writes_of("reply"), 1);
+
+    // ---- Scenario 6 (retry_at_cap): sends == MAX_SENDS, two Absent reads set absence_proved_at, then E14 ----
+    let cap_op = "review:acme/api#61:r3:reply:9001:v1";
+    let cap_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: cap_op.into(),
+                    controller: "review",
+                    docket: "D-42".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Attempt 3.\n\n{}", effect_marker(cap_op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = 3, sent_at = ?2, reason = 'lookup_needed', revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), at],
+            )?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    w.clock.advance(120_000);
+    assert_eq!(pub_inst.tick().await.unwrap(), 1); // 1st Absent
+    assert!(effects::get(w.shared.lock().store.conn(), cap_id).unwrap().unwrap().absence_proved_at.is_none());
+    w.clock.advance(60_000);
+    let rev_pre_proof = effects::get(w.shared.lock().store.conn(), cap_id).unwrap().unwrap().revision;
+    assert_eq!(pub_inst.tick().await.unwrap(), 1); // 2nd Absent -> absence_proved_at set, stays Unknown!
+    let cap_proved = effects::get(w.shared.lock().store.conn(), cap_id).unwrap().unwrap();
+    assert_eq!(cap_proved.state, EffectState::Unknown);
+    assert!(cap_proved.absence_proved_at.is_some());
+    assert_eq!(cap_proved.revision, rev_pre_proof + 1, "writing absence_proved_at must raise revision");
+    let view = views::effect_view(w.shared.lock().store.conn(), cap_id).unwrap().unwrap();
+    assert!(view.permitted.contains(&"retry".to_string()));
+
+    // E14 + v2 in one transaction!
+    let v2_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            retry_in(tx, s, cap_id, &at, |tx, s, old, next_key| {
+                let p = Proposal {
+                    op_key: next_key.into(),
+                    controller: "review",
+                    docket: old.docket.clone(),
+                    run: old.run,
+                    repo: old.repo.clone(),
+                    target: old.target.clone(),
+                    payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Attempt 3.\n\n{}", effect_marker(next_key)) },
+                    parent: None,
+                };
+                propose_at(tx, s, &p, &at)
+            })
+        })
+        .unwrap()
+        .0
+    };
+    assert_eq!(effects::get(w.shared.lock().store.conn(), cap_id).unwrap().unwrap().state, EffectState::Failed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), cap_id).unwrap().unwrap().reason, Some(ReasonCode::Retried));
+    assert_eq!(effects::get(w.shared.lock().store.conn(), v2_id).unwrap().unwrap().op_key, "review:acme/api#61:r3:reply:9001:v2");
+}
+
+/// §29.4 M4-B & T20 provider half: `t20_restore` — store restored after push & PR
+/// went out (`exec.authority` 1 -> 2). E13 moves Authorized rows to Unknown
+/// (`restored`), leaves Proposed review untouched, and lookups find what GitHub
+/// already has (E9) with zero duplicate writes!
+#[tokio::test]
+async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup() {
+    let w = TestWorld::new("t20", "2026-12-13T11:30:00.000Z");
+    let body_digest = Digest::of(b"PR body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"PR body", &w.clock.wall()).unwrap();
+
+    // Boot publisher once so `exec.publisher_authority` is recorded as 1.
+    let _p0 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    let (push_id, pr_id, review_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("approved"), None, &at)?;
+
+            // Proposed review (ask mode, NOT approved!).
+            let head62 = oid("5555555555555555555555555555555555555555");
+            let review_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("review:acme/api#62:r1:post:{head62}:v1"),
+                    controller: "review",
+                    docket: "D-44".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#62".into(),
+                    payload: Payload::ReviewPost {
+                        repo: "acme/api".into(),
+                        pr: 62,
+                        head: head62.clone(),
+                        marker: format!("round=1 head={head62} v=1"),
+                        review: json!({"event": "APPROVE", "commit_id": head62.as_str(), "body": "Looks right.", "comments": []}),
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            Ok((push_id, pr_id, review_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // Simulate the push & PR landing on GitHub AFTER the backup was taken.
+    let lref = push::prepare_bundle_ref(&w.checkout, push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false).await.unwrap();
+    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 88, "repo": "acme/api", "state": "open",
+            "head": {"ref": "wh/D-40", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"},
+            "url": "https://github.com/acme/api/pull/88"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    // Simulate store restore: exec.authority rises 1 -> 2.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+
+    // Boot publisher: E13 moves push & PR to Unknown (`restored`); Proposed review stays Proposed!
+    let p_restored = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Unknown);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().reason, Some(ReasonCode::Restored));
+    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Unknown);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().reason, Some(ReasonCode::Restored));
+    assert_eq!(effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap().state, EffectState::Proposed);
+
+    // Tick: lookups find both Push and PR on GitHub (E9 Confirmed), zero writes made!
+    assert_eq!(p_restored.tick().await.unwrap(), 2);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap().state, EffectState::Proposed);
+    assert!(w.writes().is_empty(), "restore reconciliation must make zero duplicate writes");
+}
+
+/// §29.4 M4-B: kill points `publisher.sending` and `publisher.confirmed`
+/// (`publisher.sent` is proved in `m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo`).
+#[tokio::test]
+async fn kill_points_publisher_sending_and_publisher_confirmed() {
+    let w = TestWorld::new("killpts", "2026-12-13T11:30:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{"number": 70, "repo": "acme/api", "state": "open", "head": {"ref": "b", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}}]).to_string(),
+    )
+    .unwrap();
+
+    let reg = Arc::new(Registry::new());
+    let hook = CountingHook::new();
+    reg.register("build", hook.clone());
+    let p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg.clone())).await;
+
+    let op = "build:D-70:a1:answers:v1";
+    let eff_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-70".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#70".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 70, body: format!("Answered.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, approval("ok"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // 1. Kill at `publisher.sending` (E5 committed, request NOT sent).
+    let p1_kill = p1.clone();
+    let hit = tokio::spawn(async move {
+        let _arm = crate::fault::arm_test_kill("publisher.sending");
+        let _ = p1_kill.tick().await;
+    })
+    .await;
+    assert!(hit.is_err() && hit.unwrap_err().is_panic());
+    assert_eq!(w.writes_of("comment"), 0, "request never left before publisher.sending kill");
+    assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Sending);
+
+    // Reboot: Sending -> Unknown (`publisher_restarted`).
+    let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg.clone())).await;
+    assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Unknown);
+
+    // Advance 2 min + 60 s (two Absent reads for issue_comment) -> E10 -> Authorized.
+    w.clock.advance(120_000);
+    assert_eq!(p2.tick().await.unwrap(), 1); // 1st Absent
+    w.clock.advance(60_000);
+
+    // 2. Kill at `publisher.confirmed` (E6 committed, hook NOT run yet).
+    let p2_kill = p2.clone();
+    let hit2 = tokio::spawn(async move {
+        let _arm = crate::fault::arm_test_kill("publisher.confirmed");
+        let _ = p2_kill.tick().await;
+    })
+    .await;
+    assert!(hit2.is_err() && hit2.unwrap_err().is_panic());
+    assert_eq!(w.writes_of("comment"), 1, "sent exactly once");
+    let after_e6 = effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap();
+    assert_eq!(after_e6.state, EffectState::Confirmed);
+    assert!(after_e6.handled_at.is_none(), "hook did not run before publisher.confirmed kill");
+    assert_eq!(hook.calls.load(AtomicOrdering::SeqCst), 0);
+
+    // Reboot: boot re-drives unhandled hook once and sets `handled_at`!
+    let _p3 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(reg)).await;
+    assert_eq!(hook.calls.load(AtomicOrdering::SeqCst), 1);
+    assert!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().handled_at.is_some());
+}
+
+/// 422 "A pull request already exists" counts as Found (`reused: true`, M4r1-B6),
+/// and rate-limit deferrals (429 / 403 `x-ratelimit-remaining: 0`) take E7d and
+/// do NOT count toward `sends` (M4r1-S8). Also verifies E7 (`provider_refused`),
+/// E5c (preflight Found), E5i (`branch_moved`), E10p (Unknown with no basis -> Proposed),
+/// E11 (Unknown absent + broken precondition -> Invalidated), and `list-lag-s`.
+#[tokio::test]
+async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
+    let w = TestWorld::new("edges", "2026-12-13T14:00:00.000Z");
+    let body_digest = Digest::of(b"Body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"Body", &w.clock.wall()).unwrap();
+
+    // Push branch to bare repo so PrCreate precondition holds.
+    let lref = push::prepare_bundle_ref(&w.checkout, EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false).await.unwrap();
+    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+
+    let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    // 1. 429 deferral (E7d): sends stays 0 (deferrals don't count!).
+    let pr_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-80:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-80".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "T".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, approval("ok"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    std::fs::write(w.gh_dir.join("rate-limit"), "403 30").unwrap();
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let deferred = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(deferred.state, EffectState::Authorized);
+    assert_eq!(deferred.sends, 0, "E7d deferral must not count toward sends");
+    assert!(attention().iter().any(|a| a.kind == AlertKind::RateLimit));
+    std::fs::remove_file(w.gh_dir.join("rate-limit")).unwrap();
+
+    // 2. 422 "already exists" on PrCreate -> immediate lookup finds PR #99 -> E6 with reused: true!
+    // Use list-lag-s to hide PR #99 during preflight, then advance past lag when 422 triggers lookup,
+    // OR seed PR #99 only after setting already-exists with a custom Cred/prs.json.
+    // Even simpler: put PR #99 in prs.json with created_ts = now, list-lag-s = 30 -> preflight sees Absent,
+    // wait: inside the same tick 422 runs immediately, so test `already-exists` with an existing PR
+    // on a closed/open branch: wait — if prs.json has PR #99, preflight finds it via E5c (which ALSO tests E5c!).
+    // So first test E5c (preflight Found with reused: true):
+    w.clock.advance(31_000);
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{"number": 99, "repo": "acme/api", "state": "closed", "head": {"ref": "wh/D-40", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}, "url": "https://github.com/acme/api/pull/99"}])
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let e5c_row = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(e5c_row.state, EffectState::Confirmed);
+    assert_eq!(e5c_row.receipt, Some(ProviderReceipt::Pr { number: 99, url: "https://github.com/acme/api/pull/99".into(), reused: true }));
+    assert_eq!(e5c_row.sends, 0, "E5c confirmed at preflight without sending");
+
+    // Now test 422 "already exists" explicitly using a wrapper Credential where preflight returns empty
+    // (racing PR creation) and POST returns 422 "A pull request already exists", then follow-up GET returns #101!
+    struct RacingAlreadyExistsCred {
+        gets: AtomicUsize,
+        head: GitOid,
+    }
+    impl Credential for RacingAlreadyExistsCred {
+        fn api<'a>(&'a self, method: &'a str, path: &'a str, _body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+            Box::pin(async move {
+                if method == "GET" && path.contains("/pulls?") {
+                    let n = self.gets.fetch_add(1, AtomicOrdering::SeqCst);
+                    if n == 0 {
+                        return Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: "[]".into() });
+                    }
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: json!([{"number": 101, "html_url": "https://github.com/acme/api/pull/101", "head": {"sha": self.head.as_str()}}]).to_string(),
+                    });
+                }
+                Err(ProviderError::Http(HttpResponse {
+                    status: 422,
+                    headers: BTreeMap::new(),
+                    body: r#"{"message":"Validation Failed","errors":[{"message":"A pull request already exists for acme:wh/D-40."}]}"#.into(),
+                }))
+            })
+        }
+        fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+            Box::pin(async { Ok("you".into()) })
+        }
+        fn ls_remote<'a>(&'a self, _c: &'a Path, _r: &'a str, _b: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            let h = self.head.clone();
+            Box::pin(async move { Ok(Some(h)) })
+        }
+        fn git_push<'a>(&'a self, _c: &'a Path, _r: &'a str, _b: &'a str, _lr: &'a str, _l: Option<GitOid>) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let race_pub = Publisher::boot_with(
+        w.shared.clone(),
+        Arc::new(RacingAlreadyExistsCred { gets: AtomicUsize::new(0), head: w.tip_sha.clone() }),
+        w.checkouts(),
+        Some(Arc::new(AtomicBool::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let pr2_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-81:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-81".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "T2".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, approval("ok"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    assert_eq!(race_pub.tick().await.unwrap(), 1);
+    let pr2 = effects::get(w.shared.lock().store.conn(), pr2_id).unwrap().unwrap();
+    assert_eq!(pr2.state, EffectState::Confirmed, "422 already exists must confirm as Found, never Failed");
+    assert_eq!(pr2.receipt, Some(ProviderReceipt::Pr { number: 101, url: "https://github.com/acme/api/pull/101".into(), reused: true }));
+
+    // 3. E5i (stale lease -> branch_moved), E7 (provider_refused 422), E10p (no basis -> Proposed), E11 (closed PR -> Invalidated).
+    let (stale_push, refused_comment, e10p_id, e11_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            // Stale lease (expects base_sha, but bare repo already has tip_sha) -> E5i branch_moved.
+            let stale_push = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-82:open:push:wh/D-40:1111:v1".into(),
+                    controller: "build",
+                    docket: "D-82".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: oid("1111111111111111111111111111111111111111"),
+                        bundle: w.bundle_digest.clone(),
+                        lease: Some(w.base_sha.clone()),
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, stale_push, approval("ok"), None, &at)?;
+
+            // Refused write (fake-gh `refuse` -> 422 -> E7 provider_refused); created 1 s after stale_push so ordering is deterministic.
+            let op_ref = "build:D-83:a1:answers:v1";
+            let at_later = lookup::add_ms(&at, 1_000);
+            let refused_comment = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op_ref.into(),
+                    controller: "build",
+                    docket: "D-83".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#100".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 100, body: format!("Hi\n\n{}", effect_marker(op_ref)) },
+                    parent: None,
+                },
+                &at_later,
+            )?;
+            authorize_checked(tx, s, refused_comment, approval("ok"), None, &at_later)?;
+
+            // E10p: Unknown with basis == None -> Proposed (reason: restored).
+            let e10p_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-84:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-84".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#100".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(100), reviewers: vec!["dana".into()] },
+                    parent: None,
+                },
+                &at,
+            )?;
+            tx.conn().execute("UPDATE exec_effects SET state = 'unknown', reason = 'restored' WHERE effect_id = ?1", [e10p_id.hex()])?;
+
+            // E11: Unknown ReviewersRequest on closed PR #99 -> Invalidated (pr_closed).
+            let e11_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-85:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-85".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#99".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(99), reviewers: vec!["dana".into()] },
+                    parent: None,
+                },
+                &at,
+            )?;
+            tx.conn().execute("UPDATE exec_effects SET state = 'unknown', reason = 'lookup_needed' WHERE effect_id = ?1", [e11_id.hex()])?;
+
+            Ok((stale_push, refused_comment, e10p_id, e11_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // Add open PR #100 alongside closed PR #99.
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([
+            {"number": 99, "repo": "acme/api", "state": "closed", "head": {"ref": "wh/D-40", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}},
+            {"number": 100, "repo": "acme/api", "state": "open", "head": {"ref": "wh/D-83", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(w.gh_dir.join("refuse"), "422 Invalid comment").unwrap();
+
+    // Tick 1: handles Unknowns (E10p, E11) + oldest Authorized (`stale_push` -> E5i branch_moved).
+    assert!(pub_inst.tick().await.unwrap() >= 3);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), e10p_id).unwrap().unwrap().state, EffectState::Proposed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), e10p_id).unwrap().unwrap().reason, Some(ReasonCode::Restored));
+    assert_eq!(effects::get(w.shared.lock().store.conn(), e11_id).unwrap().unwrap().state, EffectState::Invalidated);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), e11_id).unwrap().unwrap().reason, Some(ReasonCode::PrClosed));
+    assert_eq!(effects::get(w.shared.lock().store.conn(), stale_push).unwrap().unwrap().state, EffectState::Invalidated);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), stale_push).unwrap().unwrap().reason, Some(ReasonCode::BranchMoved));
+
+    // Tick 2: `refused_comment` hits 422 -> E7 Failed (`provider_refused`).
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let ref_row = effects::get(w.shared.lock().store.conn(), refused_comment).unwrap().unwrap();
+    assert_eq!(ref_row.state, EffectState::Failed);
+    assert_eq!(ref_row.reason, Some(ReasonCode::ProviderRefused));
+    std::fs::remove_file(w.gh_dir.join("refuse")).unwrap();
+
+    // 4. Verify `list-lag-s` hides newly created comments until lag elapses.
+    w.sync_fake_gh_now();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "60").unwrap();
+    let lag_op = "build:D-86:a1:answers:v1";
+    let resp = w.cred.api("POST", "repos/acme/api/issues/100/comments", Some(json!({"body": format!("Lag test\n\n{}", effect_marker(lag_op))}).to_string())).await.unwrap();
+    assert_eq!(resp.status, 201);
+    let payload = Payload::IssueComment { repo: "acme/api".into(), number: 100, body: format!("Lag test\n\n{}", effect_marker(lag_op)) };
+    // Immediately: hidden by list-lag-s (Absent).
+    let chk1 = lookup::check(&*w.cred, &payload, lag_op, 1, None, None).await;
+    assert_eq!(chk1.lookup, Lookup::Absent);
+    // Advance 61 s: visible (Found).
+    w.clock.advance(61_000);
+    w.sync_fake_gh_now();
+    let chk2 = lookup::check(&*w.cred, &payload, lag_op, 1, None, None).await;
+    assert!(matches!(chk2.lookup, Lookup::Found { receipt: ProviderReceipt::Comment { .. } }));
+}
+
+/// §25.6 (M4r1-S9): older generation's answer is dropped, and older send tasks
+/// are aborted and joined before the new generation's boot sweep.
+#[tokio::test]
+async fn older_generation_answer_is_dropped_and_old_tasks_are_joined() {
+    let w = TestWorld::new("gen", "2026-12-13T15:00:00.000Z");
+    let p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    // Register a hanging send task for gen 1; booting gen 2 must abort and join it.
+    let aborted = Arc::new(AtomicBool::new(false));
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+    let flag = aborted.clone();
+    let hanging = tokio::spawn(async move {
+        let _d = DropFlag(flag);
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    register_send_task(p1.generation(), hanging);
+
+    // Put an effect in Sending under gen 1.
+    let eff_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-90:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-90".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#10".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(10), reviewers: vec!["dana".into()] },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, approval("ok"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    assert!(p1.commit_e5(eff_id, &w.clock.wall()).unwrap());
+
+    // Boot gen 2: aborts & joins gen 1's hanging task, moves Sending -> Unknown.
+    let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    assert!(aborted.load(AtomicOrdering::SeqCst), "older generation task must be aborted and joined");
+    assert_eq!(p2.generation(), p1.generation() + 1);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Unknown);
+
+    // Re-enter Sending under gen 2, then try committing gen 1's stale E6 / E7 / E7d / E8: all dropped!
+    w.shared.lock().store.conn().execute("UPDATE exec_effects SET state = 'sending', publisher = ?2 WHERE effect_id = ?1", params![eff_id.hex(), p2.generation() as i64]).unwrap();
+    let now = w.clock.wall();
+    assert!(p1.commit_e6(eff_id, ProviderReceipt::Requested { reviewers: vec!["dana".into()] }, &now).unwrap().is_none());
+    assert!(p1.commit_e7(eff_id, "late err", &now).unwrap().is_none());
+    assert!(!p1.commit_e7d(eff_id, &now, "late defer", &now).unwrap());
+    assert!(!p1.commit_e8_lost(eff_id, "late lost", &now, &now).unwrap());
+    assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Sending);
+
+    // Gen 2's own E6 succeeds!
+    assert!(p2.commit_e6(eff_id, ProviderReceipt::Requested { reviewers: vec!["dana".into()] }, &now).unwrap().is_some());
+    assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Confirmed);
+}
+
+/// §25.5 & §25.6: one effect in flight per repo (case-insensitive, oldest eligible
+/// first, different repos in parallel) and the kill switch (`execution.publisher = hold`
+/// pauses E5 while still running Unknown lookups).
+#[tokio::test]
+async fn one_in_flight_per_repo_and_kill_switch() {
+    let w = TestWorld::new("repo-ks", "2026-12-13T16:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([
+            {"number": 10, "repo": "acme/api", "state": "open", "head": {"ref": "a", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}},
+            {"number": 20, "repo": "acme/web", "state": "open", "head": {"ref": "b", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{"repo": "acme/api", "number": 10, "id": 7777, "body": format!("Done\n\n{}", effect_marker("build:D-95:a1:answers:v1")), "user": {"login": "you"}, "html_url": "https://github.com/acme/api/pull/10#issuecomment-7777"}])
+            .to_string(),
+    )
+    .unwrap();
+
+    let ks = Arc::new(AtomicBool::new(false)); // start on HOLD!
+    let pub_inst = w.boot_publisher(Some(ks.clone()), None).await;
+
+    let (api1, api2, web1, unk_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let api1 = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-91:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-91".into(),
+                    run: None,
+                    repo: "Acme/API".into(),
+                    target: "acme/api#10".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(10), reviewers: vec!["dana".into()] },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let api2 = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-92:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-92".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#10".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(10), reviewers: vec!["alex".into()] },
+                    parent: None,
+                },
+                &lookup::add_ms(&at, 1000),
+            )?;
+            let web1 = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-93:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-93".into(),
+                    run: None,
+                    repo: "acme/web".into(),
+                    target: "acme/web#20".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/web".into(), pr: PrRef::Number(20), reviewers: vec!["sam".into()] },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let unk_op = "build:D-95:a1:answers:v1";
+            let unk_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: unk_op.into(),
+                    controller: "build",
+                    docket: "D-95".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#10".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 10, body: format!("Done\n\n{}", effect_marker(unk_op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            for id in [api1, api2, web1, unk_id] {
+                authorize_checked(tx, s, id, approval("ok"), None, &at)?;
+            }
+            tx.conn().execute("UPDATE exec_effects SET state = 'unknown', reason = 'lookup_needed' WHERE effect_id = ?1", [unk_id.hex()])?;
+            Ok((api1, api2, web1, unk_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // With kill switch = HOLD: Unknown lookup still confirms (E9), while Authorized sends wait!
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), unk_id).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), api1).unwrap().unwrap().state, EffectState::Authorized);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), web1).unwrap().unwrap().state, EffectState::Authorized);
+
+    // Turn kill switch ON: tick picks ONE per repo (`api1` oldest on acme/api, `web1` on acme/web), leaving `api2` for next pass!
+    ks.store(true, AtomicOrdering::SeqCst);
+    assert_eq!(pub_inst.tick().await.unwrap(), 2);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), api1).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), web1).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), api2).unwrap().unwrap().state, EffectState::Authorized, "only one per repo per pass");
+
+    // Next tick sends `api2`.
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), api2).unwrap().unwrap().state, EffectState::Confirmed);
+}
+
+/// V19 producer side: `outbox::try_push` defers on `UnsupportedFeature`,
+/// and `outbox::requeue_all` re-queues superseded minor-1 commands via
+/// `outbox_superseded` once the worker re-registers with the feature restored
+/// (while clearing `Prepare` / ended-attempt rows without re-pushing).
+#[test]
+fn v19_producer_defers_unsupported_and_requeues_superseded_when_feature_returns() {
+    let store = Store::in_memory().unwrap();
+    let at = "2026-12-13T17:00:00.000Z";
+    let wid = WorkerId(Id128::from_bytes([7; 16]));
+    let principal = cs::worker_principal(wid);
+
+    // Enroll worker at minor 0 (no minor-1 features).
+    cs::enroll_embedded(store.conn(), wid, "studio", "key1", at).unwrap();
+    store.conn().execute("UPDATE exec_workers SET minor = 0, features = '[]' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+
+    // 1. try_push refuses minor-1 ReleaseLineage cleanly as Deferred.
+    let rel = WireCmd::ReleaseLineage(ReleaseLineage { lineage: "lin-1".into(), generation: 1 });
+    match outbox::try_push(store.conn(), &principal, Lane::Control, None, None, rel.clone(), at).unwrap() {
+        outbox::PushOutcome::Deferred { feature, .. } => assert_eq!(feature, "lineages.v1"),
+        outbox::PushOutcome::Queued(_) => panic!("minor-0 worker must not accept lineages.v1"),
+    }
+
+    // 2. Upgrade worker to minor 1 with lineages.v1 + checks.v1 + finish.v1.
+    let feats: BTreeSet<String> = ["lineages.v1", "checks.v1", "finish.v1"].into_iter().map(String::from).collect();
+    store.conn().execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&feats).unwrap()]).unwrap();
+
+    // Queue ReleaseLineage and RunChecks (live) and Finish (for an attempt that has no row -> ended).
+    assert!(matches!(outbox::try_push(store.conn(), &principal, Lane::Control, None, None, rel, at).unwrap(), outbox::PushOutcome::Queued(_)));
+    let checks = WireCmd::RunChecks(RunChecks {
+        lineage: "lin-1".into(),
+        generation: 1,
+        head: oid("4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"),
+        checks: vec![CheckDef { name: "test".into(), run: "cargo test".into(), timeout_s: 60, required: true, digest: Digest::of(b"test\ncargo test\n60") }],
+    });
+    assert!(matches!(outbox::try_push(store.conn(), &principal, Lane::Run, None, None, checks, at).unwrap(), outbox::PushOutcome::Queued(_)));
+    let ended_att = AttemptRef { run: RunId(Id128::from_bytes([9; 16])), n: 1 };
+    let fin = WireCmd::Finish(Finish { attempt: ended_att, generation: 1 });
+    assert!(matches!(outbox::try_push(store.conn(), &principal, Lane::Control, Some(ended_att), None, fin, at).unwrap(), outbox::PushOutcome::Queued(_)));
+
+    // 3. Roll back worker to minor 0 -> Register supersedes pending minor-1 rows.
+    let empty: BTreeSet<String> = BTreeSet::new();
+    store.conn().execute("UPDATE exec_workers SET minor = 0, features = '[]' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+    let sup = cs::supersede_unsupported_outbox(store.conn(), &principal, &empty).unwrap();
+    assert_eq!(sup.len(), 3);
+
+    // While features are still absent: ended attempt's Finish is dropped, the other 2 stay waiting!
+    let s1 = outbox::requeue_all(store.conn(), at).unwrap();
+    assert_eq!(s1, outbox::RequeueStats { requeued: 0, still_waiting: 2, dropped_ended: 1 });
+    assert_eq!(cs::outbox_superseded(store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().len(), 2);
+
+    // 4. Restore only `lineages.v1`: ReleaseLineage re-queues, RunChecks still waits!
+    let partial: BTreeSet<String> = ["lineages.v1".to_string()].into_iter().collect();
+    store.conn().execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&partial).unwrap()]).unwrap();
+    let s2 = outbox::requeue_all(store.conn(), at).unwrap();
+    assert_eq!(s2, outbox::RequeueStats { requeued: 1, still_waiting: 1, dropped_ended: 0 });
+
+    // 5. Restore `checks.v1` too: RunChecks re-queues and superseded queue drains to 0!
+    store.conn().execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&feats).unwrap()]).unwrap();
+    let s3 = outbox::requeue_all(store.conn(), at).unwrap();
+    assert_eq!(s3, outbox::RequeueStats { requeued: 1, still_waiting: 0, dropped_ended: 0 });
+    assert!(cs::outbox_superseded(store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
+}
+
+// ---- §25.2 Grep rule (M4r1-S11, M4r1-S12) ------------------------------------------------
+
+/// Strip line comments (`//`) and stop scanning at `#[cfg(test)]` modules so
+/// docs, comments, and unit tests never false-positive.
+fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_publisher = rel_path.starts_with("control/publisher/");
+    let allowed_fn = match rel_path {
+        "review/post.rs" => Some("fn legacy_run("),
+        "build/steps.rs" => Some("fn legacy_open_pr("),
+        "build/address.rs" => Some("fn legacy_push("),
+        _ => None,
+    };
+
+    // Build banned tokens dynamically so this scanner doesn't match itself.
+    let pr_merge = ["\"pr\"", ", \"merge\""].concat();
+    let pr_merge_sp = ["pr ", "merge"].concat();
+    let enable_auto_merge = ["enablePullRequest", "AutoMerge"].concat();
+    let put_tok = ["\"PUT\""].concat();
+    let slash_merge = ["/merge"].concat();
+
+    let mut in_cfg_test = false;
+    let mut in_allowed_fn = false;
+    let mut brace_depth: i32 = 0;
+    let mut allowed_fn_depth: i32 = 0;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let lineno = idx + 1;
+        let line = match raw_line.split_once("//") {
+            Some((code, _)) => code,
+            None => raw_line,
+        };
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" {
+            in_cfg_test = true;
+        }
+        if in_cfg_test {
+            continue;
+        }
+        if let Some(sig) = allowed_fn
+            && line.contains(sig)
+        {
+            in_allowed_fn = true;
+            allowed_fn_depth = brace_depth;
+        }
+
+        // Globally banned merge forms (EVERYWHERE, including the publisher, §25.2).
+        if line.contains(&enable_auto_merge) || line.contains(&pr_merge) || line.contains(&pr_merge_sp) || (line.contains(&put_tok) && line.contains(&slash_merge)) {
+            violations.push(format!("{rel_path}:{lineno}: banned merge form: {}", trimmed));
+        }
+
+        // Write forms banned outside `src/control/publisher/` and the 3 named legacy functions.
+        if check_writes && !is_publisher && !in_allowed_fn {
+            let has_gh_write_method = (line.contains("\"-X\"") || line.contains("\"--method\""))
+                && (line.contains("\"POST\"") || line.contains("\"PATCH\"") || line.contains("\"PUT\"") || line.contains("\"DELETE\""));
+            let has_gh_write_subcmd = (line.contains("\"pr\"")
+                && (line.contains("\"create\"") || line.contains("\"edit\"") || line.contains("\"comment\"") || line.contains("\"review\"")))
+                || (line.contains("\"issue\"") && line.contains("\"comment\""))
+                || line.contains("\"pr create\"")
+                || line.contains("\"pr edit\"")
+                || line.contains("\"pr comment\"")
+                || line.contains("\"issue comment\"")
+                || line.contains("\"pr review\"");
+            let has_git_push = (line.contains("git(") || line.contains("\"git\"")) && line.contains("\"push\"");
+
+            if has_gh_write_method || has_gh_write_subcmd || has_git_push {
+                violations.push(format!("{rel_path}:{lineno}: GitHub write outside publisher/legacy: {}", trimmed));
+            }
+        }
+
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth -= 1;
+                if in_allowed_fn && brace_depth <= allowed_fn_depth {
+                    in_allowed_fn = false;
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn walk_src_rs(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_src_rs(root, &p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            if rel.ends_with("/tests.rs") || rel == "tests.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&p).unwrap();
+            out.push((rel, src));
+        }
+    }
+}
+
+/// §25.2 (M4r1 notes): merge forms (`pr merge`, `PUT .../merge`,
+/// `enablePullRequestAutoMerge`) are banned EVERYWHERE in `src/`, publisher included.
+#[test]
+fn no_merge_forms_anywhere_in_src() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_src_rs(&root, &root, &mut files);
+    let mut bad = Vec::new();
+    for (rel, src) in files {
+        bad.extend(scan_non_test_code(&rel, &src, false));
+    }
+    assert!(bad.is_empty(), "banned merge forms found in src/:\n{}", bad.join("\n"));
+}
+
+/// Verify the §25.2 grep scanner detects every banned pattern and honors
+/// `src/control/publisher/` and the three named legacy functions.
+#[test]
+fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
+    assert!(!scan_non_test_code("other.rs", r#"gh(&["api", "-X", "POST", "repos/a/b/pulls"]);"#, true).is_empty());
+    assert!(!scan_non_test_code("other.rs", r#"gh(&["pr", "create", "--repo", "a/b"]);"#, true).is_empty());
+    assert!(!scan_non_test_code("other.rs", r#"git(&w, &["push", &url]);"#, true).is_empty());
+    assert!(!scan_non_test_code("control/publisher/mod.rs", r#"gh(&["pr", "merge", "1"]);"#, true).is_empty());
+    assert!(scan_non_test_code("control/publisher/mod.rs", r#"gh(&["api", "-X", "POST", "repos/a/b/pulls"]);"#, true).is_empty());
+    assert!(scan_non_test_code("review/post.rs", "pub async fn legacy_run() {\n    gh(&[\"api\", \"-X\", \"POST\", \"repos/a/b/pulls/1/reviews\"]);\n}\n", true).is_empty());
+}
+
+/// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
+/// legacy functions (`review::post::legacy_run`, `build::steps::legacy_open_pr`,
+/// `build::address::legacy_push`) may write to GitHub.
+///
+/// Stays `#[ignore]` until M4-D and M4-E rename those legacy functions; M4-Q un-ignores it.
+#[test]
+#[ignore = "un-ignored by M4-Q once M4-D and M4-E rename legacy_run, legacy_open_pr and legacy_push"]
+fn only_publisher_and_legacy_functions_write_to_github() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_src_rs(&root, &root, &mut files);
+    let mut bad = Vec::new();
+    for (rel, src) in files {
+        bad.extend(scan_non_test_code(&rel, &src, true));
+    }
+    assert!(bad.is_empty(), "GitHub writes found outside publisher and named legacy functions:\n{}", bad.join("\n"));
+}

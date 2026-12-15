@@ -44,6 +44,12 @@ pub const POINTS: &[&str] = &[
     "tracker.released",
     // control/embedded.rs `exchange`: a worker's events admitted, the ack not sent.
     "admit.commit",
+    // control/publisher/mod.rs `process_authorized`: E5 committed, request not sent (M4, T15).
+    "publisher.sending",
+    // control/publisher/mod.rs `process_authorized`: provider answered, E6 not committed (M4, T15).
+    "publisher.sent",
+    // control/publisher/mod.rs `process_authorized`: E6 committed, durable hook not run (M4, T15).
+    "publisher.confirmed",
 ];
 
 #[cfg(test)]

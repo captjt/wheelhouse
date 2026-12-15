@@ -38,11 +38,7 @@ pub fn studio_name(core: &Core, url: &str) -> String {
         .worker
         .as_ref()
         .and_then(|w| w.pins().ok())
-        .and_then(|pins| {
-            pins.into_iter()
-                .find(|p| p.stopped.is_none() && registry::control_url(&p.endpoint).as_deref() == Some(url))
-                .map(|p| p.name())
-        })
+        .and_then(|pins| pins.into_iter().find(|p| p.stopped.is_none() && registry::control_url(&p.endpoint).as_deref() == Some(url)).map(|p| p.name()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "studio".to_string())
 }

@@ -583,10 +583,8 @@ pub(crate) fn list_where(c: &Connection, clause: &str, args: &[&dyn rusqlite::To
 
 /// Read and decode an effect's stored payload blob (`blobs.digest` is bare hex).
 pub fn payload_of(c: &Connection, digest: &Digest) -> Result<Payload> {
-    let bytes: Vec<u8> = c
-        .query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| anyhow!("effect payload blob {digest} is missing"))?;
+    let bytes: Vec<u8> =
+        c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("effect payload blob {digest} is missing"))?;
     serde_json::from_slice(&bytes).with_context(|| format!("effect payload blob {digest}"))
 }
 
@@ -654,11 +652,7 @@ fn payload_repo(p: &Payload) -> &str {
 /// Write an `observed {what: "effect", ...}` record entry via `record_outbox::write`
 /// so entries queue when the docket's pen is away (§25.8, M4r1-S10).
 pub(crate) fn write_effect_entry(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, run_id: Option<RunId>, data: Value) -> Result<Written> {
-    record_outbox::write(
-        tx,
-        s,
-        RunEntry { docket, kind: "observed", body: None, data, blobs: Vec::new(), run: run_id.unwrap_or(RunId(Id128::from_bytes([0; 16]))), n: None },
-    )
+    record_outbox::write(tx, s, RunEntry { docket, kind: "observed", body: None, data, blobs: Vec::new(), run: run_id.unwrap_or(RunId(Id128::from_bytes([0; 16]))), n: None })
 }
 
 /// Check if `docket` has an active hold on the record (§25.4 E2, E5).
@@ -838,7 +832,8 @@ pub fn authorize_checked(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, basis
         BasisKind::Policy | BasisKind::Rule => Controller,
     };
     let facts = EffectFacts { has_basis: true, ..Default::default() };
-    step(Some(row.state), EffectOn::Authorize, actor, &facts).map_err(|_| refused(ErrorCode::InvalidState, format!("Effect {} is {:?} and cannot be authorized.", e.short(), row.state)))?;
+    step(Some(row.state), EffectOn::Authorize, actor, &facts)
+        .map_err(|_| refused(ErrorCode::InvalidState, format!("Effect {} is {:?} and cannot be authorized.", e.short(), row.state)))?;
 
     let basis_json = serde_json::to_string(&basis)?;
     let mut queue = VecDeque::new();
@@ -1064,10 +1059,7 @@ where
         Unknown => {
             let facts = EffectFacts { sends: row.sends, absence_proved: row.absence_proved_at.is_some(), ..Default::default() };
             step(Some(row.state), EffectOn::Retry, Owner, &facts).map_err(|_| {
-                refused(
-                    ErrorCode::InvalidState,
-                    format!("Effect {} cannot be retried from unknown until sends reaches {MAX_SENDS} and absence is proved.", e.short()),
-                )
+                refused(ErrorCode::InvalidState, format!("Effect {} cannot be retried from unknown until sends reaches {MAX_SENDS} and absence is proved.", e.short()))
             })?;
             let handled = (row.controller == hooks::OWNER_CONTROLLER).then_some(at);
             tx.conn().execute(
@@ -1513,14 +1505,7 @@ mod tests {
             run: None,
             repo: "Acme/API".into(),
             target: "acme/api refs/heads/wh/D-40".into(),
-            payload: Payload::Push {
-                repo: "acme/api".into(),
-                branch: "wh/D-40".into(),
-                new: oid(SHA1),
-                bundle: Digest::of(b"bundle"),
-                lease: None,
-                rewrite: false,
-            },
+            payload: Payload::Push { repo: "acme/api".into(), branch: "wh/D-40".into(), new: oid(SHA1), bundle: Digest::of(b"bundle"), lease: None, rewrite: false },
             parent: None,
         }
     }
@@ -1570,7 +1555,8 @@ mod tests {
     /// - Authorized with `sends > 0` never passes E3.
     #[test]
     fn exhaustive_effect_state_machine_walk() {
-        let states: [Option<EffectState>; 9] = [None, Some(Proposed), Some(Authorized), Some(Sending), Some(Confirmed), Some(Unknown), Some(Denied), Some(Invalidated), Some(Failed)];
+        let states: [Option<EffectState>; 9] =
+            [None, Some(Proposed), Some(Authorized), Some(Sending), Some(Confirmed), Some(Unknown), Some(Denied), Some(Invalidated), Some(Failed)];
         let sends_vals = [0u32, 1, MAX_SENDS];
         let mut seen_edges = HashSet::new();
 
@@ -1646,12 +1632,18 @@ mod tests {
                 assert_eq!(row.repo, "acme/api");
 
                 // ParentRef under Push parent must be refused (invalid_spec, r2-N2b).
-                let bad_parent = reviewers_proposal("build:D-40:open:rerequest:v1", "D-40", PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }), Some(push_id));
+                let bad_parent = reviewers_proposal(
+                    "build:D-40:open:rerequest:v1",
+                    "D-40",
+                    PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }),
+                    Some(push_id),
+                );
                 let err = propose_at(tx, s, &bad_parent, AT).unwrap_err();
                 assert_eq!(err.downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
 
                 // ParentRef with no parent must also be refused.
-                let no_parent = reviewers_proposal("build:D-40:open:rerequest:v1", "D-40", PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }), None);
+                let no_parent =
+                    reviewers_proposal("build:D-40:open:rerequest:v1", "D-40", PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }), None);
                 let err = propose_at(tx, s, &no_parent, AT).unwrap_err();
                 assert_eq!(err.downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
 
@@ -1659,7 +1651,12 @@ mod tests {
                 let rev_id = propose_at(
                     tx,
                     s,
-                    &reviewers_proposal("build:D-40:open:rerequest:v1", "D-40", PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }), Some(pr_id)),
+                    &reviewers_proposal(
+                        "build:D-40:open:rerequest:v1",
+                        "D-40",
+                        PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }),
+                        Some(pr_id),
+                    ),
                     AT,
                 )?;
                 // Before parent confirms, child target has placeholder.
@@ -1745,10 +1742,7 @@ mod tests {
                 },
                 AT,
             )?;
-            tx.conn().execute(
-                "UPDATE exec_effects SET state = 'unknown', sends = 3, reason = 'lookup_needed' WHERE effect_id = ?1",
-                [reply_v1.hex()],
-            )?;
+            tx.conn().execute("UPDATE exec_effects SET state = 'unknown', sends = 3, reason = 'lookup_needed' WHERE effect_id = ?1", [reply_v1.hex()])?;
             // Without absence_proved_at -> refused.
             let err = retry_in(tx, s, reply_v1, AT, |_, _, _, _| unreachable!()).unwrap_err();
             assert_eq!(err.downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidState);
@@ -1766,12 +1760,7 @@ mod tests {
                     run: old.run,
                     repo: old.repo.clone(),
                     target: old.target.clone(),
-                    payload: Payload::CommentReply {
-                        repo: "acme/api".into(),
-                        pr: 61,
-                        reply_to: 9001,
-                        body: format!("Fixed.\n\n{}", effect_marker(next_key)),
-                    },
+                    payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Fixed.\n\n{}", effect_marker(next_key)) },
                     parent: None,
                 };
                 propose_at(tx, s, &prop, AT)
