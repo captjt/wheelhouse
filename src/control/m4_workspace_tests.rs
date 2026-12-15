@@ -4351,3 +4351,50 @@ fn probe_s5_n4_and_n4b_legit_symlinks_in_new_dirs_restore_and_verify() {
     wcp::apply_and_verify(&rwt, &cp, Some(&tar)).expect("N4b symlink in new folder must restore and verify");
     assert_eq!(std::fs::read_link(rwt.join("tools/run")).unwrap(), Path::new("../scripts/run.sh"));
 }
+
+/// N1 (r5-SF1): a live agent looping `link(secret, ws/r.txt); unlink(ws/r.txt)` must never
+/// leak `secret` through either `read_regular_file` or `read_scan_entry`.
+#[test]
+fn probe_s5_n1_hardlink_toctou_results_and_scan() {
+    use crate::worker::safe_fs as sfs;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (root, wt) = q_root("s5n1");
+    let secret = root.join("secret.txt");
+    std::fs::write(&secret, b"TOP-SECRET\n").unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let stop = stop.clone();
+        let s = CString::new(secret.as_os_str().as_bytes()).unwrap();
+        let l = CString::new(wt.join("r.txt").as_os_str().as_bytes()).unwrap();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe {
+                    libc::link(s.as_ptr(), l.as_ptr());
+                    libc::unlink(l.as_ptr());
+                }
+            }
+        })
+    };
+    let r = sfs::Root::open(&wt).unwrap();
+    let (mut leaked_res, mut leaked_scan) = (0usize, 0usize);
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) && leaked_res == 0 && leaked_scan == 0 {
+        if let Ok(b) = r.read_regular_file("r.txt", None, true)
+            && b == b"TOP-SECRET\n"
+        {
+            leaked_res += 1;
+        }
+        if let Ok(sfs::ScannedEntry::Regular { bytes, .. }) = r.read_scan_entry("r.txt", 1 << 20)
+            && bytes == b"TOP-SECRET\n"
+        {
+            leaked_scan += 1;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = flipper.join();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(leaked_res, 0, "N1 hard-link race must never leak via read_regular_file");
+    assert_eq!(leaked_scan, 0, "N1 hard-link race must never leak via read_scan_entry");
+}

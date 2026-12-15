@@ -268,19 +268,27 @@ impl Root {
 
     /// Read a regular file at `rel` without following any symlink (ancestor or leaf).
     ///
-    /// Uses `O_NOFOLLOW_ANY` on macOS and `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
-    /// on Linux (falling back to component-by-component `openat`), verifies `S_IFREG`
-    /// via `fstat` on the open fd, refuses FIFOs/devices/sockets immediately (`O_NONBLOCK`),
-    /// and refuses `nlink > 1` when `forbid_hardlinks` is true.
+    /// When `forbid_hardlinks` is true, walks parents to a pinned parent dirfd,
+    /// opens the leaf with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies `S_IFREG`
+    /// and `st_nlink == 1` via `fstat`, and re-verifies the directory entry with
+    /// `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` matching `(st_dev, st_ino)`
+    /// and `st_nlink == 1` to close the link/unlink TOCTOU race (r5-SF1).
     pub fn read_regular_file(&self, rel: &str, max_bytes: Option<u64>, forbid_hardlinks: bool) -> Result<Vec<u8>, SafeFsError> {
         let segs = validate_rel_path(rel)?;
+        if forbid_hardlinks {
+            let (parent, leaf) = self.open_parent_dir(&segs, false)?;
+            let fd = open_leaf_nofollow_nonblock(parent.as_fd(), &leaf, rel)?;
+            let st = fstat_fd(fd.as_fd_borrowed())?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
+            }
+            verify_not_hardlinked(parent.as_fd(), &leaf, &st, rel)?;
+            return read_fd_bounded(fd, rel, st.st_size, max_bytes);
+        }
         let fd = self.open_leaf_read_direct(rel, &segs)?;
         let st = fstat_fd(fd.as_fd_borrowed())?;
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
-        }
-        if forbid_hardlinks && st.st_nlink > 1 {
-            return Err(SafeFsError::HardLink(format!("path {rel} is a hard link (nlink={})", st.st_nlink)));
         }
         read_fd_bounded(fd, rel, st.st_size, max_bytes)
     }
@@ -318,9 +326,7 @@ impl Root {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
         }
-        if st.st_nlink > 1 {
-            return Err(SafeFsError::HardLink(format!("path {rel} is a hard link (nlink={})", st.st_nlink)));
-        }
+        verify_not_hardlinked(parent.as_fd(), &leaf, &st, rel)?;
         let bytes = read_fd_bounded(fd, rel, st.st_size, Some(max_bytes))?;
         let mode = if st.st_mode & 0o111 != 0 { 0o100755 } else { 0o100644 };
         Ok(ScannedEntry::Regular { mode, bytes })
@@ -838,6 +844,23 @@ fn fstat_fd(fd: BorrowedFd<'_>) -> Result<libc::stat, SafeFsError> {
     }
     // SAFETY: `fstat` initialized `st` on success.
     Ok(unsafe { st.assume_init() })
+}
+
+/// Verify that an opened regular file is not hard-linked outside the workspace
+/// and was not unlinked/replaced between `openat` and `fstat` (r5-SF1).
+fn verify_not_hardlinked(parent: BorrowedFd<'_>, leaf: &CStr, fd_st: &libc::stat, rel: &str) -> Result<(), SafeFsError> {
+    if fd_st.st_nlink != 1 {
+        return Err(SafeFsError::HardLink(format!("path {rel} is a hard link (nlink={})", fd_st.st_nlink)));
+    }
+    let at_st = match fstatat_nofollow(parent, leaf) {
+        Ok(st) => st,
+        Err(SafeFsError::NotFound) => return Err(SafeFsError::HardLink(format!("path {rel} disappeared during open"))),
+        Err(e) => return Err(e),
+    };
+    if at_st.st_dev != fd_st.st_dev || at_st.st_ino != fd_st.st_ino || at_st.st_nlink != 1 {
+        return Err(SafeFsError::HardLink(format!("path {rel} failed hard-link identity check (nlink={})", at_st.st_nlink)));
+    }
+    Ok(())
 }
 
 fn readlinkat_os(parent: BorrowedFd<'_>, name: &CStr) -> Result<PathBuf, SafeFsError> {
