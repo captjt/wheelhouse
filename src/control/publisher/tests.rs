@@ -1736,27 +1736,167 @@ fn is_cfg_test_attr(toks: &[Tok], i: usize) -> bool {
         && toks[i + 6].kind == TokKind::Punct(']')
 }
 
-/// Collect string literals inside `toks[start..=end]`, skipping any nested
-/// `json!(...)` macro invocations so JSON keys never false-positive.
-fn collect_strings_skipping_json(toks: &[Tok], start: usize, end: usize) -> Vec<(String, usize)> {
+#[derive(Clone, Debug)]
+enum ArgVal {
+    Lit(String, usize),
+    Var(String, usize),
+}
+
+impl ArgVal {
+    fn as_lit(&self) -> Option<&str> {
+        match self {
+            ArgVal::Lit(s, _) => Some(s.as_str()),
+            ArgVal::Var(..) => None,
+        }
+    }
+}
+
+fn is_skipped_macro(name: &str) -> bool {
+    matches!(name, "json" | "say" | "println" | "eprintln" | "print" | "eprint" | "debug" | "info" | "warn" | "error" | "trace")
+}
+
+/// Skip a `macro!(...)` / `macro![...]` / `macro!{...}` starting at `i` (macro name ident).
+fn try_skip_macro(toks: &[Tok], i: usize) -> Option<usize> {
+    if i + 2 >= toks.len() {
+        return None;
+    }
+    let TokKind::Ident(ref name) = toks[i].kind else { return None };
+    if !is_skipped_macro(name) || toks[i + 1].kind != TokKind::Punct('!') {
+        return None;
+    }
+    let (open, close) = match toks[i + 2].kind {
+        TokKind::Punct('(') => ('(', ')'),
+        TokKind::Punct('[') => ('[', ']'),
+        TokKind::Punct('{') => ('{', '}'),
+        _ => return None,
+    };
+    Some(find_matching_delim(toks, i + 2, open, close) + 1)
+}
+
+/// Collect simple `const`/`static`/`let` string literal bindings and array/vec string lists
+/// from non-skipped tokens so variables/consts passed to `gh`/`git`/`reqwest` resolve (r2-S-2).
+fn collect_string_bindings(toks: &[Tok], skip: &[bool]) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
+    let mut strs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut lists: HashMap<String, Vec<String>> = HashMap::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if skip[i] {
+            i += 1;
+            continue;
+        }
+        if let TokKind::Ident(ref kw) = toks[i].kind
+            && matches!(kw.as_str(), "const" | "static" | "let")
+        {
+            let mut j = i + 1;
+            if j < toks.len() && matches!(&toks[j].kind, TokKind::Ident(m) if m == "mut") {
+                j += 1;
+            }
+            if j < toks.len()
+                && let TokKind::Ident(ref name) = toks[j].kind
+            {
+                let var = name.clone();
+                j += 1;
+                // Advance to `=` before `;` or `{`.
+                while j < toks.len() && !matches!(toks[j].kind, TokKind::Punct('=') | TokKind::Punct(';') | TokKind::Punct('{')) {
+                    j += 1;
+                }
+                if j < toks.len() && toks[j].kind == TokKind::Punct('=') {
+                    let mut rhs = j + 1;
+                    // Handle direct string literal: `let m = "POST";` or `const PUSH: &str = "push";`
+                    if rhs < toks.len()
+                        && let TokKind::Str(ref val) = toks[rhs].kind
+                    {
+                        strs.entry(var).or_default().push(val.clone());
+                    } else {
+                        // Handle `&[...]` or `vec![...]` or `[...]`.
+                        if rhs < toks.len() && toks[rhs].kind == TokKind::Punct('&') {
+                            rhs += 1;
+                        }
+                        if rhs + 1 < toks.len() && matches!(&toks[rhs].kind, TokKind::Ident(v) if v == "vec") && toks[rhs + 1].kind == TokKind::Punct('!') {
+                            rhs += 2;
+                        }
+                        if rhs < toks.len() && toks[rhs].kind == TokKind::Punct('[') {
+                            let close = find_matching_delim(toks, rhs, '[', ']');
+                            let mut items = Vec::new();
+                            for t in &toks[rhs + 1..close.min(toks.len())] {
+                                if let TokKind::Str(ref val) = t.kind {
+                                    items.push(val.clone());
+                                }
+                            }
+                            if !items.is_empty() {
+                                lists.entry(var).or_default().extend(items);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Handle `args.push("...")` appended to a known list variable.
+        if let TokKind::Ident(ref var) = toks[i].kind
+            && i + 4 < toks.len()
+            && toks[i + 1].kind == TokKind::Punct('.')
+            && matches!(&toks[i + 2].kind, TokKind::Ident(m) if m == "push")
+            && toks[i + 3].kind == TokKind::Punct('(')
+            && let TokKind::Str(ref val) = toks[i + 4].kind
+        {
+            lists.entry(var.clone()).or_default().push(val.clone());
+        }
+        i += 1;
+    }
+    (strs, lists)
+}
+
+/// Expand simple `{IDENT}` format interpolations using `str_bindings` (e.g. `format!("query={QUERY}")`).
+fn expand_format_vars(s: &str, str_bindings: &HashMap<String, Vec<String>>) -> Vec<String> {
+    if !s.contains('{') {
+        return vec![s.to_string()];
+    }
+    let mut expanded = s.to_string();
+    for (k, vals) in str_bindings {
+        let needle = format!("{{{k}}}");
+        if expanded.contains(&needle)
+            && let Some(first) = vals.first()
+        {
+            expanded = expanded.replace(&needle, first);
+        }
+    }
+    if expanded == s { vec![s.to_string()] } else { vec![s.to_string(), expanded] }
+}
+
+/// Collect resolved string arguments and variable references inside `toks[start..=end]`,
+/// skipping nested `json!(...)` and logging macros.
+fn collect_args_resolved(toks: &[Tok], start: usize, end: usize, str_bindings: &HashMap<String, Vec<String>>, list_bindings: &HashMap<String, Vec<String>>) -> Vec<ArgVal> {
     let mut out = Vec::new();
     let mut i = start;
     while i <= end && i < toks.len() {
-        if matches!(&toks[i].kind, TokKind::Ident(s) if s == "json")
-            && i + 2 <= end
-            && toks[i + 1].kind == TokKind::Punct('!')
-            && matches!(toks[i + 2].kind, TokKind::Punct('(') | TokKind::Punct('[') | TokKind::Punct('{'))
-        {
-            let (open, close) = match toks[i + 2].kind {
-                TokKind::Punct('(') => ('(', ')'),
-                TokKind::Punct('[') => ('[', ']'),
-                _ => ('{', '}'),
-            };
-            i = find_matching_delim(toks, i + 2, open, close) + 1;
+        if let Some(after) = try_skip_macro(toks, i) {
+            i = after;
             continue;
         }
-        if let TokKind::Str(ref s) = toks[i].kind {
-            out.push((s.clone(), toks[i].line));
+        match &toks[i].kind {
+            TokKind::Str(s) => {
+                for v in expand_format_vars(s, str_bindings) {
+                    out.push(ArgVal::Lit(v, toks[i].line));
+                }
+            }
+            TokKind::Ident(id) => {
+                let prev_is_member = i > start && matches!(toks[i - 1].kind, TokKind::Punct('.') | TokKind::Punct(':'));
+                let next_is_call_or_path = i < end && i + 1 < toks.len() && matches!(toks[i + 1].kind, TokKind::Punct('(') | TokKind::Punct('!') | TokKind::Punct(':'));
+                if !prev_is_member && !next_is_call_or_path && !matches!(id.as_str(), "let" | "mut" | "ref" | "as" | "Some" | "None" | "true" | "false") {
+                    if let Some(vals) = str_bindings.get(id) {
+                        for v in vals {
+                            out.push(ArgVal::Lit(v.clone(), toks[i].line));
+                        }
+                    } else if let Some(vals) = list_bindings.get(id) {
+                        for v in vals {
+                            out.push(ArgVal::Lit(v.clone(), toks[i].line));
+                        }
+                    } else {
+                        out.push(ArgVal::Var(id.clone(), toks[i].line));
+                    }
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -1772,16 +1912,215 @@ fn is_inline_write_method_flag(s: &str) -> bool {
     matches!(up.as_str(), "-XPOST" | "-XPATCH" | "-XPUT" | "-XDELETE" | "--METHOD=POST" | "--METHOD=PATCH" | "--METHOD=PUT" | "--METHOD=DELETE")
 }
 
+fn is_explicit_read_method(args: &[ArgVal]) -> bool {
+    for (idx, a) in args.iter().enumerate() {
+        let Some(s) = a.as_lit() else { continue };
+        let up = s.to_ascii_uppercase();
+        if matches!(up.as_str(), "-XGET" | "-XHEAD" | "--METHOD=GET" | "--METHOD=HEAD") {
+            return true;
+        }
+        if (s == "-X" || s == "--method")
+            && let Some(next) = args.get(idx + 1).and_then(ArgVal::as_lit)
+            && matches!(next.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_push_arg(s: &str) -> bool {
     s == "push" || s.starts_with("push ") || s.ends_with(" push") || s.contains(" push ")
 }
 
-/// Token- and item-aware §25.2 scanner (r1-S3):
+fn has_git_push_context(args: &[ArgVal]) -> bool {
+    args.iter().filter_map(ArgVal::as_lit).any(|s| {
+        matches!(s, "--force" | "-f" | "--force-with-lease" | "--set-upstream" | "-u" | "--tags" | "--delete" | "--atomic" | "--quiet" | "-c" | "origin" | "HEAD")
+            || s.starts_with("--force-with-lease=")
+            || s.starts_with("refs/heads/")
+            || s.starts_with("HEAD:")
+            || s.contains(":refs/heads/")
+    })
+}
+
+fn has_gh_subcommand_flag(args: &[ArgVal]) -> bool {
+    args.iter().filter_map(ArgVal::as_lit).any(|s| {
+        matches!(s, "-R" | "--repo" | "--fill" | "--base" | "--head" | "--title" | "--body" | "--body-file" | "--draft" | "--reviewer" | "--approve" | "--request-changes")
+            || s.starts_with("--repo=")
+    })
+}
+
+fn has_graphql_mutation(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("mutation ") || low.contains("mutation{") || low.contains("mutation(") || low.contains("query=mutation")
+}
+
+fn shell_cmd_writes_to_github(s: &str) -> Option<&'static str> {
+    let words: Vec<&str> = s.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\'' | '"')).filter(|w| !w.is_empty()).collect();
+    for i in 0..words.len() {
+        let w = words[i];
+        if (w == "git" || w.ends_with("/git")) && words[i + 1..].contains(&"push") {
+            return Some("shell git push");
+        }
+        if w == "gh" || w.ends_with("/gh") {
+            let rest = &words[i + 1..];
+            if rest.contains(&"pr") && rest.iter().any(|x| matches!(*x, "create" | "edit" | "comment" | "review" | "merge")) {
+                return Some("shell gh pr write");
+            }
+            if rest.contains(&"issue") && rest.contains(&"comment") {
+                return Some("shell gh issue comment");
+            }
+            if rest.contains(&"api") {
+                if rest.iter().any(|x| is_inline_write_method_flag(x)) {
+                    return Some("shell gh api write");
+                }
+                for win in rest.windows(2) {
+                    if (win[0] == "-X" || win[0] == "--method") && is_http_write_method(win[1]) {
+                        return Some("shell gh api write");
+                    }
+                }
+                if !rest.contains(&"graphql") && rest.iter().any(|x| matches!(*x, "-f" | "-F" | "--field" | "--raw-field" | "--input")) {
+                    return Some("shell gh api implicit POST");
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Find the end of a method call chain starting at `after_open` (token after `(`),
+/// stopping at `;` or closing `}` / `,`.
+fn find_chain_end(toks: &[Tok], skip: &[bool], start: usize) -> usize {
+    let mut j = start;
+    let mut end = start.saturating_sub(1);
+    while j < toks.len() && !skip[j] {
+        match toks[j].kind {
+            TokKind::Punct(';') | TokKind::Punct('}') => break,
+            TokKind::Punct('(') => {
+                j = find_matching_delim(toks, j, '(', ')');
+                end = j;
+            }
+            TokKind::Punct('[') => {
+                j = find_matching_delim(toks, j, '[', ']');
+                end = j;
+            }
+            _ => {
+                end = j;
+            }
+        }
+        j += 1;
+    }
+    end
+}
+
+/// Check a `gh` argument list for globally banned merge forms and (outside publisher/legacy)
+/// GitHub writes: explicit/variable `-X`/`--method`, implicit `-f`/`-F`/`--input` POST,
+/// GraphQL mutations, and non-adjacent `pr ... create|edit|comment|review` / `issue ... comment`.
+#[allow(clippy::too_many_arguments)]
+fn check_gh_args(
+    args: &[ArgVal],
+    rel_path: &str,
+    call_line: usize,
+    callee: &str,
+    check_writes: bool,
+    is_publisher: bool,
+    in_allowed: bool,
+    slash_merge: &str,
+    push_violation: &mut impl FnMut(usize, &'static str, String),
+) {
+    let lits: Vec<&str> = args.iter().filter_map(ArgVal::as_lit).collect();
+
+    // Globally banned merge forms (everywhere, publisher included).
+    let has_put = lits.iter().any(|s| {
+        let u = s.to_ascii_uppercase();
+        u == "PUT" || u == "-XPUT" || u == "--METHOD=PUT"
+    });
+    if has_put && lits.iter().any(|s| s.contains(slash_merge)) {
+        push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (PUT .../merge) in {callee}(...)"));
+    }
+    if let Some(pr_pos) = lits.iter().position(|s| *s == "pr")
+        && lits[pr_pos + 1..].contains(&"merge")
+    {
+        push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (pr merge) in {callee}(...)"));
+    }
+
+    if !check_writes || is_publisher || in_allowed {
+        return;
+    }
+
+    // 1. Inline write method flags: `-XPOST`, `--method=PATCH`, etc.
+    if lits.iter().any(|s| is_inline_write_method_flag(s)) {
+        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh api write method flag) in {callee}(...)"));
+        return;
+    }
+
+    // 2. `-X` or `--method` followed by a write method literal OR an unresolved variable.
+    for (idx, a) in args.iter().enumerate() {
+        if let Some(flag) = a.as_lit()
+            && (flag == "-X" || flag == "--method")
+            && let Some(next) = args.get(idx + 1)
+        {
+            match next {
+                ArgVal::Lit(m, _) if is_http_write_method(m) => {
+                    push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh api -X {m}) in {callee}(...)"));
+                    return;
+                }
+                ArgVal::Var(v, _) => {
+                    push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh api -X variable {v}) in {callee}(...)"));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. `gh pr ... create|edit|comment|review` (adjacent or non-adjacent, e.g. `pr -R a/b create`)
+    //    and `gh issue ... comment`, plus combined strings.
+    if lits.iter().any(|s| matches!(*s, "pr create" | "pr edit" | "pr comment" | "pr review" | "issue comment")) {
+        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh write subcommand) in {callee}(...)"));
+        return;
+    }
+    if let Some(pr_pos) = lits.iter().position(|s| *s == "pr")
+        && lits[pr_pos + 1..].iter().any(|s| matches!(*s, "create" | "edit" | "comment" | "review"))
+    {
+        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh pr write subcommand) in {callee}(...)"));
+        return;
+    }
+    if let Some(iss_pos) = lits.iter().position(|s| *s == "issue")
+        && lits[iss_pos + 1..].contains(&"comment")
+    {
+        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh issue comment) in {callee}(...)"));
+        return;
+    }
+
+    // 4. `gh api`: GraphQL mutations vs implicit POST via `-f`/`-F`/`--field`/`--raw-field`/`--input`.
+    if lits.contains(&"api") {
+        let is_graphql = lits.contains(&"graphql");
+        if is_graphql {
+            if lits.iter().any(|s| has_graphql_mutation(s)) {
+                push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh api graphql mutation) in {callee}(...)"));
+            }
+        } else if !is_explicit_read_method(args)
+            && lits.iter().any(|s| {
+                matches!(*s, "-f" | "-F" | "--field" | "--raw-field" | "--input") || s.starts_with("--field=") || s.starts_with("--raw-field=") || s.starts_with("--input=")
+            })
+        {
+            push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh api implicit POST) in {callee}(...)"));
+        }
+    }
+}
+
+/// Token- and item-aware §25.2 scanner (r1-S3, r2-S-2):
 /// - Skips ONLY `#[cfg(test)] mod ... { ... }` blocks (never struct fields or later items).
-/// - Inspects full call expressions and array/chain arguments across lines.
-/// - Catches `-X POST`, `--method POST`, `--method=POST`, `-XPOST`, `pr create|edit|comment|review`,
-///   `issue comment`, `git ... push` (in any spelling), and globally banned merge forms.
-/// - Ignores `json!(...)` macro invocations so JSON keys never false-positive.
+/// - Resolves local `const`/`static`/`let` string and array/vec bindings.
+/// - Catches `gh` writes across any `Command` chain or helper (`-X`/`--method` literal or variable,
+///   implicit POST via `-f`/`-F`/`--input` outside `graphql`, `graphql` mutations, non-adjacent
+///   `pr ... create|edit|comment|review` and `issue ... comment`).
+/// - Catches `git push` through `git`, `/usr/bin/git`, `sh -c`, a variable/const, or any helper.
+/// - Catches `reqwest` (or any HTTP client) non-GET requests to `api.github.com`.
+/// - Bans `pr merge`, `PUT .../merge`, `enablePullRequestAutoMerge`, and `mergePullRequest`
+///   everywhere in `src/`, publisher included.
+/// - Ignores `json!` (including `serde_json::json!`) and logging macros (`say!`, etc.).
 /// - Allow-lists `src/control/publisher/` (for non-merge writes) and the three §25.2
 ///   legacy functions (`review/post.rs::legacy_run`, `build/steps.rs::legacy_open_pr`,
 ///   `build/address.rs::legacy_push`).
@@ -1797,6 +2136,7 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
 
     // Build banned merge tokens dynamically so this scanner doesn't match itself.
     let enable_auto_merge = ["enablePullRequest", "AutoMerge"].concat();
+    let merge_pr_gql = ["merge", "PullRequest"].concat();
     let pr_merge_sp = ["pr ", "merge"].concat();
     let slash_merge = ["/merge"].concat();
 
@@ -1817,7 +2157,6 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
             && i + 1 < toks.len()
             && matches!(&toks[i + 1].kind, TokKind::Ident(name) if name == target_fn)
         {
-            // Advance to the function body's `{` (skipping params, generics, return type, where clause).
             let mut j = i + 2;
             while j < toks.len() {
                 match toks[j].kind {
@@ -1843,6 +2182,8 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
         i += 1;
     }
 
+    let (str_bindings, list_bindings) = collect_string_bindings(&toks, &skip);
+
     let mut violations = Vec::new();
     let mut reported_lines: HashSet<(usize, &'static str)> = HashSet::new();
     let mut push_violation = |line: usize, kind: &'static str, msg: String| {
@@ -1858,24 +2199,15 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
             idx += 1;
             continue;
         }
-        // Skip `json!(...)` macro invocations completely.
-        if matches!(&toks[idx].kind, TokKind::Ident(s) if s == "json")
-            && idx + 2 < toks.len()
-            && toks[idx + 1].kind == TokKind::Punct('!')
-            && matches!(toks[idx + 2].kind, TokKind::Punct('(') | TokKind::Punct('[') | TokKind::Punct('{'))
-        {
-            let (open, close) = match toks[idx + 2].kind {
-                TokKind::Punct('(') => ('(', ')'),
-                TokKind::Punct('[') => ('[', ']'),
-                _ => ('{', '}'),
-            };
-            idx = find_matching_delim(&toks, idx + 2, open, close) + 1;
+        // Skip `json!(...)`, `serde_json::json!(...)`, and logging macros (`say!`, etc.).
+        if let Some(after) = try_skip_macro(&toks, idx) {
+            idx = after;
             continue;
         }
 
         // Globally banned string literals (everywhere in non-test code).
         if let TokKind::Str(ref s) = toks[idx].kind
-            && (s.contains(&enable_auto_merge) || s.contains(&pr_merge_sp))
+            && (s.contains(&enable_auto_merge) || s.contains(&merge_pr_gql) || s.contains(&pr_merge_sp))
         {
             push_violation(toks[idx].line, "merge", format!("{rel_path}:{}: banned merge form: {s:?}", toks[idx].line));
         }
@@ -1888,115 +2220,98 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
         {
             let call_line = toks[idx].line;
             let close = find_matching_delim(&toks, idx + 1, '(', ')');
-            let strs = collect_strings_skipping_json(&toks, idx + 1, close);
+            let args = collect_args_resolved(&toks, idx + 1, close, &str_bindings, &list_bindings);
+            let lits: Vec<&str> = args.iter().filter_map(ArgVal::as_lit).collect();
 
-            // Check globally banned merge forms in call args.
-            let has_put = strs.iter().any(|(s, _)| {
-                let u = s.to_ascii_uppercase();
-                u == "PUT" || u == "-XPUT" || u == "--METHOD=PUT"
-            });
-            let has_slash_merge = strs.iter().any(|(s, _)| s.contains(&slash_merge));
-            if has_put && has_slash_merge {
-                push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (PUT .../merge) in {callee}(...)"));
-            }
-            for win in strs.windows(2) {
-                if win[0].0 == "pr" && win[1].0 == "merge" {
-                    push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (pr merge) in {callee}(...)"));
-                }
-            }
+            // A. `Command::new(prog)...` method chain (gh, git, /usr/bin/git, sh -c, etc.).
+            if callee == "new" {
+                let chain_end = find_chain_end(&toks, &skip, close + 1);
+                let chain_args = collect_args_resolved(&toks, close + 1, chain_end, &str_bindings, &list_bindings);
+                let is_gh_prog = lits.iter().any(|s| *s == "gh" || s.ends_with("/gh"));
+                let is_git_prog = lits.iter().any(|s| *s == "git" || s.ends_with("/git"));
+                let is_shell_prog = lits.iter().any(|s| matches!(*s, "sh" | "bash" | "zsh" | "dash") || s.ends_with("/sh") || s.ends_with("/bash") || s.ends_with("/zsh"));
 
-            if check_writes && !is_publisher && !in_allowed[idx] {
-                let mut found_write: Option<&'static str> = None;
-
-                // 1. Inline method flags: `-XPOST`, `--method=POST`, etc.
-                if strs.iter().any(|(s, _)| is_inline_write_method_flag(s)) {
-                    found_write = Some("gh api write method flag");
+                if is_gh_prog {
+                    check_gh_args(&chain_args, rel_path, call_line, "Command::new(\"gh\")", check_writes, is_publisher, in_allowed[idx], &slash_merge, &mut push_violation);
                 }
-                // 2. Adjacent `-X` / `--method` + `POST|PATCH|PUT|DELETE`.
-                if found_write.is_none() {
-                    for win in strs.windows(2) {
-                        if (win[0].0 == "-X" || win[0].0 == "--method") && is_http_write_method(&win[1].0) {
-                            found_write = Some("gh api write method");
-                            break;
-                        }
-                    }
+                if is_git_prog && check_writes && !is_publisher && !in_allowed[idx] && chain_args.iter().filter_map(ArgVal::as_lit).any(is_push_arg) {
+                    push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (Command::new git push)"));
                 }
-                // 3. `gh` subcommands: adjacent `"pr"`, `"create"|"edit"|"comment"|"review"` or `"issue"`, `"comment"`,
-                //    or combined strings `"pr create"` etc.
-                if found_write.is_none() {
-                    for (s, _) in &strs {
-                        if matches!(s.as_str(), "pr create" | "pr edit" | "pr comment" | "pr review" | "issue comment") {
-                            found_write = Some("gh write subcommand");
-                            break;
-                        }
-                    }
-                }
-                if found_write.is_none() {
-                    for win in strs.windows(2) {
-                        if (win[0].0 == "pr" && matches!(win[1].0.as_str(), "create" | "edit" | "comment" | "review")) || (win[0].0 == "issue" && win[1].0 == "comment") {
-                            found_write = Some("gh write subcommand");
-                            break;
-                        }
-                    }
-                }
-                // 4. `git ... push` in any spelling (multi-line, `-c` flags, `--force-with-lease`, etc.).
-                let callee_is_git = callee == "git" || callee == "run_git" || callee == "git_push" || callee == "git_push_with";
-                if found_write.is_none() && callee_is_git && strs.iter().any(|(s, _)| is_push_arg(s)) {
-                    found_write = Some("git push");
-                }
-                // 5. `Command::new("git")...` method chain ending at `;` or statement boundary.
-                if found_write.is_none() && callee == "new" && strs.iter().any(|(s, _)| s == "git") {
-                    // Scan the rest of the chained method calls until `;` or unbalanced `}` / `)`.
-                    let mut j = close + 1;
-                    let mut chain_end = close;
-                    while j < toks.len() && !skip[j] {
-                        match toks[j].kind {
-                            TokKind::Punct(';') | TokKind::Punct('}') => break,
-                            TokKind::Punct('(') => {
-                                j = find_matching_delim(&toks, j, '(', ')');
-                                chain_end = j;
-                            }
-                            TokKind::Punct('[') => {
-                                j = find_matching_delim(&toks, j, '[', ']');
-                                chain_end = j;
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    let chain_strs = collect_strings_skipping_json(&toks, close + 1, chain_end);
-                    if chain_strs.iter().any(|(s, _)| is_push_arg(s)) {
-                        found_write = Some("Command::new(\"git\") push");
-                    }
-                }
-
-                if let Some(why) = found_write {
-                    push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy ({why}) in {callee}(...)"));
-                }
-            }
-        }
-
-        // Also inspect standalone array literals `[...]` (e.g. `let args = &["api", "-X", "POST", ...];`).
-        if toks[idx].kind == TokKind::Punct('[') && (idx == 0 || toks[idx - 1].kind != TokKind::Punct('#')) {
-            let arr_line = toks[idx].line;
-            let close = find_matching_delim(&toks, idx, '[', ']');
-            let strs = collect_strings_skipping_json(&toks, idx + 1, close);
-            for win in strs.windows(2) {
-                if win[0].0 == "pr" && win[1].0 == "merge" {
-                    push_violation(arr_line, "merge", format!("{rel_path}:{arr_line}: banned merge form (pr merge) in array"));
-                }
-            }
-            if check_writes && !is_publisher && !in_allowed[idx] {
-                if strs.iter().any(|(s, _)| is_inline_write_method_flag(s)) {
-                    push_violation(arr_line, "write", format!("{rel_path}:{arr_line}: GitHub write outside publisher/legacy (inline method flag)"));
-                } else {
-                    for win in strs.windows(2) {
-                        if ((win[0].0 == "-X" || win[0].0 == "--method") && is_http_write_method(&win[1].0))
-                            || (win[0].0 == "pr" && matches!(win[1].0.as_str(), "create" | "edit" | "comment" | "review"))
-                            || (win[0].0 == "issue" && win[1].0 == "comment")
+                if is_shell_prog {
+                    for s in chain_args.iter().filter_map(ArgVal::as_lit) {
+                        if s.contains(&pr_merge_sp) || s.contains(&enable_auto_merge) || s.contains(&merge_pr_gql) {
+                            push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form in shell command"));
+                        } else if check_writes
+                            && !is_publisher
+                            && !in_allowed[idx]
+                            && let Some(why) = shell_cmd_writes_to_github(s)
                         {
-                            push_violation(arr_line, "write", format!("{rel_path}:{arr_line}: GitHub write outside publisher/legacy in array"));
-                            break;
+                            push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy ({why})"));
+                        }
+                    }
+                }
+            }
+
+            // B. `gh` helper calls (`gh(...)`, `run_gh(...)`, `gh_api(...)`, `gh_cmd(...)`).
+            let callee_is_gh = matches!(callee.as_str(), "gh" | "run_gh" | "gh_api" | "gh_cmd");
+            if callee_is_gh {
+                check_gh_args(&args, rel_path, call_line, callee, check_writes, is_publisher, in_allowed[idx], &slash_merge, &mut push_violation);
+            }
+
+            // C. `git` helper calls (`git(...)`, `run_git(...)`, `git_push(...)`, `git_push_with(...)`).
+            let callee_is_git = matches!(callee.as_str(), "git" | "run_git" | "git_push" | "git_push_with");
+            if callee_is_git && check_writes && !is_publisher && !in_allowed[idx] && lits.iter().any(|s| is_push_arg(s)) {
+                push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (git push) in {callee}(...)"));
+            }
+
+            // D. Arbitrary helper calls passing git push flags or explicit gh write flags.
+            if !callee_is_gh && !callee_is_git && callee != "new" {
+                let has_put = lits.iter().any(|s| {
+                    let u = s.to_ascii_uppercase();
+                    u == "PUT" || u == "-XPUT" || u == "--METHOD=PUT"
+                });
+                if has_put && lits.iter().any(|s| s.contains(&slash_merge)) {
+                    push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (PUT .../merge) in {callee}(...)"));
+                }
+                if check_writes && !is_publisher && !in_allowed[idx] {
+                    if lits.iter().any(|s| is_push_arg(s)) && has_git_push_context(&args) {
+                        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (git push via helper {callee})"));
+                    } else if lits.iter().any(|s| is_inline_write_method_flag(s)) {
+                        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (write method flag in {callee})"));
+                    } else if let Some(pr_pos) = lits.iter().position(|s| *s == "pr")
+                        && lits[pr_pos + 1..].iter().any(|s| matches!(*s, "create" | "edit" | "comment" | "review"))
+                        && has_gh_subcommand_flag(&args)
+                    {
+                        push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (gh pr write in {callee})"));
+                    }
+                }
+            }
+
+            // E. HTTP client (`reqwest` or any client) non-GET requests to `api.github.com` (r2-S-2).
+            let is_http_method_call = idx > 0 && toks[idx - 1].kind == TokKind::Punct('.') && matches!(callee.as_str(), "post" | "put" | "patch" | "delete" | "request");
+            if is_http_method_call {
+                let is_write_http = if callee == "request" {
+                    // Check for Method::POST/PUT/PATCH/DELETE or "POST"/"PUT"/"PATCH"/"DELETE" in call tokens.
+                    toks[idx + 1..=close.min(toks.len() - 1)].iter().any(|t| match &t.kind {
+                        TokKind::Ident(m) => is_http_write_method(m),
+                        TokKind::Str(s) => is_http_write_method(s),
+                        _ => false,
+                    })
+                } else {
+                    true
+                };
+                if is_write_http {
+                    let chain_end = find_chain_end(&toks, &skip, close + 1);
+                    let chain_args = collect_args_resolved(&toks, idx + 1, chain_end, &str_bindings, &list_bindings);
+                    let targets_github = chain_args.iter().filter_map(ArgVal::as_lit).any(|s| s.contains("api.github.com"));
+                    if targets_github {
+                        let is_put_merge = (callee == "put"
+                            || toks[idx + 1..=close.min(toks.len() - 1)].iter().any(|t| matches!(&t.kind, TokKind::Ident(m) if m.eq_ignore_ascii_case("PUT"))))
+                            && chain_args.iter().filter_map(ArgVal::as_lit).any(|s| s.contains(&slash_merge));
+                        if is_put_merge {
+                            push_violation(call_line, "merge", format!("{rel_path}:{call_line}: banned merge form (HTTP PUT .../merge to api.github.com)"));
+                        } else if check_writes && !is_publisher && !in_allowed[idx] {
+                            push_violation(call_line, "write", format!("{rel_path}:{call_line}: GitHub write outside publisher/legacy (HTTP {callee} to api.github.com)"));
                         }
                     }
                 }
@@ -2080,6 +2395,52 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     let addr_src = std::fs::read_to_string(root.join("build/address.rs")).unwrap();
     let addr_hits = scan_non_test_code("build/address.rs", &addr_src, true);
     assert!(addr_hits.iter().any(|h| h.contains("build/address.rs:841:")), "must catch real --force-with-lease push at build/address.rs:841, got: {addr_hits:?}");
+    // Read-only GraphQL query in build/address.rs:56 must NOT be flagged!
+    assert!(!addr_hits.iter().any(|h| h.contains("build/address.rs:56:")), "read-only GraphQL query must not be flagged: {addr_hits:?}");
+
+    // r2-S-2 (probe2_e): every GitHub write spelling is caught, including widened reqwest + graphql rules.
+    let sneaks: &[(&str, &str)] = &[
+        ("gh -X PATCH via args()", r#"fn f() { let _ = Command::new("gh").args(["api", "-X", "PATCH", "repos/a/b/pulls/1"]).output(); }"#),
+        ("gh chained .arg() -X POST", r#"fn f() { let _ = Command::new("gh").arg("api").arg("-X").arg("POST").arg(&p).output(); }"#),
+        ("gh implicit POST via -f", r#"fn f() { gh(&["api", "repos/a/b/issues/1/comments", "-f", "body=hi"]); }"#),
+        ("gh implicit POST via -F", r#"fn f() { gh(&["api", "repos/a/b/issues/1/comments", "-F", "count=1"]); }"#),
+        ("gh implicit POST via --input", r#"fn f() { gh(&["api", &path, "--input", "-"]); }"#),
+        ("gh method in a variable", r#"fn f() { let m = "POST"; gh(&["api", "-X", m, &path]); }"#),
+        ("gh method as param", r#"fn f(m: &str) { gh(&["api", "-X", m, &path]); }"#),
+        ("gh pr -R x create (non-adjacent)", r#"fn f() { gh(&["pr", "-R", "a/b", "create", "--fill"]); }"#),
+        ("graphql mergePullRequest", r#"fn f() { gh(&["api", "graphql", "-f", "query=mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }"]); }"#),
+        ("graphql mutation (non-merge)", r#"fn f() { gh(&["api", "graphql", "-f", "query=mutation { addComment(input: {}) { clientMutationId } }"]); }"#),
+        ("reqwest POST api.github.com", r#"async fn f() { let _ = reqwest::Client::new().post("https://api.github.com/repos/a/b/issues/1/comments").send().await; }"#),
+        ("reqwest PATCH via request()", r#"async fn f() { let u = "https://api.github.com/repos/a/b/pulls/1"; let _ = client.request(Method::PATCH, u).send().await; }"#),
+        ("git push via variable", r#"async fn f() { let sub = "push"; git(&w, &["-c", "x=y", sub, &url]).await; }"#),
+        ("git push via sh -c", r#"fn f() { let _ = Command::new("sh").args(["-c", "git push origin HEAD"]).output(); }"#),
+        ("git push via /usr/bin/git", r#"fn f() { let _ = Command::new("/usr/bin/git").args(["push", "origin", "HEAD"]).output(); }"#),
+        ("git push via helper named run", r#"async fn f() { run(&dir, &["push", "--force", &url]).await; }"#),
+        ("git push via const", "const PUSH: &str = \"push\";\nasync fn f() { git(&w, &[PUSH, &url]).await; }"),
+    ];
+    for (name, src) in sneaks {
+        let hits = scan_non_test_code("other.rs", src, true);
+        assert!(!hits.is_empty(), "scanner missed r2-S-2 case {name:?}");
+    }
+
+    // mergePullRequest is banned EVERYWHERE, including inside src/control/publisher/.
+    let pub_gql_merge = r#"fn f() { gh(&["api", "graphql", "-f", "query=mutation { mergePullRequest(input: {}) { clientMutationId } }"]); }"#;
+    assert!(!scan_non_test_code("control/publisher/mod.rs", pub_gql_merge, true).is_empty(), "mergePullRequest must be banned even in publisher");
+
+    // r2-S-2 false-positive checks: ordinary code and read-only calls stay clean.
+    let clean_cases: &[(&str, &str)] = &[
+        ("json! with -X key", r#"fn f() { let v = json!({"-X": "POST"}); }"#),
+        ("serde_json::json!", r#"fn f() { let v = serde_json::json!(["pr", "create"]); }"#),
+        ("log message", r#"fn f() { say!("{}", "run `gh pr create` there"); }"#),
+        ("struct fields + tell", r#"fn f() { let s = S { pr: "pr", create: "create" }; tell(&["pr", "create"]); }"#),
+        ("reqwest GET api.github.com", r#"async fn f() { let _ = reqwest::Client::new().get("https://api.github.com/repos/a/b/pulls").send().await; }"#),
+        ("gh api explicit -X GET with -f", r#"fn f() { gh(&["api", "-X", "GET", "repos/a/b/pulls", "-f", "state=open"]); }"#),
+        ("gh api graphql read query", r#"fn f() { gh(&["api", "graphql", "-f", "query=query { viewer { login } }"]); }"#),
+    ];
+    for (name, src) in clean_cases {
+        let hits = scan_non_test_code("other.rs", src, true);
+        assert!(hits.is_empty(), "false positive on {name:?}: {hits:?}");
+    }
 }
 
 /// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
