@@ -66,7 +66,7 @@ pub struct RunState {
 /// One admitted role result shown on `RunState.results` (§26.6, §28.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultView {
-    pub attempt: u32,
+    pub attempt: AttemptRef,
     pub name: String,
     pub version: u32,
     pub marker: String,

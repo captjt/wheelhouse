@@ -333,6 +333,7 @@ fn run_object_includes_admitted_results_and_finish_requested_at() {
     let o = run_object(c, r).unwrap().unwrap();
     assert_eq!(o.run.finish_requested_at.as_deref(), Some(AT));
     assert_eq!(o.run.results.len(), 1);
+    assert_eq!(o.run.results[0].attempt, AttemptRef { run: r, n: 1 });
     assert_eq!(o.run.results[0].name, "draft");
     assert_eq!(o.run.results[0].version, 1);
     assert_eq!(o.run.results[0].files.len(), 1);
@@ -463,6 +464,11 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
     assert_eq!(cp.excluded.len(), 2, "exclusions read from checkpoint blob");
     assert_eq!(cp.excluded[0].path, ".env");
     assert_eq!(cp.excluded[1].path, "vendor/model.bin");
+    // r1: `LineageCheckpoint.excluded` is always serialized, even when empty (§28.4).
+    let mut empty_cp = cp.clone();
+    empty_cp.excluded.clear();
+    let serialized = serde_json::to_value(&empty_cp).unwrap();
+    assert_eq!(serialized.get("excluded"), Some(&serde_json::json!([])), "excluded must always serialize");
     assert!(lineage_view(c, "build:D-999").unwrap().is_none());
 
     // r1-S2: corrupt or missing manifest blob surfaces an error instead of hiding exclusions as [].

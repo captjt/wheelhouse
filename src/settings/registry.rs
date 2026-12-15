@@ -413,7 +413,7 @@ pub const REGISTRY: &[Setting] = &[
     Setting {
         key: "execution.lineage_auto_move",
         store: Store::Settings,
-        kind: Kind::Duration { min_s: 60, max_s: 86_400 },
+        kind: Kind::Duration { min_s: 300, max_s: 86_400 },
         default: Some("1800"),
         label: "Move a Build lineage automatically after",
         help: "How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds (docs/fleet-v2.md §26.5).",
@@ -3804,6 +3804,10 @@ mod tests {
             assert!(check_value("build.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
             assert!(check_value("review.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
         }
+        // r1: lineage_auto_move minimum is 300 s (longer than withdraw_after's default).
+        let (auto_move, _) = find("execution.lineage_auto_move").unwrap();
+        assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(299)).is_err());
+        assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(300)).is_ok());
     }
 
     #[test]

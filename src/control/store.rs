@@ -807,6 +807,18 @@ pub const META_M4_AT: &str = "exec.m4_at";
 pub const ENGINE_LEGACY: &str = "legacy";
 pub const ENGINE_V2: &str = "v2";
 
+/// §25.1 (r1): resolve a stored `engine` field. An explicit value wins; a
+/// missing `engine` is `"v2"`, except `"legacy"` on a hub whose spawn runtime
+/// is Herdr (D8).
+pub fn effective_engine(stored: Option<&str>, herdr_spawn: bool) -> &'static str {
+    match stored {
+        Some(ENGINE_LEGACY) => ENGINE_LEGACY,
+        Some(ENGINE_V2) => ENGINE_V2,
+        _ if herdr_spawn => ENGINE_LEGACY,
+        _ => ENGINE_V2,
+    }
+}
+
 /// §25.1 (M4r1-S11): mark every tracked PR and Build in flight without an
 /// `engine` field as `"legacy"`. Finished PRs (`merged`, `closed`, `cleaned`)
 /// and Builds (`merged`, `closed`, `discarded`), rows that already carry
@@ -2170,7 +2182,7 @@ pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &
         }
         let attempt = orig
             .attempt
-            .or_else(|| match &orig.body {
+            .or(match &orig.body {
                 crate::execution::wire::Command::Prepare(p) => Some(p.attempt),
                 crate::execution::wire::Command::Refresh(r) => Some(r.attempt),
                 crate::execution::wire::Command::Finish(f) => Some(f.attempt),
@@ -2396,9 +2408,9 @@ pub fn admitted_results(c: &Connection, run: RunId) -> Result<Vec<ResultView>> {
         .query_map([run.hex()], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::with_capacity(rows.len());
-    for (attempt, name, version, marker, files_json, at) in rows {
+    for (n, name, version, marker, files_json, at) in rows {
         let files: Vec<FileRef> = serde_json::from_str(&files_json).with_context(|| format!("run {run} result {name} v{version}'s files"))?;
-        out.push(ResultView { attempt, name, version, marker, files, at });
+        out.push(ResultView { attempt: AttemptRef { run, n }, name, version, marker, files, at });
     }
     Ok(out)
 }

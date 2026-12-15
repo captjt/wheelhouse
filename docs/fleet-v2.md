@@ -470,7 +470,7 @@ pub struct RunState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultView {
-    pub attempt: u32,
+    pub attempt: AttemptRef,
     pub name: String,
     pub version: u32,
     pub marker: String,
@@ -1625,7 +1625,7 @@ pub struct Settle {
 
 ## 4. State machine
 
-**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 49 ids in all, 3 begins and 46 step edges, in 49 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r, §27.1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
+**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 50 ids in all, 3 begins and 47 step edges, in 50 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r; M4 added A3b, §27.1, r1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
 
 `step()` takes the rows whose From holds the attempt's phase and whose On holds the event's kind and the actor, and evaluates their guards in the table's order. Exactly one must pass. None passing is refused `no_edge`; two passing is refused `ambiguous_edge`. A refused worker event is stored with `exec_events.disposition = 'refused'` and that reason, and logged; it never changes state. A refused action of the control plane's own (a reconcile, a stall, an owner's command) changes nothing; a command's caller gets its error (§9). The generated test walks every `(phase, event, actor)` with every value of the facts the guards read: each row's keys succeed with its target exactly when its guard holds, everything else is refused `no_edge`, and no two rows' guards ever pass for one input, so `ambiguous_edge` is unreachable. `begin` has its own test.
 
@@ -4779,7 +4779,7 @@ CREATE TABLE IF NOT EXISTS exec_changes (
   subject TEXT NOT NULL,                   -- run:<id> | worker:<id> | provider:<id> | pool:<name> | docket:<D-n> | effect:<id> | lineage:<name>
   revision INTEGER NOT NULL,               -- the subject's revision when the row was written (display only)
   op TEXT NOT NULL CHECK (op IN ('upsert', 'remove')),
-  docket TEXT,                             -- for `docket=`: a run's, a docket's, an effect's
+  docket TEXT,                             -- for `docket=`: a run's, a docket's, an effect's, a lineage's (r1)
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exec_changes_subject ON exec_changes(subject, seq);
@@ -4899,8 +4899,31 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
 END;
 ```
 
+**M4's triggers (r1, r1-S4, r2-N3).** The block below is `control::store::M4_TRIGGERS` word for word; a test compares the two. `exec_changes_effect` watches `revision` (plus `state`, `basis`, `receipt`, `reason`, `handled_at`, `absent_at`, `absence_proved_at`), `exec_changes_worker_lineage` propagates a worker's rename to its active lineages, lineage rows carry `docket`, and `exec_changes_result` writes a `run:` row without touching `exec_runs.revision`:
+
 ```sql
--- (M4) exec_results: a run row per admitted version (RunState.results). M4-A makes it with its table (r2-N3).
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect_new AFTER INSERT ON exec_effects BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect AFTER UPDATE OF revision, state, basis, receipt, reason, handled_at, absent_at, absence_proved_at ON exec_effects
+  WHEN OLD.revision IS NOT NEW.revision OR OLD.state IS NOT NEW.state OR OLD.basis IS NOT NEW.basis OR OLD.receipt IS NOT NEW.receipt
+    OR OLD.reason IS NOT NEW.reason OR OLD.handled_at IS NOT NEW.handled_at OR OLD.absent_at IS NOT NEW.absent_at
+    OR OLD.absence_proved_at IS NOT NEW.absence_proved_at BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage_new AFTER INSERT ON exec_lineages BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage AFTER UPDATE OF revision ON exec_lineages WHEN OLD.revision IS NOT NEW.revision BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker_lineage AFTER UPDATE OF label ON exec_workers WHEN OLD.label IS NOT NEW.label BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'lineage:' || l.lineage, l.revision, 'upsert', l.docket, NEW.updated_at FROM exec_lineages l
+  WHERE l.worker_id = NEW.worker_id AND l.state <> 'ended';
+END;
+
 CREATE TRIGGER IF NOT EXISTS exec_changes_result AFTER INSERT ON exec_results BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.at FROM exec_runs r WHERE r.run_id = NEW.run_id;
@@ -5236,7 +5259,7 @@ Review (`review::watch::run`, `src/review/watch.rs:20`) and Build (`build::watch
 - **Intake = `control::role::intake(&Core) ∧ controllers::on(&Core, ctl) ∧ controllers::may_run(&shared, ctl)`.** `role::intake` is true when this hub has no `execution.control` setting (it's its own control plane: the Studio, or a fleet of one), false on a hub linked as another control plane's worker (the laptop, S9). `review::watch` picks up a new PR, and `build::intake` takes a new issue or spec, only when all three hold. So exactly one consumer takes each new PR or issue (WH-FLEET §10), and two hubs never review one PR twice.
 - **Moving Review or Build to the Studio** is the existing hand-over: `wh review on` (or `wh build resume`) on the Studio, which `controllers` refuses while the laptop still has a round or Build in flight, until it's off and drained. Jordan decided the Studio takes all new Review and Build work once the laptop is linked (#23, §31).
 - **On a hub with `execution.control` set,** `wh review on` and `wh build resume` are refused: "Review and Build take new work on the Studio (studio): turn them on there". Its in-flight work keeps going (D3).
-- **An engine per PR and per Build (M4r1-S11).** Review's tracked PR row and Build's task gain `engine: "legacy" | "v2"`. M4's migration sets `legacy` on every PR and Build in flight at the upgrade, on every hub, the Studio included; new ones get `v2`. A `legacy` one finishes on M1's path (attached runs, panes opened by the controller, its own `gh` writes) wherever it is; only `v2` work is dispatched and published through effects. A hub whose spawn runtime is Herdr keeps `legacy` for new work too (D8), since its launches make no run.
+- **An engine per PR and per Build (M4r1-S11, r1).** Review's tracked PR row and Build's task gain `engine: "legacy" | "v2"`. M4's migration sets `legacy` on every PR and Build in flight at the upgrade (including `queued` ones, r1), on every hub, the Studio included; new ones get `v2`. A missing `engine` is read as `v2`, except `legacy` on a hub whose spawn runtime is Herdr (D8, r1). A `legacy` one finishes on M1's path (attached runs, panes opened by the controller, its own `gh` writes) wherever it is; only `v2` work is dispatched and published through effects. A hub whose spawn runtime is Herdr keeps `legacy` for new work too (D8), since its launches make no run.
 - A worker-only install (§12, M5) has no hub and runs no controller. Its boot starts the worker only (W08: "prove worker boot starts no controller"); a test asserts no `review::watch` or `build::watch` task in a worker-only process.
 - `wh doctor` warns when a hub with `execution.control` set still has Review or Build on: "Review and Build take new work on the Studio now".
 
@@ -5691,7 +5714,7 @@ A symlink's bytes are its target. An excluded tracked file (an oversized one, an
 **The checkpoint's tar (r2-N7).** `checkpoint.files` is reproducible: the same `dirty` makes the same bytes on any machine, so the digest can be checked and the fixture computed. `worker::checkpoint::pack` writes it itself, not through a tar crate, so these bytes are the contract:
 - POSIX ustar (POSIX.1-1988), one 512-byte header per `Write` in `dirty`, **in byte order of `path`**, then its bytes padded with zeros to a multiple of 512, then two zero blocks, and nothing after them (no padding to a record);
 - every entry a regular file (typeflag `0`) holding the `Write`'s bytes (a symlink's target, for `0o120000`); the restore takes each file's mode from `dirty`, never from the tar;
-- `name` the path when it fits in 100 bytes, else split at a `/` into `prefix` (at most 155) and `name` (at most 100); a path that can't be split is excluded as `oversized`;
+- `name` the path when it fits in 100 bytes, else split at the leftmost `/` that fits into `prefix` (at most 155) and `name` (at most 100), as Python's `tarfile` does (r1); a path that can't be split is excluded as `oversized`;
 - `mode` the `Write`'s mode `& 0o7777` (`0644`, `0755`, `0` for a symlink); `uid`, `gid` and `mtime` 0; `uname`, `gname` and `linkname` empty; `devmajor` and `devminor` 0; `magic` `ustar\0`, `version` `00`; no extended (`x`, `g`) or GNU headers;
 - each numeric field in octal digits, zero-padded to its width less one, then a NUL; `chksum` six octal digits, a NUL and a space, summed over the header with `chksum` as eight spaces.
 
@@ -5884,7 +5907,7 @@ CREATE TABLE IF NOT EXISTS wj_results (
 );
 ```
 
-All three `exec_` tables are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (§21.7's trigger pattern). Review's tracked PR row and Build's task gain `engine` (§25.1, M4r1-S11): in their own JSON state, set by `migrate_m4` (`legacy` for every one in flight).
+All three `exec_` tables are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (carrying `docket`, with `exec_changes_worker_lineage` propagating a worker rename to its active lineages, §21.7, r1). Review's tracked PR row and Build's task gain `engine` (§25.1, M4r1-S11): in their own JSON state, set by `migrate_m4` (`legacy` for every one in flight).
 
 ## 27. The state machine's additions
 
@@ -5897,7 +5920,6 @@ The package that lands a row appends it to `transition.rs`'s `EDGES` and to §4.
 | A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8; unacked Offer: V18) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`, or (V18) the attempt is still `Offered`, its `offer` row in `exec_outbox` is still `pending`, and no new Register or Exchange request has arrived from the worker since that row was queued (or since this boot) for at least `execution.offer_unacked_after`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` rewritten in place as its `ReleaseOffer {offer, attempt}`, still pending (M3r1-S9d, V16), or, with none pending, an outbox `ReleaseOffer` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
 | A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 | A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
-| A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 
 `On` gains `Withdraw` (M3) and `SourceFailed` (M4); `Event` gains `Withdraw` and `SourceFailed`; `Edge` gains `A3w`, `A6r` (M3) and `A3b` (M4). `Edge::A3w.outcomes()` is `[NotStarted, Canceled]`, by the phase it leaves. All three are rows `step()` walks: the generated test covers them with every `(phase, event, actor)` as it does the rest, and a test asserts A3w's guard never passes from Starting (a Bind was issued there by A5).
 
@@ -6004,7 +6026,7 @@ pub struct CheckReport { pub name: String, pub digest: Digest, #[serde(default)]
 
 // Optional fields on existing messages (a minor-0 peer ignores them; nothing sends them without the feature):
 pub struct Prepare { /* … */ #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest> }
-// EventBody::Prepared gains `#[serde(default)] tree: Option<Digest>`.
+// EventBody::Prepared gains `#[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest>` so minor-0 bytes stay the same (r1).
 ```
 
 `ResultReady`, `CheckpointReady` and `Refreshed` aren't transitions: §4.2's "events that aren't transitions" table gains them, handled by `control::results::admit`, `control::checkpoints::take` and Review's refresh handler; `ChecksReported` by `control::checks::take`. Each is refused for an attempt that isn't its run's current one (stored `late`), as every attempt-stream event is.
@@ -6023,7 +6045,7 @@ All are additive: an optional field with `#[serde(default)]`, readable by an old
 | `QueueReason` (§3.3) | `stage: Option<Stage>` | M3 | §18.10 |
 | `Settle` (§3.13) | `workspace: Option<WorkspaceDisposition>` | M3 | §18.11 (M3r1-S15); none: `released` |
 | `CodeSource::Bundle` (§3.8) | `base: Option<GitOid>` | M4 | §26.4: the prerequisite of a thin bundle; none: a full one (M4r1-S3) |
-| `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt, name, version, marker, files, at}`) | M4 | §26.6 |
+| `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt: AttemptRef, name, version, marker, files, at}`, r1) | M4 | §26.6 |
 | `RunState` (§3.3) | `finish_requested_at: Option<String>` | M4 | §26.2 |
 | `Prepare` (§3.13) | `checkpoint: Option<Digest>` | M4 | §26.5 |
 | `EventBody::Prepared` | `tree: Option<Digest>` | M4 | §26.5 |

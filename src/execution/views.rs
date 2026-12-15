@@ -141,7 +141,7 @@ pub struct LineageCheckpoint {
     pub digest: Digest,
     pub tip: GitOid,
     pub tree: Digest,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub excluded: Vec<Excluded>,
     pub creator: AttemptRef,
     pub at: String,

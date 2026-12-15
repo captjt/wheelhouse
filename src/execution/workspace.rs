@@ -123,9 +123,10 @@ pub fn tree_digest<'a>(entries: impl IntoIterator<Item = (u32, &'a Digest, &'a s
     Digest::parse(&format!("sha256:{}", super::ids::hex(&h.finalize()))).expect("sha256 hex")
 }
 
-/// Split a path for POSIX ustar into `(prefix, name)` (§26.5, r2-N7):
-/// `name` up to 100 bytes; else split at `/` into `prefix` (up to 155) and
-/// `name` (up to 100). None when it cannot fit (excluded as `oversized`).
+/// Split a path for POSIX ustar into `(prefix, name)` (§26.5, r2-N7, r1):
+/// `name` up to 100 bytes; else split at the leftmost `/` that fits into
+/// `prefix` (up to 155) and `name` (up to 100), as Python's `tarfile` does.
+/// None when it cannot fit (excluded as `oversized`).
 pub fn ustar_split(path: &str) -> Option<(&str, &str)> {
     let b = path.as_bytes();
     if b.is_empty() || b.contains(&0) {
@@ -202,6 +203,25 @@ mod tests {
         assert_eq!(ustar_split("src/lib.rs"), Some(("", "src/lib.rs")));
         let long = format!("{}/{}", "a".repeat(80), "b".repeat(50));
         assert_eq!(ustar_split(&long), Some((&long[..80], &long[81..])));
+        // r1: when multiple `/` splits fit, the leftmost `/` wins (as Python's tarfile).
+        let multi = format!("dir1/dir2/{}.rs", "x".repeat(92));
+        assert!(multi.len() > 100);
+        let (prefix, name) = ustar_split(&multi).expect("fits ustar");
+        assert_eq!(prefix, "dir1");
+        assert_eq!(name, &multi[5..]);
+        assert_eq!(name.len(), 100);
+        assert!(prefix.len() <= 155);
+        // Packing writes `name` at 0..100 and `prefix` at 345..500 with a valid checksum.
+        let tar = pack_ustar([(multi.as_str(), 0o100644, b"ok\n".as_slice())]).unwrap();
+        assert_eq!(tar.len(), 2048);
+        assert_eq!(&tar[..100], name.as_bytes());
+        assert_eq!(&tar[100..108], b"0000644\0");
+        assert_eq!(&tar[345..345 + prefix.len()], prefix.as_bytes());
+        assert_eq!(tar[345 + prefix.len()], 0);
+        let stored_chk = u32::from_str_radix(std::str::from_utf8(&tar[148..154]).unwrap(), 8).unwrap();
+        let computed_chk: u32 = tar[..512].iter().enumerate().map(|(i, &b)| u32::from(if (148..156).contains(&i) { b' ' } else { b })).sum();
+        assert_eq!(stored_chk, computed_chk);
+
         let too_long = "a".repeat(101);
         assert_eq!(ustar_split(&too_long), None);
         assert_eq!(ustar_split(""), None);
