@@ -135,10 +135,10 @@ pub struct CheckOutcome {
 /// Perform the §25.5 lookup and precondition check for an effect.
 /// `found_before_first_send` is true only for preflight lookups before the
 /// effect's first send (never for E9 or E13 restored rows).
-pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found_before_first_send: bool, resolved_pr: Option<u64>, checkout: Option<&Path>) -> CheckOutcome {
+pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found_before_first_send: bool, resolved_pr: Option<u64>, clone_dir: Option<&Path>) -> CheckOutcome {
     match payload {
-        Payload::Push { repo, branch, new, lease, .. } => check_push(cred, repo, branch, new, lease.as_ref(), checkout).await,
-        Payload::PrCreate { repo, branch, head, .. } => check_pr_create(cred, repo, branch, head, found_before_first_send, checkout).await,
+        Payload::Push { repo, branch, new, lease, .. } => check_push(cred, repo, branch, new, lease.as_ref(), clone_dir).await,
+        Payload::PrCreate { repo, branch, head, .. } => check_pr_create(cred, repo, branch, head, found_before_first_send, clone_dir).await,
         Payload::ReviewPost { repo, pr, head, marker, .. } => check_review_post(cred, repo, *pr, head, marker).await,
         Payload::CommentReply { repo, pr, reply_to, .. } => check_comment_reply(cred, repo, *pr, *reply_to, op_key).await,
         Payload::IssueComment { repo, number, .. } => check_issue_comment(cred, repo, *number, op_key).await,
@@ -156,9 +156,9 @@ pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found
 }
 
 /// `push`: `git ls-remote <url> refs/heads/<branch>` (§25.5).
-async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOid, lease: Option<&GitOid>, checkout: Option<&Path>) -> CheckOutcome {
-    let Some(dir) = checkout else {
-        return CheckOutcome { lookup: Lookup::Failed { why: format!("no publishing checkout configured for {repo}") }, precondition: Ok(()) };
+async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOid, lease: Option<&GitOid>, clone_dir: Option<&Path>) -> CheckOutcome {
+    let Some(dir) = clone_dir else {
+        return CheckOutcome { lookup: Lookup::Failed { why: format!("no publisher bare clone path for {repo}") }, precondition: Ok(()) };
     };
     match cred.ls_remote(dir, repo, branch).await {
         Err(e) => CheckOutcome { lookup: Lookup::Failed { why: e.to_string() }, precondition: Ok(()) },
@@ -172,7 +172,7 @@ async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOi
 
 /// `pr_create`: `GET repos/{r}/pulls?head={owner}:{branch}&state=all` paginated (§25.5, M4r1-S20).
 /// Found: any PR in any state whose `head.sha == head`. `reused` is `found_before_first_send`.
-pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, head: &GitOid, found_before_first_send: bool, checkout: Option<&Path>) -> CheckOutcome {
+pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, head: &GitOid, found_before_first_send: bool, clone_dir: Option<&Path>) -> CheckOutcome {
     let owner = repo.split('/').next().unwrap_or("");
     let head_q = url_encode(&format!("{owner}:{branch}"));
     let path = format!("repos/{repo}/pulls?head={head_q}&state=all");
@@ -191,7 +191,7 @@ pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, he
         }
     }
     // Absent: precondition is that the branch's remote tip is `head` (§25.5).
-    if let Some(dir) = checkout {
+    if let Some(dir) = clone_dir {
         match cred.ls_remote(dir, repo, branch).await {
             Ok(Some(tip)) if &tip == head => CheckOutcome { lookup: Lookup::Absent, precondition: Ok(()) },
             Ok(_) => CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::BranchMoved) },

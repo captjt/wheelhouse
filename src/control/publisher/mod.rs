@@ -95,13 +95,13 @@ pub trait Credential: Send + Sync {
     /// Return the signed-in GitHub login for this credential.
     fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>>;
 
-    /// `git ls-remote <url> refs/heads/<branch>` with a 60 s deadline.
-    fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>>;
+    /// `git ls-remote <url> refs/heads/<branch>` from the publisher's bare clone with a 60 s deadline.
+    fn ls_remote<'a>(&'a self, clone_dir: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>>;
 
     /// `git push --force-with-lease=refs/heads/<branch>:<lease_or_empty> <url> <local_ref>:refs/heads/<branch>`.
     fn git_push<'a>(
         &'a self,
-        checkout: &'a Path,
+        clone_dir: &'a Path,
         repo: &'a str,
         branch: &'a str,
         local_ref: &'a str,
@@ -230,19 +230,19 @@ impl Credential for GhCredential {
         })
     }
 
-    fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
-        Box::pin(async move { push::ls_remote_with(checkout, repo, branch, &self.git_env()).await })
+    fn ls_remote<'a>(&'a self, clone_dir: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+        Box::pin(async move { push::ls_remote_with(clone_dir, repo, branch, &self.git_env()).await })
     }
 
     fn git_push<'a>(
         &'a self,
-        checkout: &'a Path,
+        clone_dir: &'a Path,
         repo: &'a str,
         branch: &'a str,
         local_ref: &'a str,
         lease: Option<GitOid>,
     ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
-        Box::pin(async move { push::git_push_with(checkout, repo, branch, local_ref, lease, &self.git_env()).await })
+        Box::pin(async move { push::git_push_with(clone_dir, repo, branch, local_ref, lease, &self.git_env()).await })
     }
 
     fn git_env(&self) -> push::GitEnv {
@@ -551,15 +551,15 @@ impl RowStamp {
     }
 }
 
-/// The control plane's single credentialed publisher (§25.2, §25.5, §25.6).
+/// The control plane's single credentialed publisher (§25.2, §25.5, §25.6, §31 V20).
 #[derive(Clone)]
 pub struct Publisher {
     shared: Shared,
     cred: Arc<dyn Credential>,
     control_id: ControlId,
     generation: u64,
-    /// Optional explicit repo checkout overrides (lower-cased `owner/name` -> path), for tests.
-    checkouts: Arc<HashMap<String, PathBuf>>,
+    /// State root whose `publisher/<owner>/<name>.git` holds the publisher's own bare clones (V20).
+    state_dir: PathBuf,
     /// Optional kill-switch override for tests (`None` reads `execution.publisher` from settings).
     kill_switch_override: Option<Arc<AtomicBool>>,
     /// Optional custom hook registry for isolated tests (`None` uses `hooks::global()`).
@@ -571,16 +571,18 @@ impl Publisher {
     /// 1. Raise `exec.publisher_gen` in `meta`.
     /// 2. Abort and join every active send task of any older generation (M4r1-S9).
     /// 3. Run the boot sweep (E13 restore check, then E8 `publisher_restarted`).
-    /// 4. Re-drive every unhandled settled effect's durable hook (`hooks::drive_unhandled`).
+    /// 4. Clean up leftover `refs/wh/publish/*` refs in the publisher's own bare clones.
+    /// 5. Re-drive every unhandled settled effect's durable hook (`hooks::drive_unhandled`).
     pub async fn boot(shared: Shared, cred: Arc<dyn Credential>) -> Result<Self> {
-        Self::boot_with(shared, cred, HashMap::new(), None, None).await
+        Self::boot_with(shared, cred, None, None, None).await
     }
 
-    /// Boot with explicit repo checkouts, optional kill-switch toggle, and optional hook registry.
+    /// Boot with an optional state-dir override (defaults to `paths::state_dir()`),
+    /// optional kill-switch toggle, and optional hook registry.
     pub async fn boot_with(
         shared: Shared,
         cred: Arc<dyn Credential>,
-        checkouts: HashMap<String, PathBuf>,
+        state_dir: Option<PathBuf>,
         kill_switch_override: Option<Arc<AtomicBool>>,
         hook_registry: Option<Arc<hooks::Registry>>,
     ) -> Result<Self> {
@@ -610,13 +612,11 @@ impl Publisher {
             effects::notify(id);
         }
 
-        let lower_checkouts: HashMap<String, PathBuf> = checkouts.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
-        let pub_inst = Publisher { shared, cred, control_id, generation, checkouts: Arc::new(lower_checkouts), kill_switch_override, hook_registry };
+        let state_dir = state_dir.unwrap_or_else(crate::paths::state_dir);
+        let pub_inst = Publisher { shared, cred, control_id, generation, state_dir, kill_switch_override, hook_registry };
 
-        // 4. Clean up any leftover `refs/wh/publish/*` refs in configured publishing checkouts.
-        for dir in pub_inst.all_checkouts() {
-            let _ = push::cleanup_all_publish_refs(&dir).await;
-        }
+        // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones (V20).
+        let _ = push::cleanup_all_publisher_refs(&pub_inst.state_dir).await;
 
         // 5. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
         if let Err(e) = pub_inst.drive_unhandled_hooks().await {
@@ -662,53 +662,10 @@ impl Publisher {
         }
     }
 
-    fn checkout_for(&self, repo: &str) -> Option<PathBuf> {
-        let lower = repo.to_ascii_lowercase();
-        if let Some(p) = self.checkouts.get(&lower) {
-            return Some(p.clone());
-        }
-        let core = self.shared.lock();
-        if let Some((cfg, ..)) = &core.build.config {
-            for (k, v) in &cfg.repos {
-                if k.to_ascii_lowercase() == lower {
-                    return Some(v.checkout.clone());
-                }
-            }
-        }
-        if let Some((cfg, ..)) = &core.review.config {
-            for (k, v) in &cfg.repos {
-                if k.to_ascii_lowercase() == lower {
-                    return Some(v.checkout.clone());
-                }
-            }
-        }
-        None
-    }
-
-    fn all_checkouts(&self) -> Vec<PathBuf> {
-        let mut seen = HashSet::new();
-        let mut dirs = Vec::new();
-        for p in self.checkouts.values() {
-            if seen.insert(p.clone()) {
-                dirs.push(p.clone());
-            }
-        }
-        let core = self.shared.lock();
-        if let Some((cfg, ..)) = &core.build.config {
-            for v in cfg.repos.values() {
-                if seen.insert(v.checkout.clone()) {
-                    dirs.push(v.checkout.clone());
-                }
-            }
-        }
-        if let Some((cfg, ..)) = &core.review.config {
-            for v in cfg.repos.values() {
-                if seen.insert(v.checkout.clone()) {
-                    dirs.push(v.checkout.clone());
-                }
-            }
-        }
-        dirs
+    /// Path to the publisher's own bare clone for `repo` (V20).
+    /// Never reads worker or review/build checkouts.
+    fn repo_clone_dir(&self, repo: &str) -> Option<PathBuf> {
+        push::bare_clone_path(&self.state_dir, repo).ok()
     }
 
     /// Run one full publisher pass:
@@ -942,11 +899,11 @@ impl Publisher {
             effects::payload_of(core.store.conn(), &row.payload)?
         };
         let resolved_pr = self.resolve_pr_number(&row, &payload)?;
-        let checkout = self.checkout_for(&row.repo);
+        let clone_dir = self.repo_clone_dir(&row.repo);
 
         // Run lookup off the hub lock. In Unknown (E9, including E13 restored rows),
         // a found PR may have been created by this effect, so `reused` is false.
-        let outcome = lookup::check(&*self.cred, &payload, &row.op_key, false, resolved_pr, checkout.as_deref()).await;
+        let outcome = lookup::check(&*self.cred, &payload, &row.op_key, false, resolved_pr, clone_dir.as_deref()).await;
         if !self.is_current_gen_now()? {
             return Ok(false);
         }
@@ -1056,10 +1013,10 @@ impl Publisher {
             return Ok(false);
         }
 
-        let checkout = self.checkout_for(&row.repo);
+        let clone_dir = self.repo_clone_dir(&row.repo);
 
         // 1. Preflight lookup off the hub lock (§25.5).
-        let outcome = lookup::check(&*self.cred, &payload, &row.op_key, row.sends == 0, resolved_pr, checkout.as_deref()).await;
+        let outcome = lookup::check(&*self.cred, &payload, &row.op_key, row.sends == 0, resolved_pr, clone_dir.as_deref()).await;
         if !self.is_current_gen_now()? {
             return Ok(false);
         }
@@ -1121,11 +1078,11 @@ impl Publisher {
             return Ok(false);
         }
 
-        // For Push: verify and fetch the bundle into the trusted publishing clone BEFORE E5 (§25.5).
+        // For Push: verify and fetch the bundle into the publisher's own bare clone BEFORE E5 (§25.5, V20).
         let mut prepared_push_ref: Option<(PathBuf, String)> = None;
         if let Payload::Push { ref repo, ref new, ref bundle, ref lease, rewrite, .. } = payload {
-            let Some(dir) = checkout.clone() else {
-                note_local_failure(self.control_id, &format!("no publishing checkout for {repo}"), &now);
+            let Some(dir) = clone_dir.clone() else {
+                note_local_failure(self.control_id, &format!("invalid repo slug for publisher bare clone: {repo}"), &now);
                 let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                 let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                 return Ok(false);
@@ -1225,7 +1182,7 @@ impl Publisher {
         let verdict = match verdict {
             SendVerdict::AlreadyExists => {
                 if let Payload::PrCreate { ref repo, ref branch, ref head, .. } = payload {
-                    let check = lookup::check_pr_create(&*self.cred, repo, branch, head, true, checkout.as_deref()).await;
+                    let check = lookup::check_pr_create(&*self.cred, repo, branch, head, true, clone_dir.as_deref()).await;
                     match check.lookup {
                         Lookup::Found { receipt } => SendVerdict::Confirmed(receipt),
                         Lookup::Failed { why } => SendVerdict::Lost(format!("422 already exists, lookup failed: {why}")),

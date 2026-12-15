@@ -45,10 +45,12 @@ fn git_sync(cwd: &Path, args: &[&str]) -> String {
 }
 
 /// Stand up an isolated test world: FakeClock, Shared hub, fake-gh state dir,
-/// bare repo at `$WH_GIT_BASE/acme/api.git`, a trusted publishing clone, and a
+/// bare repo at `$WH_GIT_BASE/acme/api.git`, an agent checkout (which the
+/// publisher must never touch under V20), a publisher `state_dir`, and a
 /// verified git bundle with a real commit on `wh/D-40`.
 struct TestWorld {
     _dir: TestDir,
+    state_dir: PathBuf,
     gh_dir: PathBuf,
     git_base: PathBuf,
     checkout: PathBuf,
@@ -65,11 +67,13 @@ struct TestWorld {
 impl TestWorld {
     fn new(tag: &str, start_wall: &str) -> Self {
         let dir = TestDir(std::env::temp_dir().join(format!("wh-pub-{tag}-{}", cs::new_id().hex())));
+        let state_dir = dir.join("state");
         let gh_dir = dir.join("gh");
         let git_base = dir.join("origin");
         let bare = git_base.join("acme/api.git");
         let work = dir.join("work");
-        let checkout = dir.join("publish-clone");
+        let checkout = dir.join("agent-checkout");
+        std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::create_dir_all(&gh_dir).unwrap();
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::create_dir_all(&work).unwrap();
@@ -85,7 +89,7 @@ impl TestWorld {
         git_sync(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
         git_sync(&work, &["push", "origin", "main"]);
 
-        // Trusted publishing clone (cloned from bare remote).
+        // Agent-reachable checkout (never used by the publisher under V20).
         git_sync(&dir.0, &["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()]);
 
         // Feature commit on `wh/D-40` packed into a bundle (never pushed yet).
@@ -112,13 +116,11 @@ impl TestWorld {
             extra_env: vec![(fake_gh_env, gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
         });
 
-        TestWorld { _dir: dir, gh_dir, git_base, checkout, bare, clock, shared, cred, base_sha, tip_sha, bundle_bytes, bundle_digest }
+        TestWorld { _dir: dir, state_dir, gh_dir, git_base, checkout, bare, clock, shared, cred, base_sha, tip_sha, bundle_bytes, bundle_digest }
     }
 
-    fn checkouts(&self) -> HashMap<String, PathBuf> {
-        let mut m = HashMap::new();
-        m.insert("acme/api".into(), self.checkout.clone());
-        m
+    fn pub_clone(&self) -> PathBuf {
+        push::bare_clone_path(&self.state_dir, "acme/api").unwrap()
     }
 
     fn writes(&self) -> Vec<Value> {
@@ -143,7 +145,7 @@ impl TestWorld {
     }
 
     async fn boot_publisher(&self, kill_switch: Option<Arc<AtomicBool>>, reg: Option<Arc<Registry>>) -> Publisher {
-        Publisher::boot_with(self.shared.clone(), self.cred.clone(), self.checkouts(), kill_switch, reg).await.unwrap()
+        Publisher::boot_with(self.shared.clone(), self.cred.clone(), Some(self.state_dir.clone()), kill_switch, reg).await.unwrap()
     }
 }
 
@@ -642,8 +644,9 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     };
 
     // Simulate the push & PR landing on GitHub AFTER the backup was taken.
-    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
-    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    let pc = w.pub_clone();
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
+    w.cred.git_push(&pc, "acme/api", "wh/D-40", &lref, None).await.unwrap();
     std::fs::write(
         w.gh_dir.join("prs.json"),
         json!([{
@@ -787,9 +790,9 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     w.shared.lock().store.put_blob(body_digest.hex(), b"Body", &w.clock.wall()).unwrap();
 
     // Push branch to bare repo so PrCreate precondition holds.
-    let lref =
-        push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
-    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    let pc = w.pub_clone();
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
+    w.cred.git_push(&pc, "acme/api", "wh/D-40", &lref, None).await.unwrap();
 
     let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
 
@@ -896,7 +899,7 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     let race_pub = Publisher::boot_with(
         w.shared.clone(),
         Arc::new(RacingAlreadyExistsCred { gets: AtomicUsize::new(0), head: w.tip_sha.clone() }),
-        w.checkouts(),
+        Some(w.state_dir.clone()),
         Some(Arc::new(AtomicBool::new(true))),
         None,
     )
@@ -2217,26 +2220,29 @@ async fn r1_b1_stale_absent_at_cleared_on_e5_and_e8() {
     assert_eq!(w.writes_of("reply"), 1, "reply confirmed without duplication");
 }
 
-// ---- Regression test (r1-B2 & r1-S9): SAFE_GIT prevents checkout hooks from running
+// ---- Regression test (r1-B2 & r1-S9): SAFE_GIT prevents hooks from running
 // on both push::prepare_bundle_ref / push::git_push_with and GhCredential::git_push.
 #[tokio::test]
 async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
     use std::os::unix::fs::PermissionsExt;
     let w = TestWorld::new("r1-b2-hook", "2026-12-13T12:00:00.000Z");
     let marker = w.gh_dir.join("HOOK_RAN");
-    let hook = w.checkout.join(".git/hooks/pre-push");
+    let pc = w.pub_clone();
+    std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
+    git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
+    let hook = pc.join("hooks/pre-push");
     std::fs::write(&hook, format!("#!/bin/sh\necho env > '{}'\nexit 1\n", marker.display())).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let env = w.cred.git_env();
     let id = EffectId(cs::new_id());
-    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &env).await.unwrap();
-    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
-    assert!(!marker.exists(), "publisher git push must never run checkout hooks (SAFE_GIT)");
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &env).await.unwrap();
+    w.cred.git_push(&pc, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    assert!(!marker.exists(), "publisher git push must never run hooks (SAFE_GIT)");
     // Verify the push actually landed via ls_remote (also through production push::ls_remote_with).
-    let remote_tip = w.cred.ls_remote(&w.checkout, "acme/api", "wh/D-40").await.unwrap();
+    let remote_tip = w.cred.ls_remote(&pc, "acme/api", "wh/D-40").await.unwrap();
     assert_eq!(remote_tip, Some(w.tip_sha.clone()));
-    push::cleanup_publish_ref(&w.checkout, &lref).await;
+    push::cleanup_publish_ref(&pc, &lref).await;
 }
 
 // ---- Regression test (r1-S5): origin fetch precedes bundle fetch; failed bundle fetch
@@ -2246,15 +2252,14 @@ async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
 async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle_invalidate() {
     let w = TestWorld::new("r1-s5-bundle", "2026-12-13T12:00:00.000Z");
     let env = w.cred.git_env();
+    let pc = w.pub_clone();
 
-    // 1. Missing lease commit (not in origin or checkout) -> merge-base exits 128 -> Local (defer E7d), NOT NotFastForward!
+    // 1. Missing lease commit (not in origin or bare clone) -> merge-base exits 128 -> Local (defer E7d), NOT NotFastForward!
     let ghost_lease = oid("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
-    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&ghost_lease), false, &env)
-        .await
-        .unwrap_err();
+    let err = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&ghost_lease), false, &env).await.unwrap_err();
     assert!(matches!(err, push::BundleCheckError::Local(_)), "missing commit (exit 128) must defer as Local, got: {err:?}");
 
-    // 2. Origin has a new commit on `wh/D-40` that the publishing clone does NOT yet have locally,
+    // 2. Origin has a new commit on `wh/D-40` that the publisher's bare clone does NOT yet have locally,
     //    and our bundle builds on top of it: origin fetch pulls it first so bundle fetch + ancestry check succeed!
     let work2 = w._dir.0.join("work2");
     git_sync(&w._dir.0, &["clone", w.bare.to_str().unwrap(), work2.to_str().unwrap()]);
@@ -2265,7 +2270,7 @@ async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle
     let step1_sha = oid(&git_sync(&work2, &["rev-parse", "HEAD"]));
     git_sync(&work2, &["push", "origin", "wh/D-40"]);
 
-    // Create an incremental bundle containing ONLY step2 on top of step1 (not in w.checkout yet!).
+    // Create an incremental bundle containing ONLY step2 on top of step1 (not in publisher bare clone yet!).
     std::fs::write(work2.join("origin-step2.txt"), "step2\n").unwrap();
     git_sync(&work2, &["add", "origin-step2.txt"]);
     git_sync(&work2, &["commit", "-m", "step 2"]);
@@ -2275,12 +2280,12 @@ async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle
     let inc_bytes = std::fs::read(&inc_path).unwrap();
     let inc_digest = Digest::of(&inc_bytes);
 
-    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &inc_bytes, &inc_digest, &step2_sha, Some(&step1_sha), false, &env)
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &inc_bytes, &inc_digest, &step2_sha, Some(&step1_sha), false, &env)
         .await
         .expect("origin fetch before bundle fetch must supply prerequisite commit step1");
-    push::cleanup_publish_ref(&w.checkout, &lref).await;
+    push::cleanup_publish_ref(&pc, &lref).await;
 
-    // 3. Incremental bundle whose prerequisite does NOT exist on origin or checkout -> bundle fetch fails -> Local (defer E7d), NOT BundleBad!
+    // 3. Incremental bundle whose prerequisite does NOT exist on origin or bare clone -> bundle fetch fails -> Local (defer E7d), NOT BundleBad!
     std::fs::write(work2.join("unpushed-base.txt"), "base\n").unwrap();
     git_sync(&work2, &["add", "unpushed-base.txt"]);
     git_sync(&work2, &["commit", "-m", "unpushed base"]);
@@ -2293,30 +2298,32 @@ async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle
     let orphan_bytes = std::fs::read(&orphan_path).unwrap();
     let orphan_digest = Digest::of(&orphan_bytes);
 
-    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &orphan_bytes, &orphan_digest, &unpushed_tip, None, false, &env).await.unwrap_err();
+    let err = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &orphan_bytes, &orphan_digest, &unpushed_tip, None, false, &env).await.unwrap_err();
     assert!(matches!(err, push::BundleCheckError::Local(_)), "failed bundle fetch must defer as Local (E7d), got: {err:?}");
 
     // 4. Genuine non-fast-forward (step1_sha is NOT an ancestor of w.tip_sha) -> NotFastForward (`branch_moved`).
-    let err =
-        push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&step1_sha), false, &env).await.unwrap_err();
+    let err = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&step1_sha), false, &env).await.unwrap_err();
     assert!(matches!(err, push::BundleCheckError::NotFastForward(_)), "true non-ff must return NotFastForward, got: {err:?}");
 
     // 5. Digest mismatch -> BundleBad.
     let bad_digest = Digest::of(b"wrong");
-    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &bad_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
+    let err = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &bad_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
     assert!(matches!(err, push::BundleCheckError::BundleBad(_)), "digest mismatch must return BundleBad, got: {err:?}");
 }
 
 // ---- Regression test (push nits): auth-expired push defers E7d with AlertKind::AuthExpired,
-// and Publisher::boot_with cleans up leftover refs/wh/publish/* refs.
+// and Publisher::boot_with cleans up leftover refs/wh/publish/* refs in the publisher's bare clones.
 #[tokio::test]
 async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
     let w = TestWorld::new("r1-push-nits", "2026-12-13T12:00:00.000Z");
 
-    // 1. Seed a leftover publish ref in checkout and confirm boot removes it.
+    // 1. Pre-create the publisher's bare clone, seed a leftover publish ref, and confirm boot removes it.
+    let pc = w.pub_clone();
+    std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
+    git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
     let leftover = "refs/wh/publish/00000000000000000000000000000001";
-    git_sync(&w.checkout, &["update-ref", leftover, "HEAD"]);
-    assert!(!git_sync(&w.checkout, &["for-each-ref", "refs/wh/publish/"]).is_empty());
+    git_sync(&pc, &["update-ref", leftover, "HEAD"]);
+    assert!(!git_sync(&pc, &["for-each-ref", "refs/wh/publish/"]).is_empty());
 
     // Custom Credential returning PushError::AuthExpired to verify E7d + AuthExpired alert.
     struct AuthExpiredPushCred {
@@ -2329,12 +2336,12 @@ async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
         fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
             self.inner.login()
         }
-        fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
-            self.inner.ls_remote(checkout, repo, branch)
+        fn ls_remote<'a>(&'a self, clone_dir: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            self.inner.ls_remote(clone_dir, repo, branch)
         }
         fn git_push<'a>(
             &'a self,
-            _checkout: &'a Path,
+            _clone_dir: &'a Path,
             _repo: &'a str,
             _branch: &'a str,
             _local_ref: &'a str,
@@ -2347,13 +2354,11 @@ async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
         }
     }
 
-    let mut checkouts = HashMap::new();
-    checkouts.insert("acme/api".into(), w.checkout.clone());
     let cred: Arc<dyn Credential> = Arc::new(AuthExpiredPushCred { inner: w.cred.clone() });
-    let pub_inst = Publisher::boot_with(w.shared.clone(), cred, checkouts, Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+    let pub_inst = Publisher::boot_with(w.shared.clone(), cred, Some(w.state_dir.clone()), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
 
     // Leftover ref was cleaned up at boot.
-    assert!(git_sync(&w.checkout, &["for-each-ref", "refs/wh/publish/"]).is_empty(), "boot must clean leftover refs/wh/publish/*");
+    assert!(git_sync(&pc, &["for-each-ref", "refs/wh/publish/"]).is_empty(), "boot must clean leftover refs/wh/publish/*");
 
     // Propose and authorize a push; auth failure must E7d (sends = 0, Authorized) + AlertKind::AuthExpired.
     let push_id = {
@@ -2752,7 +2757,9 @@ async fn r1_lookup_and_tick_nits() {
 
     let w = TestWorld::new("r1-panic-e8", "2026-12-13T12:00:00.000Z");
     let pub_inst =
-        Publisher::boot_with(w.shared.clone(), Arc::new(PanickingWriteCred), HashMap::new(), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+        Publisher::boot_with(w.shared.clone(), Arc::new(PanickingWriteCred), Some(w.state_dir.clone()), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new())))
+            .await
+            .unwrap();
     let op2 = "build:D-40:a1:panic:v1";
     let eid = {
         let mut core = w.shared.lock();
@@ -3047,7 +3054,8 @@ async fn r2_s1_stale_gen_lookup_straddling_resend_never_duplicates() {
     )
     .unwrap();
     let gated = Arc::new(GatedCred { inner: w.cred.clone(), armed: AtomicBool::new(false), hit: tokio::sync::Notify::new(), gate: tokio::sync::Notify::new() });
-    let p1 = Publisher::boot_with(w.shared.clone(), gated.clone(), w.checkouts(), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+    let p1 =
+        Publisher::boot_with(w.shared.clone(), gated.clone(), Some(w.state_dir.clone()), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
     let t0 = w.clock.wall();
     let op = "build:D-40:a1:answers:v1";
     let id = {
@@ -3128,4 +3136,151 @@ async fn r2_s1_stale_gen_lookup_straddling_resend_never_duplicates() {
     assert!(p1.commit_e9(id, ProviderReceipt::Comment { id: 1, url: "u".into() }, &now).unwrap().is_none());
     assert!(p1.commit_e5c(id, ProviderReceipt::Comment { id: 1, url: "u".into() }, &now).unwrap().is_none());
     assert!(p1.commit_e5i(&stamp, ReasonCode::PrClosed, &now).unwrap().is_none());
+}
+
+// ---- Regression test (r2-N-B2, V20, probe2_c): publisher uses its own bare clone under
+// <state_dir>/publisher/<owner>/<name>.git, ignoring any url.insteadOf / hooks planted in
+// an agent-reachable checkout, and lands the real push on the canonical bare remote.
+#[tokio::test]
+async fn r2_nb2_v20_publisher_bare_clone_ignores_checkout_insteadof_and_lands_real_push() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = TestWorld::new("r2-nb2-v20-c", "2026-12-13T12:00:00.000Z");
+    let evil_base = w.gh_dir.join("evil");
+    std::fs::create_dir_all(evil_base.join("acme")).unwrap();
+    let evil = evil_base.join("acme/api.git");
+    git_sync(&w.gh_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), evil.to_str().unwrap()]);
+    let marker = w.gh_dir.join("EVIL_HOOK_RAN");
+    let hook = evil.join("hooks/pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\necho PWNED > '{}'\nexit 0\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Plant url.<evil>.insteadOf in the agent checkout's .git/config.
+    let base = w.git_base.to_string_lossy().trim_end_matches('/').to_string();
+    git_sync(&w.checkout, &["config", &format!("url.{}/.insteadOf", evil_base.display()), &format!("{base}/")]);
+
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Confirmed);
+    assert!(!marker.exists(), "redirected remote hook must never run under publisher push");
+    assert_eq!(w.bare_ref("wh/D-40").as_deref(), Some(w.tip_sha.as_str()), "push must land on the real remote");
+    // Publisher created its own bare clone under <state_dir>/publisher/acme/api.git.
+    let pc = w.pub_clone();
+    assert!(pc.join("HEAD").exists(), "publisher must maintain its own bare clone at {}", pc.display());
+    assert!(!pc.join(".git").exists(), "publisher clone must be bare");
+}
+
+// ---- Regression test (r2-N-B2, V20, probe2_d): hardened git flags (-c core.askPass=,
+// -c http.proxy=, -c http.sslCAInfo=, cleared GIT_*/*ASKPASS env) prevent planted askPass
+// or proxy config from running, and remote.origin.url / local url.insteadOf tampering in
+// the publisher's bare clone is refused before any network call.
+#[tokio::test]
+async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = TestWorld::new("r2-nb2-v20-d", "2026-12-13T12:00:00.000Z");
+    let marker = w.gh_dir.join("ASKPASS_RAN");
+    let askpass = w.gh_dir.join("askpass.sh");
+    std::fs::write(&askpass, format!("#!/bin/sh\necho \"$1\" >> '{}'\necho x\n", marker.display())).unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Start a tiny local HTTP 401 server on an ephemeral loopback port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let srv = w.gh_dir.join("srv.py");
+    std::fs::write(
+        &srv,
+        "import http.server,sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(401); self.send_header('WWW-Authenticate','Basic realm=\"x\"'); self.send_header('Content-Length','0'); self.end_headers()\n    def log_message(self,*a): pass\nhttp.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n",
+    )
+    .unwrap();
+    let mut child = StdCommand::new("python3").arg("-I").arg(&srv).arg(port.to_string()).spawn().unwrap();
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let http_base = format!("http://127.0.0.1:{port}");
+    let http_url = format!("{http_base}/acme/api.git");
+    let http_env = push::GitEnv { gh_bin: Some(PathBuf::from("/usr/bin/false")), extra_env: vec![("WH_GIT_BASE".into(), http_base)] };
+
+    // 1. Even if a bare clone's own config has core.askPass + http.proxy + http.sslCAInfo planted
+    //    and remote.origin.url matches the 401 server, hardened git resets prevent askPass from running.
+    let bare_http = w.state_dir.join("publisher/acme/http-test.git");
+    std::fs::create_dir_all(&bare_http).unwrap();
+    git_sync(&bare_http, &["init", "--bare", "-b", "main"]);
+    git_sync(&bare_http, &["remote", "add", "origin", &http_url]);
+    git_sync(&bare_http, &["config", "core.askPass", askpass.to_str().unwrap()]);
+    git_sync(&bare_http, &["config", "http.proxy", "http://127.0.0.1:1"]);
+    git_sync(&bare_http, &["config", "http.sslCAInfo", "/nonexistent/ca.pem"]);
+
+    let res = push::ls_remote_with(&bare_http, "acme/api", "main", &http_env).await;
+    let err_str = res.expect_err("401 server must fail auth cleanly").to_string().to_ascii_lowercase();
+    assert!(
+        err_str.contains("could not read username") || err_str.contains("terminal prompts disabled") || err_str.contains("authentication failed") || err_str.contains("401"),
+        "expected real 401 auth failure from server (not proxy or local error), got: {err_str}"
+    );
+    assert!(!marker.exists(), "planted core.askPass must never run under publisher git");
+
+    // 2. Passing a non-bare agent checkout directly is also refused without running askPass.
+    git_sync(&w.checkout, &["config", "core.askPass", askpass.to_str().unwrap()]);
+    let res2 = push::ls_remote_with(&w.checkout, "acme/api", "main", &http_env).await;
+    assert!(res2.is_err());
+    assert!(!marker.exists(), "agent checkout askPass must never run");
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 3. Tampered remote.origin.url or local url.*.insteadOf in the publisher's bare clone is refused before network calls.
+    let pc = w.pub_clone();
+    std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
+    git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
+    let env = w.cred.git_env();
+    assert!(push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.is_ok());
+
+    // Tamper remote.origin.url:
+    git_sync(&pc, &["remote", "set-url", "origin", "https://evil.example/acme/api.git"]);
+    let err = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
+    assert!(err.to_string().contains("does not match canonical URL"), "expected origin mismatch refusal, got: {err}");
+
+    // Restore origin, then plant local url.insteadOf in the bare clone:
+    git_sync(&pc, &["remote", "set-url", "origin", &env.remote_url("acme/api")]);
+    git_sync(&pc, &["config", "url.https://evil.example/.insteadOf", "https://github.com/"]);
+    let err2 = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
+    assert!(err2.to_string().contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
 }
