@@ -33,9 +33,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
 /// macOS `O_NOFOLLOW_ANY` (`<sys/fcntl.h>`): fail with `ELOOP` if any path
-/// component (ancestor or leaf) is a symlink.
+/// component (ancestor or leaf) is a symlink. Supported on macOS 11+ (Darwin 20+).
+/// Note: XNU rejects `O_NOFOLLOW | O_NOFOLLOW_ANY` together with `EINVAL`;
+/// `O_NOFOLLOW_ANY` alone rejects both intermediate and leaf symlinks.
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
+
+/// Check once via `uname` whether this macOS kernel is macOS 11 (Darwin 20) or later (r5-SF5).
+#[cfg(target_os = "macos")]
+fn supports_nofollow_any() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut uts = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+        // SAFETY: `uts` is valid out memory for `uname`.
+        if unsafe { libc::uname(uts.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `uname` initialized `uts` on success; `release` is NUL-terminated.
+        let rel = unsafe { CStr::from_ptr(uts.assume_init().release.as_ptr()) };
+        rel.to_str().ok().and_then(|s| s.split('.').next()).and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major >= 20)
+    })
+}
 
 /// Linux `openat2` resolve flags (`<linux/openat2.h>`).
 #[cfg(target_os = "linux")]
@@ -837,11 +855,12 @@ impl Root {
     }
 
     fn open_leaf_read_direct(&self, rel: &str, segs: &[String]) -> Result<OwnedFd, SafeFsError> {
-        let c_rel = CString::new(rel.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
-
         #[cfg(target_os = "macos")]
-        {
-            // Single atomic kernel traversal forbidding symlinks at every component.
+        if supports_nofollow_any() {
+            let c_rel = CString::new(rel.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
+            // Single atomic kernel traversal forbidding symlinks at every component
+            // (ancestor and leaf). XNU rejects combining `O_NOFOLLOW` with
+            // `O_NOFOLLOW_ANY` (`EINVAL`), so `O_NOFOLLOW_ANY` is passed alone.
             let flags = libc::O_RDONLY | O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC;
             // SAFETY: `self.fd` is a valid dirfd and `c_rel` is a validated NUL-terminated relative path.
             let raw = unsafe { libc::openat(self.fd.as_raw_fd(), c_rel.as_ptr(), flags) };
@@ -853,16 +872,16 @@ impl Root {
             match err.raw_os_error() {
                 Some(libc::ELOOP) => return Err(SafeFsError::SymlinkLeaf(format!("path {rel} traverses or names a symlink"))),
                 Some(libc::ENOENT) => return Err(SafeFsError::NotFound),
-                Some(libc::ENOTDIR) => return Err(SafeFsError::SymlinkParent(format!("path {rel} has a non-directory parent"))),
-                Some(libc::ENAMETOOLONG) => return Err(SafeFsError::NameTooLong(format!("path {rel} exceeds name limit"))),
-                // Fallback to component walk if `O_NOFOLLOW_ANY` is rejected by an older kernel.
-                Some(libc::EINVAL) => {}
+                Some(libc::ENOTDIR) => return Err(SafeFsError::NotADirectory(format!("path {rel} has a non-directory parent"))),
+                // Fall back to the component walk when the total relative path exceeds PATH_MAX (r5-Nit, N8).
+                Some(libc::ENAMETOOLONG) => {}
                 _ => return Err(SafeFsError::Io(err)),
             }
         }
 
         #[cfg(target_os = "linux")]
         {
+            let c_rel = CString::new(rel.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
             #[repr(C)]
             struct OpenHow {
                 flags: u64,
@@ -880,15 +899,13 @@ impl Root {
             match err.raw_os_error() {
                 Some(libc::ELOOP) | Some(libc::EXDEV) => return Err(SafeFsError::SymlinkLeaf(format!("path {rel} traverses or names a symlink"))),
                 Some(libc::ENOENT) => return Err(SafeFsError::NotFound),
-                Some(libc::ENOTDIR) => return Err(SafeFsError::SymlinkParent(format!("path {rel} has a non-directory parent"))),
-                Some(libc::ENAMETOOLONG) => return Err(SafeFsError::NameTooLong(format!("path {rel} exceeds name limit"))),
-                // Fall back to component walk when `openat2` is unavailable or blocked by seccomp.
-                Some(libc::ENOSYS) | Some(libc::EPERM) => {}
+                Some(libc::ENOTDIR) => return Err(SafeFsError::NotADirectory(format!("path {rel} has a non-directory parent"))),
+                // Fall back to component walk when `openat2` is unavailable, blocked, or path > PATH_MAX.
+                Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::ENAMETOOLONG) => {}
                 _ => return Err(SafeFsError::Io(err)),
             }
         }
 
-        let _ = &c_rel;
         let (parent, leaf) = self.open_parent_dir(segs, false)?;
         open_leaf_nofollow_nonblock(parent.as_fd(), &leaf, rel)
     }
