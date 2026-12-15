@@ -17,7 +17,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::Worker;
@@ -112,53 +112,6 @@ pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
         out.push(s);
     }
     Ok(out)
-}
-
-/// Walk every parent component of `rel` under `root` with `symlink_metadata`
-/// (retained temporarily until `results.rs` switches to `safe_fs`).
-pub fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, create_parents: bool) -> std::result::Result<PathBuf, Refusal> {
-    let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
-    for c in rel.components() {
-        match c {
-            Component::Normal(seg) => segs.push(seg),
-            _ => {
-                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} contains disallowed component", rel.display()) });
-            }
-        }
-    }
-    if segs.is_empty() {
-        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "empty relative path".into() });
-    }
-    let (leaf, parents) = segs.split_last().expect("non-empty");
-    let mut cur = root.to_path_buf();
-    let mut missing = false;
-    for seg in parents {
-        cur.push(seg);
-        if missing {
-            continue;
-        }
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} traverses a symlink parent", rel.display()) });
-            }
-            Ok(meta) if !meta.is_dir() => {
-                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} has a non-directory parent", rel.display()) });
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if create_parents {
-                    std::fs::create_dir(&cur).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-                } else {
-                    missing = true;
-                }
-            }
-            Err(e) => {
-                return Err(Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() });
-            }
-        }
-    }
-    cur.push(leaf);
-    Ok(cur)
 }
 
 fn map_apply_fs_err(err: SafeFsError) -> Refusal {

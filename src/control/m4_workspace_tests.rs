@@ -4110,3 +4110,74 @@ fn probe_r4_r6_scan_refuses_fifo_without_blocking_and_refuses_hardlink() {
     let walked = wcp::compute_worktree_tree(&git.clone).unwrap();
     assert_eq!(scanned.tree, walked, "scan and tree digest must agree on .tmp/inputs");
 }
+
+/// R5b & R6-results (r4-SF1, r4-SF2, r4-SF3): `results::stable_read` routes through `safe_fs`,
+/// eliminating the ancestor-swap TOCTOU race and refusing FIFOs and hard links (`nlink > 1`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_r4_r5b_and_r6_results_atomic_no_toctou_fifo_and_hardlink() {
+    let root = std::env::temp_dir().join(format!("wh-m4c4-r5r6-{}", random_id().short()));
+    let ws = root.join("ws");
+    let secret_dir = root.join("secret-dir");
+    std::fs::create_dir_all(ws.join("d")).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("id_ed25519"), b"TOP-SECRET-KEY\n").unwrap();
+    std::fs::write(ws.join("d/id_ed25519"), b"decoy\n").unwrap();
+    std::fs::write(ws.join("READY"), b"READY_TO_POST 1\n").unwrap();
+
+    // 1. FIFO marker must be refused immediately without blocking.
+    assert!(std::process::Command::new("mkfifo").arg(ws.join("FIFO_READY")).status().unwrap().success());
+    let spec_fifo = ResultSpec { name: "fifo".into(), files: vec![], marker: Marker { file: "FIFO_READY".into(), prefix: "READY_TO_POST".into() }, required: true, bundle: false };
+    let t0 = std::time::Instant::now();
+    let r_fifo = wres::stable_read(&ws, &spec_fifo, Duration::ZERO).await.unwrap();
+    assert!(r_fifo.is_none(), "FIFO marker must be refused");
+    assert!(t0.elapsed() < Duration::from_secs(1), "FIFO marker must not block");
+
+    // 2. Hard-linked result file (`nlink > 1`) must be refused.
+    std::fs::write(root.join("outside.txt"), b"OUTSIDE-BYTES\n").unwrap();
+    std::fs::hard_link(root.join("outside.txt"), ws.join("hl.txt")).unwrap();
+    let spec_hl =
+        ResultSpec { name: "hl".into(), files: vec!["hl.txt".into()], marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() }, required: true, bundle: false };
+    assert!(wres::stable_read(&ws, &spec_hl, Duration::ZERO).await.unwrap().is_none(), "hard-linked result must be refused");
+
+    // 3. Atomic `renamex_np(RENAME_SWAP)` dir <-> symlink race must never leak secrets.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn renamex_np(from: *const libc::c_char, to: *const libc::c_char, flags: u32) -> libc::c_int;
+        }
+        std::os::unix::fs::symlink(&secret_dir, ws.join("lnk")).unwrap();
+        let a = std::ffi::CString::new(ws.join("d").as_os_str().as_bytes()).unwrap();
+        let b = std::ffi::CString::new(ws.join("lnk").as_os_str().as_bytes()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    unsafe { renamex_np(a.as_ptr(), b.as_ptr(), 0x2) };
+                }
+            })
+        };
+        let spec = ResultSpec {
+            name: "draft".into(),
+            files: vec!["d/id_ed25519".into()],
+            marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() },
+            required: true,
+            bundle: false,
+        };
+        let mut leaked = 0usize;
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) && leaked == 0 {
+            if let Ok(Some(snap)) = wres::stable_read(&ws, &spec, Duration::ZERO).await
+                && snap.files[0].1 == b"TOP-SECRET-KEY\n"
+            {
+                leaked += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = flipper.join();
+        assert_eq!(leaked, 0, "R5b atomic rename swap must never leak secret bytes");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

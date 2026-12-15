@@ -14,14 +14,12 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::Worker;
-use super::checkpoint::{ensure_no_symlink_ancestors, safe_rel_path};
+use super::safe_fs;
 use crate::execution::ids::{AttemptRef, ControlId, Digest, GitOid};
 use crate::execution::spec::ResultSpec;
 use crate::execution::wire::{EventBody, FileRef, Lane, Stream, StreamCursor};
@@ -131,59 +129,11 @@ pub struct Snapshot {
     pub files: Vec<(String, Vec<u8>, Digest)>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-const O_NONBLOCK: i32 = 0x0004;
-
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0x10000;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0x0800;
-
-/// Open and read a workspace-relative regular file without following any
-/// symlink at the leaf (`O_NOFOLLOW`) or in any ancestor directory (r2-SF3).
-/// Returns `Ok(None)` if the path is invalid, missing, a symlink, outside
-/// `cwd`, or not a regular file.
-fn read_regular_no_follow(cwd: &Path, rel_str: &str) -> Result<Option<Vec<u8>>> {
-    let Ok(rel) = safe_rel_path(rel_str) else {
-        return Ok(None);
-    };
-    let Ok(full) = ensure_no_symlink_ancestors(cwd, &rel, false) else {
-        return Ok(None);
-    };
-    let Ok(canon_root) = std::fs::canonicalize(cwd) else {
-        return Ok(None);
-    };
-    let Some(parent) = full.parent() else {
-        return Ok(None);
-    };
-    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
-        return Ok(None);
-    };
-    if !canon_parent.starts_with(&canon_root) {
-        return Ok(None);
-    }
-    let Ok(mut file) = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&full) else {
-        return Ok(None);
-    };
-    let Ok(meta) = file.metadata() else {
-        return Ok(None);
-    };
-    if !meta.file_type().is_file() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return Ok(None);
-    }
-    Ok(Some(bytes))
-}
-
 fn read_once(cwd: &Path, spec: &ResultSpec) -> Result<Option<Snapshot>> {
-    let Some(marker_bytes) = read_regular_no_follow(cwd, &spec.marker.file)? else {
+    let Ok(root) = safe_fs::Root::open(cwd) else {
+        return Ok(None);
+    };
+    let Ok(marker_bytes) = root.read_regular_file(&spec.marker.file, None, true) else {
         return Ok(None);
     };
     let Ok(marker_text) = String::from_utf8(marker_bytes) else {
@@ -195,7 +145,7 @@ fn read_once(cwd: &Path, spec: &ResultSpec) -> Result<Option<Snapshot>> {
     }
     let mut files = Vec::with_capacity(spec.files.len());
     for f in &spec.files {
-        let Some(bytes) = read_regular_no_follow(cwd, f)? else {
+        let Ok(bytes) = root.read_regular_file(f, None, true) else {
             return Ok(None);
         };
         let d = Digest::of(&bytes);
