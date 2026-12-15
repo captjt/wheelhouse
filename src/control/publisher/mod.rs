@@ -178,23 +178,15 @@ pub struct GhCredential {
 impl GhCredential {
     pub fn new() -> Self {
         let mut gh_override = None;
-        let mut extra_env = Vec::new();
-        if crate::setup::is_test_hub() {
-            if let Some(p) = std::env::var_os("WH_GH").filter(|v| !v.is_empty()) {
-                let pb = PathBuf::from(p);
-                if pb.is_absolute() {
-                    gh_override = Some(pb);
-                }
-            }
-            for k in ["WH_FAKE_GH", "WH_GIT_BASE"] {
-                if let Ok(v) = std::env::var(k)
-                    && !v.is_empty()
-                {
-                    extra_env.push((k.to_string(), v));
-                }
+        if crate::setup::is_test_hub()
+            && let Some(p) = std::env::var_os("WH_GH").filter(|v| !v.is_empty())
+        {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                gh_override = Some(pb);
             }
         }
-        Self { gh_override, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env }
+        Self { gh_override, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
     }
 
     fn bin(&self) -> std::result::Result<PathBuf, ProviderError> {

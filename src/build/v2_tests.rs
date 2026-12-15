@@ -1314,9 +1314,10 @@ async fn pr_reuse_and_unknown_recovery_and_nonblocking_reviewers_failure() {
             cviews::effect_view(core.store.conn(), pr_id).unwrap().unwrap()
         };
         befx::on_effect(&shared, &unk_view).await.unwrap();
-        let core = shared.lock();
-        assert_eq!(get(&core, &d).unwrap().unwrap().phase(), "opening");
-        assert_eq!(core.build.attention.get(&d).map(|a| a.kind.as_str()), Some("effect-unknown"));
+        let mut t_unk = get(&shared.lock(), &d).unwrap().unwrap();
+        assert_eq!(t_unk.phase(), "opening");
+        let att_unk = befx::step_opening(&shared, &cfg, &mut t_unk).await.unwrap();
+        assert_eq!(att_unk.as_ref().map(|a| a.kind.as_str()), Some("effect-unknown"));
     }
 
     // 2. E9 lookup confirms PR with reused: true -> clears attention and opens Build!
