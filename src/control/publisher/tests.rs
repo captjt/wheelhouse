@@ -1870,10 +1870,10 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
         }
 
         // Globally banned string literals (everywhere in non-test code).
-        if let TokKind::Str(ref s) = toks[idx].kind {
-            if s.contains(&enable_auto_merge) || s.contains(&pr_merge_sp) {
-                push_violation(toks[idx].line, "merge", format!("{rel_path}:{}: banned merge form: {s:?}", toks[idx].line));
-            }
+        if let TokKind::Str(ref s) = toks[idx].kind
+            && (s.contains(&enable_auto_merge) || s.contains(&pr_merge_sp))
+        {
+            push_violation(toks[idx].line, "merge", format!("{rel_path}:{}: banned merge form: {s:?}", toks[idx].line));
         }
 
         // Inspect every non-macro call expression `callee(...)` across all lines.
