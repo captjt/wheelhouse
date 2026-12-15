@@ -225,7 +225,7 @@ async fn revoke_ends_what_isnt_bound_and_makes_live_attempts_unknown() {
     };
     let events = vec![
         evs(1, crate::execution::wire::EventBody::Reserved { offer, workspace: None }),
-        evs(2, crate::execution::wire::EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }),
+        evs(2, crate::execution::wire::EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }),
     ];
     let (status, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, events, 0))).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&b));

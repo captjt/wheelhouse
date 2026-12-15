@@ -1,9 +1,9 @@
 //! Every file in `tests/fixtures/execution/v1/`, decoded into the §3 types
-//! (and M3's, §18 to §21, for `m3/`) and round-tripped (sorted JSON equal),
-//! with every digest, tie hash and signature the fixtures carry checked
-//! (docs/fleet-v2.md §14.1, §29.1). The keys come from the fixed test seeds
-//! the fixtures name. The stories the fixtures tell are also walked through
-//! `transition::step`.
+//! (M3's, §18 to §21, for `m3/`, and M4's, §25 to §28, for `m4/`) and
+//! round-tripped (sorted JSON equal), with every digest, tie hash and
+//! signature the fixtures carry checked (docs/fleet-v2.md §14.1, §29.1,
+//! §29.4). The keys come from the fixed test seeds the fixtures name. The
+//! stories the fixtures tell are also walked through `transition::step`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -16,24 +16,25 @@ use std::path::PathBuf;
 use super::binding::{Binding, BindingState};
 use super::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use super::digest::{SPEC_DOMAIN, canonical, canonical_json, canonical_value, spec_digest};
+use super::effect::{Basis, EffectKind, EffectState, Lookup, MAX_SENDS, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker, review_marker};
 use super::feed::{Change, ChangeOp, ChangesPage, Cursor, SnapshotPage, Subject};
-use super::ids::{AttemptRef, BindingId, CommandId, ControlId, CorrelationId, Digest, EventId, Id128, InviteId, OfferId, RequestId, RunId, WorkerId, hex};
+use super::ids::{AttemptRef, BindingId, CommandId, ControlId, CorrelationId, Digest, EffectId, EventId, GitOid, Id128, InviteId, OfferId, RequestId, RunId, WorkerId, hex};
 use super::journal::{ExecReport, JournalLaunch, ReservationState};
 use super::placement::{CandidateView, Explanation, PlacementDefault, PlacementTargets, Rank, Stage, TargetKind};
 use super::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt, ReceiptClass};
-use super::spec::{AgentApp, Placement, Priority, RawRunSpec, RoleKind, RoleSpec, RunRequest, RunSpec, Target, WorkspaceSpec};
+use super::spec::{AgentApp, Placement, Priority, RawRunSpec, ResultSpec, RoleKind, RoleSpec, RunRequest, RunSpec, Target, WorkspaceSpec};
 use super::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, Desired, Observation, PlacementNote, RunState, RunStatus};
 use super::transition::{
-    Actor, Attempt, AttemptKind, Classified, Edge, Event, Evidence, MAX_REQUEUES, On, Run, RunEdge, RunEvent, Step, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late,
+    Actor, Attempt, AttemptKind, Beside, Classified, Edge, Event, Evidence, MAX_REQUEUES, On, Run, RunEdge, RunEvent, Step, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late,
     run_status, run_step, status_of, step,
 };
-use super::views::{PoolView, WorkerView};
+use super::views::{LineageState, PoolView, WorkerView};
 use super::wire::{
-    CapacityNow, Command, EventBody, ExchangeRequest, ExchangeResponse, Lane, Launch, Need, Register, ResumeVerdict, Settle, Stream, StreamCursor, Tuning, Verdict, Welcome,
-    WireEvent, exchange_reply_lines,
+    CapacityNow, CheckDef, Command, EventBody, ExchangeRequest, ExchangeResponse, FileRef, InputRef, Lane, Launch, MINOR_1_FEATURES, Need, Register, ResumeVerdict, Settle, Stream,
+    StreamCursor, Tuning, Verdict, Welcome, WireEvent, exchange_reply_lines, feature_minor,
 };
 use super::worker::{Capabilities, Grant, WorkerKind, WorkerState};
-use super::workspace::WorkspaceKey;
+use super::workspace::{CHECKPOINT_VERSION, Checkpoint, CodeSource, Excluded, FileChange, TREE_DOMAIN, WorkspaceKey, pack_ustar, tree_digest};
 
 const FILES: &[&str] = &[
     "digest-vectors.json",
@@ -60,6 +61,11 @@ const FILES: &[&str] = &[
     "m3/rotate.json",
     "m3/targets.json",
     "m3/withdraw.json",
+    "m4/checkpoint.json",
+    "m4/checks.json",
+    "m4/effects.json",
+    "m4/results.json",
+    "m4/review-runs.json",
 ];
 
 fn dir() -> PathBuf {
@@ -254,7 +260,7 @@ fn record_entry(e: &Value) {
 #[test]
 fn every_fixture_file_is_decoded_here() {
     let mut found = Vec::new();
-    for sub in ["", "api", "wire", "m3"] {
+    for sub in ["", "api", "wire", "m3", "m4"] {
         for e in std::fs::read_dir(dir().join(sub)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "json") {
@@ -2220,4 +2226,367 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
 
 fn num_u32(v: &Value) -> u32 {
     u32::try_from(v.as_u64().unwrap_or_else(|| panic!("{v} isn't a number"))).unwrap()
+}
+
+// ---- M4's fixtures (§25–§28, §29.4) --------------------------------------------------
+
+#[test]
+fn m4_effects_payloads_digests_markers_and_parent_ref() {
+    let f = load("m4/effects.json");
+
+    // Markers come from op_key (comment/reply) or (round, head, v) (review).
+    let markers = f["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(effect_marker(s(&markers[0]["op_key"], "op_key")), s(&markers[0]["marker"], "marker"));
+    assert_eq!(review_marker(2, &GitOid::parse("2222222222222222222222222222222222222222").unwrap(), 1), s(&markers[1]["marker"], "marker"));
+
+    // Payloads: each effect's exact bytes round-trip into Payload and match its digest.
+    let mut payloads: BTreeMap<EffectId, (Payload, Digest)> = BTreeMap::new();
+    let mut pr_body_digest = None;
+    for p in f["payloads"].as_array().unwrap() {
+        let bytes = s(&p["bytes"], "bytes");
+        let want = digest(&p["digest"], "digest");
+        if let Some(eid) = p.get("effect") {
+            let eid = id(eid, "effect", EffectId::parse);
+            let payload: Payload = round_bytes(bytes, "Payload");
+            assert_eq!(payload.to_bytes(), bytes.as_bytes(), "{eid}: Payload serializes to exact bytes");
+            assert_eq!(payload.digest(), want, "{eid}: Payload digest");
+            payloads.insert(eid, (payload, want));
+        } else {
+            assert_eq!(Digest::of(bytes.as_bytes()), want, "PR body digest");
+            pr_body_digest = Some(want);
+        }
+    }
+    assert_eq!(payloads.len(), 6);
+    assert!(pr_body_digest.is_some());
+
+    // Check every row/step object in a story: EffectId, EffectKind, EffectState,
+    // Basis, ProviderReceipt, Lookup and ReasonCode all decode cleanly.
+    let check_effect_fields = |obj: &Value, ctx: &str| {
+        if let Some(e) = obj.get("effect").or_else(|| obj.get("effect_id")) {
+            let eid = id(e, ctx, EffectId::parse);
+            if let Some(k) = obj.get("kind") {
+                let kind: EffectKind = round(k, ctx);
+                if let Some((p, d)) = payloads.get(&eid) {
+                    assert_eq!(p.kind(), kind, "{ctx}: payload kind matches row kind");
+                    if let Some(pd) = obj.get("payload") {
+                        assert_eq!(digest(pd, ctx), *d, "{ctx}: row payload digest matches");
+                    }
+                }
+            }
+        }
+        if let Some(p) = obj.get("parent") {
+            id(p, ctx, EffectId::parse);
+        }
+        if let Some(st) = obj.get("state") {
+            round::<EffectState>(st, ctx);
+        }
+        if let Some(b) = obj.get("basis") {
+            round::<Basis>(b, ctx);
+        }
+        if let Some(r) = obj.get("receipt") {
+            round::<ProviderReceipt>(r, ctx);
+        }
+        if let Some(l) = obj.get("lookup") {
+            round::<Lookup>(l, ctx);
+        }
+        if let Some(r) = obj.get("reason") {
+            reason(r);
+        }
+    };
+
+    for section in ["t15", "t14_lost_reply", "lookup_fails", "t20_restore", "retry_at_cap", "hook_after_crash"] {
+        for st in f[section].as_array().unwrap() {
+            let ctx = format!("{section}:{}", s(&st["step"], "step"));
+            check_effect_fields(st, &ctx);
+            if let Some(row) = st.get("row") {
+                check_effect_fields(row, &ctx);
+            }
+            if let Some(rows) = st.get("rows") {
+                for r in rows.as_array().unwrap() {
+                    check_effect_fields(r, &ctx);
+                }
+            }
+        }
+    }
+
+    // ParentRef (r2-N2b): reviewers_request carries {from_parent: pr_number},
+    // allowed only with a pr_create parent, and resolves to #88 from t15's PR receipt.
+    let t15 = f["t15"].as_array().unwrap();
+    let pr_eid = id(&t15[0]["rows"][1]["effect_id"], "pr effect", EffectId::parse);
+    let rev_eid = id(&t15[0]["rows"][2]["effect_id"], "reviewers effect", EffectId::parse);
+    assert_eq!(id(&t15[0]["rows"][2]["parent"], "reviewers parent", EffectId::parse), pr_eid);
+    let (rev_payload, _) = &payloads[&rev_eid];
+    assert!(rev_payload.uses_parent_ref());
+    assert!(ParentRef::allowed(EffectKind::ReviewersRequest, Some(EffectKind::PrCreate)));
+    let Payload::ReviewersRequest { pr, .. } = rev_payload else { panic!("expected ReviewersRequest") };
+    let pref = ParentRef { from_parent: ParentField::PrNumber };
+    assert_eq!(*pr, PrRef::Parent(pref));
+    let pr_lookup: Lookup = round(&t15[8]["lookup"], "t15 E9 lookup");
+    let Lookup::Found { receipt: pr_receipt } = pr_lookup else { panic!("expected Found") };
+    assert_eq!(pref.resolve(&pr_receipt), Some(t15[9]["resolved"]["pr"].as_u64().unwrap()));
+
+    // PR body digest matches payload #2's body field.
+    let (pr_payload, _) = &payloads[&pr_eid];
+    let Payload::PrCreate { body, .. } = pr_payload else { panic!("expected PrCreate") };
+    assert_eq!(Some(body.clone()), pr_body_digest);
+
+    // Retry at MAX_SENDS (E14): v2 marker matches effect_marker(op_key).
+    let retry = f["retry_at_cap"].as_array().unwrap();
+    assert_eq!(num_u32(&retry[0]["row"]["sends"]), MAX_SENDS);
+    assert_eq!(round::<EffectState>(&retry[1]["row"]["state"], "E14 state"), EffectState::Failed);
+    assert_eq!(reason(&retry[1]["row"]["reason"]), ReasonCode::Retried);
+    let proposed = &retry[1]["proposed"];
+    assert_eq!(effect_marker(s(&proposed["op_key"], "v2 op_key")), s(&proposed["marker"], "v2 marker"));
+    assert_eq!(round::<EffectState>(&proposed["state"], "v2 state"), EffectState::Proposed);
+}
+
+#[test]
+fn m4_checkpoint_tar_tree_digest_and_restore() {
+    let f = load("m4/checkpoint.json");
+
+    // Tree digest over files_after_restore matches tree_lines, tree_input, and tree.
+    let mut tree_entries: Vec<(u32, Digest, &str)> = Vec::new();
+    let mut content_by_path: BTreeMap<&str, (u32, &[u8])> = BTreeMap::new();
+    for file in f["files_after_restore"].as_array().unwrap() {
+        let path = s(&file["path"], "path");
+        let mode = num_u32(&file["mode"]);
+        assert_eq!(format!("{mode:06o}"), s(&file["mode_octal"], "mode_octal"), "{path}");
+        let content = s(&file["content"], "content").as_bytes();
+        let d = digest(&file["digest"], path);
+        assert_eq!(Digest::of(content), d, "{path}: content digest");
+        tree_entries.push((mode, d, path));
+        content_by_path.insert(path, (mode, content));
+    }
+    let want_tree = digest(&f["tree"], "tree");
+    let computed_tree = tree_digest(tree_entries.iter().map(|(m, d, p)| (*m, d, *p)));
+    assert_eq!(computed_tree, want_tree, "tree_digest matches fixture");
+    assert_eq!(format!("{TREE_DOMAIN}{}", s(&f["tree_lines"], "tree_lines")), s(&f["tree_input"], "tree_input"));
+    assert_eq!(Digest::of(s(&f["tree_input"], "tree_input").as_bytes()), want_tree);
+
+    // Checkpoint manifest decodes, round-trips to exact bytes, and matches checkpoint_digest.
+    let cp: Checkpoint = round(&f["checkpoint"], "Checkpoint");
+    assert_eq!(cp.v, CHECKPOINT_VERSION);
+    assert_eq!(cp.tree, want_tree);
+    let cp_bytes = s(&f["checkpoint_bytes"], "checkpoint_bytes");
+    assert!(same_bytes(&cp, cp_bytes), "Checkpoint serializes to checkpoint_bytes");
+    let cp_digest = digest(&f["checkpoint_digest"], "checkpoint_digest");
+    assert_eq!(Digest::of(cp_bytes.as_bytes()), cp_digest);
+
+    // POSIX ustar tar reproduces tar.base64 byte-for-byte (r2-N7).
+    let tar_spec = &f["tar"];
+    let tar_entries: Vec<(&str, u32, &[u8])> = cp
+        .dirty
+        .iter()
+        .filter_map(|c| match c {
+            FileChange::Write { path, mode, digest: d, bytes, .. } => {
+                let (m, content) = content_by_path[path.as_str()];
+                assert_eq!(m, *mode, "{path}: mode");
+                assert_eq!(content.len() as u64, *bytes, "{path}: bytes");
+                assert_eq!(Digest::of(content), *d, "{path}: digest");
+                Some((path.as_str(), *mode, content))
+            }
+            FileChange::Delete { .. } => None,
+        })
+        .collect();
+    let packed = pack_ustar(tar_entries).unwrap();
+    let want_tar = B64.decode(s(&tar_spec["base64"], "tar.base64")).unwrap();
+    assert_eq!(packed.len(), tar_spec["bytes"].as_u64().unwrap() as usize);
+    assert_eq!(packed, want_tar, "pack_ustar matches tar.base64 byte-for-byte");
+    let tar_digest = digest(&tar_spec["digest"], "tar.digest");
+    assert_eq!(Digest::of(&packed), tar_digest);
+    assert_eq!(cp.files, Some(tar_digest));
+    for e in tar_spec["entries"].as_array().unwrap() {
+        let off = e["header_offset"].as_u64().unwrap() as usize;
+        let path = s(&e["path"], "entry path");
+        assert_eq!(&packed[off..off + path.len()], path.as_bytes(), "{path}: header offset");
+        assert_eq!(packed[off + path.len()], 0);
+        let want_mode = format!("000{}\0", s(&e["mode_octal"], "mode_octal"));
+        assert_eq!(&packed[off + 100..off + 108], want_mode.as_bytes(), "{path}: mode_octal");
+    }
+
+    // Event, verified rows, preview, move outbox, prepare, restored prepared, mismatch A6.
+    let ev = &f["event"];
+    let stream: Stream = round(&ev["stream"], "checkpoint stream");
+    assert_eq!(stream, Stream::Attempt { attempt: cp.creator });
+    let ev_body: EventBody = round(&ev["body"], "CheckpointReady");
+    assert_eq!(classify(&ev_body), Classified::Beside(Beside::CheckpointReady));
+    assert!(matches!(ev_body, EventBody::CheckpointReady { checkpoint } if checkpoint == cp_digest));
+
+    let verified = &f["verified"];
+    assert_eq!(digest(&verified["exec_checkpoints"]["digest"], "verified digest"), cp_digest);
+    assert_eq!(round::<LineageState>(&verified["exec_lineages"]["state"], "verified state"), LineageState::Live);
+    assert_eq!(verified["exec_lineages"]["writer_seq"], verified["exec_attempts"]["lineage_seq"]);
+
+    let preview_excl: Vec<Excluded> = round(&f["preview"]["response"]["body"]["excluded"], "preview excluded");
+    assert_eq!(preview_excl, cp.excluded);
+
+    let mv = &f["move"];
+    assert_eq!(round::<LineageState>(&mv["exec_lineages_after"]["state"], "moving state"), LineageState::Moving);
+    let release: Command = round(&mv["outbox"][0]["body"], "ReleaseLineage");
+    assert!(matches!(release, Command::ReleaseLineage(ref r) if r.lineage == cp.lineage && r.generation == 1));
+    let prep: Command = round(&mv["prepare"], "Prepare");
+    let Command::Prepare(ref p) = prep else { panic!("expected Prepare") };
+    assert_eq!(p.checkpoint, Some(cp_digest));
+    assert!(matches!(&p.source, Some(CodeSource::Bundle { base: Some(b), .. }) if *b == cp.base));
+
+    let restored: EventBody = round(&f["restored"]["prepared"], "Prepared");
+    assert_eq!(classify(&restored), Classified::Transition(On::Prepared));
+    assert!(matches!(restored, EventBody::Prepared { head, tree: Some(t), .. } if head == Some(cp.tip) && t == cp.tree));
+
+    let mm = &f["mismatch"];
+    assert_eq!(Digest::of(format!("{TREE_DOMAIN}{}", s(&mm["tree_lines"], "mismatch tree_lines")).as_bytes()), digest(&mm["tree"], "mismatch tree"));
+    let ans: EventBody = round(&mm["answer"], "PrepareFailed");
+    assert_eq!(classify(&ans), Classified::Transition(On::PrepareFailed));
+    assert!(matches!(ans, EventBody::PrepareFailed { reason: ReasonCode::CheckpointMismatch, permanent: true, .. }));
+    let a6 = step(&Attempt { phase: AttemptPhase::Preparing, prior: None, kind: AttemptKind::Remote }, &Event::PrepareFailed, Actor::Worker).unwrap();
+    assert_eq!((a6.edge, a6.to, a6.outcomes()), (Edge::A6, AttemptPhase::Ended, &[Outcome::NotStarted][..]));
+    assert_eq!(round::<LineageState>(&mm["exec_lineages_after"]["state"], "parked state"), LineageState::Parked);
+    assert_eq!(reason(&mm["exec_lineages_after"]["reason"]), ReasonCode::CheckpointMismatch);
+}
+
+#[test]
+fn m4_results_events_rows_and_finish_outcomes() {
+    let f = load("m4/results.json");
+
+    // Check raw content digests match events and exec_results.
+    let contents = f["contents"].as_object().unwrap();
+    let d_v1 = Digest::of(s(&contents["claude review.json v1"], "v1").as_bytes());
+    let d_rep = Digest::of(s(&contents["claude report.md"], "report").as_bytes());
+    let d_v2 = Digest::of(s(&contents["claude review.json v2"], "v2").as_bytes());
+
+    let events = f["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for (i, (ev, want_review)) in events.iter().zip([&d_v1, &d_v2]).enumerate() {
+        round::<Stream>(&ev["stream"], "result stream");
+        let bytes = s(&ev["bytes"], "bytes");
+        assert_eq!(Digest::of(bytes.as_bytes()), digest(&ev["digest"], "event digest"), "event {i}");
+        let body: EventBody = round_bytes(bytes, "ResultReady");
+        assert!(same_bytes(&body, bytes), "event {i}: exact bytes");
+        assert_eq!(classify(&body), Classified::Beside(Beside::ResultReady));
+        let EventBody::ResultReady { version, files, .. } = body else { panic!("expected ResultReady") };
+        assert_eq!(version, (i + 1) as u32);
+        assert_eq!((&files[0].digest, &files[1].digest), (want_review, &d_rep));
+    }
+
+    for row in f["exec_results"].as_array().unwrap() {
+        id(&row["run_id"], "run_id", RunId::parse);
+        let files: Vec<FileRef> = round(&row["files"], "exec_results.files");
+        assert_eq!(files.len(), 2);
+    }
+
+    // End transitions: A19t ends Completed on finish_requested_at; A19 ends Exited with ResultMissing.
+    let ends = f["ends"].as_array().unwrap();
+    assert_eq!(ends.len(), 2);
+    let e0 = &ends[0];
+    id(&e0["run"], "run", RunId::parse);
+    assert_eq!(round::<Desired>(&e0["exec_runs"]["desired"], "desired"), Desired::Run);
+    let a19t = step(&Attempt { phase: AttemptPhase::Running, prior: None, kind: AttemptKind::Embedded }, &Event::Release, Actor::Tracker).unwrap();
+    let o0: Outcome = round(&e0["outcome"], "outcome");
+    assert_eq!((a19t.edge, o0, reason(&e0["reason"])), (Edge::A19t, Outcome::Completed, ReasonCode::PaneClosed));
+    assert!(a19t.outcomes().contains(&o0), "A19t allows Completed (M4)");
+
+    let e1 = &ends[1];
+    id(&e1["run"], "run", RunId::parse);
+    let a19 = step(&Attempt { phase: AttemptPhase::Running, prior: None, kind: AttemptKind::Remote }, &Event::Ended, Actor::Worker).unwrap();
+    let o1: Outcome = round(&e1["outcome"], "outcome");
+    assert_eq!((a19.edge, o1, reason(&e1["reason"])), (Edge::A19, Outcome::Exited, ReasonCode::ResultMissing));
+    assert!(a19.outcomes().contains(&o1));
+
+    // Checker Prepare carries v2 drafts as inputs landing under .tmp/inputs/<purpose>/<name>.
+    let cp = &f["checker_prepare"];
+    let cmd: Command = round(&serde_json::json!({ "type": cp["type"], "body": cp["body"] }), "checker Prepare");
+    let Command::Prepare(p) = cmd else { panic!("expected Prepare") };
+    let landed: Vec<String> = p.inputs.iter().map(|i| format!(".tmp/inputs/{}/{}", i.purpose, i.name)).collect();
+    let want_landed: Vec<String> = cp["lands_at"].as_array().unwrap().iter().map(|v| s(v, "lands_at").to_string()).collect();
+    assert_eq!(landed, want_landed);
+    assert_eq!((&p.inputs[0].digest, &p.inputs[1].digest), (&d_v2, &d_rep));
+}
+
+#[test]
+fn m4_review_runs_specs_digests_inputs_and_results() {
+    let f = load("m4/review-runs.json");
+    let blobs: BTreeMap<&str, (Digest, u64)> = f["blobs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            let b = s(v, k).as_bytes();
+            (k.as_str(), (Digest::of(b), b.len() as u64))
+        })
+        .collect();
+
+    let runs = f["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    for r in runs {
+        let name = s(&r["name"], "name");
+        id(&r["run"], name, RunId::parse);
+        let req = request(&r["request"]);
+        let spec: RunSpec = round(&r["request"]["spec"], name);
+        assert_eq!(canonical(&spec), s(&r["canonical"], "canonical"), "{name}: canonical");
+        assert_eq!(spec_digest(&spec), digest(&r["digest"], "digest"), "{name}: digest");
+        assert_eq!(req.v, 1);
+
+        let inputs: Vec<InputRef> = round(&r["policy"]["inputs"], name);
+        let mut landed = Vec::new();
+        for inp in &inputs {
+            let (want_d, want_len) = blobs.get(inp.name.as_str()).unwrap_or_else(|| panic!("{name}: missing blob {}", inp.name));
+            assert_eq!((&inp.digest, inp.bytes), (want_d, *want_len), "{name}: input {}", inp.name);
+            landed.push(format!(".tmp/inputs/{}/{}", inp.purpose, inp.name));
+        }
+        let want_landed: Vec<String> = r["lands_at"].as_array().unwrap().iter().map(|v| s(v, "lands_at").to_string()).collect();
+        assert_eq!(landed, want_landed, "{name}: lands_at");
+
+        let results: Vec<ResultSpec> = round(&r["policy"]["results"], name);
+        assert!(!results.is_empty(), "{name}: results");
+
+        for feat in r["policy"]["features"].as_array().unwrap() {
+            let feat = s(feat, "feature");
+            assert!(MINOR_1_FEATURES.contains(&feat), "{name}: {feat} is a minor-1 feature");
+            assert_eq!(feature_minor(feat), 1);
+        }
+
+        let ws: WorkspaceKey = round(&r["workspace"]["key"], name);
+        assert!(ws.0.starts_with("git:acme/api:"), "{name}: workspace key");
+    }
+}
+
+#[test]
+fn m4_checks_command_event_and_digests() {
+    let f = load("m4/checks.json");
+    assert_eq!(round::<Lane>(&f["command"]["lane"], "lane"), Lane::Run);
+    let cmd: Command = round(&f["command"]["body"], "RunChecks");
+    let Command::RunChecks(rc) = cmd else { panic!("expected RunChecks") };
+    assert_eq!(rc.checks.len(), 2);
+    for c in &rc.checks {
+        let want = Digest::of(format!("{}\n{}\n{}", c.name, c.run, c.timeout_s).as_bytes());
+        assert_eq!(c.digest, want, "check {} digest matches §26.7", c.name);
+    }
+
+    let ev = &f["event"];
+    assert_eq!(round::<Stream>(&ev["stream"], "stream"), Stream::Principal);
+    let bytes = s(&ev["bytes"], "bytes");
+    assert_eq!(Digest::of(bytes.as_bytes()), digest(&ev["digest"], "event digest"));
+    let body: EventBody = round_bytes(bytes, "ChecksReported");
+    assert!(same_bytes(&body, bytes), "ChecksReported exact bytes (including patch:null)");
+    assert_eq!(classify(&body), Classified::Beside(Beside::ChecksReported));
+    let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = body else { panic!("expected ChecksReported") };
+    assert!(refused.is_none());
+    assert_eq!((lineage, generation, head, dirty, reports.len()), (rc.lineage, rc.generation, rc.head, false, 2));
+    for (rep, def) in reports.iter().zip(&rc.checks) {
+        assert_eq!((&rep.name, &rep.digest), (&def.name, &def.digest));
+        assert!(rep.ok && rep.exit == Some(0) && rep.patch.is_none());
+    }
+
+    // Check reported_entries carry worker id + matching check digests + head.
+    for entry in f["reported_entries"].as_array().unwrap() {
+        let d = &entry["data"];
+        assert_eq!(d["what"], "check-report");
+        assert_eq!(d["v"], 1);
+        id(&d["reported_by"]["worker"], "reported_by.worker", WorkerId::parse);
+        assert!(GitOid::parse(s(&d["head"], "head")).is_ok());
+        digest(&d["digest"], "entry digest");
+        digest(&d["output"], "entry output");
+    }
+    let _: Vec<CheckDef> = rc.checks;
 }

@@ -231,10 +231,16 @@ impl Worker {
         })
     }
 
+    /// Whether `control`'s last `Welcome` negotiated `feature` (§28.1, r1-S3).
+    pub fn control_supports(&self, control: ControlId, feature: &str) -> bool {
+        self.mem(|m| m.features.get(&control).is_some_and(|f| f.contains(feature)))
+    }
+
     /// Act on Welcome's verdicts (§10.4): `Void` releases a reservation the
     /// control plane no longer holds; `Stop` stops it as a Cancel would;
     /// `Inspect` reconciles it; `Continue` goes on.
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
+        self.mem(|m| m.features.insert(control, w.features.clone()));
         self.journal(|j| j.ack(control, &w.acks))?;
         for v in &w.resume {
             match v.verdict {
@@ -323,6 +329,10 @@ impl Worker {
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
+            // r2-SF2: a minor-1 event isn't journaled unless `control_supports`
+            // holds, but one already journaled before a control-plane rollback
+            // is sent as-is (never held, so no stream blocks); log once per stream.
+            note_unsupported_events(control, &events, &welcome.features, &mut out.unsupported_logged);
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
@@ -378,6 +388,9 @@ struct Outgoing {
     limit: Option<usize>,
     /// Streams with an event too large to ever send (refused here).
     refused: std::collections::BTreeSet<String>,
+    /// Streams already logged for sending a minor-1 event to a control plane
+    /// without its feature (r2-SF2: logged once per stream).
+    unsupported_logged: std::collections::BTreeSet<String>,
 }
 
 impl Worker {
@@ -454,6 +467,31 @@ impl Worker {
         v["capacity"] = serde_json::Value::Null;
         v.to_string()
     }
+}
+
+/// Log once per stream when an already-journaled minor-1 event is sent to a
+/// control plane whose negotiated features do not include it (V19, r2-SF2).
+/// Never drops or holds events: the minor-0 control plane stores an undecodable
+/// body `refused` and moves the stream cursor on. Returns how many streams were
+/// logged on this call.
+pub fn note_unsupported_events(
+    control: ControlId,
+    events: &[crate::execution::wire::WireEvent],
+    features: &std::collections::BTreeSet<String>,
+    logged: &mut std::collections::BTreeSet<String>,
+) -> usize {
+    let mut newly = 0;
+    for e in events {
+        let unsupported = serde_json::from_str::<crate::execution::wire::EventBody>(&e.bytes).ok().and_then(|b| b.feature()).filter(|f| !features.contains(*f));
+        if let Some(feat) = unsupported {
+            let name = super::journal::stream_name(&e.stream);
+            if logged.insert(name.clone()) {
+                say!("worker: {} didn't negotiate {feat}: sending already-journaled event on {name} so the stream moves on", control.short());
+                newly += 1;
+            }
+        }
+    }
+    newly
 }
 
 /// Events to §10.8's limits: at most `max_events`, each at most
@@ -629,5 +667,62 @@ mod caps_tests {
         let unmade = tmp.join("state");
         refresh_disk(unmade.clone()).await;
         assert!(disk_free_mb(&unmade) > 0);
+    }
+
+    /// §28.1, V19, r2-SF2 (probe Q5): already-journaled minor-1 events are sent
+    /// as-is to a control plane without their feature (never held, so Principal
+    /// never blocks), logged once per stream, and an undecodable event on a
+    /// control plane is stored `refused` while the stream's cursor moves on.
+    #[tokio::test]
+    async fn r2_sf2_already_journaled_minor_1_events_are_sent_not_held_and_stream_moves_on() {
+        use crate::control::worker_api::tests::{Caller, hub, laptop_key, send};
+        use crate::execution::ids::{BootId, CommandId, Digest, EventId, GitOid};
+        use crate::execution::wire::{EventBody, ExchangeRequest, ExchangeResponse, Lane, Stream, Welcome, WireEvent};
+        use crate::worker::journal::random_id;
+        let mk_raw = |seq: u64, bytes: String| {
+            let digest = Digest::of(bytes.as_bytes());
+            WireEvent { stream: Stream::Principal, seq, event: EventId(random_id()), lane: Lane::Control, digest, bytes }
+        };
+        let mk = |seq: u64, body: &EventBody| mk_raw(seq, serde_json::to_string(body).unwrap());
+        let chk = EventBody::ChecksReported {
+            lineage: "build:D-40".into(),
+            generation: 1,
+            head: GitOid::parse("1111111111111111111111111111111111111111").unwrap(),
+            dirty: false,
+            reports: vec![],
+            refused: None,
+        };
+        let drained = EventBody::Drained { active: vec![] };
+        let rej = EventBody::CommandRejected { command: CommandId(random_id()), reason: crate::execution::codes::ReasonCode::Other, detail: "x".into() };
+        let events = vec![mk(1, &chk), mk(2, &drained), mk(3, &rej)];
+        let m0: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string()].into();
+
+        // Q5: note_unsupported_events logs once per stream and holds back nothing.
+        let mut logged = std::collections::BTreeSet::new();
+        let control = ControlId(random_id());
+        assert_eq!(note_unsupported_events(control, &events, &m0, &mut logged), 1, "logs once for principal stream");
+        assert_eq!(note_unsupported_events(control, &events, &m0, &mut logged), 0, "does not repeat log for same stream");
+        assert_eq!(events.len(), 3, "all three events remain to be sent");
+
+        // Control plane side: a minor-0 decoder sees an unknown variant body as undecodable,
+        // stores seq 1 as `refused`, admits seq 2 and 3, and moves the stream cursor to 3.
+        let shared = hub();
+        let c = Caller::new(&shared, "mbp", laptop_key());
+        let mut r = c.register_body(BootId(random_id()), "host-mbp");
+        r.minor_max = 0;
+        let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        let w: Welcome = serde_json::from_slice(&b).unwrap();
+        let wire_events = vec![mk_raw(1, r#"{"type":"unknown_minor_event","x":1}"#.into()), mk(2, &drained), mk(3, &rej)];
+        let ex = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: wire_events, inventory: None, wait_ms: 0 };
+        let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex).unwrap())).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        let resp: ExchangeResponse = serde_json::from_slice(&b).unwrap();
+        assert!(resp.acks.iter().any(|a| a.stream == Stream::Principal && a.seq == 3), "principal cursor moves to 3: {:?}", resp.acks);
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let mut st = conn.prepare("SELECT seq, disposition FROM exec_events WHERE stream = 'principal' ORDER BY seq").unwrap();
+        let rows: Vec<(i64, String)> = st.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, [(1, "refused".into()), (2, "admitted".into()), (3, "admitted".into())]);
     }
 }

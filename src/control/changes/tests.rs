@@ -856,3 +856,30 @@ async fn the_hint_comes_at_most_once_per_gap() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(got(&mut events).is_empty());
 }
+
+/// r1-S1 (probe P1): `effect:` and `lineage:` change rows are skipped on
+/// `/api/v1/changes` until M4-G wires their views in, never served as removals.
+#[test]
+fn effect_and_lineage_rows_are_skipped_until_m4_g() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let at = "2026-12-13T11:30:00.000Z";
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, revision, created_at, updated_at)
+         VALUES ('5ff69b3ad5bb7e468bc7b922752f60d2', 'build:D-40:open:pr:wh/D-40:v1', 'build', 'pr_create', 'D-40', 'acme/api', 't', 'sha256:aa', 'proposed', 1, ?1, ?1)",
+        [at],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at) VALUES ('build:D-40', 'acme/api', 'D-40', 1, 'live', 1, ?1, ?1)",
+        [at],
+    )
+    .unwrap();
+    let b = bounds(c).unwrap();
+    let page = changes_page(c, &b.epoch, 0, &Filter::default(), 100, &NoLinks, at).unwrap();
+    assert!(
+        !page.changes.iter().any(|ch| matches!(ch.subject, Subject::Effect { .. } | Subject::Lineage { .. })),
+        "effect and lineage rows must be skipped until M4-G serves them, got: {:?}",
+        page.changes
+    );
+}

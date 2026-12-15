@@ -8,6 +8,7 @@ use super::codes::{Outcome, ReasonCode};
 use super::ids::{AttemptRef, Digest, ProviderId, Revision, RunId, WorkerId};
 use super::placement::Stage;
 use super::spec::{Priority, RoleSpec};
+use super::wire::FileRef;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +57,21 @@ pub struct RunState {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptState>, // oldest first, all of them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultView>, // (M4) admitted results (§26.6, §28.2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_requested_at: Option<String>, // (M4) a controller's finish (§26.2, §28.2)
+}
+
+/// One admitted role result shown on `RunState.results` (§26.6, §28.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultView {
+    pub attempt: AttemptRef,
+    pub name: String,
+    pub version: u32,
+    pub marker: String,
+    pub files: Vec<FileRef>,
+    pub at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

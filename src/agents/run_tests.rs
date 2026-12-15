@@ -684,7 +684,7 @@ fn running_on(core: &mut Core, docket: &str, request: &str, block: &str) -> crat
     let acc = crate::control::accept::submit_in(core, &at::submission(spec, request)).unwrap();
     let a = at::offer(core, acc.run);
     let me = a.attempt_ref();
-    at::send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }]);
+    at::send(core, me, &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }]);
     let bind = at::last_bind(core, me);
     at::send(core, me, &[at::bound(&bind, block), EventBody::Registered { binding: bind.binding, block: block.into() }]);
     let act = at::commands(core)
@@ -1146,7 +1146,7 @@ fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
     at::send(
         &mut core,
         a.attempt_ref(),
-        &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None }],
+        &[EventBody::Reserved { offer: a.offer_id.unwrap(), workspace: None }, EventBody::Prepared { cwd: "/Users/you/git/api".into(), head: None, tree: None }],
     );
     crate::control::api::tests::to_phase(
         &mut core,

@@ -335,9 +335,10 @@ pub fn same_wait(stored: ReasonCode, now: ReasonCode) -> bool {
     stored == now || (capacity(stored) && capacity(now))
 }
 
-/// The protocol minor that carries a feature (§28.1): M3's are minor 0's.
+/// The protocol minor that carries a feature (§28.1): minor 0's is
+/// `activation.exec_gate`, minor 1's are M4's seven features.
 fn minor_of(feature: &str) -> u16 {
-    if feature == "activation.exec_gate" { 0 } else { 1 }
+    crate::execution::wire::feature_minor(feature)
 }
 
 /// A Git pattern of a grant or a host pool (§18.3 row 5): `*`, `owner/*`, `owner/name`.

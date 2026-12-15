@@ -68,8 +68,8 @@ pub const REQ_DOMAIN: &str = "wh-worker-req/v1";
 pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream (§10.5).
 pub const HOLD_MAX: usize = 64;
-/// What this control plane says it can do (§10.4's negotiation).
-pub const FEATURES: [&str; 1] = ["activation.exec_gate"];
+/// What this control plane says it can do (§10.4's negotiation, §28.1).
+pub const FEATURES: [&str; 8] = ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
 
 // ---- signed requests (§10.2) -----------------------------------------------------------
 
@@ -923,11 +923,13 @@ impl LinkSource for Links {
 pub const STOPPED_EVERY: Duration = Duration::from_secs(10);
 
 /// What a worker's link view counts, read under the lock at its Register:
-/// its commands not acknowledged, and its streams a conflict stopped.
+/// its commands not acknowledged (only those the worker's negotiated features
+/// cover, V19), and its streams a conflict stopped.
 fn link_counts(c: &rusqlite::Connection, w: WorkerId) -> Result<(u32, u32)> {
     let principal = cs::worker_principal(w);
-    let pending: i64 = c.query_row("SELECT COUNT(*) FROM exec_outbox WHERE principal = ?1 AND state = 'pending'", [&principal], |r| r.get(0))?;
-    Ok((pending.clamp(0, u32::MAX as i64) as u32, stopped_streams(c, w)?))
+    let features = cs::principal_features(c, &principal)?;
+    let pending = cs::outbox_pending(c, &principal)?.into_iter().filter(|cmd| cmd.body.feature().is_none_or(|f| features.contains(f))).count();
+    Ok((pending.min(u32::MAX as usize) as u32, stopped_streams(c, w)?))
 }
 
 /// The streams a conflict stopped on `w`: their markers in `exec_events`
@@ -1146,6 +1148,18 @@ pub fn negotiate(v: u16, theirs: (u16, u16)) -> Option<u16> {
     (minor >= theirs.0.max(ours.0)).then_some(minor)
 }
 
+/// Negotiate features for `principal` at protocol `minor` (§10.4, V19):
+/// when `caps` is present, intersect its features with `FEATURES` at `minor`;
+/// when `caps` is `None`, preserve the stored features (filtered by `FEATURES`
+/// and `minor`) just as `exec_workers.capabilities` is preserved.
+pub(crate) fn negotiated_features(c: &rusqlite::Connection, principal: &str, caps: Option<&crate::execution::worker::Capabilities>, minor: u16) -> Result<BTreeSet<String>> {
+    let offered: BTreeSet<String> = match caps {
+        Some(c) => c.features.clone(),
+        None => cs::principal_features(c, principal)?,
+    };
+    Ok(offered.into_iter().filter(|f| FEATURES.contains(&f.as_str()) && wire::feature_minor(f) <= minor).collect())
+}
+
 /// §10.4 under the hub lock, in one transaction: negotiation, the new
 /// session, the Rex installations, the verdicts, the acks; then the
 /// signed Welcome.
@@ -1173,7 +1187,6 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         )
         .into());
     };
-    let features: BTreeSet<String> = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
     let tag = principal.tag();
     let session = SessionId(new_session_id());
     let at = crate::time::now_ms();
@@ -1221,12 +1234,16 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if enrollment != i64::from(who.enrollment) {
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
-        // Its observation is current from its Register on, and its minor
-        // the negotiated one (§18.12): each written only when it changes.
+        // Its observation is current from its Register on, and its minor and
+        // negotiated features (§18.12, V19) are written on each Register
+        // (keeping the prior features when `capabilities` is None).
+        let worker_principal = cs::worker_principal(w);
+        let features = negotiated_features(c, &worker_principal, r.capabilities.as_ref(), minor)?;
+        let features_json = serde_json::to_string(&features)?;
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
-               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8 WHERE worker_id = ?1",
-            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor)],
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9 WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
         // One driver per Rex (I06): a Rex another live worker drives is a
@@ -1277,6 +1294,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let quarantined = duplicate || state == "quarantined";
         cs::ack_commands(c, &cs::worker_principal(w), r.cursors.commands_acked)?;
+        // V19: rewrite any pending command whose feature is no longer
+        // negotiated in place as a minor-0 no-op ReleaseOffer so cmd_seq never
+        // leaves an unackable hole.
+        cs::supersede_unsupported_outbox(c, &cs::worker_principal(w), &features)?;
         let mut acks = Vec::new();
         for sc in &r.cursors.written {
             let committed: Option<i64> =
@@ -1292,9 +1313,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts(tx.conn(), w)?;
-        Ok(Ok((connection as u64, acks, resume, grant, counts)))
+        Ok(Ok((connection as u64, acks, resume, grant, counts, features)))
     });
-    let (connection, acks, resume, grant, (pending, stopped)) = match res {
+    let (connection, acks, resume, grant, (pending, stopped), features) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -1606,7 +1627,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let (commands, gone, revoked) = {
             let core = shared.lock();
             let c = core.store.conn();
+            // V19: exchange never filters exec_outbox; feature gating happens at
+            // outbox_push and via Register's in-place ReleaseOffer rewrite.
             let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+            let pending_count = pending.len().min(u32::MAX as usize) as u32;
             let st: Option<(Option<String>, String, String)> = c
                 .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
                 .optional()
@@ -1615,7 +1639,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             // The pending count is the list just read; the stopped streams
             // are read again at most every STOPPED_EVERY (review r1 N4).
             let stopped = if links.stopped_due(who.worker) { stopped_streams(c, who.worker).ok() } else { None };
-            links.counted(who.worker, pending.len().min(u32::MAX as usize) as u32, stopped);
+            links.counted(who.worker, pending_count, stopped);
             let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
             let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)

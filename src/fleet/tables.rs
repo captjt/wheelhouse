@@ -88,6 +88,15 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("exec_worker_keys", Class::Local, "Every key a worker held, by enrollment: the control plane's own"),
     ("exec_pools", Class::Local, "Host pools the owner defined"),
     ("exec_changes", Class::Local, "Change rows for clients' cursors; rebuilt as a new epoch if lost"),
+    // M4 (docs/fleet-v2.md §25.7, §26.10).
+    (
+        "exec_effects",
+        Class::Local,
+        "Outward effects ledger (propose, authorize, send, confirm or unknown). Essential for disaster recovery: the signed log can't rebuild what was sent",
+    ),
+    ("exec_lineages", Class::Local, "Each Build's writable workspace lineage, its home worker, generation and verified checkpoint. Essential for recovery"),
+    ("exec_checkpoints", Class::Local, "Verified and pending workspace checkpoints per lineage, by manifest digest. Essential for recovery"),
+    ("exec_results", Class::Local, "Role results handed back by workers (drafts, verdicts, plans, bundles). Essential for recovery"),
 ];
 
 /// A table's class, if it's classed.

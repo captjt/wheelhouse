@@ -678,10 +678,10 @@ fn a_store_opens_from_every_fixture_and_converges() {
         shape(s.conn())
     };
     assert!(fresh.iter().any(|l| l.starts_with("table exec_record_outbox")), "a new store has the control plane's tables");
-    for name in ["3cea05b", "m1", "partial", "m2"] {
-        let file = if name == "m2" { "m1" } else { name };
+    for name in ["3cea05b", "m1", "partial", "m2", "m3"] {
+        let file = if matches!(name, "m2" | "m3") { "m1" } else { name };
         let mut sql = std::fs::read_to_string(fixtures().join(format!("{file}.sql"))).unwrap_or_else(|e| panic!("{file}.sql: {e}"));
-        if name == "m2" {
+        if matches!(name, "m2" | "m3") {
             sql = sql.replace("COMMIT;\n", &format!("{M2_ROWS}COMMIT;\n"));
         }
         let d = scratch(name);
@@ -689,6 +689,12 @@ fn a_store_opens_from_every_fixture_and_converges() {
         let (entries, rows, cols) = {
             let c = Connection::open(&path).unwrap();
             c.execute_batch(&sql).unwrap();
+            if name == "m3" {
+                migrate_m3(&c, AT).unwrap();
+                crate::control::compact::migrate(&c).unwrap();
+                c.execute("INSERT INTO exec_pools (name, description, generation, created_at, updated_at) VALUES ('mac', 'Macs', 1, ?1, ?1)", [AT]).unwrap();
+                c.execute("DELETE FROM exec_changes", []).unwrap();
+            }
             if name == "3cea05b" {
                 assert!(!shape(&c).iter().any(|l| l.contains("exec_")), "3cea05b knew no control plane");
             }

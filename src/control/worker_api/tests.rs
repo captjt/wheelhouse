@@ -179,31 +179,258 @@ fn c_clone(c: &Caller) -> Caller {
     Caller { key: c.key.clone(), worker: c.worker, enrollment: c.enrollment, control: c.control, skew_ms: c.skew_ms }
 }
 
-/// §10.4: the minor is the overlap's top; no overlap, or another major, is
-/// 400 `unsupported_version`.
+/// §10.4, §28.1: the minor is the overlap's top; no overlap, or another major,
+/// is 400 `unsupported_version`. Minor-0 peers negotiate minor 0 and keep
+/// working; minor-1 peers negotiate minor 1 and intersect minor-1 features.
 #[tokio::test]
 async fn negotiation_takes_the_overlap_and_an_incompatible_version_is_400() {
-    assert_eq!(negotiate(1, (0, 3)), Some(0));
+    assert_eq!(negotiate(1, (0, 3)), Some(1));
+    assert_eq!(negotiate(1, (0, 1)), Some(1));
+    assert_eq!(negotiate(1, (1, 2)), Some(1));
     assert_eq!(negotiate(1, (0, 0)), Some(0));
-    assert_eq!(negotiate(1, (1, 2)), None);
+    assert_eq!(negotiate(1, (2, 3)), None);
     assert_eq!(negotiate(2, (0, 0)), None);
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
     let mut r = c.register_body(BootId(cs::new_id()), "host-mbp");
-    r.minor_min = 1;
-    r.minor_max = 2;
+    r.minor_min = 2;
+    r.minor_max = 3;
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_of(&bytes)["code"], "unsupported_version");
-    // Features: the intersection.
+    // Minor-0 peer: features intersect only minor-0 features even if it sends a minor-1 one.
     let mut r = c.register_body(BootId(cs::new_id()), "host-mbp");
+    r.minor_min = 0;
+    r.minor_max = 0;
     let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
     caps.features.insert("from.the.future".into());
+    caps.features.insert("inputs.v1".into());
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w.header.minor, 0);
+    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate"]);
+
+    // Minor-1 peer: negotiates minor 1 and intersects minor-1 features.
+    r.minor_min = 0;
+    r.minor_max = 1;
+    caps.features.insert("results.v1".into());
     r.capabilities = Some(caps);
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let w: Welcome = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate"]);
+    assert_eq!(w.header.minor, 1);
+    assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate", "inputs.v1", "results.v1"]);
+}
+
+/// §28.1, §29.4: a minor-0 worker is never sent a minor-1 command during
+/// exchange, while minor-0 commands still travel; once it registers at minor 1,
+/// the minor-1 command travels. A minor-0 worker is ineligible for roles that
+/// §28.1, V19, r1-S3, §29.4: `outbox_push` gates commands by negotiated feature
+/// (refusing unsupported ones with `OutboxError::UnsupportedFeature`), Register
+/// rewrites pending unsupported commands in place as minor-0 no-op
+/// `ReleaseOffer` rows so `ack_commands` never stalls on a hole (P4), `exchange`
+/// never filters, and a minor-0 worker is ineligible for roles requiring minor-1
+/// features (`missing_feature`).
+#[tokio::test]
+async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_roles() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let boot = BootId(cs::new_id());
+    let principal = cs::worker_principal(c.worker);
+
+    // 1. Register at minor 0.
+    let mut r = c.register_body(boot, "host-mbp");
+    r.minor_min = 0;
+    r.minor_max = 0;
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w0.header.minor, 0);
+
+    // V19 + r1-S3: outbox_push refuses ReleaseLineage for a worker without `lineages.v1`.
+    let at = crate::time::now_ms();
+    {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let err = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap_err();
+        assert!(matches!(err, cs::OutboxError::UnsupportedFeature { feature: "lineages.v1", .. }), "expected UnsupportedFeature, got {err:?}");
+        // Minor-0 Inspect queues cleanly as seq 1.
+        let c1 = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+        assert_eq!(c1.cmd_seq, 1);
+    }
+
+    // Exchange on minor 0: Inspect (seq 1) arrives and is acked on the next exchange.
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp0: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp0.commands.len(), 1);
+    assert!(matches!(resp0.commands[0].body, Command::Inspect(_)));
+
+    // Scheduler eligibility check: a role needing `inputs.v1` rejects the minor-0 worker with `missing_feature`.
+    let spec: crate::execution::spec::RunSpec = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "target": {"kind": "docket", "docket": "D-42"},
+        "role": {"kind": "reviewer", "instance": "review:acme/api#61/r1/claude"},
+        "agent": {"app": "claude-code"},
+        "workspace": {"kind": "git", "repo": "acme/api", "head": "1111111111111111111111111111111111111111", "mode": "isolated"},
+        "placement": {"mode": "auto"},
+        "resources": {"slots": 1},
+        "priority": "normal"
+    }))
+    .unwrap();
+    let cand0 = crate::scheduler::Candidate {
+        worker: c.worker,
+        label: "mbp".into(),
+        kind: crate::execution::worker::WorkerKind::Host,
+        state: crate::execution::worker::WorkerState::Active,
+        enrollment: 1,
+        revision: 1,
+        reachable: true,
+        slots: 4,
+        charged: 0,
+        unmanaged: 0,
+        preparing: 0,
+        disk_free_mb: Some(10_000),
+        repos: ["acme/api".to_string()].into(),
+        minor: 0,
+        features: ["activation.exec_gate".to_string()].into(),
+        grant: crate::execution::worker::Grant {
+            revision: 1,
+            roles: [crate::execution::spec::RoleKind::Reviewer].into(),
+            projects: ["*".to_string()].into(),
+            pools: Default::default(),
+            labels: Default::default(),
+            max_slots: 4,
+            trust: crate::execution::worker::TrustClass::Owner,
+        },
+        caps: Some(caps.clone()),
+    };
+    let demand = crate::scheduler::Demand {
+        run: RunId(cs::new_id()),
+        revision: 1,
+        docket: "D-42".into(),
+        spec,
+        project: crate::scheduler::ProjectKey("repo:acme/api".into()),
+        queue_seq: 1,
+        waited_ms: 0,
+        origin: None,
+        lineage_home: None,
+        needs: ["inputs.v1".to_string(), "results.v1".to_string()].into(),
+        declined: Vec::new(),
+        writer_key: None,
+    };
+    let snap = crate::scheduler::Snapshot { workers: vec![cand0], ..Default::default() };
+    let planned = crate::scheduler::plan(&snap, std::slice::from_ref(&demand), &crate::scheduler::Fair::default());
+    assert!(planned.offers.is_empty(), "minor-0 worker must not be offered a minor-1 role");
+    assert_eq!(planned.waits.len(), 1);
+    assert_eq!(planned.waits[0].code, ReasonCode::MissingFeature);
+
+    // 2. r1-S3: register at minor 1 with `inputs.v1` only (NO `lineages.v1`):
+    // `ReleaseLineage` is still refused because gating is by feature, not minor.
+    r.minor_min = 0;
+    r.minor_max = 1;
+    r.cursors.commands_acked = 1;
+    caps.features.insert("inputs.v1".into());
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1_partial: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w1_partial.header.minor, 1);
+    assert!(!w1_partial.features.contains("lineages.v1"));
+    {
+        let core = shared.lock();
+        let err = cs::outbox_push(
+            core.store.conn(),
+            &principal,
+            Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            &at,
+        )
+        .unwrap_err();
+        assert!(matches!(err, cs::OutboxError::UnsupportedFeature { feature: "lineages.v1", .. }));
+    }
+
+    // 3. Register at minor 1 with all minor-1 features: ReleaseLineage (seq 2) and Inspect (seq 3) queue.
+    for f in wire::MINOR_1_FEATURES {
+        caps.features.insert(f.into());
+    }
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w1.header.minor, 1);
+    let rel_cmd = {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let rel = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap();
+        let ins = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+        assert_eq!((rel.cmd_seq, ins.cmd_seq), (2, 3));
+        rel
+    };
+
+    // 4. V19 + P4: before acking seq 2 or 3, the worker rolls back to minor 0 and re-registers.
+    // Register rewrites seq 2 in place as minor-0 ReleaseOffer (same cmd_seq and command_id, still pending),
+    // marks it superseded = "feature" with original body queryable, and exchange sends BOTH seq 2 and seq 3.
+    r.minor_max = 0;
+    caps.features = ["activation.exec_gate".to_string()].into();
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w_back: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w_back.header.minor, 0);
+
+    // Producer helper sees the superseded ReleaseLineage.
+    {
+        let core = shared.lock();
+        let sup = cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap();
+        assert_eq!(sup.len(), 1);
+        assert_eq!((sup[0].cmd_seq, sup[0].command), (2, rel_cmd.command));
+        assert!(matches!(sup[0].original.body, Command::ReleaseLineage(ref x) if x.lineage == "build:D-40" && x.generation == 1));
+    }
+
+    // Exchange on minor 0 delivers both seq 2 (ReleaseOffer no-op) and seq 3 (Inspect) with no hole.
+    let ex_back = ExchangeRequest { header: w_back.header.clone(), ack_commands: 1, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_back).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp_back: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp_back.commands.len(), 2);
+    assert_eq!((resp_back.commands[0].cmd_seq, resp_back.commands[0].command), (2, rel_cmd.command));
+    assert!(matches!(resp_back.commands[0].body, Command::ReleaseOffer(_)));
+    assert_eq!(resp_back.commands[1].cmd_seq, 3);
+    assert!(matches!(resp_back.commands[1].body, Command::Inspect(_)));
+
+    // P4 proof: a worker journal applying seq 1, 2 (rewritten ReleaseOffer), 3 advances ack_commands to 3 (no hole!).
+    let jdir = crate::worker::journal::temp_dir("v19-p4");
+    let (mut j, _) = crate::worker::journal::Journal::open(&jdir.0).unwrap();
+    j.tx(|t| {
+        t.put_command(w_back.header.control, &resp0.commands[0], "accepted")?;
+        t.put_command(w_back.header.control, &resp_back.commands[0], "accepted")?;
+        t.put_command(w_back.header.control, &resp_back.commands[1], "accepted")
+    })
+    .unwrap();
+    assert_eq!(j.commands_acked(w_back.header.control).unwrap(), 3, "V19: worker acks past rewritten row and later commands");
+
+    // Exchange with ack_commands = 3 clears exec_outbox pending rows.
+    let ex_ack = ExchangeRequest { header: w_back.header.clone(), ack_commands: 3, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_ack).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp_ack: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(resp_ack.commands.is_empty());
+    {
+        let core = shared.lock();
+        assert!(cs::outbox_pending(core.store.conn(), &principal).unwrap().is_empty());
+        assert!(cs::clear_superseded_outbox(core.store.conn(), &principal, 2).unwrap());
+        assert!(cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
+    }
 }
 
 /// §10.2 (S4): Welcome is signed over its lines and every exchange reply
@@ -551,7 +778,7 @@ async fn blobs_are_only_what_its_prepare_named() {
         let core = shared.lock();
         let input = wire::InputRef { digest: d.clone(), bytes: bytes.len() as u64, name: "a.png".into(), purpose: "image".into() };
         let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
-        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000 });
+        let body = Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None });
         cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Run, Some(me), None, body, &crate::time::now_ms()).unwrap();
     }
     let (status, _, got) = send(&shared, c.request("GET", &q, b"")).await;
@@ -578,4 +805,205 @@ async fn the_tailnet_listener_takes_a_worker_without_a_login_but_checks_its_host
     assert_eq!(tailnet.clone().oneshot(req).await.unwrap().status(), StatusCode::MISDIRECTED_REQUEST, "the host check stays");
     let owner = axum::http::Request::builder().uri("/api/v1/workers").header("host", "studio.tail1.ts.net:7500").body(Body::empty()).unwrap();
     assert_eq!(tailnet.oneshot(owner).await.unwrap().status(), StatusCode::FORBIDDEN, "the owner's routes still need the owner");
+}
+
+/// r2-SF1 (probes Q3, Q4): when Register supersedes a pending `Prepare`
+/// (with `checkpoint`) because `checkpoints.v1` was lost, the rewritten
+/// `ReleaseOffer` names `p.offer` (not nil) so the worker releases its
+/// reservation and sends `Declined`, ending the attempt (A3) and requeuing the
+/// run; a superseded command with no offer (`ReleaseLineage`) still uses nil.
+#[tokio::test]
+async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_requeues() {
+    use crate::execution::journal::ReservationState;
+    use crate::worker::journal::Reservation;
+
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let principal = cs::worker_principal(c.worker);
+    let boot = BootId(cs::new_id());
+
+    // Register at minor 1 with all minor-1 features.
+    let mut r = c.register_body(boot, "host-mbp");
+    r.minor_max = 1;
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    for f in wire::MINOR_1_FEATURES {
+        caps.features.insert(f.into());
+    }
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+
+    // Place a pinned run and advance it to Reserved via Reserved event.
+    let me = pinned(&shared, c.worker);
+    let offer = cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    let offer_seq = cs::outbox_pending(shared.lock().store.conn(), &principal).unwrap()[0].cmd_seq;
+    let reserved_bytes = serde_json::to_string(&EventBody::Reserved { offer, workspace: None }).unwrap();
+    let reserved_ev = WireEvent {
+        stream: Stream::Attempt { attempt: me },
+        seq: 1,
+        event: EventId(cs::new_id()),
+        lane: Lane::Run,
+        digest: Digest::of(reserved_bytes.as_bytes()),
+        bytes: reserved_bytes,
+    };
+    let ex_res = ExchangeRequest { header: w1.header.clone(), ack_commands: offer_seq, events: vec![reserved_ev], inventory: None, wait_ms: 0 };
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_res).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Reserved);
+
+    // Real worker holds the reservation for `offer`.
+    let wdir = crate::worker::journal::temp_dir("r2-sf1");
+    let settings = crate::worker::Settings::new("/bin/wh".into(), wdir.0.join("w.sock"));
+    let worker = crate::worker::Worker::open(
+        &wdir.0.join("worker"),
+        settings,
+        std::sync::Arc::new(crate::worker::observe::Later::default()),
+        crate::worker::rex::RexAdapter::open(Default::default()),
+    )
+    .unwrap();
+    worker
+        .tx(|t| {
+            t.reserve(&Reservation { offer, control: c.control, attempt: me, slots: 1, workspace: None, boot, lease_until_mono_ms: u64::MAX / 2, state: ReservationState::Held })?
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Queue a Prepare { checkpoint: Some(..) } (needs checkpoints.v1) and a ReleaseLineage (needs lineages.v1).
+    let at = crate::time::now_ms();
+    let (prep_seq, rel_seq) = {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let p = cs::outbox_push(
+            conn,
+            &principal,
+            Lane::Run,
+            Some(me),
+            Some(2),
+            Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![], lease_ms: 1000, checkpoint: Some(Digest::of(b"cp")) }),
+            &at,
+        )
+        .unwrap();
+        let rl = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap();
+        (p.cmd_seq, rl.cmd_seq)
+    };
+
+    // Rollback to minor 0 and re-register with the worker's live reservation in inventory.
+    r.minor_max = 0;
+    caps.features = ["activation.exec_gate".to_string()].into();
+    r.capabilities = Some(caps);
+    r.cursors.commands_acked = prep_seq - 1;
+    r.inventory.reservations = worker.inventory(c.control).unwrap().reservations;
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
+
+    // Fetch the rewritten commands via exchange.
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: prep_seq - 1, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    let prep_cmd = resp.commands.iter().find(|cmd| cmd.cmd_seq == prep_seq).expect("rewritten Prepare");
+    let rel_cmd = resp.commands.iter().find(|cmd| cmd.cmd_seq == rel_seq).expect("rewritten ReleaseLineage");
+
+    // Superseded Prepare carries the REAL offer; superseded ReleaseLineage carries nil.
+    let Command::ReleaseOffer(ro_prep) = &prep_cmd.body else { panic!("expected ReleaseOffer for Prepare, got {:?}", prep_cmd.body) };
+    assert_eq!(ro_prep.offer, offer, "r2-SF1: superseded Prepare must name its real offer");
+    assert_eq!(ro_prep.attempt, me);
+    let Command::ReleaseOffer(ro_rel) = &rel_cmd.body else { panic!("expected ReleaseOffer for ReleaseLineage, got {:?}", rel_cmd.body) };
+    assert_eq!(ro_rel.offer, crate::execution::ids::OfferId(crate::execution::ids::Id128::from_bytes([0; 16])), "command with no offer still uses nil");
+
+    // Apply both rewritten commands on the worker: reservation is released and Declined is journaled.
+    worker.apply(c.control, prep_cmd).await.unwrap();
+    worker.apply(c.control, rel_cmd).await.unwrap();
+    let res_after = worker.read(|t| t.reservation(offer)).unwrap().unwrap();
+    assert_eq!(res_after.state, ReservationState::Released, "worker must release the reservation");
+    let mut declined = worker.journal(|j| j.unacked(c.control)).unwrap();
+    assert_eq!(declined.len(), 1, "worker must emit Declined for the released reservation");
+    // Bump stream seq to 2 (seq 1 was Reserved above).
+    declined[0].seq = 2;
+
+    // Send Declined to the control plane: A3 ends the attempt NotStarted and R4 requeues the run.
+    let ex_dec = ExchangeRequest { header: w0.header.clone(), ack_commands: rel_seq, events: declined, inventory: None, wait_ms: 0 };
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dec).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let core = shared.lock();
+    let conn = core.store.conn();
+    let att = cs::attempt(conn, me).unwrap().unwrap();
+    let run = cs::run(conn, me.run).unwrap().unwrap();
+    assert_eq!(att.phase, AttemptPhase::Ended);
+    assert_eq!(att.outcome, Some(crate::execution::codes::Outcome::NotStarted));
+    assert_eq!(run.status, crate::execution::state::RunStatus::Queued, "attempt ended via A3 and run requeued");
+    assert_eq!(run.requeues, 1);
+}
+
+/// r2-nits: `principal_features` fallback filters by the control plane's
+/// `FEATURES`, and `worker_api::register` keeps `features` when `capabilities`
+/// is `None` (just as `capabilities` is kept), without superseding pending rows.
+#[tokio::test]
+async fn r2_nit2_principal_features_fallback_and_register_none_capabilities() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let principal = cs::worker_principal(c.worker);
+    let base_caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+
+    // Fallback when exec_workers.features IS NULL must intersect with FEATURES.
+    {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let mut raw_caps = base_caps.clone();
+        raw_caps.features = ["activation.exec_gate", "lineages.v1", "bogus.v1"].into_iter().map(String::from).collect();
+        conn.execute(
+            "UPDATE exec_workers SET minor = 1, features = NULL, capabilities = ?2 WHERE worker_id = ?1",
+            rusqlite::params![c.worker.hex(), serde_json::to_string(&raw_caps).unwrap()],
+        )
+        .unwrap();
+        let pf = cs::principal_features(conn, &principal).unwrap();
+        assert!(pf.contains("activation.exec_gate"));
+        assert!(pf.contains("lineages.v1"));
+        assert!(!pf.contains("bogus.v1"), "fallback must filter by control plane FEATURES");
+    }
+
+    // Register at minor 1 with capabilities: Some(..), then push ReleaseLineage.
+    let boot = BootId(cs::new_id());
+    let mut r1 = c.register_body(boot, "host-mbp");
+    r1.minor_max = wire::PROTOCOL_MINOR;
+    let mut caps = base_caps;
+    caps.features = FEATURES.iter().map(|s| (*s).to_string()).collect();
+    r1.capabilities = Some(caps);
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r1).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert!(w1.features.contains("lineages.v1"));
+    {
+        let core = shared.lock();
+        cs::outbox_push(
+            core.store.conn(),
+            &principal,
+            Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            &crate::time::now_ms(),
+        )
+        .unwrap();
+    }
+
+    // Re-register at minor 1 with capabilities: None -> features kept, outbox NOT superseded.
+    let mut r_none = c.register_body(boot, "host-mbp");
+    r_none.minor_max = wire::PROTOCOL_MINOR;
+    r_none.capabilities = None;
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r_none).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w_none: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w_none.features, w1.features, "Register with capabilities: None must preserve negotiated features");
+    let core = shared.lock();
+    let conn = core.store.conn();
+    assert_eq!(cs::principal_features(conn, &principal).unwrap(), w1.features);
+    assert!(
+        cs::outbox_superseded(conn, &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty(),
+        "capabilities: None must not supersede pending commands for already-negotiated features"
+    );
 }

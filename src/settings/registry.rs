@@ -117,6 +117,7 @@ static KIND_DIR: Kind = Kind::Path { dir: true };
 
 const RUNTIMES: &[&str] = &["rex", "herdr"];
 const REX_BACKENDS: &[&str] = &["cli", "auto", "api"];
+const PUBLISHER_MODES: &[&str] = &["on", "hold"];
 const UPDATE_MODES: &[&str] = &["merge", "rebase"];
 const PLAN_MODES: &[&str] = &["full", "summary", "off"];
 const POST_OVERRIDES: &[&str] = &["config", "ask", "auto"];
@@ -379,6 +380,43 @@ pub const REGISTRY: &[Setting] = &[
         default: None,
         label: "Studio control plane",
         help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    // ---- Fleet v2's publisher and lineages (docs/fleet-v2.md §28.5, M4) ----
+    Setting {
+        key: "execution.publisher",
+        store: Store::Settings,
+        kind: Kind::Choice(PUBLISHER_MODES),
+        default: Some("\"on\""),
+        label: "Outward publisher",
+        help: "Whether the control plane's publisher sends authorized GitHub effects (on) or holds them while lookups keep running (hold) (docs/fleet-v2.md §25.6).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.blob_grace",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 60, max_s: 86_400 },
+        default: Some("600"),
+        label: "Upload grace after attempt end",
+        help: "How long a worker may still upload an ended attempt's outputs and checkpoint blobs, in seconds (docs/fleet-v2.md §26.5).",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.lineage_auto_move",
+        store: Store::Settings,
+        kind: Kind::Duration { min_s: 300, max_s: 86_400 },
+        default: Some("1800"),
+        label: "Move a Build lineage automatically after",
+        help: "How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds (docs/fleet-v2.md §26.5).",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -817,6 +855,30 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
+    Setting {
+        key: "build.repos.*.placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: Some("\"auto\""),
+        label: "Build placement",
+        help: "Where Build places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.repos.*.requires",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Build worker requirements",
+        help: "Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos (docs/fleet-v2.md §26.2).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
     // ---- Review ----
     Setting {
         key: "review.enabled",
@@ -1174,6 +1236,30 @@ pub const REGISTRY: &[Setting] = &[
         label: "Repo check guide",
         help: "Per-repo checker guide slot: path, inline text, or false to disable.",
         section: "Guides",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: Some("\"auto\""),
+        label: "Review placement",
+        help: "Where Review places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2).",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.requires",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Review worker requirements",
+        help: "Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos (docs/fleet-v2.md §26.2).",
+        section: "Review",
         access: Access::Edit,
         restart: false,
         env: None,
@@ -2851,6 +2937,12 @@ pub struct ExecutionSettings {
     /// Never less than `events_keep_ms`.
     pub events_drop_ms: u64,
     pub changes_keep_ms: u64,
+    /// M4 (§28.5): true when `execution.publisher` is `"on"`, false when `"hold"`.
+    pub publisher_on: bool,
+    /// M4 (§28.5): `execution.blob_grace`, in milliseconds.
+    pub blob_grace_ms: u64,
+    /// M4 (§28.5): `execution.lineage_auto_move`, in milliseconds.
+    pub lineage_auto_move_ms: u64,
 }
 
 /// `ExecutionSettings` from what Settings set.
@@ -2900,6 +2992,9 @@ pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
         events_keep_ms,
         events_drop_ms: ms("execution.events_drop").max(events_keep_ms),
         changes_keep_ms: ms("execution.changes_keep"),
+        publisher_on: value("execution.publisher").as_str() != Some("hold"),
+        blob_grace_ms: ms("execution.blob_grace"),
+        lineage_auto_move_ms: ms("execution.lineage_auto_move"),
     }
 }
 
@@ -3200,8 +3295,25 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },
+        (k, Some(p)) if (k.starts_with("build.repos.") || k.starts_with("review.repos.")) && k.ends_with(".placement") && !placement_setting_ok(p) => {
+            bad(format!("{p:?} isn't a placement: use auto, pool:<name>, or pin:<label>"))
+        }
         _ => Ok(()),
     }
+}
+
+/// A per-repo `placement` setting (§26.2, §28.5): `auto`, `pool:<name>`, or `pin:<label>`.
+pub fn placement_setting_ok(p: &str) -> bool {
+    if p == "auto" {
+        return true;
+    }
+    if let Some(pool) = p.strip_prefix("pool:") {
+        return !pool.is_empty() && !pool.chars().any(|c| c.is_whitespace() || c.is_control());
+    }
+    if let Some(label) = p.strip_prefix("pin:") {
+        return !label.is_empty() && !label.chars().any(|c| c.is_whitespace() || c.is_control());
+    }
+    false
 }
 
 /// `execution.control` as it's compared with a worker's pins: an http or
@@ -3650,6 +3762,9 @@ mod tests {
                 events_keep_ms: 604_800_000,
                 events_drop_ms: 2_592_000_000,
                 changes_keep_ms: 604_800_000,
+                publisher_on: true,
+                blob_grace_ms: 600_000,
+                lineage_auto_move_ms: 1_800_000,
             },
             "§18.13's defaults; §18.2's Tuning and §20.1 read the same numbers"
         );
@@ -3685,6 +3800,50 @@ mod tests {
             assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
         }
         assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"cli\""), "§22.3: cli until the hardware qualification (M3-C r1)");
+    }
+
+    #[test]
+    fn m4_settings_validate_and_read_with_their_defaults() {
+        let d = execution_settings_from(&json!({}));
+        assert!(d.publisher_on);
+        assert_eq!(d.blob_grace_ms, 600_000);
+        assert_eq!(d.lineage_auto_move_ms, 1_800_000);
+
+        let held = execution_settings_from(&json!({
+            "execution": { "publisher": "hold", "blob_grace": 120, "lineage_auto_move": 900 }
+        }));
+        assert!(!held.publisher_on);
+        assert_eq!(held.blob_grace_ms, 120_000);
+        assert_eq!(held.lineage_auto_move_ms, 900_000);
+
+        for key in [
+            "execution.publisher",
+            "execution.blob_grace",
+            "execution.lineage_auto_move",
+            "build.repos.*.placement",
+            "build.repos.*.requires",
+            "review.repos.*.placement",
+            "review.repos.*.requires",
+        ] {
+            assert!(REGISTRY.iter().any(|s| s.key == key), "{key} missing");
+        }
+        assert!(find("build.repos.acme/api.placement").is_some());
+        assert!(find("build.repos.acme/api.requires").is_some());
+        assert!(find("review.repos.acme/api.placement").is_some());
+        assert!(find("review.repos.acme/api.requires").is_some());
+
+        for ok in ["auto", "pool:mac", "pool:yard:rex-claude", "pin:mbp"] {
+            assert!(check_value("build.repos.acme/api.placement", &json!(ok)).is_ok(), "{ok}");
+            assert!(check_value("review.repos.acme/api.placement", &json!(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["", "manual", "pool:", "pin:", "pin:has space"] {
+            assert!(check_value("build.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
+            assert!(check_value("review.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
+        }
+        // r1: lineage_auto_move minimum is 300 s (longer than withdraw_after's default).
+        let (auto_move, _) = find("execution.lineage_auto_move").unwrap();
+        assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(299)).is_err());
+        assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(300)).is_ok());
     }
 
     #[test]

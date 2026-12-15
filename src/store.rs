@@ -668,6 +668,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::control::store::migrate_m3(conn, &crate::time::now_ms())?;
     // Compaction's index (§21.6, M3-D r1), after it: a rebuild there drops it.
     crate::control::compact::migrate(conn)?;
+    // M4's columns, tables, engine backfill and triggers (docs/fleet-v2.md §25.7, §26.10, §21.7).
+    crate::control::store::migrate_m4(conn, &crate::time::now_ms())?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;

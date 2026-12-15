@@ -161,7 +161,7 @@ macro_rules! ids { ($($n:ident),*) => { $(
     pub struct $n(pub Id128);
 )* } }
 ids!(RunId, BindingId, RequestId, WorkerId, ProviderId, OfferId, CommandId, EventId,
-     ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId);
+     ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId, EffectId);
 
 /// One attempt of one run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -462,6 +462,20 @@ pub struct RunState {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptState>,         // oldest first, all of them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultView>,            // (M4) admitted results (§26.6, §28.2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_requested_at: Option<String>, // (M4) a controller's finish (§26.2, §28.2)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultView {
+    pub attempt: AttemptRef,
+    pub name: String,
+    pub version: u32,
+    pub marker: String,
+    pub files: Vec<FileRef>,
+    pub at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -636,6 +650,11 @@ pub enum ReasonCode {
     RepoCached, Origin, MostFree, HoldsLineage,
     // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
     BelowFloor,
+    // M4: results, workspaces and effects (§25, §26)
+    ResultMissing, ResultConflict, CheckpointIncomplete, CheckpointMismatch, LineageBusy, BundleFailed,
+    InvalidInput, HeadMoved, DraftChanged, NewerVersion, StoodDown, BranchMoved, PrClosed, BundleBad,
+    ParentFailed, ProviderRefused, LookupNeeded, PublisherRestarted, Restored, Resolved, Finished,
+    Retried,
     #[serde(other)]
     Other,
 }
@@ -924,12 +943,12 @@ pub enum CodeSource {
     LocalClone { repo: String },
     /// A verified bundle from the control plane's blob store. The only source
     /// for `TrustClass::Sandbox`. Fetched with GET /worker/v1/blobs/{digest}.
-    Bundle { digest: Digest, bytes: u64, refs: BTreeMap<String, GitOid> },
+    Bundle { digest: Digest, bytes: u64, refs: BTreeMap<String, GitOid>, #[serde(default, skip_serializing_if = "Option::is_none")] base: Option<GitOid> },
 }
 
 /// [Yard 7] Commits a worker hands back. The control plane's publisher pushes them;
 /// no worker holds provider (GitHub) credentials.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReturnBundle {
     pub digest: Digest,
     pub bytes: u64,
@@ -1166,7 +1185,7 @@ Semantics are in §10. Every message is JSON over HTTPS. One endpoint carries st
 
 ```rust
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
 
 /// Who sends a message to the control plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1347,6 +1366,11 @@ pub enum Command {
     ReleaseSandbox(ReleaseSandbox),
     // round 2 (B1)
     Settle(Settle),
+    // M4, protocol minor 1 (§28.1)
+    Refresh(Refresh),
+    RunChecks(RunChecks),
+    ReleaseLineage(ReleaseLineage),
+    Finish(Finish),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1372,6 +1396,8 @@ pub struct Prepare {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputRef>,                // images and files to materialize
     pub lease_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1462,7 +1488,7 @@ pub enum EventBody {
     Reserved { offer: OfferId, #[serde(default, skip_serializing_if = "Option::is_none")] workspace: Option<WorkspaceKey> },
     Declined { offer: OfferId, reason: ReasonCode, permanent: bool },
     Preparing { lease_ms: u32 },
-    Prepared { cwd: String, #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<GitOid> },
+    Prepared { cwd: String, #[serde(default, skip_serializing_if = "Option::is_none")] head: Option<GitOid>, #[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest> },
     PrepareFailed { reason: ReasonCode, permanent: bool, detail: String },
     Bound { binding: Binding },               // created, identity known (CreateOutcome::Created)
     NotCreated { binding: BindingId, why: String },
@@ -1493,6 +1519,11 @@ pub enum EventBody {
     SandboxSuspended { sandbox: String },
     SandboxResumed { sandbox: String },
     SandboxGone { sandbox: String, volume_kept: bool },
+    // M4, protocol minor 1 (§28.1)
+    ResultReady { name: String, version: u32, marker: String, files: Vec<FileRef>, #[serde(default, skip_serializing_if = "Option::is_none")] bundle: Option<ReturnBundle> },
+    CheckpointReady { checkpoint: Digest },
+    Refreshed { head: GitOid },
+    ChecksReported { lineage: String, generation: u32, head: GitOid, dirty: bool, reports: Vec<CheckReport>, #[serde(default, skip_serializing_if = "Option::is_none")] refused: Option<ReasonCode> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1596,7 +1627,7 @@ pub struct Settle {
 
 ## 4. State machine
 
-**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 49 ids in all, 3 begins and 46 step edges, in 49 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r, §27.1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
+**The edge model (V7).** `transition.rs` holds §4.2's table as data, `pub const EDGES: &[Row]`, one `Row` per table row, in the table's order. An edge's key is `(phase, event, actor, guard)`: a row stands for every phase in its From column with every `(event, actor)` pair in its On column, under its one guard. Each edge has its own `Edge` id, its `#`. A12, A20 and A29 take two rows each, one per guard. A1, A30 and A32 create an attempt (`BEGINS`, `begin`), so they're not rows: 50 ids in all, 3 begins and 47 step edges, in 50 rows (V10 added A31s, A31ns and A31us; V11 split A20 and added A20u; V13 added A8s; V14d added A21u; M3 added A3w and A6r; M4 added A3b, §27.1, r1). The guard is a named, pure predicate over the attempt (`Attempt`) and the event (`Event`, which carries the few facts a guard reads); §4.5 lists every guard with its definition. A row's target is a phase, `Same` (a loop: the phase doesn't change), or `Prior` (the phase before Unknown, kept on the attempt as `exec_attempts.prior_phase`).
 
 `step()` takes the rows whose From holds the attempt's phase and whose On holds the event's kind and the actor, and evaluates their guards in the table's order. Exactly one must pass. None passing is refused `no_edge`; two passing is refused `ambiguous_edge`. A refused worker event is stored with `exec_events.disposition = 'refused'` and that reason, and logged; it never changes state. A refused action of the control plane's own (a reconcile, a stall, an owner's command) changes nothing; a command's caller gets its error (§9). The generated test walks every `(phase, event, actor)` with every value of the facts the guards read: each row's keys succeed with its target exactly when its guard holds, everything else is refused `no_edge`, and no two rows' guards ever pass for one input, so `ambiguous_edge` is unreachable. `begin` has its own test.
 
@@ -1680,6 +1711,7 @@ pub enum Event {
     Adopted,                                         // V1: the tracker adopted a basic attempt's pane by its label
     Stalled,                                         // V8: a stall the reconciliation couldn't settle
     Withdraw,                                        // M3, A3w: the scheduler takes back an offer no Bind was issued for (§18.8)
+    SourceFailed,                                    // M4, A3b: the control plane couldn't make the attempt's bundle before Prepare (§26.4)
 }
 
 /// An event's kind, without its facts: what a row matches on. Serialized in
@@ -1693,7 +1725,7 @@ pub enum On {
     CapacityReserved, CapacityDeclined, SandboxSuspended,
     Activate, Cancel, Release, SessionStart, Void, NewBoot, Revoked, Reconcile, Conflict,
     Resolve, Supersede, MarkLost, BasicCreated, BasicNotCreated, BasicUnknown, Adopted, Stalled,
-    Withdraw, // M3 (§27.1)
+    Withdraw, SourceFailed, // M3, M4 (§27.1)
 }
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
@@ -1743,6 +1775,7 @@ pub enum Edge {
     A19t, A20, A20u, A20a, A20b, A21, A21u, A22, A23, A23a, A24, A25, A26, A27, A28, A29, A30, A31, A31n,
     A31u, A31a, A31s, A31ns, A31us, A32, A33, // V10: A31s, A31ns, A31us; V11: A20u; V13: A8s; V14d: A21u
     A3w, A6r,                                 // M3 (§27.1)
+    A3b,                                      // M4 (§27.1)
 }
 
 /// Where a row goes.
@@ -1873,7 +1906,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A17w | Suspended → Waiting | `woken` (Worker) | `agent_waiting`: the woken binding's agent waits on a person, by the inventory's program status (V7). Checked first: as A17: inventory showing the binding live, same block and correlation. | Control tx: phase; slot charged again. Record: `run resumed`. |
 | A18 | Running, Waiting or Suspended → Finishing | `finishing` (Worker) | `remote` (B1). Checked first: the process ended. | Control tx: phase. |
 | A19 | Running, Waiting, Finishing or Unknown → Ended (`exited`, `completed`, `failed`: the receipt's) | `ended` (Worker) | `remote` (B1). From Unknown too, on a verified receipt (N2). Checked first: the receipt verifies under the worker's key, names this attempt and generation, and `events_through` is contiguous. An `ExecFailed` comes with a receipt saying `failed`, `exec_failed` (N10). `completed` needs the role's required outputs (M4). | Control tx: binding `released`; allocations released by the receipt's `workspace`; `exec_receipts` `admitted`; run `ended` (R6). Record: `release`, then `run ended` (receipt as a blob), then today's status rule (`agents::release_as`: the last agent on an ordinary docket sets it done). |
-| A19t | Running, Waiting, Suspended, Stopping or Unknown → Ended (`exited`; `canceled` when `desired = cancel`; `failed` on an exec failure) | `release` (Tracker) | `tracker_owned`: an embedded, basic or attached attempt (B1). Checked first: the tracker's `Grace` is over (the mirror showed the pane `Seen::Gone` for the whole grace, M0), or a hook, `wh leave`, `wh join` or `agents::settle` released the pane (§7.3), or a cancel with `keep_pane` (N3), or the wrapper's `{ok: false}` exec report (`failed`, `exec_failed`, N10). From Quarantined there's no row: it's refused `no_edge` and stored; the tracker logs it, and its `release` stays on the record (note). | One `Core::commit`, as the release: binding `released`; allocations released; `exec_receipts` `admitted` with an `observed_exit` receipt: the worker key signs it through `worker::ReceiptSigner` for an embedded attempt, the control plane's `exec-control` key for a basic one (`control_observed`, N7), and an attached one has none (note: an embedded attempt has no worker receipt); run `ended` (R6); outbox `Settle` for a dispatched attempt (attached and basic ones hold nothing at a worker). Record: `release`, then `run ended`, then `agents::release_as`'s status rule. |
+| A19t | Running, Waiting, Suspended, Stopping or Unknown → Ended (`exited`; `canceled` when `desired = cancel`; `failed` on an exec failure; `completed` when every required result is admitted, §27.3) | `release` (Tracker) | `tracker_owned`: an embedded, basic or attached attempt (B1). Checked first: the tracker's `Grace` is over (the mirror showed the pane `Seen::Gone` for the whole grace, M0), or a hook, `wh leave`, `wh join` or `agents::settle` released the pane (§7.3), or a cancel with `keep_pane` (N3), or the wrapper's `{ok: false}` exec report (`failed`, `exec_failed`, N10). From Quarantined there's no row: it's refused `no_edge` and stored; the tracker logs it, and its `release` stays on the record (note). | One `Core::commit`, as the release: binding `released`; allocations released; `exec_receipts` `admitted` with an `observed_exit` receipt: the worker key signs it through `worker::ReceiptSigner` for an embedded attempt, the control plane's `exec-control` key for a basic one (`control_observed`, N7), and an attached one has none (note: an embedded attempt has no worker receipt); run `ended` (R6); outbox `Settle` for a dispatched attempt (attached and basic ones hold nothing at a worker). Record: `release`, then `run ended`, then `agents::release_as`'s status rule. |
 | A20 | Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended or Finishing → Stopping | `cancel` (Owner, Controller) | `always`. The cancel commits first (§4.4). A cancel of a run already at `desired = cancel` is a no-op (200) in every phase (V11); one with `close_pane` of a basic or attached attempt in Stopping whose binding is `live` with a block issues its close again (V11). Quarantined is resolved by A27 or A28. A tracker-owned attempt cancelled with `keep_pane` doesn't take this row: the cancel's commit runs `release_only` and A19t (`canceled`) at once, then queues `Settle`; the interrupt runs after the commit (N3). An attached or basic run with `close_pane` goes to Stopping and the control plane closes the pane after the commit; the tracker then ends it (A19t, N3). | Control tx: run `desired = cancel`, rev +1; no Activate issued after this; outbox Cancel on the control lane; `prior_phase` cleared. Record: `run cancel-requested`. |
 | A20 | Unknown → Stopping (V11) | `cancel` (Owner, Controller) | `not_basic` (V11). Checked first: as the row above. | As the row above. |
 | A20u | Unknown → `Same` (V11) | `cancel` (Owner, Controller) | `basic` (V11). A basic attempt whose create's outcome is unknown has no worker to stop and no pane known: it keeps its phase. If its pane turns up, A31a adopts it and the control plane closes it after the commit (V10), and the tracker ends it `canceled`; if it never does, A33 quarantines it after `unknown_stall`. | Control tx: run `desired = cancel`, rev +1; no outbox command (a basic attempt has no worker). Record: `run cancel-requested`. |
@@ -1903,6 +1936,7 @@ pub fn step(a: &Attempt, event: &Event, actor: Actor) -> Result<Step, Refused> {
 | A33 | Starting, Unknown or Stopping → Quarantined | `stalled` (Control) | `always` (V8, V11). Checked first: the attempt made no admitted progress in Starting or Stopping for `starting_stall`, or stayed Unknown for `unknown_stall`, and the §8.6 pass for this one attempt didn't settle it (§4.6). | Control tx: phase, reason `stalled`, `prior_phase` cleared; its slot and workspace stay charged (I07). Record: `run quarantined` with reason `stalled`, and `was: "stopping"` from Stopping (V11). After the commit: the owner's attention item (§4.6). |
 | A3w | Offered, Reserved, Preparing or Stopping → Ended (`not_started`; `canceled` from Stopping) (M3; Stopping: M3r1-S8; unacked Offer: V18) | `withdraw` (Scheduler) | `dispatched`. Checked first (§18.8): no `Bind` was ever issued for the attempt (no `exec_bindings` row, no `bind` in `exec_outbox`), so nothing was created; its worker's time since its last exchange (or since this control plane's boot, if none since) is at least `stale_after + withdraw_after` (the control plane's monotonic clock, M3r1-S9), or it's `draining`, `quarantined` or `revoked`, or (V18) the attempt is still `Offered`, its `offer` row in `exec_outbox` is still `pending`, and no new Register or Exchange request has arrived from the worker since that row was queued (or since this boot) for at least `execution.offer_unacked_after`; from Offered, Reserved or Preparing, the run's placement isn't a `pin` to it. | Control tx: allocations released; the attempt's pending `offer` and `prepare` rows in `exec_outbox` rewritten in place as its `ReleaseOffer {offer, attempt}`, still pending (M3r1-S9d, V16), or, with none pending, an outbox `ReleaseOffer` to its worker for when it's back. Not started: the run requeued (R4) with reason `withdrawn`, uncounted, keeping `queue_seq` and `queued_at` (§27.2). Canceled: R6 ends the run `canceled`; record `run ended`. |
 | A6r | Reserved → Ended (`not_started`) (M3) | `prepare_failed` (Worker) | `dispatched`. Checked first: nothing was created. A `PrepareFailed` the worker sends before any `Preparing`, from checking the `Prepare` alone: a folder's missing path, M3's `no_source` or `unsupported_mode`, M4's `invalid_input` (§26.3). Anything that fails once preparing has begun (a bundle that won't fetch, a restore that doesn't match) is A6 from Preparing (r2 notes). It closes contracts round 4's gap: A6 left only Preparing. | As A6: journal lock and reservation released; allocations released; requeue by §27.2. |
+| A3b | Offered or Reserved → Ended (`not_started`) (M4, M4r1 notes) | `source_failed` (Control) | `dispatched`. Checked first: the control plane couldn't make the attempt's bundle (`control::bundles::make` failed); no `Prepare` was sent. | Control tx: allocations released; outbox `ReleaseOffer`; run requeued (R4), counted, reason `bundle_failed`. Record: none. |
 
 Creating an attempt isn't a step: `transition::begin(kind) -> &Begin` gives its edge, the one actor that may make it, and its first phase (Offered for a host or pool, Starting for a basic placement, Running for an attached one), and "none" is never an `AttemptPhase` (N6, M1-A r1). The generated `step()` test walks every row here, A17w, A19t, A23a, A31a, A31n, A31u, A33, A3w and A6r included, with their actors and guards (V7); `begin` has its own test (S3, N6).
 
@@ -1921,6 +1955,10 @@ Every key not in this table is refused `no_edge` (V7). In particular: nothing le
 | `SandboxGone` | provider | A22 for the attempts bound to it when the volume is gone; with `volume_kept`, the observation only. |
 | any event for an attempt that isn't its run's current one | attempt | Stored `late`; never advances anything (§10.5). |
 | `ExecFailed` | attempt | Remote only: informational; the worker's `Ended` with a `failed` receipt ends the attempt (A19, N10). |
+| `ResultReady` | attempt | `control::results::admit`: checks blobs and admits the result version into `exec_results` (§26.6, M4). |
+| `CheckpointReady` | attempt | `control::checkpoints::take`: records `exec_checkpoints` pending and schedules verification (§26.5, M4). |
+| `Refreshed` | attempt | Review's refresh handler: delivers the delta to the reviewer's binding (§26.8, M4). |
+| `ChecksReported` | principal | `control::checks::take`: writes `observed` `check-report` entries and triggers the repeat (§26.7, M4). |
 
 A transition event that the table refuses is stored with disposition `refused` and its reason (`no_edge`, `ambiguous_edge`, or the failed check's, V7), logged, and the stream's cursor moves past it: the worker never resends it forever, and nothing changes. Only a database error stops a batch. When an attempt is Unknown and new evidence for it arrives (an event, an inventory, a tracker observation), its reconciliation runs again (N2).
 
@@ -2055,7 +2093,7 @@ Each guard reads only the `Attempt` and the `Event` (`Guard::passes`, §4). Rows
 | Guard | Passes when | Rows |
 | --- | --- | --- |
 | `always` | Always: nothing beyond the caller's checks of identity, generation and state. | A14, A15, A16, A20, A20a, A26, A27, A28, A33 |
-| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r |
+| `dispatched` | The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7). | A2–A7, A8s, A9, A10, A11, A12 (from Starting), A3w, A6r, A3b |
 | `remote` | The attempt is on a remote worker, whose own events end it (B1). | A18, A19, A20b, A29 (`rebound`) |
 | `tracker_owned` | The attempt is embedded, basic or attached: M0's tracker owns its end (B1). | A19t, A29 (`session_start`) |
 | `basic` | The attempt is basic (A30): the hub drives a legacy Rex host itself. | A20u, A31, A31n, A31u, A31a, A31s, A31ns, A31us |
@@ -4753,7 +4791,7 @@ CREATE TABLE IF NOT EXISTS exec_changes (
   subject TEXT NOT NULL,                   -- run:<id> | worker:<id> | provider:<id> | pool:<name> | docket:<D-n> | effect:<id> | lineage:<name>
   revision INTEGER NOT NULL,               -- the subject's revision when the row was written (display only)
   op TEXT NOT NULL CHECK (op IN ('upsert', 'remove')),
-  docket TEXT,                             -- for `docket=`: a run's, a docket's, an effect's
+  docket TEXT,                             -- for `docket=`: a run's, a docket's, an effect's, a lineage's (r1)
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exec_changes_subject ON exec_changes(subject, seq);
@@ -4873,8 +4911,31 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_docket AFTER INSERT ON entries
 END;
 ```
 
+**M4's triggers (r1, r1-S4, r2-N3).** The block below is `control::store::M4_TRIGGERS` word for word; a test compares the two. `exec_changes_effect` watches `revision` (plus `state`, `basis`, `receipt`, `reason`, `handled_at`, `absent_at`, `absence_proved_at`), `exec_changes_worker_lineage` propagates a worker's rename to its active lineages, lineage rows carry `docket`, and `exec_changes_result` writes a `run:` row without touching `exec_runs.revision`:
+
 ```sql
--- (M4) exec_results: a run row per admitted version (RunState.results). M4-A makes it with its table (r2-N3).
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect_new AFTER INSERT ON exec_effects BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect AFTER UPDATE OF revision, state, basis, receipt, reason, handled_at, absent_at, absence_proved_at ON exec_effects
+  WHEN OLD.revision IS NOT NEW.revision OR OLD.state IS NOT NEW.state OR OLD.basis IS NOT NEW.basis OR OLD.receipt IS NOT NEW.receipt
+    OR OLD.reason IS NOT NEW.reason OR OLD.handled_at IS NOT NEW.handled_at OR OLD.absent_at IS NOT NEW.absent_at
+    OR OLD.absence_proved_at IS NOT NEW.absence_proved_at BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage_new AFTER INSERT ON exec_lineages BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage AFTER UPDATE OF revision ON exec_lineages WHEN OLD.revision IS NOT NEW.revision BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker_lineage AFTER UPDATE OF label ON exec_workers WHEN OLD.label IS NOT NEW.label BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'lineage:' || l.lineage, l.revision, 'upsert', l.docket, NEW.updated_at FROM exec_lineages l
+  WHERE l.worker_id = NEW.worker_id AND l.state <> 'ended';
+END;
+
 CREATE TRIGGER IF NOT EXISTS exec_changes_result AFTER INSERT ON exec_results BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.at FROM exec_runs r WHERE r.run_id = NEW.run_id;
@@ -5210,7 +5271,7 @@ Review (`review::watch::run`, `src/review/watch.rs:20`) and Build (`build::watch
 - **Intake = `control::role::intake(&Core) ∧ controllers::on(&Core, ctl) ∧ controllers::may_run(&shared, ctl)`.** `role::intake` is true when this hub has no `execution.control` setting (it's its own control plane: the Studio, or a fleet of one), false on a hub linked as another control plane's worker (the laptop, S9). `review::watch` picks up a new PR, and `build::intake` takes a new issue or spec, only when all three hold. So exactly one consumer takes each new PR or issue (WH-FLEET §10), and two hubs never review one PR twice.
 - **Moving Review or Build to the Studio** is the existing hand-over: `wh review on` (or `wh build resume`) on the Studio, which `controllers` refuses while the laptop still has a round or Build in flight, until it's off and drained. Jordan decided the Studio takes all new Review and Build work once the laptop is linked (#23, §31).
 - **On a hub with `execution.control` set,** `wh review on` and `wh build resume` are refused: "Review and Build take new work on the Studio (studio): turn them on there". Its in-flight work keeps going (D3).
-- **An engine per PR and per Build (M4r1-S11).** Review's tracked PR row and Build's task gain `engine: "legacy" | "v2"`. M4's migration sets `legacy` on every PR and Build in flight at the upgrade, on every hub, the Studio included; new ones get `v2`. A `legacy` one finishes on M1's path (attached runs, panes opened by the controller, its own `gh` writes) wherever it is; only `v2` work is dispatched and published through effects. A hub whose spawn runtime is Herdr keeps `legacy` for new work too (D8), since its launches make no run.
+- **An engine per PR and per Build (M4r1-S11, r1).** Review's tracked PR row and Build's task gain `engine: "legacy" | "v2"`. M4's migration sets `legacy` on every PR and Build in flight at the upgrade (including `queued` ones, r1), on every hub, the Studio included; new ones get `v2`. A missing `engine` is read as `v2`, except `legacy` on a hub whose spawn runtime is Herdr (D8, r1). A `legacy` one finishes on M1's path (attached runs, panes opened by the controller, its own `gh` writes) wherever it is; only `v2` work is dispatched and published through effects. A hub whose spawn runtime is Herdr keeps `legacy` for new work too (D8), since its launches make no run.
 - A worker-only install (§12, M5) has no hub and runs no controller. Its boot starts the worker only (W08: "prove worker boot starts no controller"); a test asserts no `review::watch` or `build::watch` task in a worker-only process.
 - `wh doctor` warns when a hub with `execution.control` set still has Review or Build on: "Review and Build take new work on the Studio now".
 
@@ -5381,7 +5442,7 @@ pub const ABSENCE_GAP_MS: u64 = 60_000;      // M4r1-B2: review and comment kind
 
 Proposing an existing `op_key` with the same payload digest returns the existing effect; with another digest it's refused, and the controller raises `v`. **`v<n+1>` is refused while any older version of that action is Sending or Unknown** (M4r1-B3): the older one must settle first, so two versions are never live at GitHub's door. A Proposed or Authorized older version is invalidated in the new one's transaction (E4, `newer_version`).
 
-**A child names its parent's receipt, not a value it can't know yet (r2-N2b).** `ParentRef` is the one way a payload refers to another effect's result, and only `ReviewersRequest.pr` may use it, only when the effect's `parent` is a `pr_create`: `control::effects::propose` refuses any other use (`invalid_spec`). The payload's digest covers the reference, `{"from_parent":"pr_number"}`, not the number, so one approval authorizes the whole chain before the PR exists (§25.8). At E5 the publisher resolves it from the parent's Confirmed receipt (E5 already requires the parent Confirmed), and sends, looks up and records the resolved number; `EffectView.target` shows `acme/api#88` once it's known, and `acme/api (the PR its parent opens)` before.
+**A child names its parent's receipt, not a value it can't know yet (r2-N2b, r1-S5).** `ParentRef` is the one way a payload refers to another effect's result, and only `ReviewersRequest.pr` may use it, only when the effect's `parent` is a `pr_create`: `control::effects::propose` refuses any other use (`invalid_spec`). The payload's digest covers the reference, `{"from_parent":"pr_number"}`, not the number, so one approval authorizes the whole chain before the PR exists (§25.8). When the parent confirms, the confirming transaction resolves and stores each child's `target` from the parent's receipt (`control::store::resolve_children`) and raises the child's `revision` (r1-S5); at E5 the publisher resolves the PR number from the parent's Confirmed receipt and sends, looks up and records it. `EffectView.target` reads only the stored target: `acme/api#88` once stored, and `acme/api (the PR its parent opens)` before.
 
 **Markers come from the op_key (M4r1-B3).** A `comment_reply` or `issue_comment` body ends with `\n\n<!-- wh-effect <first 16 hex of sha256(op_key)> -->`, and a review's body ends with `<!-- pr-review round=R head=SHA v=N -->` (post.rs's marker with the version added). A marker is the same for the same action whatever ledger row carries it, so a re-proposal after a restore, or a second identical `post`, finds what's already on GitHub instead of posting it again, and versions never confirm each other.
 
@@ -5403,12 +5464,12 @@ Proposing an existing `op_key` with the same payload digest returns the existing
 | E7d | Sending → Authorized | `deferred` (Publisher) | a refusal that says "not now" and proves no write, or a local failure before anything was sent (§25.5's table); `publisher` is current | `next_at`, and `sends − 1`: **a deferral doesn't count** (M4r1-S8). Its next preflight follows the absence rule (M4r1-B2) |
 | E8 | Sending → Unknown | `lost` (Publisher; at boot, `restarted`) | a timeout, a lost connection, a 5xx other than 503, any answer it can't read; at boot, every Sending row; `publisher` is current, or the row is the boot sweep's | `reason: lookup_needed` or `publisher_restarted`. Record: `… event: "unknown"`. Attention after 10 min. |
 | E9 | Unknown → Confirmed | `found` (Publisher) | a lookup that succeeded and found it (§25.5) | `receipt`. Record: `… event: "confirmed"`; then its hook |
-| E10 | Unknown → Authorized | `absent` (Publisher) | absence **proved by §25.5's rule**, its preconditions still hold, `sends < MAX_SENDS`, and **`basis` is set** (M4r1-B1) | `reason` cleared; it sends again through E5 |
+| E10 | Unknown → Authorized | `absent` (Publisher) | absence **proved by §25.5's rule**, its preconditions still hold, `sends < MAX_SENDS`, and **`basis` is set** (M4r1-B1) | `reason`, `absent_at` and `absence_proved_at` cleared (r1-S4); it sends again through E5 |
 | E10p | Unknown → Proposed | `absent` (Publisher) | as E10, but `basis` is none (M4r1-B1) | `reason: restored`: it needs its approval again |
 | E11 | Unknown → Invalidated | `absent` (Publisher) | proved absent, and a precondition no longer holds | Record: `… event: "invalidated"` |
 | E12 | Unknown → Confirmed or Failed | `resolve` (Owner) | the owner's word, with a reason (`wh effect resolve E --as confirmed\|failed --reason TEXT`); as confirmed, it may carry the receipt fields the controller needs, `receipt?: ProviderReceipt` (a `pr_number` the owner read on GitHub) (M4r1-S17) | `reason: resolved`, `detail` = the owner's text, `resolved_by`, `receipt` when given. Record: `… event: "resolved"`; then its hook |
 | E13 | Authorized or Sending → Unknown | `restored` (Control, at boot) | `exec.authority` rose since the publisher last ran: the store was restored, and anything authorized may have gone out after the backup. **Proposed rows stay Proposed** (M4r1-B1): they were never approved in this ledger | `reason: restored` |
-| E14 | Unknown → Failed | `retry` (Owner) (r2-N2) | `sends = MAX_SENDS` and absence proved by §25.5's rule and recorded (`absent_at`, and the second read for the kinds that need two) | `reason: retried`. In the same transaction the effect's controller proposes `v<n+1>` (E1, §25.9), which the v+1 rule then allows: the older version is no longer Unknown. Record: `… event: "failed"` |
+| E14 | Unknown → Failed | `retry` (Owner) (r2-N2, r1-S4) | `sends = MAX_SENDS` and absence proved by §25.5's rule and recorded (`absence_proved_at` set, r1-S4) | `reason: retried`. In the same transaction the effect's controller proposes `v<n+1>` (E1, §25.9), which the v+1 rule then allows: the older version is no longer Unknown. Record: `… event: "failed"` |
 
 `retry` is a row only from Unknown (E14, r2-N2). After Failed or Invalidated, the owner's `retry` asks the effect's controller to propose `v<n+1>` of the same action, built afresh (§25.9) (M4r1-B6), and the old row stays as it ended. From Unknown at `MAX_SENDS` with a recorded absence, E14 ends the old row Failed (`retried`) and proposes `v<n+1>` in one transaction, so the v+1 rule holds without a 409.
 
@@ -5429,10 +5490,11 @@ A lookup that **fails** (GitHub unreachable, a 5xx, a read error, a login failur
 | `issue_comment` | `GET repos/{r}/issues/{n}/comments`, paginated | a comment by this login with the marker | the list answered without it | the PR or issue is open |
 | `reviewers_request` | no read: GitHub ignores a reviewer already requested, so a second send can't duplicate it (r2 notes) | | **absent by rule**, at once: no 2 min wait and no second read | the PR is open (its number from the parent's receipt, r2-N2b) |
 
-**When "absent" counts (M4r1-B2).** GitHub's lists can lag an object just made, and a request cut off by a deadline or a crash can still complete. So, for any effect with `sends > 0` (a lookup after E8, and the preflight after E7d):
+**When "absent" counts (M4r1-B2, r1-S4).** GitHub's lists can lag an object just made, and a request cut off by a deadline or a crash can still complete. So, for any effect with `sends > 0` (a lookup after E8, and the preflight after E7d):
 - an `Absent` counts only from a lookup that **started at least `ABSENCE_AFTER_MS` (2 min) after the last `sent_at`**; an earlier one is retried at that time;
 - for `review_post`, `comment_reply` and `issue_comment`, which GitHub doesn't dedupe, it needs **two `Absent` reads at least `ABSENCE_GAP_MS` (60 s) apart**, both after that 2 min (`exec_effects.absent_at` keeps the first);
 - `push` (a resend of the same `new` is "up to date") and `pr_create` (GitHub refuses a second open PR for one head, below) need one; `reviewers_request` needs none, since it's absent by rule (r2 notes).
+- **Recording proof (r1-S4):** the publisher sets `exec_effects.absence_proved_at` when proof completes (two reads 60 s apart and 2 min after `sent_at` where the kind needs two; one read after 2 min for `push` and `pr_create`; at once for `reviewers_request`). E10 clears both `absent_at` and `absence_proved_at`. Any write of `absent_at` or `absence_proved_at` raises `revision`, so the feed emits a change row and `effect_permitted` offers `retry` (E14) only with `absence_proved_at` set.
 A preflight for an effect never sent (`sends = 0`) takes one `Absent` at once.
 
 **How a send's answer is read (M4r1-S8):**
@@ -5481,6 +5543,7 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
   resolved_by TEXT,                        -- E12 (M4r1-S17)
   absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
+  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10 (r1-S4)
   parent TEXT REFERENCES exec_effects(effect_id),
   next_at TEXT,                            -- the next lookup or deferred send
   handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
@@ -5489,7 +5552,7 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   updated_at TEXT NOT NULL,
   sent_at TEXT,
   settled_at TEXT,
-  CHECK (state <> 'confirmed' OR receipt IS NOT NULL OR reason = 'resolved')  -- confirmed by the provider's ids, or by the owner's word (E12)
+  CHECK (state <> 'confirmed' OR receipt IS NOT NULL OR reason IS 'resolved')  -- confirmed by the provider's ids, or by the owner's word (E12, r1)
 );
 CREATE INDEX IF NOT EXISTS exec_effects_state ON exec_effects(state, next_at);
 CREATE INDEX IF NOT EXISTS exec_effects_docket ON exec_effects(docket, created_at);
@@ -5498,7 +5561,7 @@ CREATE INDEX IF NOT EXISTS exec_effects_unhandled ON exec_effects(state) WHERE h
 CREATE UNIQUE INDEX IF NOT EXISTS exec_effects_sending ON exec_effects(repo) WHERE state = 'sending';
 ```
 
-The change feed's triggers (§21.7) write `effect:` rows for `exec_effects` inserts and changes of `state`, `basis`, `receipt`, `reason` and `handled_at`. `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
+The change feed's triggers (§21.7) write `effect:` rows for `exec_effects` inserts and changes of `revision`, `state`, `basis`, `receipt`, `reason`, `handled_at`, `absent_at` and `absence_proved_at` (r1, r1-S4). `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
 
 ### 25.8 How controllers use it
 
@@ -5523,7 +5586,7 @@ pub trait EffectHook: Send + Sync {
 pub fn register(controller: &'static str, hook: Arc<dyn EffectHook>);   // `review`, `build`, at boot
 ```
 
-**Hooks are durable (M4r1-S1).** After a settling commit, the publisher calls the controller's registered hook, then sets `handled_at` in its own commit. At boot, and every pass, it calls the hook again for every settled effect with no `handled_at` (`exec_effects_unhandled`). Each hook is idempotent: `build::on_effect` writes `pr_number` only if unset, the `opened` event only once (keyed by the effect), closes panes that are open; `review::on_effect` marks the round posted only if not. A crash between E6 and the hook (kill point `publisher.confirmed`, §29.4) therefore loses nothing. **An effect with `controller: owner` has no hook** (r2 notes): its settling commit sets `handled_at` itself.
+**Hooks are durable (M4r1-S1).** After a settling commit (which also calls `control::store::resolve_children` when an effect confirms so any `ParentRef` child's stored `target` and `revision` update in the same transaction, r1-S5), the publisher calls the controller's registered hook, then sets `handled_at` in its own commit. At boot, and every pass, it calls the hook again for every settled effect with no `handled_at` (`exec_effects_unhandled`). Each hook is idempotent: `build::on_effect` writes `pr_number` only if unset, the `opened` event only once (keyed by the effect), closes panes that are open; `review::on_effect` marks the round posted only if not. A crash between E6 and the hook (kill point `publisher.confirmed`, §29.4) therefore loses nothing. **An effect with `controller: owner` has no hook** (r2 notes): its settling commit sets `handled_at` itself.
 
 **Record entries queue while the pen is away (M4r1-S10).** Every `observed {what: "effect"}` entry, and the hooks' entries, go through `Signer::sign`, which queues them in `exec_record_outbox` when the docket's pen is away (V2), so an effect always reaches its terminal state.
 
@@ -5570,7 +5633,12 @@ In M1 and M2, Review and Build open their panes themselves (`review::panes::open
 
 - **Placement.** Review and Build configs gain `placement` (`auto` by default; `pool:<name>`, or `pin:<label>`) and `requires`, per repo (`[repos.<owner/name>]`), so a repo whose tests need `xcode` says so once. Priority `normal`.
 - **Policy.** As M1's (`PolicyInput`, §7.1): `launch: Argv(…)` from `agentcli::reviewer` or Build's `wall::argv`, `deliver_after_ready: true` (the prompt goes through `then_deliver`, §8.5, never `panes::deliver`), the same session labels and pane labels.
-- **Features.** Each of these roles needs protocol minor 1's features (§28.1): `inputs.v1`, `results.v1`, and for Build `checkpoints.v1` and `checks.v1`. A worker without them isn't eligible (§18.3 row 6, `missing_feature`).
+- **Features (r1-S3).** Each of these roles needs protocol minor 1's features (§28.1) for every command and event it uses:
+  - every Review and Build role needs `inputs.v1`, `results.v1` and `finish.v1` (§26.3, §26.6, §27.3);
+  - Review's roles also need `refresh.v1` (§26.8: live reviewers receive `Refresh` on mid-round head moves);
+  - Build roles on a writable lineage (planner, builder and address round) also need `checkpoints.v1`, `lineages.v1` and `checks.v1` (§26.5, §26.7);
+  - Build's isolated checker and pre-review reviewers need `inputs.v1`, `results.v1` and `finish.v1`.
+  A worker without any required feature isn't eligible (§18.3 row 6, `missing_feature`).
 - **Supersede.** A controller ends its own run by `cancel` (A20, Controller) or replaces it with `RunRequest.supersede` (the same instance, §5.4 #1): a new round's reviewers, Review's checker-only refresh, Build's address round.
 - **Finish (M4r1-S15).** Controllers end interactive roles themselves (agents don't exit on their own), so a cancel would leave a reviewer with its draft `canceled`. `dispatch::finish(shared, by: Controller, run)` ends a run whose required results are all admitted (else 409 `invalid_state`), **without changing `desired`**: for an embedded attempt the control plane closes its pane after the commit and the tracker's release ends it (A19t); for a remote one it queues `Finish {attempt, generation}` (§28.1), the worker closes the pane and reports `Ended` (A19). Either way §27.3's rule makes it `completed`. `exec_runs.finish_requested_at` records the ask (a run change, so a revision).
 
@@ -5658,7 +5726,7 @@ A symlink's bytes are its target. An excluded tracked file (an oversized one, an
 **The checkpoint's tar (r2-N7).** `checkpoint.files` is reproducible: the same `dirty` makes the same bytes on any machine, so the digest can be checked and the fixture computed. `worker::checkpoint::pack` writes it itself, not through a tar crate, so these bytes are the contract:
 - POSIX ustar (POSIX.1-1988), one 512-byte header per `Write` in `dirty`, **in byte order of `path`**, then its bytes padded with zeros to a multiple of 512, then two zero blocks, and nothing after them (no padding to a record);
 - every entry a regular file (typeflag `0`) holding the `Write`'s bytes (a symlink's target, for `0o120000`); the restore takes each file's mode from `dirty`, never from the tar;
-- `name` the path when it fits in 100 bytes, else split at a `/` into `prefix` (at most 155) and `name` (at most 100); a path that can't be split is excluded as `oversized`;
+- `name` the path when it fits in 100 bytes, else split at the leftmost `/` that fits into `prefix` (at most 155) and `name` (at most 100), as Python's `tarfile` does (r1); a path that can't be split is excluded as `oversized`;
 - `mode` the `Write`'s mode `& 0o7777` (`0644`, `0755`, `0` for a symlink); `uid`, `gid` and `mtime` 0; `uname`, `gname` and `linkname` empty; `devmajor` and `devminor` 0; `magic` `ustar\0`, `version` `00`; no extended (`x`, `g`) or GNU headers;
 - each numeric field in octal digits, zero-padded to its width less one, then a NUL; `chksum` six octal digits, a NUL and a space, summed over the header with `chksum` as eight spaces.
 
@@ -5851,7 +5919,7 @@ CREATE TABLE IF NOT EXISTS wj_results (
 );
 ```
 
-All three `exec_` tables are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (§21.7's trigger pattern). Review's tracked PR row and Build's task gain `engine` (§25.1, M4r1-S11): in their own JSON state, set by `migrate_m4` (`legacy` for every one in flight).
+All three `exec_` tables are **Local** and essential to recovery (a moved lineage, an admitted draft). The feed gains `lineage:` subjects for `exec_lineages` (carrying `docket`, with `exec_changes_worker_lineage` propagating a worker rename to its active lineages, §21.7, r1). Review's tracked PR row and Build's task gain `engine` (§25.1, M4r1-S11): in their own JSON state, set by `migrate_m4` (`legacy` for every one in flight).
 
 ## 27. The state machine's additions
 
@@ -5912,7 +5980,7 @@ An **uncounted** requeue passes whatever the count, and doesn't increment `exec_
 
 ### 28.1 Protocol minor 1 (M4)
 
-`PROTOCOL_MINOR` becomes 1. Everything in minor 1 travels only to a worker whose session negotiated it (§10.4), and only for a role that needs its feature (§18.3 row 6). A deckhand or `wh` worker at minor 0 keeps working for everything M1 to M3 send.
+`PROTOCOL_MINOR` becomes 1. Everything in minor 1 is gated by negotiated feature (`Command::feature()`, `EventBody::feature()`, r1-S3), never by minor alone, and only for a role that needs its feature (§18.3 row 6). Under **V19**, `outbox_push` queues a command only when the principal's negotiated features include it (typed refusal `OutboxError::UnsupportedFeature`), `Register` rewrites any pending row whose feature is no longer negotiated in place as `ReleaseOffer {offer, attempt}` (naming the command's real offer (`p.offer` for `Prepare`), and nil only when the command names no offer, r2-SF1; keeping `cmd_seq`, `command_id` and `state = 'pending'`, V16, marked `superseded = 'feature'` so producers can re-queue when the feature returns), and `exchange` never filters `exec_outbox`. A worker does not journal a minor-1 event for a control plane whose `Welcome.features` omit it; an event already journaled before a control-plane rollback is sent as-is (logged once per stream, never held), and a minor-0 control plane stores an undecodable body `refused` and moves the stream cursor on (r2-SF2). A deckhand or `wh` worker at minor 0 keeps working for everything M1 to M3 send.
 
 | Feature | Adds |
 | --- | --- |
@@ -5970,7 +6038,7 @@ pub struct CheckReport { pub name: String, pub digest: Digest, #[serde(default)]
 
 // Optional fields on existing messages (a minor-0 peer ignores them; nothing sends them without the feature):
 pub struct Prepare { /* … */ #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest> }
-// EventBody::Prepared gains `#[serde(default)] tree: Option<Digest>`.
+// EventBody::Prepared gains `#[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest>` so minor-0 bytes stay the same (r1).
 ```
 
 `ResultReady`, `CheckpointReady` and `Refreshed` aren't transitions: §4.2's "events that aren't transitions" table gains them, handled by `control::results::admit`, `control::checkpoints::take` and Review's refresh handler; `ChecksReported` by `control::checks::take`. Each is refused for an attempt that isn't its run's current one (stored `late`), as every attempt-stream event is.
@@ -5989,7 +6057,7 @@ All are additive: an optional field with `#[serde(default)]`, readable by an old
 | `QueueReason` (§3.3) | `stage: Option<Stage>` | M3 | §18.10 |
 | `Settle` (§3.13) | `workspace: Option<WorkspaceDisposition>` | M3 | §18.11 (M3r1-S15); none: `released` |
 | `CodeSource::Bundle` (§3.8) | `base: Option<GitOid>` | M4 | §26.4: the prerequisite of a thin bundle; none: a full one (M4r1-S3) |
-| `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt, name, version, marker, files, at}`) | M4 | §26.6 |
+| `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt: AttemptRef, name, version, marker, files, at}`, r1) | M4 | §26.6 |
 | `RunState` (§3.3) | `finish_requested_at: Option<String>` | M4 | §26.2 |
 | `Prepare` (§3.13) | `checkpoint: Option<Digest>` | M4 | §26.5 |
 | `EventBody::Prepared` | `tree: Option<Digest>` | M4 | §26.5 |
@@ -6257,6 +6325,7 @@ Decided in round 1 (X1 to X26), each marked **[decided here]** in its section; i
 | X73 | Row 0 doesn't apply to a pinned run, or to a sole candidate (§18.3). | r2-N6 (the verifier's S3 note). |
 | X74 | `exec_runs.queue_stage`; `execution.admission`'s JSON; `exec_worker_keys` is Local; `WorkerView.capacity` is an `Option`, from a `LinkSource` accessor (§18.12, §18.13, §23.2). | r2-A2 to A5. |
 | V18 | A3w withdraws an `Offered` attempt early when its `exec_outbox` Offer row is still `pending` and no new Register or Exchange request has arrived from its worker since the row was queued (or boot) for `execution.offer_unacked_after` (default 10 s, monotonic hub clock); replying to an already-held exchange refreshes row 2's staleness clock only and doesn't count as an arrival. A worker that loses an offer to V18 is marked `offer_silent` in row 2 until its next request arrival (another dark worker that hasn't been offered anything yet can still receive one until its own withdrawal or staleness); pins still wait (§18.3, §18.8, §18.13, §27.1, X8). | M3-Q P03 probes: an `auto` run offered to a newly silent worker (including one that went dark mid long-poll) before the 30 s staleness sweep otherwise waited 150 s; V18 bounds each dark-worker hop to ~10 s + one pass with V16 in-place `ReleaseOffer` and `Void` safety (including across hub restarts while workers back off). |
+| V19 | Commands and events are gated by negotiated feature (`Command::feature()`, `EventBody::feature()`), never by filtering in `exchange` (r1-B1, r1-S3, r2-SF1, r2-SF2): `outbox_push` queues a command only when the principal's negotiated features include it (typed refusal `OutboxError::UnsupportedFeature`); when a worker re-registers with features that no longer cover a pending row, `Register` rewrites that row in place as `ReleaseOffer {offer, attempt}` naming the command's real offer (`p.offer` for `Prepare`) and nil only when the command names no offer (so a superseded `Prepare` releases the reservation, sends `Declined`, and ends and requeues the attempt via A3), keeping `cmd_seq`, `command_id` and `state = 'pending'` (V16), and marks `superseded = 'feature'` (keeping the original command body for producers via `outbox_superseded`); `exchange` never filters; workers never journal minor-1 events for a control plane whose `Welcome.features` omit them, and send any already-journaled minor-1 event as-is (logged once per stream, never held, so a minor-0 control plane stores an undecodable body `refused` and advances the stream cursor, §28.1). | M4-A r1 probe P4 and r2 probes Q3, Q4, Q5: filtering a minor-1 command out of `exchange` left a `cmd_seq` hole that `commands_acked` could never cross, rewriting a `Prepare` with a nil offer left its reservation Held forever, and holding an already-journaled minor-1 event on the worker blocked later events on the same stream (including `Principal`). |
 
 ### Decided by Jordan
 

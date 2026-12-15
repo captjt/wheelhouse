@@ -1012,7 +1012,8 @@ async fn a_resent_create_with_the_same_key_makes_one_pane_on_the_api_backend() {
         ttl_ms: 60_000,
     }));
     w.apply(control, &o_cmd).await.unwrap();
-    let p_cmd = next_cmd(crate::execution::wire::Command::Prepare(crate::execution::wire::Prepare { offer, attempt, source: None, inputs: vec![], lease_ms: 60_000 }));
+    let p_cmd =
+        next_cmd(crate::execution::wire::Command::Prepare(crate::execution::wire::Prepare { offer, attempt, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: None }));
     w.apply(control, &p_cmd).await.unwrap();
     let b_cmd = next_cmd(crate::execution::wire::Command::Bind(crate::execution::wire::Bind {
         attempt,
@@ -1117,7 +1118,8 @@ async fn worker_restarts_and_resends_with_journaled_create_key() {
         ttl_ms: 60_000,
     }));
     w1.apply(control, &o_cmd).await.unwrap();
-    let p_cmd = next_cmd(crate::execution::wire::Command::Prepare(crate::execution::wire::Prepare { offer, attempt, source: None, inputs: vec![], lease_ms: 60_000 }));
+    let p_cmd =
+        next_cmd(crate::execution::wire::Command::Prepare(crate::execution::wire::Prepare { offer, attempt, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: None }));
     w1.apply(control, &p_cmd).await.unwrap();
     let b_cmd = next_cmd(crate::execution::wire::Command::Bind(crate::execution::wire::Bind {
         attempt,

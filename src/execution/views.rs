@@ -6,11 +6,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use super::ids::{AttemptRef, ConnectionGen, EnrollmentGen, ProviderId, WorkerId};
+use super::codes::ReasonCode;
+use super::ids::{AttemptRef, ConnectionGen, Digest, EnrollmentGen, GitOid, ProviderId, WorkerId};
 use super::spec::RoleKind;
 use super::state::{AttemptPhase, Observation};
 use super::wire::{CapacityNow, Coverage, PoolOffer};
 use super::worker::{Capabilities, Grant, ProviderKind, WorkerKind, WorkerState};
+use super::workspace::Excluded;
 
 /// A worker, complete: every field present, `null` when unknown (§23.2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,4 +121,49 @@ pub struct PoolMember {
     pub worker: WorkerId,
     pub label: String,
     pub state: WorkerState,
+}
+
+// ---- Lineages (§26.5, §28.4, M4) ----------------------------------------------
+
+/// A writable workspace lineage's state (§26.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageState {
+    Live,
+    Moving,
+    Parked,
+    Ended,
+}
+
+/// The verified checkpoint summary carried inside `LineageView` (§28.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineageCheckpoint {
+    pub digest: Digest,
+    pub tip: GitOid,
+    pub tree: Digest,
+    #[serde(default)]
+    pub excluded: Vec<Excluded>,
+    pub creator: AttemptRef,
+    pub at: String,
+}
+
+/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}` (§28.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineageView {
+    pub lineage: String,
+    pub repo: String,
+    pub docket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub generation: u32,
+    pub state: LineageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_writer: Option<AttemptRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<LineageCheckpoint>,
+    pub revision: u64,
 }

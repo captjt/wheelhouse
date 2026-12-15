@@ -15,11 +15,13 @@ use serde::Serialize;
 use crate::control::store as cs;
 use crate::control::store::{AttemptRow, RunRow};
 use crate::execution::codes::{Outcome, ReasonCode};
-use crate::execution::ids::{ProviderId, RunId, WorkerId};
+use crate::execution::effect::{Basis, EffectKind, EffectState, EffectView, MAX_SENDS, ProviderReceipt};
+use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, ProviderId, RunId, WorkerId};
 use crate::execution::state::{AttemptPhase, Desired, Observation, RunState, RunStatus};
-use crate::execution::views::{AttemptBrief, LinkView, PoolKind, PoolMember, PoolView, RuntimeView, WorkerView};
+use crate::execution::views::{AttemptBrief, LineageCheckpoint, LineageState, LineageView, LinkView, PoolKind, PoolMember, PoolView, RuntimeView, WorkerView};
 use crate::execution::wire::{CapacityNow, Coverage, PoolOffer};
 use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, WorkerKind, WorkerState};
+use crate::execution::workspace::Checkpoint;
 
 /// src/control/views.rs (M3-A): the signature only. `worker_api::Links`
 /// implements it (M3-E).
@@ -67,13 +69,14 @@ pub struct RunObject {
     pub permitted: Vec<&'static str>,
 }
 
-/// A run with its attempts and what's permitted; none for a run there isn't.
+/// A run with its attempts, admitted results and what's permitted; none for a run there isn't.
 pub fn run_object(c: &Connection, id: RunId) -> Result<Option<RunObject>> {
     let Some(r) = cs::run(c, id)? else { return Ok(None) };
     let attempts = cs::attempts(c, id)?;
     let permitted = permitted(&r, attempts.iter().find(|a| Some(a.n) == r.current_n));
     let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-    Ok(Some(RunObject { run: r.state(states), permitted }))
+    let results = cs::admitted_results(c, id)?;
+    Ok(Some(RunObject { run: r.state_with(states, results), permitted }))
 }
 
 /// What a command may do to a run now (§9.2's `permitted`), in its order.
@@ -321,6 +324,215 @@ pub fn docket_hint(c: &Connection, docket: &str) -> Result<Option<serde_json::Va
     let state: Option<String> = c.query_row("SELECT state FROM dockets WHERE id = ?1", [docket], |r| r.get(0)).optional()?;
     let status = state.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).map(|v| v["status"].clone()).unwrap_or(serde_json::Value::Null);
     Ok(Some(serde_json::json!({ "docket": docket, "head": head, "status": status })))
+}
+
+// ---- effects (§25.3, M4) ------------------------------------------------------------------
+
+/// What owner actions an effect takes in its current state (§25.4, §25.9, §28.4).
+pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    match state {
+        EffectState::Proposed => {
+            out.push("authorize".into());
+            out.push("deny".into());
+        }
+        EffectState::Authorized => {
+            // E3 (M4r1-S18): an Authorized effect may be denied only before it has been sent.
+            if sends == 0 {
+                out.push("deny".into());
+            }
+        }
+        EffectState::Unknown => {
+            out.push("resolve".into());
+            out.push("lookup".into());
+            // E14 (r2-N2, r1-S4): retry from Unknown at MAX_SENDS only once absence proof completed.
+            if sends >= MAX_SENDS && absence_proved_at.is_some() {
+                out.push("retry".into());
+            }
+        }
+        EffectState::Failed | EffectState::Invalidated => {
+            out.push("retry".into());
+        }
+        EffectState::Sending | EffectState::Confirmed | EffectState::Denied => {}
+    }
+    out
+}
+
+/// The `effect:<id>` subject's object, and `GET /api/v1/effects/{effect}` (§25.3, §28.4).
+/// None for an effect there isn't.
+pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        u32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+    );
+    let row: Option<Row> = c
+        .query_row(
+            "SELECT op_key, kind, controller, docket, run_id, repo, target, payload, basis, state, sends, receipt, reason, detail, resolved_by, parent, handled_at, absence_proved_at, revision, created_at, updated_at
+             FROM exec_effects WHERE effect_id = ?1",
+            [id.hex()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                    r.get(17)?,
+                    r.get(18)?,
+                    r.get(19)?,
+                    r.get(20)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        op_key,
+        kind,
+        controller,
+        docket,
+        run_id,
+        repo,
+        target,
+        payload,
+        basis,
+        state,
+        sends,
+        receipt,
+        reason,
+        detail,
+        resolved_by,
+        parent,
+        handled_at,
+        absence_proved_at,
+        revision,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let kind: EffectKind = cs::parse(&kind)?;
+    let state: EffectState = cs::parse(&state)?;
+    let run = run_id.map(|s| RunId::parse(&s).map_err(|e| anyhow!("{s:?}: {e}"))).transpose()?;
+    let payload = Digest::parse(&payload).map_err(|e| anyhow!("{payload:?}: {e}"))?;
+    let basis: Option<Basis> = basis.map(|b| serde_json::from_str(&b).with_context(|| format!("effect {id}'s basis"))).transpose()?;
+    let receipt: Option<ProviderReceipt> = receipt.map(|r| serde_json::from_str(&r).with_context(|| format!("effect {id}'s receipt"))).transpose()?;
+    let reason: Option<ReasonCode> = reason.map(|r| cs::parse(&r)).transpose()?;
+    let parent = parent.map(|p| EffectId::parse(&p).map_err(|e| anyhow!("{p:?}: {e}"))).transpose()?;
+    // r1-S5: target is resolved and stored when the parent confirms (`control::store::resolve_children`);
+    // the view reads only the stored target.
+    let permitted = effect_permitted(state, sends, absence_proved_at.as_deref());
+    Ok(Some(EffectView {
+        effect: id,
+        op_key,
+        kind,
+        controller,
+        docket,
+        run,
+        repo,
+        target,
+        payload,
+        state,
+        basis,
+        sends,
+        receipt,
+        reason,
+        detail,
+        resolved_by,
+        parent,
+        handled_at,
+        revision: revision as u64,
+        permitted,
+        created_at,
+        updated_at,
+    }))
+}
+
+// ---- lineages (§26.5, §28.4, M4) ----------------------------------------------------------
+
+/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}` (§28.4).
+/// None for a lineage there isn't.
+pub fn lineage_view(c: &Connection, name: &str) -> Result<Option<LineageView>> {
+    type Row = (String, String, Option<String>, Option<String>, u32, Option<String>, Option<String>, Option<u32>, String, Option<String>, i64);
+    let row: Option<Row> = c
+        .query_row(
+            "SELECT l.repo, l.docket, l.worker_id, w.label, l.generation, l.checkpoint, l.last_writer_run, l.last_writer_n, l.state, l.reason, l.revision
+             FROM exec_lineages l LEFT JOIN exec_workers w ON w.worker_id = l.worker_id
+             WHERE l.lineage = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        )
+        .optional()?;
+    let Some((repo, docket, worker_id, label, generation, checkpoint_digest, last_run, last_n, state, reason, revision)) = row else {
+        return Ok(None);
+    };
+    let worker = worker_id.map(|w| WorkerId::parse(&w).map_err(|e| anyhow!("{w:?}: {e}"))).transpose()?;
+    let state: LineageState = cs::parse(&state)?;
+    let reason: Option<ReasonCode> = reason.map(|r| cs::parse(&r)).transpose()?;
+    let last_writer = match (last_run, last_n) {
+        (Some(run), Some(n)) => Some(AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{run:?}: {e}"))?, n }),
+        _ => None,
+    };
+    let checkpoint = match checkpoint_digest {
+        Some(d) => checkpoint_summary(c, &d)?,
+        None => None,
+    };
+    Ok(Some(LineageView { lineage: name.to_string(), repo, docket, worker, label, generation, state, reason, last_writer, checkpoint, revision: revision as u64 }))
+}
+
+fn checkpoint_summary(c: &Connection, digest_str: &str) -> Result<Option<LineageCheckpoint>> {
+    type Row = (String, String, String, u32, String);
+    let row: Option<Row> = c
+        .query_row("SELECT tip, tree, run_id, n, at FROM exec_checkpoints WHERE digest = ?1", [digest_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let Some((tip, tree, run_id, n, at)) = row else {
+        return Ok(None);
+    };
+    let digest = Digest::parse(digest_str).map_err(|e| anyhow!("{digest_str:?}: {e}"))?;
+    let tip = GitOid::parse(&tip).map_err(|e| anyhow!("{tip:?}: {e}"))?;
+    let tree = Digest::parse(&tree).map_err(|e| anyhow!("{tree:?}: {e}"))?;
+    let creator = AttemptRef { run: RunId::parse(&run_id).map_err(|e| anyhow!("{run_id:?}: {e}"))?, n };
+    // Exclusions come from the checkpoint manifest blob (keyed by bare hex as
+    // `worker_api::blob_put` stores it); surface a missing or corrupt blob as
+    // an error rather than hiding exclusions as an empty list (r1-S2).
+    let bytes: Vec<u8> = c
+        .query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow!("checkpoint {digest}'s manifest blob is missing"))?;
+    let cp: Checkpoint = serde_json::from_slice(&bytes).with_context(|| format!("checkpoint {digest}'s manifest blob"))?;
+    let excluded = cp.excluded;
+    Ok(Some(LineageCheckpoint { digest, tip, tree, excluded, creator, at }))
 }
 
 #[cfg(test)]

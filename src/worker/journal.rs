@@ -122,6 +122,16 @@ CREATE TABLE IF NOT EXISTS wj_cursors (
   acked INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (control, stream)
 );
+CREATE TABLE IF NOT EXISTS wj_results (
+  control TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  sent INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (control, run_id, n, name, version)
+);
 "#;
 
 /// 128 random bits, as an ID.

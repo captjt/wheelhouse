@@ -17,10 +17,19 @@ use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
 use super::worker::{Affinity, Capabilities, Grant};
-use super::workspace::{CodeSource, WorkspaceKey};
+use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
+
+/// Features added by protocol minor 1 (§28.1, M4).
+pub const MINOR_1_FEATURES: [&str; 7] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
+
+/// The protocol minor that introduces a feature (§28.1): minor 0's is
+/// `activation.exec_gate`; minor 1's are M4's seven features.
+pub fn feature_minor(feature: &str) -> u16 {
+    if feature == "activation.exec_gate" { 0 } else { 1 }
+}
 
 /// Who sends a message to the control plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +300,71 @@ pub enum Command {
     ReleaseSandbox(ReleaseSandbox),
     // round 2 (B1)
     Settle(Settle),
+    // M4, protocol minor 1 (§28.1)
+    Refresh(Refresh),               // run lane
+    RunChecks(RunChecks),           // run lane
+    ReleaseLineage(ReleaseLineage), // control lane (M4r1-S4)
+    Finish(Finish),                 // control lane (M4r1-S15)
+}
+
+impl Command {
+    /// The protocol minor 1 feature a peer must have negotiated to receive
+    /// this command (§28.1, V19, r1-S3); none for minor-0 commands.
+    pub fn feature(&self) -> Option<&'static str> {
+        match self {
+            Command::Refresh(_) => Some("refresh.v1"),
+            Command::RunChecks(_) => Some("checks.v1"),
+            Command::ReleaseLineage(_) => Some("lineages.v1"),
+            Command::Finish(_) => Some("finish.v1"),
+            Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
+            _ => None,
+        }
+    }
+
+    /// The minimum negotiated protocol minor a worker session must speak to
+    /// receive this command (§28.1).
+    pub fn min_minor(&self) -> u16 {
+        self.feature().map_or(0, feature_minor)
+    }
+}
+
+/// Release exactly that generation's worktree of the lineage; a newer generation's is never touched.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseLineage {
+    pub lineage: String,
+    pub generation: u32,
+}
+
+/// A controller's finish: close the attempt's pane and report `Ended`; `desired` is unchanged.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finish {
+    pub attempt: AttemptRef,
+    pub generation: BindingGen,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Refresh {
+    pub attempt: AttemptRef,
+    pub source: CodeSource, // LocalClone, or a Bundle of base..head
+    pub head: GitOid,
+    pub git_ref: String, // `refs/wh/round-head`: fetched into, never checked out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunChecks {
+    pub lineage: String,
+    pub generation: u32,       // M4r1-S4: a report names it; another generation's is late
+    pub head: GitOid,          // refused (`ChecksReported` with no reports, reason head_moved) if the lineage has no such commit
+    pub checks: Vec<CheckDef>, // run in a scratch worktree at `head` (§26.7, M4r1-S14)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckDef {
+    pub name: String,
+    pub run: String,
+    pub timeout_s: u32,
+    pub required: bool,
+    pub digest: Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -316,6 +390,9 @@ pub struct Prepare {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputRef>, // images and files to materialize
     pub lease_ms: u32,
+    /// (M4, §26.5) Checkpoint manifest digest to restore onto a moving lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -428,6 +505,9 @@ pub enum EventBody {
         cwd: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<GitOid>,
+        /// (M4, §26.5) Recomputed tree digest after restoring a checkpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<Digest>,
     },
     PrepareFailed {
         reason: ReasonCode,
@@ -549,6 +629,67 @@ pub enum EventBody {
         sandbox: String,
         volume_kept: bool,
     },
+    // M4, protocol minor 1 (§28.1)
+    // attempt stream
+    ResultReady {
+        name: String,
+        version: u32,
+        marker: String,
+        files: Vec<FileRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle: Option<ReturnBundle>,
+    },
+    CheckpointReady {
+        checkpoint: Digest,
+    },
+    Refreshed {
+        head: GitOid,
+    },
+    // principal stream (a lineage outlives its attempts)
+    ChecksReported {
+        lineage: String,
+        generation: u32,
+        head: GitOid,
+        dirty: bool,
+        reports: Vec<CheckReport>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<ReasonCode>,
+    },
+}
+
+impl EventBody {
+    /// The protocol minor 1 feature a control plane must have negotiated before
+    /// the worker sends this event (§28.1, r1-S3); none for minor-0 events.
+    pub fn feature(&self) -> Option<&'static str> {
+        match self {
+            EventBody::ResultReady { .. } => Some("results.v1"),
+            EventBody::CheckpointReady { .. } => Some("checkpoints.v1"),
+            EventBody::Prepared { tree: Some(_), .. } => Some("checkpoints.v1"),
+            EventBody::Refreshed { .. } => Some("refresh.v1"),
+            EventBody::ChecksReported { .. } => Some("checks.v1"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub path: String,
+    pub digest: Digest,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckReport {
+    pub name: String,
+    pub digest: Digest,
+    #[serde(default)]
+    pub exit: Option<i32>,
+    pub ok: bool,
+    pub ms: u64,
+    pub output: Digest,
+    #[serde(default)]
+    pub patch: Option<Digest>,
 }
 
 /// Retained: failed work kept for inspection.

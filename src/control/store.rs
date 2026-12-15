@@ -13,8 +13,9 @@ use crate::execution::binding::{Binding, BindingState};
 use crate::execution::codes::{Outcome, ReasonCode};
 use crate::execution::ids::{ActivationId, AttemptRef, BindingId, ControlId, CorrelationId, Digest, Id128, OfferId, RunId, WorkerId};
 use crate::execution::spec::{Priority, RoleKind, RoleSpec, RunSpec};
-use crate::execution::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, Desired, Observation, QueueReason, RunState, RunStatus};
+use crate::execution::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, Desired, Observation, QueueReason, ResultView, RunState, RunStatus};
 use crate::execution::transition::{Attempt, AttemptKind};
+use crate::execution::wire::FileRef;
 use crate::execution::worker::RuntimeKind;
 
 /// §5.2, statement for statement (a test reads the doc's block and
@@ -641,6 +642,235 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
     out.context("M3's tables (docs/fleet-v2.md §18.12)")
 }
 
+// ---- M4's tables, columns, triggers and engine backfill (§25.7, §26.10, §21.7) ----
+
+/// Columns M4 adds to §5.2's tables (§26.10, M4r1-S15, r2-N4, V19).
+pub const M4_COLUMNS: &[(&str, &str)] = &[
+    // A controller's `finish` (§26.2, M4r1-S15).
+    ("exec_runs", "finish_requested_at TEXT"),
+    // The lineage's sequence when this writer attempt took A5; NULL for every other attempt (r2-N4).
+    ("exec_attempts", "lineage_seq INTEGER"),
+    // V19: the worker's last negotiated feature set, JSON array of strings.
+    ("exec_workers", "features TEXT"),
+    // V19: set when Register rewrites a pending row in place as a no-op ReleaseOffer.
+    ("exec_outbox", "superseded TEXT"),
+    // V19: original WireCommand JSON before Register rewrote `body`, for producers to re-queue.
+    ("exec_outbox", "superseded_body TEXT"),
+    // r1-S4: when absence proof completed; present in M4_TABLES for fresh stores,
+    // listed here so a store migrated by an earlier build of this branch gains it too.
+    ("exec_effects", "absence_proved_at TEXT"),
+];
+
+/// M4's tables and indexes (§25.7, §26.10), each made only if it isn't there.
+/// Note: `exec_effects`'s confirmed CHECK uses `reason IS 'resolved'` so a NULL
+/// `receipt` with a NULL `reason` is refused in SQLite rather than passing as NULL.
+pub const M4_TABLES: &str = r"
+CREATE TABLE IF NOT EXISTS exec_effects (
+  effect_id TEXT PRIMARY KEY,
+  op_key TEXT NOT NULL UNIQUE,             -- ends in :v<n> (M4r1-B6)
+  controller TEXT NOT NULL,                -- review | build | owner
+  kind TEXT NOT NULL,                      -- EffectKind
+  docket TEXT NOT NULL,
+  run_id TEXT,                             -- the run whose result it publishes, if any
+  repo TEXT NOT NULL,                      -- `owner/name`, lower-cased (M4r1-S19)
+  target TEXT NOT NULL,                    -- display, as EffectView.target
+  payload TEXT NOT NULL,                   -- the payload blob's digest (in `blobs`)
+  basis TEXT,                              -- Basis, JSON; set by E2
+  state TEXT NOT NULL CHECK (state IN ('proposed','authorized','sending','confirmed','unknown','denied','invalidated','failed')),
+  sends INTEGER NOT NULL DEFAULT 0,        -- sends that may have reached GitHub (deferrals don't count)
+  publisher INTEGER,                       -- the publisher generation that last sent it
+  receipt TEXT,                            -- ProviderReceipt, JSON
+  reason TEXT,                             -- a ReasonCode
+  detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
+  resolved_by TEXT,                        -- E12 (M4r1-S17)
+  absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
+  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10 (r1-S4)
+  parent TEXT REFERENCES exec_effects(effect_id),
+  next_at TEXT,                            -- the next lookup or deferred send
+  handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
+  revision INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  sent_at TEXT,
+  settled_at TEXT,
+  CHECK (state <> 'confirmed' OR receipt IS NOT NULL OR reason IS 'resolved')
+);
+CREATE INDEX IF NOT EXISTS exec_effects_state ON exec_effects(state, next_at);
+CREATE INDEX IF NOT EXISTS exec_effects_docket ON exec_effects(docket, created_at);
+CREATE INDEX IF NOT EXISTS exec_effects_unhandled ON exec_effects(state) WHERE handled_at IS NULL AND state IN ('confirmed','failed','invalidated','denied');
+CREATE UNIQUE INDEX IF NOT EXISTS exec_effects_sending ON exec_effects(repo) WHERE state = 'sending';
+
+CREATE TABLE IF NOT EXISTS exec_lineages (   -- one writable workspace lineage per Build (§26.5)
+  lineage TEXT PRIMARY KEY,                -- build:<docket>
+  repo TEXT NOT NULL,
+  docket TEXT NOT NULL,
+  worker_id TEXT REFERENCES exec_workers(worker_id),  -- its home; NULL while it moves or before its first attempt
+  prev_worker TEXT,                        -- the home it's moving away from, never the restore's (M4r1-S4)
+  generation INTEGER NOT NULL DEFAULT 1,   -- +1 each time it moves
+  checkpoint TEXT,                         -- the verified checkpoint a move restores: the last writer's (M4r1-B5)
+  last_writer_run TEXT,                    -- the attempt that last became its writer (A11, A23a) (M4r1-B5)
+  last_writer_n INTEGER,
+  writer_seq INTEGER NOT NULL DEFAULT 0,   -- raised at A5 of each writer attempt (r2-N4)
+  state TEXT NOT NULL CHECK (state IN ('live', 'moving', 'parked', 'ended')),
+  reason TEXT,
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exec_checkpoints (
+  digest TEXT PRIMARY KEY,                 -- the manifest blob's
+  lineage TEXT NOT NULL REFERENCES exec_lineages(lineage),
+  generation INTEGER NOT NULL,
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  worker_id TEXT NOT NULL,
+  tip TEXT NOT NULL,
+  tree TEXT NOT NULL,
+  files TEXT,                              -- the tar's digest (M4r1-S2)
+  state TEXT NOT NULL CHECK (state IN ('pending', 'verified', 'refused')),
+  reason TEXT,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS exec_checkpoints_lineage ON exec_checkpoints(lineage, generation, at);
+
+CREATE TABLE IF NOT EXISTS exec_results (    -- what a role handed back (§26.6)
+  run_id TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,                -- 1, 2, …: a new ready marker with other content
+  marker TEXT NOT NULL,                    -- the marker's first line: `READY_TO_POST 2222222`
+  files TEXT NOT NULL,                     -- JSON [{path, digest, bytes}]
+  bundle TEXT,                             -- a ReturnBundle, JSON, when the spec asked for one
+  disposition TEXT NOT NULL CHECK (disposition IN ('admitted', 'late')),
+  at TEXT NOT NULL,
+  PRIMARY KEY (run_id, n, name, version)
+);
+";
+
+/// M4's change-feed triggers (§21.7, §25.7, §26.10, r2-N3): `effect:` and
+/// `lineage:` subjects (writers raise `revision`, §21.1 r2 notes), `exec_results`
+/// writing a `run:` row without touching `exec_runs.revision`, and a worker
+/// rename reaching its active lineages' `label`.
+pub const M4_TRIGGERS: &str = r"
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect_new AFTER INSERT ON exec_effects BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect AFTER UPDATE OF revision, state, basis, receipt, reason, handled_at, absent_at, absence_proved_at ON exec_effects
+  WHEN OLD.revision IS NOT NEW.revision OR OLD.state IS NOT NEW.state OR OLD.basis IS NOT NEW.basis OR OLD.receipt IS NOT NEW.receipt
+    OR OLD.reason IS NOT NEW.reason OR OLD.handled_at IS NOT NEW.handled_at OR OLD.absent_at IS NOT NEW.absent_at
+    OR OLD.absence_proved_at IS NOT NEW.absence_proved_at BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage_new AFTER INSERT ON exec_lineages BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_lineage AFTER UPDATE OF revision ON exec_lineages WHEN OLD.revision IS NOT NEW.revision BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('lineage:' || NEW.lineage, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker_lineage AFTER UPDATE OF label ON exec_workers WHEN OLD.label IS NOT NEW.label BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'lineage:' || l.lineage, l.revision, 'upsert', l.docket, NEW.updated_at FROM exec_lineages l
+  WHERE l.worker_id = NEW.worker_id AND l.state <> 'ended';
+END;
+
+CREATE TRIGGER IF NOT EXISTS exec_changes_result AFTER INSERT ON exec_results BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'run:' || r.run_id, r.revision, 'upsert', r.docket, NEW.at FROM exec_runs r WHERE r.run_id = NEW.run_id;
+END;
+";
+
+/// `M4_TRIGGERS`, one `(name, statement)` each, in order.
+pub fn m4_triggers() -> Vec<(&'static str, &'static str)> {
+    triggers_in(M4_TRIGGERS)
+}
+
+fn triggers_in(sql: &'static str) -> Vec<(&'static str, &'static str)> {
+    const HEAD: &str = "CREATE TRIGGER IF NOT EXISTS ";
+    let mut out = Vec::new();
+    let mut rest = sql;
+    while let Some(at) = rest.find(HEAD) {
+        let from = &rest[at..];
+        let len = from.find("\nEND;").map_or(from.len(), |i| i + "\nEND".len());
+        let name = from[HEAD.len()..].split_whitespace().next().unwrap_or_default();
+        out.push((name, &from[..len]));
+        rest = &from[len..];
+    }
+    out
+}
+
+/// Meta key recorded the first time a store runs `migrate_m4`.
+pub const META_M4_AT: &str = "exec.m4_at";
+
+/// Engine values stored in `review_prs.body` and `build_tasks.body` (§25.1, M4r1-S11).
+pub const ENGINE_LEGACY: &str = "legacy";
+pub const ENGINE_V2: &str = "v2";
+
+/// §25.1 (r1): resolve a stored `engine` field. An explicit value wins; a
+/// missing `engine` is `"v2"`, except `"legacy"` on a hub whose spawn runtime
+/// is Herdr (D8).
+pub fn effective_engine(stored: Option<&str>, herdr_spawn: bool) -> &'static str {
+    match stored {
+        Some(ENGINE_LEGACY) => ENGINE_LEGACY,
+        Some(ENGINE_V2) => ENGINE_V2,
+        _ if herdr_spawn => ENGINE_LEGACY,
+        _ => ENGINE_V2,
+    }
+}
+
+/// §25.1 (M4r1-S11): mark every tracked PR and Build in flight without an
+/// `engine` field as `"legacy"`. Finished PRs (`merged`, `closed`, `cleaned`)
+/// and Builds (`merged`, `closed`, `discarded`), rows that already carry
+/// `engine`, and malformed JSON rows are left untouched. Returns `(prs_marked,
+/// builds_marked)`.
+pub fn mark_in_flight_legacy(c: &Connection) -> Result<(usize, usize)> {
+    let prs = c.execute(
+        "UPDATE review_prs SET body = json_set(body, '$.engine', ?1)
+         WHERE json_valid(body)
+           AND json_type(body) = 'object'
+           AND json_extract(body, '$.engine') IS NULL
+           AND COALESCE(json_extract(body, '$.state'), '') NOT IN ('merged', 'closed', 'cleaned')",
+        [ENGINE_LEGACY],
+    )?;
+    let builds = c.execute(
+        "UPDATE build_tasks SET body = json_set(body, '$.engine', ?1)
+         WHERE json_valid(body)
+           AND json_type(body) = 'object'
+           AND json_extract(body, '$.engine') IS NULL
+           AND COALESCE(json_extract(body, '$.state'), '') NOT IN ('merged', 'closed', 'discarded')",
+        [ENGINE_LEGACY],
+    )?;
+    Ok((prs, builds))
+}
+
+/// M4's storage (§25.7, §26.10, §21.7, M4r1-S11), called by `store::migrate`
+/// right after M3's migration and compaction's index: in one transaction,
+/// adds M4's columns, tables and indexes, marks in-flight PRs and Builds as
+/// `legacy` at the upgrade, records `exec.m4_at`, and creates M4's feed
+/// triggers. Run again, it changes nothing.
+pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute_batch(M4_TABLES)?;
+    for (table, column) in M4_COLUMNS {
+        let name = column.split_whitespace().next().unwrap_or_default();
+        let has: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, name], |r| r.get(0))?;
+        if !has {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
+        }
+    }
+    let upgrading: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ?1)", [META_M4_AT], |r| r.get(0))?;
+    if upgrading {
+        mark_in_flight_legacy(&tx)?;
+    }
+    tx.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)", params![META_M4_AT, now])?;
+    for (name, statement) in m4_triggers() {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};\n{statement};"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// SQLite can't change a CHECK in place: `exec_attempts` is made again
 /// with §5.2's statement (the widened CHECK) and the columns migrations add
 /// to it (`M3_COLUMNS`), its rows copied across with their rowids, and
@@ -930,6 +1160,8 @@ pub struct RunRow {
     pub queued_at: Option<String>,
     /// M3: the submitting endpoint's worker, for `auto` (§18.4).
     pub origin_worker: Option<WorkerId>,
+    /// M4 (§26.2, M4r1-S15): when a controller asked to finish the run.
+    pub finish_requested_at: Option<String>,
 }
 
 impl RunRow {
@@ -955,6 +1187,11 @@ impl RunRow {
 
     /// What `GET /api/v1/runs/{run}` and the accept answer show (§3.3).
     pub fn state(&self, attempts: Vec<AttemptState>) -> RunState {
+        self.state_with(attempts, Vec::new())
+    }
+
+    /// [`Self::state`] with the run's admitted results (§26.6, §28.2).
+    pub fn state_with(&self, attempts: Vec<AttemptState>, results: Vec<ResultView>) -> RunState {
         RunState {
             run: self.run_id,
             alias: self.alias(),
@@ -972,6 +1209,8 @@ impl RunRow {
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             attempts,
+            results,
+            finish_requested_at: self.finish_requested_at.clone(),
         }
     }
 }
@@ -1009,7 +1248,7 @@ pub struct Policy {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
-const RUN_COLS: &str = "run_id, docket, ordinal, role_kind, role_instance, spec, spec_digest, policy, principal, origin, made_docket, desired, status, revision, current_n, queue_code, queue_text, queue_since, requeues, outcome, parent_run, holds_role, created_at, updated_at, project, priority, queue_seq, queued_at, origin_worker, queue_stage";
+const RUN_COLS: &str = "run_id, docket, ordinal, role_kind, role_instance, spec, spec_digest, policy, principal, origin, made_docket, desired, status, revision, current_n, queue_code, queue_text, queue_since, requeues, outcome, parent_run, holds_role, created_at, updated_at, project, priority, queue_seq, queued_at, origin_worker, queue_stage, finish_requested_at";
 
 fn run_row(r: &rusqlite::Row) -> rusqlite::Result<RawRun> {
     Ok(RawRun {
@@ -1043,6 +1282,7 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<RawRun> {
         queued_at: r.get(27)?,
         origin_worker: r.get(28)?,
         queue_stage: r.get(29)?,
+        finish_requested_at: r.get(30)?,
     })
 }
 
@@ -1077,6 +1317,7 @@ struct RawRun {
     queued_at: Option<String>,
     origin_worker: Option<String>,
     queue_stage: Option<String>,
+    finish_requested_at: Option<String>,
 }
 
 impl RawRun {
@@ -1115,6 +1356,7 @@ impl RawRun {
             queue_seq: self.queue_seq.map(|n| n as u64),
             queued_at: self.queued_at,
             origin_worker: self.origin_worker.map(|w| id(&w, WorkerId)).transpose()?,
+            finish_requested_at: self.finish_requested_at,
         })
     }
 }
@@ -1244,7 +1486,7 @@ pub fn put_run_moved(c: &Connection, was: &RunRow, now: &RunRow, at: &str, moved
     };
     let n = c.execute(
         "UPDATE exec_runs SET desired = ?2, status = ?3, revision = ?4, current_n = ?5, queue_code = ?6, queue_text = ?7, queue_since = ?8, requeues = ?9,
-           outcome = ?10, holds_role = ?11, updated_at = ?12, queue_stage = ?14, queue_seq = ?15, queued_at = ?16 WHERE run_id = ?1 AND revision = ?13",
+           outcome = ?10, holds_role = ?11, updated_at = ?12, queue_stage = ?14, queue_seq = ?15, queued_at = ?16, finish_requested_at = ?17 WHERE run_id = ?1 AND revision = ?13",
         params![
             next.run_id.hex(),
             word(&next.desired),
@@ -1261,7 +1503,8 @@ pub fn put_run_moved(c: &Connection, was: &RunRow, now: &RunRow, at: &str, moved
             was.revision as i64,
             stage,
             next.queue_seq.map(|n| n as i64),
-            next.queued_at
+            next.queued_at,
+            next.finish_requested_at
         ],
     )?;
     if n != 1 {
@@ -1300,6 +1543,9 @@ pub struct AttemptRow {
     /// M3: the enrollment that reserved it (§18.12, M3r1-B2): a receipt's
     /// enrollment is at least this.
     pub first_enrollment: Option<u32>,
+    /// M4 (§26.5, r2-N4): the lineage's `writer_seq` when this writer attempt
+    /// took A5; none for every other attempt.
+    pub lineage_seq: Option<u64>,
 }
 
 impl AttemptRow {
@@ -1325,7 +1571,7 @@ impl AttemptRow {
     }
 }
 
-const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment";
+const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment, lineage_seq";
 
 #[allow(clippy::type_complexity)]
 fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
@@ -1351,6 +1597,7 @@ fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
         updated_at: r.get(18)?,
         enrollment: r.get(19)?,
         first_enrollment: r.get(20)?,
+        lineage_seq: r.get(21)?,
     })
 }
 
@@ -1376,6 +1623,7 @@ struct RawAttempt {
     updated_at: String,
     enrollment: Option<u32>,
     first_enrollment: Option<u32>,
+    lineage_seq: Option<i64>,
 }
 
 impl RawAttempt {
@@ -1402,6 +1650,7 @@ impl RawAttempt {
             updated_at: self.updated_at,
             enrollment: self.enrollment,
             first_enrollment: self.first_enrollment,
+            lineage_seq: self.lineage_seq.map(|n| n as u64),
         })
     }
 }
@@ -1799,9 +2048,87 @@ pub fn worker_principal(w: WorkerId) -> String {
     format!("worker:{w}")
 }
 
+/// Reason written into `exec_outbox.superseded` when Register rewrites a pending
+/// command whose required feature is no longer negotiated (V19).
+pub const SUPERSEDED_FEATURE: &str = "feature";
+
+/// Typed refusal from [`outbox_push`] (V19). Implements `std::error::Error` so
+/// `?` into `anyhow::Result` keeps working for callers that do not branch on it.
+#[derive(Debug)]
+pub enum OutboxError {
+    /// The principal's negotiated features do not include the feature this
+    /// command requires (§28.1, V19, r1-S3).
+    UnsupportedFeature { principal: String, feature: &'static str },
+    /// Underlying database or serialization error.
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for OutboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutboxError::UnsupportedFeature { principal, feature } => write!(f, "{principal} did not negotiate feature {feature}"),
+            OutboxError::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for OutboxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OutboxError::UnsupportedFeature { .. } => None,
+            OutboxError::Db(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for OutboxError {
+    fn from(e: rusqlite::Error) -> Self {
+        OutboxError::Db(e.into())
+    }
+}
+
+impl From<serde_json::Error> for OutboxError {
+    fn from(e: serde_json::Error) -> Self {
+        OutboxError::Db(e.into())
+    }
+}
+
+impl From<anyhow::Error> for OutboxError {
+    fn from(e: anyhow::Error) -> Self {
+        OutboxError::Db(e)
+    }
+}
+
+/// The negotiated features stored for `principal` (V19, r1-S3, r2-nits).
+/// For `worker:<id>`, reads `exec_workers.features` when set by Register, else
+/// intersects `exec_workers.capabilities.features` with the control plane's
+/// `FEATURES` and `feature_minor <= minor`.
+pub fn principal_features(c: &Connection, principal: &str) -> Result<std::collections::BTreeSet<String>> {
+    let Some(wid) = principal.strip_prefix("worker:") else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let row: Option<(Option<String>, Option<String>, i64)> =
+        c.query_row("SELECT features, capabilities, minor FROM exec_workers WHERE worker_id = ?1", [wid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((features_json, caps_json, minor)) = row else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    if let Some(json) = features_json {
+        return Ok(serde_json::from_str(&json).unwrap_or_default());
+    }
+    let minor = u16::try_from(minor.max(0)).unwrap_or(0);
+    let Some(caps_str) = caps_json else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let Ok(caps) = serde_json::from_str::<crate::execution::worker::Capabilities>(&caps_str) else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    Ok(caps.features.into_iter().filter(|f| crate::control::worker_api::FEATURES.contains(&f.as_str()) && crate::execution::wire::feature_minor(f) <= minor).collect())
+}
+
 /// Queue a command for a worker or provider, kept until acknowledged: the
-/// principal's next `cmd_seq`, a new command ID. The `WireCommand` is what
-/// the row keeps.
+/// principal's next `cmd_seq`, a new command ID. Refuses with
+/// [`OutboxError::UnsupportedFeature`] when the command requires a minor-1
+/// feature the principal's negotiated features do not include (V19, r1-S3).
 pub fn outbox_push(
     c: &Connection,
     principal: &str,
@@ -1810,7 +2137,13 @@ pub fn outbox_push(
     expected_revision: Option<u64>,
     body: crate::execution::wire::Command,
     at: &str,
-) -> Result<crate::execution::wire::WireCommand> {
+) -> std::result::Result<crate::execution::wire::WireCommand, OutboxError> {
+    if let Some(feature) = body.feature() {
+        let negotiated = principal_features(c, principal)?;
+        if !negotiated.contains(feature) {
+            return Err(OutboxError::UnsupportedFeature { principal: principal.to_string(), feature });
+        }
+    }
     let seq: u64 = c.query_row("SELECT COALESCE(MAX(cmd_seq), 0) + 1 FROM exec_outbox WHERE principal = ?1", [principal], |r| r.get::<_, i64>(0))? as u64;
     let cmd = crate::execution::wire::WireCommand { cmd_seq: seq, command: crate::execution::ids::CommandId(new_id()), lane, attempt, expected_revision, body };
     c.execute(
@@ -1818,6 +2151,101 @@ pub fn outbox_push(
         params![principal, seq as i64, cmd.command.hex(), word(&lane), attempt.map(|a| a.run.hex()), attempt.map(|a| a.n), serde_json::to_string(&cmd)?, at],
     )?;
     Ok(cmd)
+}
+
+/// A pending outbox command that Register rewrote in place as a minor-0 no-op
+/// `ReleaseOffer` because the worker's features no longer covered it (V19).
+#[derive(Clone, Debug)]
+pub struct SupersededCommand {
+    pub principal: String,
+    pub cmd_seq: u64,
+    pub command: crate::execution::ids::CommandId,
+    pub reason: String,
+    pub original: crate::execution::wire::WireCommand,
+    pub created_at: String,
+}
+
+/// V19 (r2-SF1): rewrite every pending command for `principal` whose required
+/// feature is not in `features` in place as `ReleaseOffer {offer, attempt}`
+/// (V16), naming the real offer (`p.offer`) when the command is a `Prepare`
+/// and nil only when the command names no offer, preserving `cmd_seq`,
+/// `command_id`, and `state = 'pending'` so `ack_commands` advances without a
+/// hole. Records `superseded = 'feature'` and the original `WireCommand` JSON
+/// so producers can re-queue once the feature returns.
+pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &std::collections::BTreeSet<String>) -> Result<Vec<SupersededCommand>> {
+    let mut st = c.prepare("SELECT cmd_seq, body, created_at FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
+    let rows: Vec<(i64, String, String)> = st.query_map([principal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (seq, body_json, created_at) in rows {
+        let orig: crate::execution::wire::WireCommand = serde_json::from_str(&body_json)?;
+        let Some(feat) = orig.body.feature() else { continue };
+        if features.contains(feat) {
+            continue;
+        }
+        let offer = match &orig.body {
+            crate::execution::wire::Command::Prepare(p) => p.offer,
+            _ => OfferId(Id128::from_bytes([0; 16])),
+        };
+        let attempt = orig
+            .attempt
+            .or(match &orig.body {
+                crate::execution::wire::Command::Prepare(p) => Some(p.attempt),
+                crate::execution::wire::Command::Refresh(r) => Some(r.attempt),
+                crate::execution::wire::Command::Finish(f) => Some(f.attempt),
+                _ => None,
+            })
+            .unwrap_or(AttemptRef { run: RunId(Id128::from_bytes([0; 16])), n: 0 });
+        let noop = crate::execution::wire::WireCommand {
+            cmd_seq: orig.cmd_seq,
+            command: orig.command,
+            lane: orig.lane,
+            attempt: orig.attempt,
+            expected_revision: orig.expected_revision,
+            body: crate::execution::wire::Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer, attempt }),
+        };
+        c.execute(
+            "UPDATE exec_outbox SET body = ?3, superseded = ?4, superseded_body = ?5 WHERE principal = ?1 AND cmd_seq = ?2",
+            params![principal, seq, serde_json::to_string(&noop)?, SUPERSEDED_FEATURE, body_json],
+        )?;
+        out.push(SupersededCommand {
+            principal: principal.to_string(),
+            cmd_seq: seq as u64,
+            command: orig.command,
+            reason: SUPERSEDED_FEATURE.to_string(),
+            original: orig,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Query commands for `principal` that Register superseded with `reason` (V19),
+/// ordered by `cmd_seq`, so a producer can re-queue them once the feature returns.
+pub fn outbox_superseded(c: &Connection, principal: &str, reason: &str) -> Result<Vec<SupersededCommand>> {
+    let mut st = c.prepare(
+        "SELECT cmd_seq, command_id, superseded, superseded_body, created_at
+         FROM exec_outbox
+         WHERE principal = ?1 AND superseded = ?2 AND superseded_body IS NOT NULL
+         ORDER BY cmd_seq",
+    )?;
+    let rows: Vec<(i64, String, String, String, String)> =
+        st.query_map(params![principal, reason], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (seq, cmd_id, rsn, body_json, created_at) in rows {
+        let command = crate::execution::ids::CommandId::parse(&cmd_id).map_err(|e| anyhow!("{cmd_id:?}: {e}"))?;
+        let original: crate::execution::wire::WireCommand = serde_json::from_str(&body_json)?;
+        out.push(SupersededCommand { principal: principal.to_string(), cmd_seq: seq as u64, command, reason: rsn, original, created_at });
+    }
+    Ok(out)
+}
+
+/// Clear the `superseded` marker on an outbox row once its producer has handled
+/// or re-queued the command (V19).
+pub fn clear_superseded_outbox(c: &Connection, principal: &str, cmd_seq: u64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE exec_outbox SET superseded = NULL, superseded_body = NULL WHERE principal = ?1 AND cmd_seq = ?2 AND superseded IS NOT NULL",
+        params![principal, cmd_seq as i64],
+    )? == 1)
 }
 
 /// The worker journaled every command through `through` (§5.4 #5,
@@ -1934,11 +2362,82 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     })
 }
 
-/// A run with its attempts, as `GET /api/v1/runs/{run}` shows it.
+/// M4-B (r1-S5): when `parent` confirms, resolve and store each child's
+/// `target` from the parent's `ProviderReceipt` (r2-N2b) and raise the child's
+/// `revision` so the change feed emits an `effect:` row. `effect_view` reads
+/// only the stored target. Returns how many children changed.
+pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId, at: &str) -> Result<usize> {
+    use crate::execution::effect::{Payload, PrRef, ProviderReceipt};
+    let parent_row: Option<(String, Option<String>)> =
+        c.query_row("SELECT state, receipt FROM exec_effects WHERE effect_id = ?1", [parent.hex()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((state, Some(receipt_json))) = parent_row else { return Ok(0) };
+    if state != "confirmed" {
+        return Ok(0);
+    }
+    let parent_receipt: ProviderReceipt = serde_json::from_str(&receipt_json).with_context(|| format!("parent effect {parent}'s receipt"))?;
+    let mut st = c.prepare("SELECT effect_id, kind, repo, target, payload FROM exec_effects WHERE parent = ?1")?;
+    let children: Vec<(String, String, String, String, String)> =
+        st.query_map([parent.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut updated = 0usize;
+    for (child_id, kind, repo, target, payload_digest) in children {
+        let resolved_number = if let Ok(d) = Digest::parse(&payload_digest)
+            && let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [d.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()?
+        {
+            let payload: Payload = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    let detail = format!("malformed payload blob: {e}");
+                    say!("effects: child {child_id} of parent {parent} has a malformed payload blob: {e}");
+                    c.execute(
+                        "UPDATE exec_effects SET reason = ?2, detail = ?3, revision = revision + 1, updated_at = ?4 WHERE effect_id = ?1",
+                        params![child_id, word(&crate::execution::codes::ReasonCode::InvalidInput), detail, at],
+                    )?;
+                    continue;
+                }
+            };
+            match payload {
+                Payload::ReviewersRequest { pr: PrRef::Parent(pref), .. } => pref.resolve(&parent_receipt),
+                _ => None,
+            }
+        } else if kind == "reviewers_request" && !target.contains('#') {
+            match &parent_receipt {
+                ProviderReceipt::Pr { number, .. } => Some(*number),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(number) = resolved_number else { continue };
+        let new_target = format!("{repo}#{number}");
+        if new_target != target {
+            c.execute("UPDATE exec_effects SET target = ?2, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1", params![child_id, new_target, at])?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+/// Every admitted result version for `run`, ordered by attempt, name and
+/// version (§26.6, §28.2). Late results are never included.
+pub fn admitted_results(c: &Connection, run: RunId) -> Result<Vec<ResultView>> {
+    let mut st = c.prepare("SELECT n, name, version, marker, files, at FROM exec_results WHERE run_id = ?1 AND disposition = 'admitted' ORDER BY n, name, version")?;
+    let rows = st
+        .query_map([run.hex()], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (n, name, version, marker, files_json, at) in rows {
+        let files: Vec<FileRef> = serde_json::from_str(&files_json).with_context(|| format!("run {run} result {name} v{version}'s files"))?;
+        out.push(ResultView { attempt: AttemptRef { run, n }, name, version, marker, files, at });
+    }
+    Ok(out)
+}
+
+/// A run with its attempts and admitted results, as `GET /api/v1/runs/{run}` shows it.
 pub fn run_state(c: &Connection, run: RunId) -> Result<Option<RunState>> {
     let Some(r) = self::run(c, run)? else { return Ok(None) };
     let attempts = attempts(c, run)?.iter().map(|a| attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
-    Ok(Some(r.state(attempts)))
+    let results = admitted_results(c, run)?;
+    Ok(Some(r.state_with(attempts, results)))
 }
 
 /// The run an activation was issued for, if one was (A10's row).
@@ -1960,3 +2459,6 @@ mod tests;
 
 #[cfg(test)]
 mod m3_tests;
+
+#[cfg(test)]
+mod m4_tests;

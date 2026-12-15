@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{ProviderId, RunId, WorkerId};
+use super::ids::{EffectId, ProviderId, RunId, WorkerId};
 
 /// Opaque to clients: `c1.<epoch: 16 hex>.<seq: decimal>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +49,12 @@ pub enum Subject {
     Docket {
         docket: String,
     },
+    Effect {
+        effect: EffectId,
+    },
+    Lineage {
+        lineage: String,
+    },
     /// A subject this client doesn't know (a newer server's): skipped, never an error.
     #[serde(other)]
     Other,
@@ -56,7 +62,8 @@ pub enum Subject {
 
 impl Subject {
     /// `exec_changes.subject` (§21.7): `run:<id>`, `worker:<id>`,
-    /// `provider:<id>`, `pool:<name>`, `docket:<D-n>`. None for `Other`.
+    /// `provider:<id>`, `pool:<name>`, `docket:<D-n>`, `effect:<id>`,
+    /// `lineage:<name>`. None for `Other`.
     pub fn key(&self) -> Option<String> {
         Some(match self {
             Subject::Run { run } => format!("run:{run}"),
@@ -64,13 +71,14 @@ impl Subject {
             Subject::Provider { provider } => format!("provider:{provider}"),
             Subject::Pool { pool } => format!("pool:{pool}"),
             Subject::Docket { docket } => format!("docket:{docket}"),
+            Subject::Effect { effect } => format!("effect:{effect}"),
+            Subject::Lineage { lineage } => format!("lineage:{lineage}"),
             Subject::Other => return None,
         })
     }
 
     /// The subject an `exec_changes.subject` names; `Other` for a kind this
-    /// build doesn't serve (a later milestone's `effect:` or `lineage:`),
-    /// none when it isn't a subject at all.
+    /// build doesn't serve, none when it isn't a subject at all.
     pub fn from_key(key: &str) -> Option<Subject> {
         let (kind, id) = key.split_once(':')?;
         if id.is_empty() {
@@ -82,6 +90,8 @@ impl Subject {
             "provider" => Subject::Provider { provider: ProviderId::parse(id).ok()? },
             "pool" => Subject::Pool { pool: id.to_string() },
             "docket" => Subject::Docket { docket: id.to_string() },
+            "effect" => Subject::Effect { effect: EffectId::parse(id).ok()? },
+            "lineage" => Subject::Lineage { lineage: id.to_string() },
             _ => Subject::Other,
         })
     }
@@ -142,15 +152,23 @@ mod tests {
     #[test]
     fn a_subject_is_its_key() {
         let run = RunId::parse("d3a8b6676c7f581c469403bd19b45747").unwrap();
-        for s in [Subject::Run { run }, Subject::Pool { pool: "mac".into() }, Subject::Docket { docket: "D-12".into() }] {
+        let effect = EffectId::parse("5ff69b3ad5bb7e468bc7b922752f60d2").unwrap();
+        for s in [
+            Subject::Run { run },
+            Subject::Pool { pool: "mac".into() },
+            Subject::Docket { docket: "D-12".into() },
+            Subject::Effect { effect },
+            Subject::Lineage { lineage: "build:D-40".into() },
+        ] {
             assert_eq!(Subject::from_key(&s.key().unwrap()), Some(s));
         }
-        assert_eq!(Subject::from_key("effect:abc"), Some(Subject::Other));
+        assert_eq!(Subject::from_key("effect:nope"), None);
+        assert_eq!(Subject::from_key("future:abc"), Some(Subject::Other));
         assert_eq!(Subject::from_key("run:nope"), None);
         assert_eq!(Subject::from_key("docket:"), None);
         assert_eq!(Subject::Other.key(), None);
         // A newer server's subject decodes as Other.
-        let s: Subject = serde_json::from_str(r#"{"kind":"lineage","lineage":"build-7"}"#).unwrap();
+        let s: Subject = serde_json::from_str(r#"{"kind":"future","future":"x"}"#).unwrap();
         assert_eq!(s, Subject::Other);
     }
 }

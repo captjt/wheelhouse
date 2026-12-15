@@ -114,7 +114,10 @@ macro_rules! ids { ($($n:ident),*) => { $(
         }
     }
 )* } }
-ids!(RunId, BindingId, RequestId, WorkerId, ProviderId, OfferId, CommandId, EventId, ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId);
+ids!(
+    RunId, BindingId, RequestId, WorkerId, ProviderId, OfferId, CommandId, EventId, ActivationId, CorrelationId, SessionId, BootId, ControlId, InviteId, TokenId, DeliveryId,
+    EffectId
+);
 
 /// One attempt of one run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
