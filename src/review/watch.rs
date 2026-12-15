@@ -18,6 +18,7 @@ const START_BACKOFF: i64 = 120;
 const COOLDOWN: i64 = 180;
 
 pub async fn run(shared: Shared) {
+    super::register_hooks();
     let loaded = super::load(&mut shared.lock());
     if let Err(e) = loaded {
         say!("review: {e:#}");
@@ -103,6 +104,11 @@ fn set_doing(shared: &Shared, what: Option<String>) {
 
 /// Check GitHub, and apply what it says to every PR.
 pub async fn scan(shared: &Shared, cfg: &Config) {
+    let intake = crate::control::role::intake(&shared.lock());
+    scan_with_intake(shared, cfg, intake).await;
+}
+
+async fn scan_with_intake(shared: &Shared, cfg: &Config, intake: bool) {
     let tracked: Vec<(String, i64)> = {
         let core = shared.lock();
         super::all_shared(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo.clone(), p.pr)).collect()
@@ -127,18 +133,31 @@ pub async fn scan(shared: &Shared, cfg: &Config) {
         let key = format!("{}#{}", o.repo, o.pr);
         let lock = super::lock(shared, &key);
         let _g = lock.lock().await;
-        if let Err(e) = apply(shared, &o) {
+        if let Err(e) = apply(shared, &o, intake) {
             say!("review: {key}: {e:#}");
         }
     }
 }
 
-fn apply(shared: &Shared, o: &rules::Obs) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn apply_for_test(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
+    apply(shared, o, intake)
+}
+
+fn apply(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
     let key = format!("{}#{}", o.repo, o.pr);
     let mut core = shared.lock();
     let before = super::get(&core, &key)?;
+    // §25.1: on a linked hub (`execution.control` set), never take new PRs;
+    // already-tracked in-flight PRs keep advancing to completion (D3).
+    if !intake && before.is_none() {
+        return Ok(());
+    }
     let (after, events) = rules::decide(before.clone(), o, &crate::time::now());
     let Some(mut after) = after else { return Ok(()) };
+    if before.is_none() || (before.as_ref().is_some_and(|b| b.finished()) && !after.finished() && after.engine.is_none()) {
+        after.engine = Some(crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string());
+    }
     let changed = before.as_ref().is_none_or(|b| serde_json::to_value(b).ok() != serde_json::to_value(&after).ok());
     if changed {
         super::save(&mut core, &mut after)?;
@@ -231,9 +250,15 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
             *active += 1;
             set_doing(shared, Some(format!("Starting round {} of {}", e.round + 1, e.short())));
+            let v2 = e.is_v2();
             let started = async {
-                rounds::prep(shared, &key).await?;
-                rounds::start(shared, &key).await
+                if v2 {
+                    super::v2::prep(shared, &key).await?;
+                    super::v2::start(shared, &key).await
+                } else {
+                    rounds::prep(shared, &key).await?;
+                    rounds::start(shared, &key).await
+                }
             }
             .await;
             if let Err(err) = started {
@@ -248,6 +273,9 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             Ok(None)
         }
         "reviewing" => {
+            if e.is_v2() {
+                return super::v2::step_reviewing(shared, cfg, e).await;
+            }
             let round = e.round;
             match e.phase() {
                 "reviewer" => {
@@ -378,6 +406,10 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
         }
         "posted" => {
+            if e.is_v2() {
+                super::v2::close_runs(shared, &e, "round posted");
+                return Ok(None);
+            }
             if e.pane.is_some() || e.checker_pane.is_some() {
                 let checker = e.checker_block.clone().and_then(|b| super::panes::state(shared, &b)).map(|s| s.0);
                 if checker.as_deref() != Some("working") {
@@ -388,7 +420,11 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
         }
         "merged" | "closed" => {
             set_doing(shared, Some(format!("Cleaning up {}", e.short())));
-            rounds::cleanup(shared, &key).await?;
+            if e.is_v2() {
+                super::v2::cleanup(shared, &key).await?;
+            } else {
+                rounds::cleanup(shared, &key).await?;
+            }
             Ok(None)
         }
         _ => Ok(None),
@@ -420,7 +456,16 @@ pub fn status(shared: &Shared) -> Value {
         let core = shared.lock();
         let rows = core.store.review_parsed().unwrap_or_default();
         // As before: one that doesn't read leaves the list empty.
-        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>)> = rows.into_iter().map(|r| r.pr.map(|p| (p, r.docket))).collect::<Result<_, _>>().unwrap_or_default();
+        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>, Value)> = rows
+            .into_iter()
+            .map(|r| {
+                r.pr.map(|p| {
+                    let draft = if p.is_v2() { super::v2::draft_summary(&core, &p) } else { Value::Null };
+                    (p, r.docket, draft)
+                })
+            })
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
         let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
         let top = json!({
             "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Review),
@@ -437,26 +482,29 @@ pub fn status(shared: &Shared) -> Value {
     let rule = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|(p, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|(p, _)| p.state != "cleaned" || p.history.last().is_some())
-        .map(|(p, docket)| {
+        .filter(|(p, _, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|(p, _, _)| p.state != "cleaned" || p.history.last().is_some())
+        .map(|(p, docket, v2_draft)| {
             let p = &**p;
             let mut v = super::summary(p);
             let docket = docket.clone();
             v["full_key"] = json!(p.key());
+            v["engine"] = json!(p.effective_engine());
             v["head"] = json!(p.head);
             v["round_head"] = json!(p.round_head);
             v["reviewers_done"] = json!(p.reviewers_done);
             v["reviewers_total"] = json!(p.reviewers_total);
-            v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort })).collect::<Vec<_>>());
+            v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort, "run": r.run })).collect::<Vec<_>>());
             v["checker_effort"] = json!(p.checker_effort);
+            v["checker_run"] = json!(p.checker_run);
+            v["review_effect"] = json!(p.review_effect);
             v["start_error"] = json!(p.start_error);
             v["attention"] = json!(attention.get(&p.key()));
             v["posted_at"] = json!(p.posted_at);
             v["updated_at"] = json!(p.updated_at);
             // History is for a docket's panel; Recap has its own.
             v["history"] = if docket.is_some() { json!(p.history.iter().rev().collect::<Vec<_>>()) } else { json!([]) };
-            v["draft"] = draft_summary(p);
+            v["draft"] = if p.is_v2() { v2_draft.clone() } else { draft_summary(p) };
             v["post_decision"] = json!(p.post_decision.as_ref().filter(|d| d["round"] == json!(p.round)));
             v["post"] = json!(cfg.as_ref().map(|c| super::post_with(over.clone(), c, Some(&p.repo)).kind()));
             v["docket"] = json!(docket);

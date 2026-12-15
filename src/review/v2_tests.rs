@@ -1,0 +1,1279 @@
+//! M4-D unit and integration tests: T14 end-to-end on stand-ins (dispatcher +
+//! publisher + `scripts/fake-gh`), engine selection & legacy PR path, placement
+//! and fixture parity (`m4/review-runs.json`), checker-only refresh, partial
+//! drafts, `auto`/`rule` policies, fault recovery + `ReviewRetryHandler`, and
+//! linked-hub intake refusal (§25, §26.1–§26.3, §26.6, §26.8, §29.4).
+
+use super::*;
+use crate::control::admit::Disposition;
+use crate::control::effects::{self, EffectCommand};
+use crate::control::publisher::{GhCredential, Publisher};
+use crate::control::results;
+use crate::control::store as cs;
+use crate::execution::binding::BindingState;
+use crate::execution::codes::{Outcome, ReasonCode};
+use crate::execution::digest::{canonical, spec_digest};
+use crate::execution::effect::{BasisKind, EffectState, Payload};
+use crate::execution::ids::{AttemptRef, BindingId, CommandId, Digest, EffectId, GitOid, OfferId, RunId, WorkerId};
+use crate::execution::input::DeliveryKind;
+use crate::execution::spec::{AgentApp, IsolationMode, Placement, RoleKind, RunSpec, WorkspaceSpec};
+use crate::execution::state::AttemptPhase;
+use crate::execution::wire::{EventBody, FileRef};
+use crate::execution::worker::{AgentCap, Capabilities, Grant, Limits, ProtocolRange, TrustClass, WorkerKind, WorkspaceCaps};
+use crate::hub::{Shared, TestDir, test_core};
+use crate::review::config;
+use crate::review::pr::Pr;
+use crate::review::rounds::{self, Asker, Decided};
+use crate::review::watch;
+use rusqlite::params;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+/// RAII env guard restored on drop (used under `crate::settings::ENV_LOCK`).
+struct EnvGuard(Vec<(String, Option<String>)>);
+
+impl EnvGuard {
+    fn set(pairs: &[(String, String)]) -> Self {
+        let mut prev = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            prev.push((k.clone(), std::env::var(k).ok()));
+            // SAFETY: caller holds `crate::settings::ENV_LOCK`.
+            unsafe { std::env::set_var(k, v) };
+        }
+        EnvGuard(prev)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            // SAFETY: caller holds `crate::settings::ENV_LOCK`.
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(&k, val),
+                    None => std::env::remove_var(&k),
+                }
+            }
+        }
+    }
+}
+
+fn git_sync(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(dir).output().expect("run git");
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Stand-in harness: local bare git origin, author clone, hub checkout,
+/// `scripts/fake-gh` wrapper (all REST writes/reads go to `scripts/fake-gh`),
+/// and an in-memory hub with embedded + remote workers enrolled.
+struct ReviewHarness {
+    _dir: TestDir,
+    _env: EnvGuard,
+    root: PathBuf,
+    author: PathBuf,
+    fake_gh_dir: PathBuf,
+    fake_gh_script: PathBuf,
+    shared: Shared,
+    clock: Arc<crate::clock::FakeClock>,
+    w_hub: WorkerId,
+    w_remote: WorkerId,
+    head1: String,
+    base_sha: String,
+}
+
+impl Drop for ReviewHarness {
+    fn drop(&mut self) {
+        crate::control::bundles::set_test_settings(None);
+    }
+}
+
+impl ReviewHarness {
+    fn new(tag: &str, cfg_extra: Value) -> Self {
+        let root = std::env::temp_dir().join(format!("wh-m4d-{tag}-{}", cs::new_id().short()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin/acme/api.git");
+        let author = root.join("author");
+        let checkout = root.join("checkout");
+        let fake_gh_dir = root.join("fake-gh");
+        let wh_cfg_dir = root.join("wh-config");
+        let home_dir = root.join("home");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&fake_gh_dir).unwrap();
+        std::fs::create_dir_all(&wh_cfg_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(wh_cfg_dir.join("settings.json"), "{}").unwrap();
+
+        git_sync(&origin, &["init", "--bare", "--quiet", "-b", "main", "."]);
+        git_sync(&root, &["clone", "--quiet", origin.to_str().unwrap(), author.to_str().unwrap()]);
+        git_sync(&author, &["config", "user.email", "dana@example.com"]);
+        git_sync(&author, &["config", "user.name", "Dana"]);
+        std::fs::create_dir_all(author.join("src")).unwrap();
+        std::fs::create_dir_all(author.join("auth")).unwrap();
+        std::fs::write(author.join("src/app.rs"), "pub fn retry() {}\n").unwrap();
+        std::fs::write(author.join("auth/login.rs"), "pub fn login() {}\n").unwrap();
+        git_sync(&author, &["add", "."]);
+        git_sync(&author, &["commit", "--quiet", "-m", "chore: init"]);
+        git_sync(&author, &["push", "--quiet", "origin", "HEAD:main"]);
+        let base_sha = git_sync(&author, &["rev-parse", "HEAD"]);
+
+        git_sync(&author, &["checkout", "--quiet", "-b", "retries"]);
+        let mut body = String::from("pub fn retry() {}\n");
+        for i in 1..=25 {
+            body.push_str(&format!("pub fn backoff_{i}() {{}}\n"));
+        }
+        std::fs::write(author.join("src/app.rs"), body).unwrap();
+        git_sync(&author, &["commit", "--quiet", "-am", "feat: backoff"]);
+        git_sync(&author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        let head1 = git_sync(&author, &["rev-parse", "HEAD"]);
+
+        git_sync(&root, &["clone", "--quiet", origin.to_str().unwrap(), checkout.to_str().unwrap()]);
+
+        // Populate fake-gh state.
+        std::fs::write(fake_gh_dir.join("login"), "you\n").unwrap();
+        std::fs::write(fake_gh_dir.join("reviews.json"), "[]").unwrap();
+        std::fs::write(
+            fake_gh_dir.join("comments.json"),
+            serde_json::to_string(&json!([{
+                "id": 9001,
+                "repo": "acme/api",
+                "pr": 61,
+                "number": 61,
+                "user": { "login": "dana" },
+                "body": "Does backoff cap at 30s?"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(fake_gh_dir.join("issue_comments.json"), "[]").unwrap();
+        let prs = json!([{
+            "number": 61,
+            "repo": "acme/api",
+            "url": "https://github.com/acme/api/pull/61",
+            "html_url": "https://github.com/acme/api/pull/61",
+            "state": "open",
+            "title": "Retry with backoff",
+            "body": "Adds exponential backoff.",
+            "draft": false,
+            "head": { "ref": "retries", "sha": head1 },
+            "head_sha": head1,
+            "base": { "ref": "main" },
+            "user": { "login": "dana" }
+        }]);
+        std::fs::write(fake_gh_dir.join("prs.json"), serde_json::to_string(&prs).unwrap()).unwrap();
+
+        // Build wrapper shim around real `scripts/fake-gh`: handles read-only
+        // `pr diff`, `pr view --jq`, `pr checks`, and `api graphql` reads, and
+        // execs real `scripts/fake-gh` for every REST call.
+        let fake_gh_env = ["WH", "FAKE", "GH"].join("_");
+        let fake_gh_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-gh");
+        let shim = root.join("gh-shim");
+        let shim_body = format!(
+            r#"#!/bin/bash
+set -euo pipefail
+FAKE_GH="{fake_gh}"
+ORIGIN="{origin}"
+case "$*" in
+  'pr diff'*)
+    h=$(python3 -c 'import json,os; prs=json.load(open(os.path.join(os.environ["{fake_gh_env}"],"prs.json"))); print(prs[0]["head_sha"])')
+    git --git-dir="$ORIGIN" diff "main...$h"
+    exit 0
+    ;;
+  'pr checks'*)
+    echo '[]'
+    exit 0
+    ;;
+  'pr view'*'--jq .headRefOid'*)
+    python3 -c 'import json,os; prs=json.load(open(os.path.join(os.environ["{fake_gh_env}"],"prs.json"))); print(prs[0]["head_sha"])'
+    exit 0
+    ;;
+  'pr view'*)
+    python3 -c '
+import json, os
+prs = json.load(open(os.path.join(os.environ["{fake_gh_env}"], "prs.json")))
+p = prs[0]
+out = {{
+    "number": p["number"], "title": p["title"], "url": p["url"], "state": p["state"].upper(),
+    "body": p.get("body", ""), "author": p["user"], "baseRefName": p["base"]["ref"],
+    "headRefName": p["head"]["ref"], "headRefOid": p["head_sha"], "isDraft": p["draft"],
+    "labels": p.get("labels", []), "files": [{{"path": "src/app.rs"}}], "commits": [],
+    "additions": 25, "deletions": 0, "changedFiles": 1,
+}}
+print(json.dumps(out))
+'
+    exit 0
+    ;;
+  'api graphql'*reviewThreads*)
+    echo '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[]}}}}}}}}}}'
+    exit 0
+    ;;
+  *)
+    exec "$FAKE_GH" "$@"
+    ;;
+esac
+"#,
+            fake_gh = fake_gh_script.display(),
+            origin = origin.display(),
+            fake_gh_env = fake_gh_env,
+        );
+        std::fs::write(&shim, shim_body).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = EnvGuard::set(&[
+            ("HOME".into(), home_dir.display().to_string()),
+            ("WH_GH".into(), shim.display().to_string()),
+            (fake_gh_env, fake_gh_dir.display().to_string()),
+            ("WH_GIT_BASE".into(), root.join("origin").display().to_string()),
+            ("WH_CONFIG".into(), wh_cfg_dir.display().to_string()),
+        ]);
+
+        let mut core = test_core();
+        let clock = Arc::new(crate::clock::FakeClock::at("2026-12-15T12:00:00.000Z"));
+        core.clock = clock.clone();
+        let at = core.clock.wall();
+        let w_hub = WorkerId(cs::new_id());
+        let w_remote = WorkerId(cs::new_id());
+        cs::enroll_embedded(core.store.conn(), w_hub, "studio", "pk-studio", &at).unwrap();
+        let caps = Capabilities {
+            protocol: ProtocolRange { major: 1, minor_min: 0, minor_max: 1 },
+            features: ["inputs.v1", "results.v1", "finish.v1", "refresh.v1"].into_iter().map(String::from).collect(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            runtimes: Vec::new(),
+            agents: [AgentApp::ClaudeCode, AgentApp::Codex, AgentApp::Agy, AgentApp::Pi]
+                .into_iter()
+                .map(|app| AgentCap { app, version: None, hooks: true, models: Vec::new() })
+                .collect(),
+            tools: ["rust".into()].into_iter().collect(),
+            workspace: WorkspaceCaps {
+                folder: true,
+                modes: [IsolationMode::Blind, IsolationMode::Isolated, IsolationMode::Writable].into_iter().collect(),
+                local_clone: true,
+                bundles: true,
+                repos: BTreeSet::new(),
+            },
+            limits: Limits { slots: 8, disk_free_mb: 10_000, max_bundle_mb: 256 },
+            ephemeral: false,
+        };
+        let caps_json = serde_json::to_string(&caps).unwrap();
+        core.store.conn().execute("UPDATE exec_workers SET capabilities = ?2, minor = 1 WHERE worker_id = ?1", params![w_hub.hex(), caps_json]).unwrap();
+        let remote_grant = Grant {
+            revision: 1,
+            projects: BTreeSet::new(),
+            roles: [RoleKind::Reviewer, RoleKind::Checker].into_iter().collect(),
+            pools: ["reviewers".into()].into_iter().collect(),
+            max_slots: 4,
+            trust: TrustClass::Owner,
+            labels: BTreeSet::new(),
+        };
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, minor, created_at, updated_at)
+                 VALUES (?1, ?2, 'mini', 'pk-mini', 1, 'active', ?3, ?4, 1, ?5, ?5)",
+                params![w_remote.hex(), cs::word(&WorkerKind::Host), serde_json::to_string(&remote_grant).unwrap(), caps_json, at],
+            )
+            .unwrap();
+
+        let mut raw_cfg = json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": checkout.display().to_string(),
+                }
+            },
+            "reviewers": [
+                { "name": "claude", "agent": "claude" },
+                { "name": "codex", "agent": "codex" }
+            ],
+            "checker": "claude",
+            "post": "ask",
+            "guides": { "review": "Review carefully.", "merge_risk": "Assess merge risk." }
+        });
+        if let (Some(dst), Some(src)) = (raw_cfg.as_object_mut(), cfg_extra.as_object()) {
+            for (k, v) in src {
+                if k == "repo_extra"
+                    && let Some(re) = v.as_object()
+                    && let Some(r) = dst["repos"]["acme/api"].as_object_mut()
+                {
+                    for (rk, rv) in re {
+                        r.insert(rk.clone(), rv.clone());
+                    }
+                } else {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let cfg = config::from_value(config::path(), raw_cfg).unwrap();
+        let rm = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
+        let sm = crate::settings::mtime();
+        core.review.config = Some((Arc::new(cfg), rm, sm));
+        core.runs.set_linked();
+
+        let shared = Shared::new(core);
+        register_hooks();
+        let mut clones = std::collections::BTreeMap::new();
+        clones.insert("acme/api".to_string(), checkout.clone());
+        crate::control::bundles::set_test_settings(Some(crate::control::bundles::Settings { clones: Some(clones), ..Default::default() }));
+
+        Self { _dir: TestDir(root.clone()), _env: env, root, author, fake_gh_dir, fake_gh_script, shared, clock, w_hub, w_remote, head1, base_sha }
+    }
+
+    async fn publisher(&self) -> Publisher {
+        let fake_gh_env = ["WH", "FAKE", "GH"].join("_");
+        let cred = Arc::new(GhCredential {
+            gh_override: Some(self.fake_gh_script.clone()),
+            gh_config_dir: None,
+            owner_gh_dir: None,
+            extra_env: vec![(fake_gh_env, self.fake_gh_dir.display().to_string())],
+        });
+        Publisher::boot(self.shared.clone(), cred).await.unwrap()
+    }
+
+    fn set_fake_head(&self, sha: &str) {
+        let p = self.fake_gh_dir.join("prs.json");
+        let mut prs: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        prs[0]["head"]["sha"] = json!(sha);
+        prs[0]["head_sha"] = json!(sha);
+        std::fs::write(&p, serde_json::to_string(&prs).unwrap()).unwrap();
+    }
+
+    fn push_pr_commit(&self, file: &str, content: &str, msg: &str) -> String {
+        std::fs::write(self.author.join(file), content).unwrap();
+        git_sync(&self.author, &["add", file]);
+        git_sync(&self.author, &["commit", "--quiet", "-m", msg]);
+        git_sync(&self.author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        let sha = git_sync(&self.author, &["rev-parse", "HEAD"]);
+        self.set_fake_head(&sha);
+        sha
+    }
+
+    fn push_base_merge(&self) -> String {
+        git_sync(&self.author, &["checkout", "--quiet", "main"]);
+        std::fs::write(self.author.join("README.md"), "# Updated main\n").unwrap();
+        git_sync(&self.author, &["add", "README.md"]);
+        git_sync(&self.author, &["commit", "--quiet", "-m", "docs: readme"]);
+        git_sync(&self.author, &["push", "--quiet", "origin", "HEAD:main"]);
+        git_sync(&self.author, &["checkout", "--quiet", "retries"]);
+        git_sync(&self.author, &["merge", "--quiet", "--no-edit", "main"]);
+        git_sync(&self.author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        let sha = git_sync(&self.author, &["rev-parse", "HEAD"]);
+        self.set_fake_head(&sha);
+        sha
+    }
+
+    fn seed_pr(&self, engine: Option<&str>) -> String {
+        let mut e = Pr::new("acme/api", 61);
+        e.state = "queued".into();
+        e.title = Some("Retry with backoff".into());
+        e.url = Some("https://github.com/acme/api/pull/61".into());
+        e.author = Some("dana".into());
+        e.head = Some(self.head1.clone());
+        e.engine = engine.map(str::to_string);
+        crate::review::save(&mut self.shared.lock(), &mut e).unwrap()
+    }
+
+    /// Simulate the worker starting an attempt for `run_id` on `worker` so it is
+    /// `Running` with an active binding.
+    fn bind_run(&self, run_id: RunId, worker: WorkerId) -> (AttemptRef, BindingId) {
+        let binding = BindingId(cs::new_id());
+        let offer = OfferId(cs::new_id());
+        let kind = if worker == self.w_hub { "embedded" } else { "remote" };
+        let ws_key = format!("git:acme/api:blind:{}.1", run_id.hex());
+        let core = self.shared.lock();
+        let c = core.store.conn();
+        let at = core.clock.wall();
+        c.execute(
+            "INSERT INTO exec_attempts (run_id, n, worker_id, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+             VALUES (?1, 1, ?2, ?3, 1, 'required', ?4, ?5, ?6, ?7, ?7)",
+            params![run_id.hex(), worker.hex(), cs::word(&AttemptPhase::Running), kind, offer.hex(), ws_key, at],
+        )
+        .unwrap();
+        c.execute("UPDATE exec_runs SET status = 'running', current_n = 1, revision = revision + 1, updated_at = ?2 WHERE run_id = ?1", params![run_id.hex(), at]).unwrap();
+        c.execute(
+            "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, block, label, activation, correlation, state, created_at, updated_at)
+             VALUES (?1, ?2, 1, 1, ?3, 'rex', ?4, ?5, ?6, 'required', ?7, ?8, ?9, ?9)",
+            params![
+                binding.hex(),
+                run_id.hex(),
+                worker.hex(),
+                format!("rex-{}", worker.short()),
+                format!("blk-{}", run_id.short()),
+                format!("pane-{}", run_id.short()),
+                cs::new_id().hex(),
+                cs::word(&BindingState::Live),
+                at
+            ],
+        )
+        .unwrap();
+        (AttemptRef { run: run_id, n: 1 }, binding)
+    }
+
+    fn end_run(&self, run_id: RunId, outcome: Outcome, reason: Option<ReasonCode>) {
+        let core = self.shared.lock();
+        let c = core.store.conn();
+        let at = core.clock.wall();
+        c.execute(
+            "UPDATE exec_attempts SET phase = 'ended', outcome = ?2, end_reason = ?3, ended_at = ?4, updated_at = ?4 WHERE run_id = ?1",
+            params![run_id.hex(), cs::word(&outcome), reason.map(|r| cs::word(&r)), at],
+        )
+        .unwrap();
+        c.execute("UPDATE exec_runs SET status = 'ended', outcome = ?2, holds_role = 0, updated_at = ?3 WHERE run_id = ?1", params![run_id.hex(), cs::word(&outcome), at]).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_draft(&self, run_id: RunId, worker: WorkerId, round: i64, version: u32, review_json: &str, report_md: &str, marker: &str) {
+        let mut core = self.shared.lock();
+        let at = core.clock.wall();
+        let rev_d = Digest::of(review_json.as_bytes());
+        let rep_d = Digest::of(report_md.as_bytes());
+        core.store.put_blob(rev_d.hex(), review_json.as_bytes(), &at).unwrap();
+        core.store.put_blob(rep_d.hex(), report_md.as_bytes(), &at).unwrap();
+        let files = vec![
+            FileRef { path: format!(".tmp/rounds/{round}/review.json"), digest: rev_d, bytes: review_json.len() as u64 },
+            FileRef { path: format!(".tmp/rounds/{round}/report.md"), digest: rep_d, bytes: report_md.len() as u64 },
+        ];
+        let (disp, _) = core.store.write(|tx| results::admit(tx, worker, AttemptRef { run: run_id, n: 1 }, "draft", version, marker, &files, None, &at)).unwrap();
+        assert_eq!(disp, Disposition::Admitted);
+    }
+
+    fn admit_verified(&self, run_id: RunId, worker: WorkerId, round: i64, version: u32, verified_json: &str) {
+        let mut core = self.shared.lock();
+        let at = core.clock.wall();
+        let dig = Digest::of(verified_json.as_bytes());
+        core.store.put_blob(dig.hex(), verified_json.as_bytes(), &at).unwrap();
+        let files = vec![FileRef { path: format!(".tmp/rounds/{round}/review.verified.json"), digest: dig, bytes: verified_json.len() as u64 }];
+        let (disp, _) = core.store.write(|tx| results::admit(tx, worker, AttemptRef { run: run_id, n: 1 }, "verified", version, "AWAITING_APPROVAL", &files, None, &at)).unwrap();
+        assert_eq!(disp, Disposition::Admitted);
+    }
+
+    fn writes(&self) -> Vec<Value> {
+        let p = self.fake_gh_dir.join("writes.jsonl");
+        let Ok(raw) = std::fs::read_to_string(p) else { return Vec::new() };
+        raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+fn sample_merge_risk() -> Value {
+    json!({
+        "alignment": { "verdict": "good", "gaps": [] },
+        "impact": { "verdict": "small", "gaps": [] },
+        "verification": { "verdict": "good", "gaps": [] },
+        "rollback_cost": { "verdict": "low", "gaps": [] },
+        "error_detection": { "verdict": "good", "gaps": [] }
+    })
+}
+
+fn sample_verified_json(verdict: &str, with_reply: bool) -> String {
+    let mut v = json!({
+        "event": "APPROVE",
+        "verdict": verdict,
+        "implementation": "Adds exponential backoff helpers in src/app.rs.",
+        "findings": [{
+            "severity": "non_blocking",
+            "file": "src/app.rs",
+            "line": 2,
+            "bullet": "backoff_1 has an empty body.",
+            "body": "Consider implementing or removing the stub.",
+            "found_by": ["claude", "codex"]
+        }],
+        "merge_risk": sample_merge_risk()
+    });
+    if with_reply {
+        v["replies"] = json!([{ "comment_id": 9001, "body": "Good catch, tracked in follow-up." }]);
+    }
+    serde_json::to_string(&v).unwrap()
+}
+
+/// §26.1: `effective_engine` resolves explicit legacy/v2 and defaults missing to
+/// v2 on Rex / legacy on Herdr; a legacy PR finishes on M1's worktree + `legacy_run`
+/// path on a Rex hub while new PRs default to v2.
+#[tokio::test]
+async fn engine_selection_and_legacy_pr_finishes_on_m1_path() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let mut p = Pr::new("acme/api", 1);
+    assert_eq!(cs::effective_engine(p.engine.as_deref(), false), "v2");
+    assert_eq!(cs::effective_engine(p.engine.as_deref(), true), "legacy");
+    p.engine = Some("legacy".into());
+    assert!(!p.is_v2());
+    p.engine = Some("v2".into());
+    assert!(p.is_v2());
+
+    // Legacy PR finishes on M1's worktree + `post::legacy_run` path against fake-gh,
+    // creating zero `exec_effects` rows.
+    let h = ReviewHarness::new("legacy", json!({}));
+    let wt = h.root.join("legacy-wt");
+    std::fs::create_dir_all(wt.join(".tmp/rounds/1")).unwrap();
+    std::fs::write(wt.join(".tmp/rounds/1/review.verified.json"), sample_verified_json("Legacy review OK.", false)).unwrap();
+
+    let mut legacy = Pr::new("acme/api", 61);
+    legacy.state = "reviewing".into();
+    legacy.phase = Some("awaiting".into());
+    legacy.round = 1;
+    legacy.round_head = Some(h.head1.clone());
+    legacy.head = Some(h.head1.clone());
+    legacy.worktree = Some(wt.display().to_string());
+    legacy.engine = Some("legacy".into());
+    crate::review::save(&mut h.shared.lock(), &mut legacy).unwrap();
+
+    let prev = rounds::post(&h.shared, "acme/api#61", true, Asker::Owner, None).await.unwrap();
+    assert_eq!(prev["dry_run"], true);
+    let posted = rounds::post(&h.shared, "acme/api#61", false, Asker::Owner, prev["digest"].as_str()).await.unwrap();
+    assert_eq!(posted["state"], "APPROVED");
+
+    let effects_count: i64 = h.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_effects", [], |r| r.get(0)).unwrap();
+    assert_eq!(effects_count, 0, "legacy PR must stay on M1's path with zero exec_effects");
+    let writes = h.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["kind"], "review");
+}
+
+/// §26.2 + `m4/review-runs.json`: per-repo `placement` (`auto`, `pool:`, `pin:`)
+/// and `requires` are validated and wired into dispatched runs; fixture specs
+/// match canonical digests and v2 Review's `RoleSpec`, `WorkspaceSpec`, `InputRef`,
+/// `ResultSpec`, features, and `Launch.unset`.
+#[tokio::test]
+async fn config_placement_and_requires_and_fixture_parity() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+
+    // 1. Validate `tests/fixtures/execution/v1/m4/review-runs.json`.
+    let fx_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m4/review-runs.json");
+    let fx: Value = serde_json::from_str(&std::fs::read_to_string(&fx_path).unwrap()).unwrap();
+    for entry in fx["runs"].as_array().unwrap() {
+        let spec: RunSpec = serde_json::from_value(entry["request"]["spec"].clone()).unwrap();
+        let canon = canonical(&spec);
+        let digest = spec_digest(&spec);
+        assert_eq!(canon, entry["canonical"].as_str().unwrap(), "canonical mismatch for {}", entry["name"]);
+        assert_eq!(digest.as_str(), entry["digest"].as_str().unwrap(), "digest mismatch for {}", entry["name"]);
+        for (inp, land) in entry["policy"]["inputs"].as_array().unwrap().iter().zip(entry["lands_at"].as_array().unwrap()) {
+            let expected = format!(".tmp/inputs/{}/{}", inp["purpose"].as_str().unwrap(), inp["name"].as_str().unwrap());
+            assert_eq!(expected, land.as_str().unwrap());
+        }
+    }
+
+    // 2. Validate config parsing of `placement` and `requires`, plus rejection of invalid placement.
+    let bad = config::from_value(config::path(), json!({ "repos": { "acme/api": { "checkout": "/tmp", "placement": "bogus:1" } } }));
+    assert!(bad.is_err(), "invalid placement must be refused");
+
+    let h = ReviewHarness::new(
+        "place",
+        json!({
+            "repo_extra": {
+                "placement": "pin:mini",
+                "requires": ["rust"]
+            }
+        }),
+    );
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, "acme/api#61").await.unwrap();
+    start(&h.shared, "acme/api#61").await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), "acme/api#61").unwrap().unwrap();
+    assert_eq!(pr.state, "reviewing");
+    assert_eq!(pr.worktree, None, "v2 creates no hub-local worktree");
+    assert_eq!(pr.round_reviewers, vec!["claude", "codex"]);
+
+    let core = h.shared.lock();
+    let c = core.store.conn();
+    for name in ["claude", "codex"] {
+        let r = pr.reviewers.get(name).unwrap();
+        let run_id = RunId::parse(r.run.as_deref().unwrap()).unwrap();
+        let row = cs::run(c, run_id).unwrap().unwrap();
+        let spec = row.spec().unwrap();
+        assert_eq!(spec.role.kind, RoleKind::Reviewer);
+        assert_eq!(spec.role.instance.as_deref(), Some(format!("review:acme/api#61/r1/{name}").as_str()));
+        assert_eq!(spec.role.round, Some(1));
+        assert_eq!(
+            spec.workspace,
+            WorkspaceSpec::Git {
+                repo: "acme/api".into(),
+                base: Some(GitOid::parse(&h.base_sha).unwrap()),
+                head: GitOid::parse(&h.head1).unwrap(),
+                mode: IsolationMode::Blind,
+                lineage: None,
+            }
+        );
+        assert_eq!(spec.placement, Placement::Pin { worker: h.w_remote, requires: ["rust".into()].into_iter().collect() });
+
+        let pol = row.policy();
+        let inputs = results::policy_inputs(&pol);
+        assert!(inputs.iter().any(|i| i.purpose == "brief" && i.name == "ground-rules.md"));
+        assert!(inputs.iter().any(|i| i.purpose == "brief" && i.name == format!("{name}.md")));
+        assert!(inputs.iter().any(|i| i.purpose == "context" && i.name == "pr.json"));
+        let rspecs = results::policy_results(&pol);
+        assert_eq!(rspecs.len(), 1);
+        assert_eq!(rspecs[0].name, "draft");
+        assert!(rspecs[0].required);
+        assert_eq!(rspecs[0].marker.prefix, "READY_TO_POST");
+        let feats: Vec<String> = serde_json::from_value(pol.rest["features"].clone()).unwrap();
+        for f in REVIEW_FEATURES {
+            assert!(feats.iter().any(|x| x == f), "missing feature {f} in {feats:?}");
+        }
+        let launch = pol.launch.as_ref().expect("launch policy");
+        for var in LAUNCH_UNSET {
+            assert!(launch.unset.iter().any(|u| u == var), "missing Launch.unset {var}");
+        }
+    }
+}
+
+/// T14 end-to-end on stand-ins: two blind reviewers across two workers ->
+/// mid-round push (`Command::Refresh` + `Refreshed` + `Deliver` delta for live
+/// reviewer; superseded fresh run for ended reviewer) -> admitted drafts ->
+/// `dispatch::finish` -> fresh isolated checker with `.tmp/inputs/draft/` ->
+/// `verified` admitted -> `preview` proposes `review_post` + `comment_reply`
+/// -> draft change invalidates v1 and re-preview proposes v2 -> stale `seen`
+/// and pane authorization refused -> owner `post` authorizes -> `publisher`
+/// posts against `scripts/fake-gh` -> `review::on_effect` marks round posted
+/// and attaches artifacts, with zero writes outside publisher.
+#[tokio::test]
+async fn t14_full_v2_review_round_end_to_end_through_dispatcher_and_publisher() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("t14", json!({}));
+    let pub_runner = h.publisher().await;
+    let docket = h.seed_pr(Some("v2"));
+    let key = "acme/api#61";
+
+    // 1. Prep and start blind reviewers.
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+    assert!(h.writes().is_empty(), "zero GitHub writes during prep/start");
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let claude_r1 = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
+    let codex_r1 = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
+
+    // Place claude on embedded hub worker and codex on remote worker.
+    let (claude_att, claude_binding) = h.bind_run(claude_r1, h.w_hub);
+    let (_codex_att, _codex_binding) = h.bind_run(codex_r1, h.w_remote);
+
+    // Codex finishes early on h1 before the mid-round push (so it must be superseded).
+    h.admit_draft(codex_r1, h.w_remote, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# Codex v1\n", "READY_TO_POST");
+    h.end_run(codex_r1, Outcome::Completed, None);
+
+    // 2. Author pushes a large change (> 10 lines) mid-round -> goes to reviewers.
+    let mut big = String::from("pub fn retry() {}\n");
+    for i in 1..=40 {
+        big.push_str(&format!("pub fn backoff_v2_{i}() {{}}\n"));
+    }
+    let head2 = h.push_pr_commit("src/app.rs", &big, "feat: bigger backoff");
+    let h2_short: String = head2.chars().take(7).collect();
+
+    let action = follow_head(&h.shared, key).await.unwrap();
+    assert_eq!(action, "delta", "large push must go to reviewers");
+
+    // Verify Command::Refresh was queued to claude's worker with refs/wh/round-head.
+    {
+        let core = h.shared.lock();
+        let body: String = core
+            .store
+            .conn()
+            .query_row("SELECT body FROM exec_outbox WHERE run_id = ?1 AND body LIKE '%\"type\":\"refresh\"%'", [claude_r1.hex()], |r| r.get(0))
+            .expect("Refresh command queued for live reviewer claude");
+        let wire_cmd: crate::execution::wire::WireCommand = serde_json::from_str(&body).unwrap();
+        let crate::execution::wire::Command::Refresh(ref_cmd) = wire_cmd.body else {
+            panic!("expected Command::Refresh, got {:?}", wire_cmd.body);
+        };
+        assert_eq!(ref_cmd.git_ref, "refs/wh/round-head");
+        assert_eq!(ref_cmd.head.as_str(), head2);
+    }
+
+    // Verify ended reviewer codex was superseded with a fresh run at head2.
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let codex_r2 = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
+    assert_ne!(codex_r2, codex_r1, "ended reviewer must be replaced by a fresh run at head2");
+    {
+        let core = h.shared.lock();
+        let spec = cs::run(core.store.conn(), codex_r2).unwrap().unwrap().spec().unwrap();
+        assert_eq!(
+            spec.workspace,
+            WorkspaceSpec::Git {
+                repo: "acme/api".into(),
+                base: Some(GitOid::parse(&h.base_sha).unwrap()),
+                head: GitOid::parse(&head2).unwrap(),
+                mode: IsolationMode::Blind,
+                lineage: None
+            }
+        );
+    }
+    h.bind_run(codex_r2, h.w_remote);
+
+    // 3. Worker answers EventBody::Refreshed { head: head2 } for claude -> send_deltas queues Deliver.
+    let _ = claude_att;
+    {
+        let core = h.shared.lock();
+        let at = core.clock.wall();
+        let ev = EventBody::Refreshed { head: GitOid::parse(&head2).unwrap() };
+        let bytes = serde_json::to_string(&ev).unwrap();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, received_at)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, 'admitted', ?6)",
+                params![cs::worker_principal(h.w_hub), format!("attempt:{}.1", claude_r1.hex()), cs::new_id().hex(), Digest::of(bytes.as_bytes()).as_str(), bytes, at],
+            )
+            .unwrap();
+    }
+    send_deltas(&h.shared, key).await.unwrap();
+    {
+        let core = h.shared.lock();
+        let (kind, state): (String, String) = core
+            .store
+            .conn()
+            .query_row("SELECT kind, state FROM exec_deliveries WHERE binding_id = ?1", [claude_binding.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("delta Deliver queued after Refreshed");
+        assert_eq!(kind, cs::word(&DeliveryKind::Message));
+        assert_eq!(state, "queued");
+    }
+
+    // 4. Stale draft from claude (without head2 marker) is ignored; v2 drafts at head2 advance to checker.
+    h.admit_draft(claude_r1, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# Stale\n", "READY_TO_POST");
+    {
+        let mut pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+        let p = progress(&h.shared, &mut pr).unwrap();
+        assert_eq!(p.done, 0, "stale READY_TO_POST without awaited head must not count");
+    }
+    h.admit_draft(
+        claude_r1,
+        h.w_hub,
+        1,
+        2,
+        r#"{"event":"COMMENT","findings":[{"severity":"non_blocking","bullet":"stub"}]}"#,
+        "# Claude report\n",
+        &format!("READY_TO_POST {h2_short}"),
+    );
+    h.admit_draft(
+        codex_r2,
+        h.w_remote,
+        1,
+        1,
+        r#"{"event":"COMMENT","findings":[{"severity":"non_blocking","bullet":"stub"}]}"#,
+        "# Codex report\n",
+        &format!("READY_TO_POST {h2_short}"),
+    );
+
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let att = step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    assert!(att.is_none());
+
+    // Reviewers finished via dispatch::finish: both have finish_requested_at set,
+    // and remote codex receives Command::Finish in exec_outbox; checker run started.
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking");
+    let checker_run = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        let c = core.store.conn();
+        for rid in [claude_r1, codex_r2] {
+            let fin_at: Option<String> = c.query_row("SELECT finish_requested_at FROM exec_runs WHERE run_id = ?1", [rid.hex()], |r| r.get(0)).unwrap();
+            assert!(fin_at.is_some(), "reviewer {rid} must have finish_requested_at set by dispatch::finish");
+        }
+        let has_finish: bool =
+            c.query_row("SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND body LIKE '%\"type\":\"finish\"%')", [codex_r2.hex()], |r| r.get(0)).unwrap();
+        assert!(has_finish, "remote reviewer {codex_r2} must receive Command::Finish via dispatch::finish");
+        let chk = cs::run(c, checker_run).unwrap().unwrap();
+        let spec = chk.spec().unwrap();
+        assert_eq!(spec.role.kind, RoleKind::Checker);
+        assert_eq!(
+            spec.workspace,
+            WorkspaceSpec::Git {
+                repo: "acme/api".into(),
+                base: Some(GitOid::parse(&h.base_sha).unwrap()),
+                head: GitOid::parse(&head2).unwrap(),
+                mode: IsolationMode::Isolated,
+                lineage: None
+            }
+        );
+        let inputs = results::policy_inputs(&chk.policy());
+        assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name == "claude-review.json"));
+        assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name == "claude-report.md"));
+        assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name == "codex-review.json"));
+        assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name == "codex-report.md"));
+    }
+
+    // 5. Checker admits `verified` result -> step_reviewing finishes checker and enters `awaiting`.
+    h.bind_run(checker_run, h.w_hub);
+    h.admit_verified(checker_run, h.w_hub, 1, 1, &sample_verified_json("Draft v1 verdict.", true));
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let att = step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    assert_eq!(att.as_ref().map(|a| a.kind.as_str()), Some("ready"));
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "awaiting");
+    assert!(h.writes().is_empty(), "still zero GitHub writes before preview/post");
+
+    // 6. Preview proposes review_post (v1) + comment_reply child (parent = review_post).
+    let prev1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff1 = EffectId::parse(prev1["effect"].as_str().unwrap()).unwrap();
+    let digest1 = prev1["digest"].as_str().unwrap().to_string();
+    assert_eq!(prev1["replies"].as_array().unwrap().len(), 1);
+    let reply1 = EffectId::parse(prev1["replies"][0].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        let rrow = effects::get(core.store.conn(), eff1).unwrap().unwrap();
+        assert_eq!(rrow.state, EffectState::Proposed);
+        assert!(rrow.op_key.ends_with(":v1"), "op_key={}", rrow.op_key);
+        let crow = effects::get(core.store.conn(), reply1).unwrap().unwrap();
+        assert_eq!(crow.parent, Some(eff1));
+        assert_eq!(crow.state, EffectState::Proposed);
+    }
+
+    // 7. Verified draft changes -> posting without re-preview refused & invalidates v1 (`DraftChanged`).
+    h.admit_verified(checker_run, h.w_hub, 1, 2, &sample_verified_json("Draft v2 updated verdict.", true));
+    let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest1)).await.unwrap_err());
+    assert!(err.contains("changed since you previewed it"), "{err}");
+    {
+        let core = h.shared.lock();
+        let rrow = effects::get(core.store.conn(), eff1).unwrap().unwrap();
+        assert_eq!(rrow.state, EffectState::Invalidated);
+        assert_eq!(rrow.reason, Some(ReasonCode::DraftChanged));
+    }
+
+    // Re-preview proposes v2.
+    let prev2 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff2 = EffectId::parse(prev2["effect"].as_str().unwrap()).unwrap();
+    let digest2 = prev2["digest"].as_str().unwrap().to_string();
+    assert_ne!(eff2, eff1);
+    assert_ne!(digest2, digest1);
+
+    // 8. Refusals: agent/checker pane cannot authorize (§25.4 E2); stale `seen` refused.
+    let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Checker, Some(&digest2)).await.unwrap_err());
+    assert!(err.contains("only you can authorize"), "{err}");
+    let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Agent("blk-1".into()), Some(&digest2)).await.unwrap_err());
+    assert!(err.contains("only you can authorize"), "{err}");
+    let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest1)).await.unwrap_err());
+    assert!(err.contains("digest") || err.contains("changed"), "{err}");
+    assert!(h.writes().is_empty(), "zero writes after refused authorizations");
+
+    // 9. Owner authorizes with matching `seen` -> publisher sends review_post then comment_reply.
+    let auth_out = rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest2)).await.unwrap();
+    assert_eq!(auth_out["state"], "authorized");
+    assert_eq!(auth_out["effect"], eff2.hex());
+
+    // Verify `approval` entry written on the docket.
+    {
+        let core = h.shared.lock();
+        let has_approval = core.store.entries(&docket).unwrap().iter().any(|s| s.entry().unwrap().kind == "approval");
+        assert!(has_approval, "owner approval entry must be recorded on the docket");
+    }
+
+    // Drive publisher ticks until both parent review_post and child comment_reply settle.
+    for _ in 0..4 {
+        pub_runner.tick().await.unwrap();
+    }
+
+    // Verify exact writes in fake-gh's `writes.jsonl` (1 review + 1 reply, zero duplicates).
+    let writes = h.writes();
+    assert_eq!(writes.len(), 2, "expected 1 review + 1 reply, got {writes:?}");
+    assert_eq!(writes[0]["kind"], "review");
+    assert!(writes[0]["body"].as_str().unwrap().contains(&format!("<!-- pr-review round=1 head={head2} v=2 -->")));
+    assert_eq!(writes[1]["kind"], "reply");
+    assert!(writes[1]["body"].as_str().unwrap().contains("<!-- wh-effect "));
+
+    // Verify review::on_effect marked the PR posted, linked the review, and attached artifacts.
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.state, "posted");
+    assert_eq!(pr.reviewed_head.as_deref(), Some(head2.as_str()));
+    assert_eq!(pr.history.len(), 1);
+    {
+        let mut core = h.shared.lock();
+        let entries = core.store.entries(&docket).unwrap();
+        assert!(entries.iter().any(|s| s.entry().unwrap().kind == "link" && s.entry().unwrap().data["kind"] == "github-review"));
+        let arts = crate::artifacts::list(&core, &docket).unwrap();
+        assert!(arts.iter().any(|a| a["name"] == "round-1-posted.md"), "missing posted artifact: {arts:?}");
+        assert!(arts.iter().any(|a| a["name"] == "review.verified.json"), "missing verified artifact: {arts:?}");
+        assert!(arts.iter().any(|a| a["name"] == "claude-review.json"), "missing claude draft artifact: {arts:?}");
+        assert!(core.verify(&docket).unwrap().ok, "docket hash chain must verify");
+    }
+}
+
+/// §26.8: Checker-only refresh on base merge (`repointed`) and small push
+/// (`to-checker`) cancels the live checker, preserves `prior_check_blob`,
+/// invalidates open effects (`HeadMoved`), and starts a fresh checker via
+/// `supersede` without re-running reviewers.
+#[tokio::test]
+async fn checker_only_refresh_repoint_and_small_push() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("chkonly", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let claude_r1 = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
+    let codex_r1 = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
+    h.bind_run(claude_r1, h.w_hub);
+    h.bind_run(codex_r1, h.w_remote);
+    h.admit_draft(claude_r1, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# Claude\n", "READY_TO_POST");
+    h.admit_draft(codex_r1, h.w_remote, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# Codex\n", "READY_TO_POST");
+
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let chk1 = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    h.bind_run(chk1, h.w_hub);
+    h.admit_verified(chk1, h.w_hub, 1, 1, &sample_verified_json("Checked at h1.", false));
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    // Preview to create a Proposed effect at h1.
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff1 = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+
+    // 1. Base merge (`repointed`): same PR diff against new main.
+    let head_repoint = h.push_base_merge();
+    let res = follow_head(&h.shared, key).await.unwrap();
+    assert_eq!(res, "repointed");
+    {
+        let core = h.shared.lock();
+        let eff = effects::get(core.store.conn(), eff1).unwrap().unwrap();
+        assert_eq!(eff.state, EffectState::Invalidated);
+        assert_eq!(eff.reason, Some(ReasonCode::HeadMoved));
+    }
+
+    // Next step starts a fresh checker with `prior_check_blob` without restarting reviewers.
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert!(pr.prior_check_blob.is_some());
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking");
+    let chk2 = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    assert_ne!(chk2, chk1);
+    assert_eq!(pr.reviewers["claude"].run.as_deref(), Some(claude_r1.hex().as_str()), "reviewers must not be restarted");
+    assert_eq!(pr.reviewers["codex"].run.as_deref(), Some(codex_r1.hex().as_str()));
+    {
+        let core = h.shared.lock();
+        let row = cs::run(core.store.conn(), chk2).unwrap().unwrap();
+        let inputs = results::policy_inputs(&row.policy());
+        assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name.starts_with("review.verified-")), "prior check must be passed as draft input");
+        assert_eq!(row.spec().unwrap().workspace.head_oid(), Some(GitOid::parse(&head_repoint).unwrap()));
+    }
+
+    // 2. Small push (< 10 lines -> `to-checker`): checker supersedes chk2 without restarting reviewers.
+    h.bind_run(chk2, h.w_hub);
+    let mut small = std::fs::read_to_string(h.author.join("src/app.rs")).unwrap();
+    small.push_str("// tiny tweak\n");
+    let head_small = h.push_pr_commit("src/app.rs", &small, "chore: tiny comment");
+    let res = follow_head(&h.shared, key).await.unwrap();
+    assert_eq!(res, "to-checker");
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert!(pr.checker_follows);
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking");
+    let chk3 = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    assert_ne!(chk3, chk2);
+    assert_eq!(pr.reviewers["claude"].run.as_deref(), Some(claude_r1.hex().as_str()), "reviewers still not restarted");
+    {
+        let core = h.shared.lock();
+        let row = cs::run(core.store.conn(), chk3).unwrap().unwrap();
+        let inputs = results::policy_inputs(&row.policy());
+        assert!(inputs.iter().any(|i| i.purpose == "context" && i.name.starts_with("push-") && i.name.ends_with(".diff")), "push diff must be handed to checker");
+        assert_eq!(row.spec().unwrap().workspace.head_oid(), Some(GitOid::parse(&head_small).unwrap()));
+    }
+}
+
+/// §26.6: Partial drafts — one reviewer ends `result_missing`, Review raises
+/// attention naming retry / check-now; `retry_reviewer` replaces only that
+/// reviewer; `check_now` starts the checker immediately with the admitted draft.
+#[tokio::test]
+async fn partial_drafts_attention_retry_and_check_now() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("partial", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let claude_r1 = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
+    let codex_r1 = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
+    h.bind_run(claude_r1, h.w_hub);
+    h.bind_run(codex_r1, h.w_remote);
+
+    h.admit_draft(claude_r1, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# Claude only\n", "READY_TO_POST");
+    h.end_run(codex_r1, Outcome::Exited, Some(ReasonCode::ResultMissing));
+
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let att = step_reviewing(&h.shared, &cfg, pr).await.unwrap().expect("attention for missing draft");
+    assert_eq!(att.kind, "pane-closed");
+    assert!(att.text.contains("codex") && att.text.contains("retry"), "{}", att.text);
+
+    // Retry only codex -> claude's run stays untouched.
+    let codex_r2 = retry_reviewer(&h.shared, key, "codex").await.unwrap();
+    assert_ne!(codex_r2, codex_r1);
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.reviewers["claude"].run.as_deref(), Some(claude_r1.hex().as_str()));
+    assert_eq!(pr.reviewers["codex"].run.as_deref(), Some(codex_r2.hex().as_str()));
+
+    // Suppose codex fails again; owner triggers `check_now` -> checker starts with claude's draft alone.
+    h.bind_run(codex_r2, h.w_remote);
+    h.end_run(codex_r2, Outcome::Exited, Some(ReasonCode::ResultMissing));
+    check_now(&h.shared, key).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking");
+    let chk = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    let inputs = results::policy_inputs(&cs::run(h.shared.lock().store.conn(), chk).unwrap().unwrap().policy());
+    assert!(inputs.iter().any(|i| i.purpose == "draft" && i.name == "claude-review.json"));
+    assert!(!inputs.iter().any(|i| i.purpose == "draft" && i.name == "codex-review.json"));
+}
+
+/// §26.8: `auto` authorizes with `BasisKind::Policy`; `rule` waits when the rule
+/// declines and authorizes with `BasisKind::Rule` when the rule matches.
+#[tokio::test]
+async fn auto_and_rule_policies_authorize_with_policy_and_rule_basis() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+
+    // 1. `post = auto` -> BasisKind::Policy.
+    let h = ReviewHarness::new("auto", json!({ "post": "auto" }));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    for name in ["claude", "codex"] {
+        let rid = RunId::parse(pr.reviewers[name].run.as_deref().unwrap()).unwrap();
+        h.bind_run(rid, h.w_hub);
+        h.admit_draft(rid, h.w_hub, 1, 1, r#"{"event":"APPROVE","findings":[]}"#, "# ok\n", "READY_TO_POST");
+    }
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let chk = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    h.bind_run(chk, h.w_hub);
+    let approve = serde_json::to_string(&json!({ "event": "APPROVE", "verdict": "Looks good.", "findings": [], "merge_risk": sample_merge_risk() })).unwrap();
+    h.admit_verified(chk, h.w_hub, 1, 1, &approve);
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let att = step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    assert!(att.is_none(), "auto policy authorizes immediately without waiting attention");
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let eff_id = EffectId::parse(pr.review_effect.as_deref().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        let row = effects::get(core.store.conn(), eff_id).unwrap().unwrap();
+        assert_eq!(row.state, EffectState::Authorized);
+        assert_eq!(row.basis.as_ref().map(|b| b.kind), Some(BasisKind::Policy));
+    }
+
+    // 2. `post = { auto = { verdict = "approve", max_lines = 100 } }` -> waits on REQUEST_CHANGES, authorizes BasisKind::Rule on APPROVE.
+    let h2 = ReviewHarness::new("rule", json!({ "post": { "auto": { "verdict": "approve", "max_lines": 100 } } }));
+    h2.seed_pr(Some("v2"));
+    prep(&h2.shared, key).await.unwrap();
+    start(&h2.shared, key).await.unwrap();
+    let pr = crate::review::get(&h2.shared.lock(), key).unwrap().unwrap();
+    for name in ["claude", "codex"] {
+        let rid = RunId::parse(pr.reviewers[name].run.as_deref().unwrap()).unwrap();
+        h2.bind_run(rid, h2.w_hub);
+        h2.admit_draft(rid, h2.w_hub, 1, 1, r#"{"event":"REQUEST_CHANGES","findings":[{"severity":"blocking","bullet":"bug"}]}"#, "# bug\n", "READY_TO_POST");
+    }
+    let cfg2 = crate::review::config(&h2.shared).unwrap();
+    let pr = crate::review::get(&h2.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h2.shared, &cfg2, pr).await.unwrap();
+    let pr = crate::review::get(&h2.shared.lock(), key).unwrap().unwrap();
+    let chk2 = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    h2.bind_run(chk2, h2.w_hub);
+    let rc = serde_json::to_string(
+        &json!({ "event": "REQUEST_CHANGES", "verdict": "Fix bug.", "findings": [{ "severity": "blocking", "bullet": "bug" }], "merge_risk": sample_merge_risk() }),
+    )
+    .unwrap();
+    h2.admit_verified(chk2, h2.w_hub, 1, 1, &rc);
+
+    let pr = crate::review::get(&h2.shared.lock(), key).unwrap().unwrap();
+    let att = step_reviewing(&h2.shared, &cfg2, pr).await.unwrap().expect("rule declines REQUEST_CHANGES");
+    assert_eq!(att.kind, "ready");
+    assert!(att.text.contains("auto needs an approval"), "{}", att.text);
+
+    // Update verified draft to APPROVE -> rule authorizes with BasisKind::Rule.
+    h2.admit_verified(chk2, h2.w_hub, 1, 2, &approve);
+    let dec = auto_or_rule(&h2.shared, key).await.unwrap();
+    assert_eq!(dec, Decided::Posted);
+    let pr = crate::review::get(&h2.shared.lock(), key).unwrap().unwrap();
+    let eff_rule = EffectId::parse(pr.review_effect.as_deref().unwrap()).unwrap();
+    {
+        let core = h2.shared.lock();
+        let row = effects::get(core.store.conn(), eff_rule).unwrap().unwrap();
+        assert_eq!(row.state, EffectState::Authorized);
+        assert_eq!(row.basis.as_ref().map(|b| b.kind), Some(BasisKind::Rule));
+    }
+}
+
+/// §25.4 E14 + §29.4: `drop-after-write` on `review_post` recovers via marker
+/// lookup with zero duplicate post; a failed `comment_reply` child leaves the
+/// confirmed review standing and `ReviewRetryHandler` retries ONLY the reply.
+#[tokio::test]
+async fn publisher_drop_after_write_recovers_without_duplicate_and_reply_retry_handler() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("fault", json!({}));
+    let pub_runner = h.publisher().await;
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    for name in ["claude", "codex"] {
+        let rid = RunId::parse(pr.reviewers[name].run.as_deref().unwrap()).unwrap();
+        h.bind_run(rid, h.w_hub);
+        h.admit_draft(rid, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# ok\n", "READY_TO_POST");
+    }
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let chk = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    h.bind_run(chk, h.w_hub);
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("Fault recovery test.", true));
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let review_eid = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    let reply_eid = EffectId::parse(prev["replies"][0].as_str().unwrap()).unwrap();
+    let digest = prev["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+
+    // 1. Inject `drop-after-write` (once) -> publisher writes review, sees dropped connection -> Unknown.
+    std::fs::write(h.fake_gh_dir.join("drop-after-write"), "once").unwrap();
+    pub_runner.tick().await.unwrap();
+    {
+        let core = h.shared.lock();
+        let row = effects::get(core.store.conn(), review_eid).unwrap().unwrap();
+        assert_eq!(row.state, EffectState::Unknown, "dropped write must enter Unknown");
+    }
+
+    // 2. Advance past the 2-minute E9 lookup window and make next write (the reply) fail with HTTP 422.
+    h.clock.advance(125_000);
+    std::fs::write(h.fake_gh_dir.join("refuse"), "422").unwrap();
+    pub_runner.tick().await.unwrap(); // lookup confirms review_post
+    pub_runner.tick().await.unwrap(); // attempts comment_reply -> 422 Failed
+
+    {
+        let core = h.shared.lock();
+        let rrow = effects::get(core.store.conn(), review_eid).unwrap().unwrap();
+        let crow = effects::get(core.store.conn(), reply_eid).unwrap().unwrap();
+        assert_eq!(rrow.state, EffectState::Confirmed, "marker lookup must confirm review_post");
+        assert_eq!(crow.state, EffectState::Failed, "refused comment_reply must be Failed");
+    }
+    let writes = h.writes();
+    assert_eq!(writes.iter().filter(|w| w["kind"] == "review").count(), 1, "marker lookup must prevent duplicate review post");
+
+    // Round is posted and error attention notes the failed reply without unposting.
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.state, "posted", "confirmed review must stand when a reply fails");
+    let att = h.shared.lock().review.attention.get(key).cloned().expect("error attention for failed reply");
+    assert_eq!(att.kind, "error");
+    assert!(att.text.contains("reply"), "{}", att.text);
+
+    // 3. Owner retries ONLY the failed reply via `effects::apply_owner_command("retry")` -> ReviewRetryHandler.
+    let reply_rev = effects::get(h.shared.lock().store.conn(), reply_eid).unwrap().unwrap().revision;
+    let cmd = EffectCommand {
+        command_id: CommandId(cs::new_id()),
+        action: "retry".into(),
+        expected_revision: reply_rev,
+        reason: Some("retry reply".into()),
+        resolve_as: None,
+        receipt: None,
+        block: None,
+    };
+    let out = effects::apply_owner_command(&h.shared, reply_eid, &cmd).unwrap();
+    let reply_v2 = out.proposed.expect("ReviewRetryHandler must propose v2 reply");
+    assert_ne!(reply_v2, reply_eid);
+    {
+        let core = h.shared.lock();
+        let row = effects::get(core.store.conn(), reply_v2).unwrap().unwrap();
+        assert_eq!(row.parent, Some(review_eid), "retried reply keeps confirmed review parent");
+        assert!(row.op_key.ends_with(":v2"), "op_key={}", row.op_key);
+        let Payload::CommentReply { body, .. } = effects::payload_of(core.store.conn(), &row.payload).unwrap() else { panic!("expected CommentReply") };
+        assert!(body.ends_with(&effect_marker(&row.op_key)), "v2 reply must carry v2 effect_marker");
+    }
+
+    // Authorize v2 reply, remove fault, and publish -> confirmed.
+    let v2_rev = effects::get(h.shared.lock().store.conn(), reply_v2).unwrap().unwrap().revision;
+    let auth = EffectCommand {
+        command_id: CommandId(cs::new_id()),
+        action: "authorize".into(),
+        expected_revision: v2_rev,
+        reason: Some("post retried reply".into()),
+        resolve_as: None,
+        receipt: None,
+        block: None,
+    };
+    effects::apply_owner_command(&h.shared, reply_v2, &auth).unwrap();
+    std::fs::remove_file(h.fake_gh_dir.join("refuse")).unwrap();
+    pub_runner.tick().await.unwrap();
+
+    let crow2 = effects::get(h.shared.lock().store.conn(), reply_v2).unwrap().unwrap();
+    assert_eq!(crow2.state, EffectState::Confirmed);
+    let writes = h.writes();
+    assert_eq!(writes.iter().filter(|w| w["kind"] == "review").count(), 1, "still exactly 1 review write");
+    assert_eq!(writes.iter().filter(|w| w["kind"] == "reply").count(), 1, "exact 1 reply write succeeded");
+}
+
+/// §25.1: On a linked hub (`execution.control` set), Review refuses `pickup` and
+/// does not take new PRs from `watch::apply`, while still advancing in-flight PRs.
+#[tokio::test]
+async fn linked_hub_refuses_new_pr_intake_but_advances_in_flight() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("linked", json!({}));
+    h.seed_pr(Some("v2"));
+
+    // Mark hub as linked (`execution.control` set in settings.json).
+    std::fs::write(h.root.join("wh-config/settings.json"), r#"{"execution":{"control":"https://studio.example.ts.net"}}"#).unwrap();
+
+    // 1. `pickup` is refused with `control::role::linked_refusal()`.
+    let err = format!("{:#}", rounds::pickup(&h.shared, "acme/api", 99).await.unwrap_err());
+    assert!(err.contains("Review and Build take new work on the Studio"), "{err}");
+
+    // 2. `watch::apply` ignores a brand-new PR #99 when `intake = false`, but updates tracked PR #61.
+    let new_obs = crate::review::rules::Obs {
+        repo: "acme/api".into(),
+        pr: 99,
+        title: Some("New PR".into()),
+        url: Some("https://github.com/acme/api/pull/99".into()),
+        author: Some("dana".into()),
+        state: "OPEN".into(),
+        head: Some(h.head1.clone()),
+        requested: true,
+        requested_at: Some("2026-12-15T10:00:00Z".into()),
+    };
+    watch::apply_for_test(&h.shared, &new_obs, false).unwrap();
+    assert!(crate::review::get(&h.shared.lock(), "acme/api#99").unwrap().is_none(), "linked hub must not take new PR");
+
+    let tracked_obs = crate::review::rules::Obs {
+        repo: "acme/api".into(),
+        pr: 61,
+        title: Some("Retry with backoff (updated)".into()),
+        url: Some("https://github.com/acme/api/pull/61".into()),
+        author: Some("dana".into()),
+        state: "OPEN".into(),
+        head: Some(h.head1.clone()),
+        requested: true,
+        requested_at: Some("2026-12-15T10:00:00Z".into()),
+    };
+    watch::apply_for_test(&h.shared, &tracked_obs, false).unwrap();
+    let updated = crate::review::get(&h.shared.lock(), "acme/api#61").unwrap().unwrap();
+    assert_eq!(updated.title.as_deref(), Some("Retry with backoff (updated)"));
+}
+
+trait WorkspaceOidExt {
+    fn head_oid(&self) -> Option<GitOid>;
+}
+
+impl WorkspaceOidExt for WorkspaceSpec {
+    fn head_oid(&self) -> Option<GitOid> {
+        match self {
+            WorkspaceSpec::Git { head, .. } => Some(head.clone()),
+            _ => None,
+        }
+    }
+}

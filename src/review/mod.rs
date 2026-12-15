@@ -18,7 +18,11 @@ pub mod posting;
 pub mod pr;
 pub mod rounds;
 pub mod rules;
+pub mod v2;
 pub mod watch;
+
+#[allow(unused_imports)]
+pub use v2::{ReviewEffectHook, ReviewRetryHandler, on_effect, register_hooks};
 
 use anyhow::{Context, Result};
 use serde::Serialize;

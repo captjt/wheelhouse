@@ -282,6 +282,103 @@ pub fn env_wrapper(wt: &Path, path: &[String]) -> Vec<String> {
     v
 }
 
+/// Environment wrapper for dispatched Fleet v2 runs (§25.2, §26.2): strips
+/// credentials and blocks `git push` without baking control-plane-local PATH or
+/// worktree paths into `argv` (the worker sets its own PATH and workspace cwd).
+/// Wall environment variables applied via `Launch.env` for v2 dispatched
+/// reviewers and checkers (§25.2, §26.2): blocks git pushes and disables
+/// interactive credential prompts without wrapping `argv[0]` in `env` or
+/// leaking hub-local paths.
+pub fn dispatched_env() -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    let instead = format!("url.{NEVER}.pushInsteadOf");
+    let git: Vec<(String, String)> = vec![
+        ("remote.origin.pushurl".into(), NEVER.into()),
+        ("credential.helper".into(), String::new()),
+        (instead.clone(), "https://".into()),
+        (instead.clone(), "git@".into()),
+        (instead, "ssh://".into()),
+    ];
+    env.insert("GH_CONFIG_DIR".into(), ".tmp/gh-empty".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_SSH_COMMAND".into(), "false".into());
+    env.insert("GIT_CONFIG_COUNT".into(), git.len().to_string());
+    for (i, (k, val)) in git.iter().enumerate() {
+        env.insert(format!("GIT_CONFIG_KEY_{i}"), k.clone());
+        env.insert(format!("GIT_CONFIG_VALUE_{i}"), val.clone());
+    }
+    env
+}
+
+/// Build the argv for a dispatched v2 blind reviewer (§26.2): runs in the
+/// worker's prepared blind workspace with `argv[0]` as the agent binary and
+/// the wall applied through `Launch.env` / `Launch.unset`.
+pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> Vec<String> {
+    let args = with_effort(agent, &base_args(cfg, agent, extra_args), effort);
+    let mut argv = vec![program(cfg, agent)];
+    match agent {
+        "claude" => {
+            argv.extend(["--session-id".to_string(), uuid_v4()]);
+            argv.extend(args);
+            argv.push("--strict-mcp-config".into());
+            argv.extend(["-n".to_string(), title.to_string()]);
+        }
+        "agy" => {
+            argv.extend(args);
+            argv.extend(["--settings".to_string(), json!({ "permissions": { "deny": ["mcp(*)"] } }).to_string()]);
+        }
+        "pi" => {
+            argv.extend(args);
+            argv.push("--no-session".into());
+        }
+        _ => {
+            argv.extend(args);
+            argv.extend(codex_mcp_off(&program(cfg, agent)));
+        }
+    }
+    argv
+}
+
+/// Build the argv for a dispatched v2 fresh checker (§26.2, §26.3): runs in its
+/// own isolated workspace reading admitted drafts from `.tmp/inputs/draft/`,
+/// with no cross-worktree access and no `wh review post` permission (the
+/// publisher posts through effects).
+pub fn dispatched_checker(cfg: &Config, effort: Option<&str>, title: &str) -> Vec<String> {
+    let agent = cfg.checker.as_str();
+    let mut extra = Vec::new();
+    if agent == "codex" {
+        extra.extend(["-c".to_string(), "sandbox_workspace_write.network_access=true".to_string()]);
+    }
+    extra.extend(cfg.checker_extra_args.iter().cloned());
+    let args = with_effort(agent, &base_args(cfg, agent, &extra), effort);
+    let mut argv = vec![program(cfg, agent)];
+    match agent {
+        "claude" => {
+            argv.extend(["--session-id".to_string(), uuid_v4()]);
+            argv.extend(args);
+            argv.push("--disallowedTools".into());
+            argv.push("Bash(wh review post:*)".into());
+            argv.push("--disallowedTools".into());
+            argv.push("Bash(wh review dismiss:*)".into());
+            argv.push("--strict-mcp-config".into());
+            argv.extend(["-n".to_string(), title.to_string()]);
+        }
+        "agy" => {
+            argv.extend(args);
+            argv.extend(["--settings".to_string(), json!({ "permissions": { "deny": ["command(wh review post)", "command(wh review dismiss)", "mcp(*)"] } }).to_string()]);
+        }
+        "pi" => {
+            argv.extend(args);
+            argv.push("--no-session".into());
+        }
+        _ => {
+            argv.extend(args);
+            argv.extend(codex_mcp_off(&program(cfg, agent)));
+        }
+    }
+    argv
+}
+
 /// Antigravity's `--settings` for a session Wheelhouse starts in
 /// `worktree`: its `permissions`, and the worktree trusted. agy asks
 /// whether to trust each folder it hasn't been told to (an exact path, not
