@@ -152,6 +152,69 @@ pub fn void_pending_for_generation(c: &Connection, worker: WorkerId, lineage_nam
     Ok(rows.len())
 }
 
+/// Cap for check names written into record entries (r1-N1).
+const CHECK_NAME_MAX: usize = 80;
+
+/// Single-line sanitized check name: strips control characters, collapses
+/// whitespace onto one line, and caps length at `max` characters (r1-N1).
+fn one_line(s: &str, max: usize) -> String {
+    let cleaned: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let single = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    single.chars().take(max).collect()
+}
+
+fn check_output_meta_key(lineage: &str, generation: u32, head: &GitOid, digest: &Digest) -> String {
+    format!("exec.check_output.{lineage}.{generation}.{}.{}", head.as_str(), digest.hex())
+}
+
+/// Record that `digest` was uploaded as a `check_output` blob for
+/// `(lineage, generation, head)` so [`take`] may link it into a
+/// `check-report` entry's `blobs` list (r1-S6).
+#[allow(dead_code)] // M4-C's worker_api::blob_put calls it for purpose=check_output.
+pub fn record_check_output(c: &Connection, lineage: &str, generation: u32, head: &GitOid, digest: &Digest, at: &str) -> Result<()> {
+    c.execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![check_output_meta_key(lineage, generation, head, digest), at])?;
+    Ok(())
+}
+
+/// True only when `digest` exists in `blobs` AND was recorded as `check_output`
+/// for `(lineage, generation, head)` (r1-S6).
+fn has_check_output_blob(c: &Connection, lineage: &str, generation: u32, head: &GitOid, digest: &Digest) -> Result<bool> {
+    let key = check_output_meta_key(lineage, generation, head, digest);
+    let proven = c.query_row("SELECT 1 FROM meta WHERE k = ?1", [key], |_| Ok(())).optional()?.is_some();
+    if !proven {
+        return Ok(false);
+    }
+    let stored = c.query_row("SELECT 1 FROM blobs WHERE digest = ?1", [digest.hex()], |_| Ok(())).optional()?.is_some();
+    Ok(stored)
+}
+
+/// Latest non-void, non-superseded `RunChecks` queued for `(worker, lineage, generation, head)` (r1-N1).
+fn outstanding_run_checks(c: &Connection, worker: WorkerId, lineage_name: &str, generation: u32, head: &GitOid) -> Result<Option<RunChecks>> {
+    let principal = cs::worker_principal(worker);
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body FROM exec_outbox
+             WHERE principal = ?1
+               AND state IN ('pending', 'acked')
+               AND superseded IS NULL
+               AND json_extract(body, '$.body.type') = 'run_checks'
+               AND json_extract(body, '$.body.body.lineage') = ?2
+               AND json_extract(body, '$.body.body.generation') = ?3
+               AND json_extract(body, '$.body.body.head') = ?4
+             ORDER BY cmd_seq DESC
+             LIMIT 1",
+            params![principal, lineage_name, i64::from(generation), head.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else { return Ok(None) };
+    let cmd: WireCommand = serde_json::from_str(&body)?;
+    match cmd.body {
+        Command::RunChecks(rc) => Ok(Some(rc)),
+        _ => Ok(None),
+    }
+}
+
 /// Build the `data` payload of an `observed` `check-report` entry (§26.7 item 2, `m4/checks.json`).
 #[allow(clippy::too_many_arguments)]
 pub fn report_entry_data(
@@ -190,9 +253,14 @@ pub fn report_entry_data(
 ///
 /// - Must arrive on `Stream::Principal`; any other stream is `Refused` (`NoEdge`).
 /// - If the lineage doesn't exist, isn't `live`, has moved to another generation,
-///   or has another home worker, returns `Disposition::Late` and writes no record
-///   entries (M4r1-S4).
-/// - Otherwise writes one `observed` `check-report` entry per report (marked `said`
+///   has another home worker, or has no `last_writer_run` (r1-N5), returns
+///   `Disposition::Late` and writes no record entries (M4r1-S4).
+/// - Compares non-refused reports against the outstanding `RunChecks` for
+///   `(worker, lineage, generation, head)` (count, sanitized names, digests; r1-N1).
+/// - Links `rep.output` in `blobs` only when the store holds it with `check_output`
+///   provenance for `(lineage, generation, head)`; otherwise omits it from `blobs`
+///   and sets `output_missing: true` (r1-S6).
+/// - Writes one `observed` `check-report` entry per report (marked `said`
 ///   via `reported_by`), queued through `record_outbox` if the docket's pen is away.
 #[allow(clippy::too_many_arguments)]
 pub fn take(
@@ -216,8 +284,13 @@ pub fn take(
     if info.state != "live" || info.worker_id != Some(worker) || info.generation != generation {
         return Ok((Disposition::Late, None, None));
     }
+    let Some(run_id) = info.last_writer_run else {
+        return Ok((Disposition::Late, None, None));
+    };
+    let Some(expected) = outstanding_run_checks(tx.conn(), worker, lineage_name, generation, head)? else {
+        return Ok((Disposition::Refused, Some(ReasonCode::InvalidInput), None));
+    };
     let worker_label = cs::worker(tx.conn(), worker)?.map(|w| w.label).unwrap_or_else(|| worker.short());
-    let run_id = info.last_writer_run.unwrap_or(RunId(Id128::from_bytes([0; 16])));
     let short: String = head.as_str().chars().take(7).collect();
 
     if let Some(reason) = refused {
@@ -247,15 +320,30 @@ pub fn take(
         return Ok((Disposition::Admitted, None, entry));
     }
 
-    let mut last_entry = None;
-    for rep in reports {
-        let status = if rep.ok { "passed".to_string() } else { rep.exit.map(|c| format!("failed, exit {c}")).unwrap_or_else(|| "timed out".into()) };
-        let body = format!("{}: {} on {worker_label} at {short}{} (reported)", rep.name, status, if dirty { " (with uncommitted changes)" } else { "" });
-        let data = report_entry_data(&rep.name, &rep.digest, head.as_str(), dirty, rep.ok, rep.exit, rep.ms, &rep.output, rep.patch.as_ref(), worker, &worker_label);
-        let mut blobs = vec![rep.output.as_str().to_string()];
-        if let Some(p) = &rep.patch {
-            blobs.push(p.as_str().to_string());
+    if reports.len() != expected.checks.len() {
+        return Ok((Disposition::Refused, Some(ReasonCode::InvalidInput), None));
+    }
+    let mut sanitized_names = Vec::with_capacity(reports.len());
+    for (rep, def) in reports.iter().zip(&expected.checks) {
+        let got_name = one_line(&rep.name, CHECK_NAME_MAX);
+        let want_name = one_line(&def.name, CHECK_NAME_MAX);
+        if got_name.is_empty() || got_name != want_name || rep.digest != def.digest {
+            return Ok((Disposition::Refused, Some(ReasonCode::InvalidInput), None));
         }
+        sanitized_names.push(got_name);
+    }
+
+    let mut last_entry = None;
+    for (rep, clean_name) in reports.iter().zip(sanitized_names) {
+        let status = if rep.ok { "passed".to_string() } else { rep.exit.map(|c| format!("failed, exit {c}")).unwrap_or_else(|| "timed out".into()) };
+        let body = format!("{clean_name}: {status} on {worker_label} at {short}{} (reported)", if dirty { " (with uncommitted changes)" } else { "" });
+        let mut data = report_entry_data(&clean_name, &rep.digest, head.as_str(), dirty, rep.ok, rep.exit, rep.ms, &rep.output, rep.patch.as_ref(), worker, &worker_label);
+        let blobs = if has_check_output_blob(tx.conn(), lineage_name, generation, head, &rep.output)? {
+            vec![rep.output.as_str().to_string()]
+        } else {
+            data["output_missing"] = json!(true);
+            Vec::new()
+        };
         if let Written::Stored(st) =
             record_outbox::write(tx, s, RunEntry { docket: &info.docket, kind: "observed", body: Some(body), data, blobs, run: run_id, n: info.last_writer_n })?
         {
@@ -352,11 +440,12 @@ pub fn agent_check_report(
     worker: WorkerId,
     worker_label: &str,
 ) -> (String, Value) {
+    let clean = one_line(name, CHECK_NAME_MAX);
     let digest = crate::checks::def_digest(name, command, timeout_s);
     let short: String = head.chars().take(7).collect();
     let status = if ok { "passed".to_string() } else { exit.map(|c| format!("failed, exit {c}")).unwrap_or_else(|| "timed out".into()) };
-    let body = format!("{name}: `{command}` · {status} at {short}{} · reported by {worker_label}", if dirty { " (with uncommitted changes)" } else { "" });
-    let data = report_entry_data(name, &digest, head, dirty, ok, exit, ms, output, None, worker, worker_label);
+    let body = format!("{clean}: `{command}` · {status} at {short}{} · reported by {worker_label}", if dirty { " (with uncommitted changes)" } else { "" });
+    let data = report_entry_data(&clean, &digest, head, dirty, ok, exit, ms, output, None, worker, worker_label);
     (body, data)
 }
 
@@ -425,12 +514,13 @@ mod tests {
     }
 
     fn insert_lineage(core: &mut Core, lineage_name: &str, repo: &str, docket: &str, worker: Option<WorkerId>, generation: u32, state: &str) {
+        let last_writer = cs::new_id().hex();
         core.store
             .conn()
             .execute(
-                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
-                params![lineage_name, repo, docket, worker.map(|w| w.hex()), i64::from(generation), state, AT],
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, last_writer_run, last_writer_n, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 1, ?8, ?8)",
+                params![lineage_name, repo, docket, worker.map(|w| w.hex()), i64::from(generation), state, last_writer, AT],
             )
             .unwrap();
     }
@@ -535,6 +625,14 @@ mod tests {
         let fixture_cmd: Command = serde_json::from_value(f["command"]["body"].clone()).unwrap();
         let Command::RunChecks(want_rc) = fixture_cmd else { panic!("expected fixture RunChecks") };
         assert_eq!((&rc.lineage, rc.generation, &rc.head, &rc.checks), (&want_rc.lineage, want_rc.generation, &want_rc.head, &want_rc.checks));
+
+        // Register the uploaded check_output blobs for the fixture's reports (as PUT /worker/v1/blobs does, r1-S6).
+        let out_test = Digest::parse("sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403").unwrap();
+        let out_fmt = Digest::parse("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
+        core.store.put_blob(out_test.hex(), b"test output", AT).unwrap();
+        core.store.put_blob(out_fmt.hex(), b"", AT).unwrap();
+        record_check_output(core.store.conn(), "build:D-40", 1, &head, &out_test, AT).unwrap();
+        record_check_output(core.store.conn(), "build:D-40", 1, &head, &out_fmt, AT).unwrap();
 
         // Admit the exact fixture ChecksReported event bytes.
         let ev_bytes = f["event"]["bytes"].as_str().unwrap().to_string();
@@ -721,6 +819,7 @@ mod tests {
             insert_lineage(&mut core, "build:D-45", "acme/api", "D-45", Some(worker), 1, "live");
             // Committed file is "broken\n" so the repeat will fail even though mbp reported pass.
             let x = setup_verified_bundle(&tmp.0, &mut core, "D-45", "build:D-45", worker, "broken\n");
+            assert!(matches!(request(core.store.conn(), "build:D-45", &x.3, &specs, AT).unwrap(), Requested::Queued { .. }));
             let def = crate::checks::check_def(&specs[0]);
             let body = EventBody::ChecksReported {
                 lineage: "build:D-45".into(),
@@ -802,7 +901,8 @@ mod tests {
         // Zero check-report entries written to the record so far!
         assert!(docket_entries(&core, "D-50").iter().all(|e| e.data["what"] != "check-report"));
 
-        // 4. New home sends report for generation 2 -> admitted!
+        // 4. New home receives RunChecks and sends report for generation 2 -> admitted!
+        assert!(matches!(request(core.store.conn(), "build:D-50", &head, &specs, AT).unwrap(), Requested::Queued { generation: 2, .. }));
         let ev4 = wire_event(2, &EventBody::ChecksReported { lineage: "build:D-50".into(), generation: 2, head, dirty: false, reports: vec![rep], refused: None });
         let b4 = admit::batch(&mut core, &Principal::Worker { worker: new_home, enrollment: 1 }, &[ev4]).unwrap();
         assert_eq!(b4.taken[0].disposition, Disposition::Admitted);
@@ -963,22 +1063,29 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(matches!(pending[0].body, Command::ReleaseOffer(_)), "rewritten in place to minor-0 no-op");
 
-        // Dirty report and mismatched-digest report are admitted as check-report, but never trigger repeat.
-        let wrong_digest = Digest::of(b"stale-check-def");
-        let rep = CheckReport { name: "test".into(), digest: wrong_digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"ok"), patch: None };
+        // Re-enable checks.v1 and queue a live RunChecks for dirty + wrong-digest checks.
+        core.store.conn().execute("UPDATE exec_workers SET minor = 1, features = '[\"activation.exec_gate\",\"checks.v1\"]' WHERE worker_id = ?1", [worker.hex()]).unwrap();
+        assert!(matches!(request(core.store.conn(), "build:D-91", &head, &specs, AT).unwrap(), Requested::Queued { .. }));
+
+        // Dirty report with matching digest is admitted, but never satisfies should_repeat.
+        let good_def = crate::checks::check_def(&specs[0]);
+        let dirty_rep = CheckReport { name: "test".into(), digest: good_def.digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"ok"), patch: None };
         let ev_dirty =
-            wire_event(1, &EventBody::ChecksReported { lineage: "build:D-91".into(), generation: 1, head: head.clone(), dirty: true, reports: vec![rep.clone()], refused: None });
+            wire_event(1, &EventBody::ChecksReported { lineage: "build:D-91".into(), generation: 1, head: head.clone(), dirty: true, reports: vec![dirty_rep], refused: None });
         let b = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev_dirty]).unwrap();
         assert_eq!(b.taken[0].disposition, Disposition::Admitted);
         let entries = docket_entries(&core, "D-91");
-        assert!(!should_repeat(&specs, &entries, head.as_str()), "dirty + wrong-digest report must not satisfy should_repeat");
+        assert!(!should_repeat(&specs, &entries, head.as_str()), "dirty report must not satisfy should_repeat");
 
+        // Mismatched-digest report is refused at admit time (r1-N1).
+        let wrong_digest = Digest::of(b"stale-check-def");
+        let bad_rep = CheckReport { name: "test".into(), digest: wrong_digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"ok"), patch: None };
         let ev_clean_wrong_digest =
-            wire_event(2, &EventBody::ChecksReported { lineage: "build:D-91".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![rep], refused: None });
+            wire_event(2, &EventBody::ChecksReported { lineage: "build:D-91".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![bad_rep], refused: None });
         let b2 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev_clean_wrong_digest]).unwrap();
-        assert_eq!(b2.taken[0].disposition, Disposition::Admitted);
+        assert_eq!((b2.taken[0].disposition, b2.taken[0].reason), (Disposition::Refused, Some(ReasonCode::InvalidInput)));
         let entries2 = docket_entries(&core, "D-91");
-        assert!(!should_repeat(&specs, &entries2, head.as_str()), "wrong-digest report must not satisfy should_repeat");
+        assert!(!should_repeat(&specs, &entries2, head.as_str()), "refused wrong-digest report must not satisfy should_repeat");
 
         // `take` directly rejects non-Principal streams with `Refused(NoEdge)`.
         let mut fake_attempt = AttemptRef { run: RunId(cs::new_id()), n: 1 };
@@ -1154,5 +1261,163 @@ mod tests {
         let res = crate::checks::repeat_with(&shared, "D-94", "build:D-94", &head, &ctrl_clone, &specs, &[], &tmp.0.join("state")).await.unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0]["ok"], true);
+    }
+
+    /// r1-S6: an output blob that is missing from the store, or exists in the
+    /// store without `check_output` provenance for `(lineage, generation, head)`,
+    /// must NOT be named in `entry.blobs` and must set `output_missing: true`.
+    #[test]
+    fn r1_s6_missing_or_unrelated_output_blob_marked_output_missing_and_omitted_from_blobs() {
+        let shared = test_hub();
+        let worker = WorkerId(cs::new_id());
+        let head = GitOid::parse("4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b").unwrap();
+        let specs = vec![CheckSpec { name: "test".into(), run: "cargo test".into(), required: true, timeout: 60 }];
+        let def = crate::checks::check_def(&specs[0]);
+
+        let mut core = shared.lock();
+        open_docket(&mut core, "D-98");
+        register_remote_worker(&mut core, worker, "mbp-s6", &["activation.exec_gate", "checks.v1"]);
+        insert_lineage(&mut core, "build:D-98", "acme/api", "D-98", Some(worker), 1, "live");
+        core.store.conn().execute("UPDATE exec_lineages SET last_writer_run = ?2, last_writer_n = 1 WHERE lineage = ?1", params!["build:D-98", cs::new_id().hex()]).unwrap();
+        assert!(matches!(request(core.store.conn(), "build:D-98", &head, &specs, AT).unwrap(), Requested::Queued { .. }));
+
+        // Store an unrelated secret blob in the hub's blob store (NOT uploaded as check_output for this lineage/gen/head).
+        let secret_blob = Digest::of(b"unrelated-private-blob");
+        core.store.put_blob(secret_blob.hex(), b"unrelated-private-blob", AT).unwrap();
+        let bogus_patch = Digest::of(b"unrelated-patch-blob");
+        core.store.put_blob(bogus_patch.hex(), b"unrelated-patch-blob", AT).unwrap();
+
+        let rep = CheckReport { name: "test".into(), digest: def.digest.clone(), exit: Some(0), ok: true, ms: 10, output: secret_blob, patch: Some(bogus_patch.clone()) };
+        let ev = wire_event(1, &EventBody::ChecksReported { lineage: "build:D-98".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![rep], refused: None });
+        let batch = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev]).unwrap();
+        assert_eq!(batch.taken[0].disposition, Disposition::Admitted);
+
+        let entries = docket_entries(&core, "D-98");
+        let got = entries.iter().find(|e| e.kind == "observed" && e.data["what"] == "check-report").unwrap();
+        assert!(got.blobs.is_empty(), "worker must never pull unrelated blobs into entry.blobs: {:?}", got.blobs);
+        assert_eq!(got.data["output_missing"], true, "missing/unproven output blob must set output_missing: true: {}", got.data);
+
+        // Once the output blob is properly recorded for (lineage, generation, head), ONLY output (never patch) is linked and output_missing is absent.
+        let legit_blob = Digest::of(b"real-check-output");
+        core.store.put_blob(legit_blob.hex(), b"real-check-output", AT).unwrap();
+        record_check_output(core.store.conn(), "build:D-98", 1, &head, &legit_blob, AT).unwrap();
+        let rep2 = CheckReport { name: "test".into(), digest: def.digest, exit: Some(0), ok: true, ms: 10, output: legit_blob.clone(), patch: Some(bogus_patch) };
+        let ev2 = wire_event(2, &EventBody::ChecksReported { lineage: "build:D-98".into(), generation: 1, head, dirty: false, reports: vec![rep2], refused: None });
+        let batch2 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev2]).unwrap();
+        assert_eq!(batch2.taken[0].disposition, Disposition::Admitted);
+        let entries2 = docket_entries(&core, "D-98");
+        let got2 = entries2.iter().rev().find(|e| e.kind == "observed" && e.data["what"] == "check-report").unwrap();
+        assert_eq!(got2.blobs, vec![legit_blob.as_str().to_string()]);
+        assert!(got2.data.get("output_missing").is_none(), "proven output must not set output_missing: {}", got2.data);
+    }
+
+    /// r1-N1: `take` compares reports against the outstanding `RunChecks`
+    /// (count, names, digests) and sanitizes names with `one_line` and a cap.
+    #[test]
+    fn r1_n1_take_validates_reports_against_outstanding_run_checks_and_sanitizes_names() {
+        let shared = test_hub();
+        let worker = WorkerId(cs::new_id());
+        let head = GitOid::parse("4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b").unwrap();
+        let other_head = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+        let specs = vec![
+            CheckSpec { name: "test".into(), run: "cargo test".into(), required: true, timeout: 60 },
+            CheckSpec { name: "fmt".into(), run: "cargo fmt --check".into(), required: true, timeout: 60 },
+        ];
+        let d_test = crate::checks::check_def(&specs[0]);
+        let d_fmt = crate::checks::check_def(&specs[1]);
+
+        let mut core = shared.lock();
+        open_docket(&mut core, "D-99");
+        register_remote_worker(&mut core, worker, "mbp-n1", &["activation.exec_gate", "checks.v1"]);
+        insert_lineage(&mut core, "build:D-99", "acme/api", "D-99", Some(worker), 1, "live");
+        core.store.conn().execute("UPDATE exec_lineages SET last_writer_run = ?2, last_writer_n = 1 WHERE lineage = ?1", params!["build:D-99", cs::new_id().hex()]).unwrap();
+        assert!(matches!(request(core.store.conn(), "build:D-99", &head, &specs, AT).unwrap(), Requested::Queued { .. }));
+
+        let rep_test = CheckReport { name: "test".into(), digest: d_test.digest.clone(), exit: Some(0), ok: true, ms: 5, output: Digest::of(b"a"), patch: None };
+        let rep_fmt = CheckReport { name: "fmt".into(), digest: d_fmt.digest.clone(), exit: Some(0), ok: true, ms: 5, output: Digest::of(b"b"), patch: None };
+
+        // 1. Unrequested head -> Refused(InvalidInput).
+        let ev1 = wire_event(
+            1,
+            &EventBody::ChecksReported {
+                lineage: "build:D-99".into(),
+                generation: 1,
+                head: other_head,
+                dirty: false,
+                reports: vec![rep_test.clone(), rep_fmt.clone()],
+                refused: None,
+            },
+        );
+        let b1 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev1]).unwrap();
+        assert_eq!((b1.taken[0].disposition, b1.taken[0].reason), (Disposition::Refused, Some(ReasonCode::InvalidInput)));
+
+        // 2. Wrong count (1 instead of 2) -> Refused(InvalidInput).
+        let ev2 = wire_event(
+            2,
+            &EventBody::ChecksReported { lineage: "build:D-99".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![rep_test.clone()], refused: None },
+        );
+        let b2 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev2]).unwrap();
+        assert_eq!((b2.taken[0].disposition, b2.taken[0].reason), (Disposition::Refused, Some(ReasonCode::InvalidInput)));
+
+        // 3. Wrong/injected name -> Refused(InvalidInput).
+        let mut bad_name = rep_test.clone();
+        bad_name.name = "test\ninjected".into();
+        let ev3 = wire_event(
+            3,
+            &EventBody::ChecksReported { lineage: "build:D-99".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![bad_name, rep_fmt.clone()], refused: None },
+        );
+        let b3 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev3]).unwrap();
+        assert_eq!((b3.taken[0].disposition, b3.taken[0].reason), (Disposition::Refused, Some(ReasonCode::InvalidInput)));
+
+        // 4. Wrong digest -> Refused(InvalidInput).
+        let mut bad_digest = rep_test.clone();
+        bad_digest.digest = Digest::of(b"tampered");
+        let ev4 = wire_event(
+            4,
+            &EventBody::ChecksReported { lineage: "build:D-99".into(), generation: 1, head: head.clone(), dirty: false, reports: vec![bad_digest, rep_fmt], refused: None },
+        );
+        let b4 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev4]).unwrap();
+        assert_eq!((b4.taken[0].disposition, b4.taken[0].reason), (Disposition::Refused, Some(ReasonCode::InvalidInput)));
+        assert!(docket_entries(&core, "D-99").iter().all(|e| e.data["what"] != "check-report"));
+
+        // 5. Long / multi-line name in spec + matching report is collapsed to one line and capped at CHECK_NAME_MAX.
+        let long_name = format!("line1\nline2\t{}", "x".repeat(120));
+        let long_specs = vec![CheckSpec { name: long_name.clone(), run: "true".into(), required: true, timeout: 60 }];
+        let long_def = crate::checks::check_def(&long_specs[0]);
+        assert!(matches!(request(core.store.conn(), "build:D-99", &head, &long_specs, AT).unwrap(), Requested::Queued { .. }));
+        let long_rep = CheckReport { name: long_name, digest: long_def.digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"c"), patch: None };
+        let ev5 = wire_event(5, &EventBody::ChecksReported { lineage: "build:D-99".into(), generation: 1, head, dirty: false, reports: vec![long_rep], refused: None });
+        let b5 = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev5]).unwrap();
+        assert_eq!(b5.taken[0].disposition, Disposition::Admitted);
+        let entries = docket_entries(&core, "D-99");
+        let got = entries.iter().find(|e| e.kind == "observed" && e.data["what"] == "check-report").unwrap();
+        let stored_name = got.data["name"].as_str().unwrap();
+        assert!(!stored_name.contains('\n') && !stored_name.contains('\t'));
+        assert_eq!(stored_name.chars().count(), CHECK_NAME_MAX);
+        assert!(stored_name.starts_with("line1 line2 "));
+    }
+
+    /// r1-N5: when a lineage has no `last_writer_run`, `take` refuses the
+    /// report as `Disposition::Late` instead of attributing it to a zero `RunId`.
+    #[test]
+    fn r1_n5_take_refuses_report_as_late_when_lineage_has_no_last_writer() {
+        let shared = test_hub();
+        let worker = WorkerId(cs::new_id());
+        let head = GitOid::parse("4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b").unwrap();
+        let specs = vec![CheckSpec { name: "test".into(), run: "cargo test".into(), required: true, timeout: 60 }];
+        let def = crate::checks::check_def(&specs[0]);
+
+        let mut core = shared.lock();
+        open_docket(&mut core, "D-100");
+        register_remote_worker(&mut core, worker, "mbp-n5", &["activation.exec_gate", "checks.v1"]);
+        insert_lineage(&mut core, "build:D-100", "acme/api", "D-100", Some(worker), 1, "live");
+        core.store.conn().execute("UPDATE exec_lineages SET last_writer_run = NULL, last_writer_n = NULL WHERE lineage = 'build:D-100'", []).unwrap();
+        assert!(matches!(request(core.store.conn(), "build:D-100", &head, &specs, AT).unwrap(), Requested::Queued { .. }));
+
+        let rep = CheckReport { name: "test".into(), digest: def.digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"ok"), patch: None };
+        let ev = wire_event(1, &EventBody::ChecksReported { lineage: "build:D-100".into(), generation: 1, head, dirty: false, reports: vec![rep], refused: None });
+        let batch = admit::batch(&mut core, &Principal::Worker { worker, enrollment: 1 }, &[ev]).unwrap();
+        assert_eq!(batch.taken[0].disposition, Disposition::Late);
+        assert!(docket_entries(&core, "D-100").iter().all(|e| e.data["what"] != "check-report"));
     }
 }
