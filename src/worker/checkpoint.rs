@@ -93,69 +93,105 @@ fn parse_octal(slot: &[u8]) -> Result<u64> {
     u64::from_str_radix(s, 8).with_context(|| format!("invalid octal field {s:?}"))
 }
 
-/// Validate a workspace-relative file path (no leading `/`, no `..`, no NUL).
+/// Validate a workspace-relative file path strictly against its normalized form
+/// (no leading `/`, no trailing `/` or `/.`, no `//`, no `.` or `..`, no NUL or `\`).
 pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
-    if path.is_empty() || path.contains('\0') || path.contains('\\') {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') || path.starts_with('/') || path.ends_with('/') {
         bail!("unsafe relative path {path:?}");
     }
-    let p = Path::new(path);
-    if p.is_absolute() {
-        bail!("absolute path {path:?} not allowed");
-    }
-    for c in p.components() {
-        match c {
-            Component::Normal(_) => {}
+    let mut rebuilt = PathBuf::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("unsafe relative path {path:?}");
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(s)), None) if s.to_str() == Some(seg) => rebuilt.push(s),
             _ => bail!("path {path:?} contains disallowed component"),
         }
     }
-    Ok(p.to_path_buf())
+    if rebuilt.as_os_str().is_empty() || rebuilt.to_str() != Some(path) {
+        bail!("path {path:?} is not normalized");
+    }
+    Ok(rebuilt)
 }
 
 /// Walk every parent component of `rel` under `root` with `symlink_metadata`
-/// and refuse if any existing ancestor is a symlink (or non-directory). When
-/// `create_parents` is true, creates missing parent directories step by step.
+/// and refuse if any existing ancestor is a symlink (or non-directory). Always
+/// returns a path rebuilt strictly from `Component::Normal` segments (never
+/// `root.join(raw)`). When `create_parents` is true, creates missing parent
+/// directories step by step.
 pub fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, create_parents: bool) -> std::result::Result<PathBuf, Refusal> {
-    let mut cur = root.to_path_buf();
-    if let Some(parent) = rel.parent() {
-        for c in parent.components() {
-            match c {
-                Component::Normal(seg) => {
-                    cur.push(seg);
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(Refusal {
-                                reason: ReasonCode::CheckpointIncomplete,
-                                permanent: true,
-                                detail: format!("path {} traverses a symlink parent", rel.display()),
-                            });
-                        }
-                        Ok(meta) if !meta.is_dir() => {
-                            return Err(Refusal {
-                                reason: ReasonCode::CheckpointIncomplete,
-                                permanent: true,
-                                detail: format!("path {} has a non-directory parent", rel.display()),
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            if create_parents {
-                                std::fs::create_dir(&cur).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            return Err(Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() });
-                        }
-                    }
-                }
-                _ => {
-                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} contains disallowed component", rel.display()) });
-                }
+    let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => segs.push(seg),
+            _ => {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} contains disallowed component", rel.display()) });
             }
         }
     }
-    Ok(root.join(rel))
+    if segs.is_empty() {
+        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "empty relative path".into() });
+    }
+    let (leaf, parents) = segs.split_last().expect("non-empty");
+    let mut cur = root.to_path_buf();
+    let mut missing = false;
+    for seg in parents {
+        cur.push(seg);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} traverses a symlink parent", rel.display()) });
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("path {} has a non-directory parent", rel.display()) });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if create_parents {
+                    std::fs::create_dir(&cur).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+                } else {
+                    missing = true;
+                }
+            }
+            Err(e) => {
+                return Err(Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() });
+            }
+        }
+    }
+    cur.push(leaf);
+    Ok(cur)
+}
+
+/// Walk `worktree` after checkout and refuse any existing/tracked symlink whose
+/// target resolves outside `worktree` (using [`symlink_stays_inside`]).
+pub fn verify_worktree_symlinks(worktree: &Path) -> std::result::Result<(), Refusal> {
+    fn walk(root: &Path, dir: &Path) -> std::result::Result<(), Refusal> {
+        let rd = std::fs::read_dir(dir).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+        for entry in rd {
+            let entry = entry.map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy();
+            if rel_str == ".git" || rel_str == ".tmp/inputs" || rel_str.starts_with(".tmp/inputs/") {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+                if !symlink_stays_inside(root, rel, &target) {
+                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("tracked symlink {} escapes worktree", rel.display()) });
+                }
+            } else if meta.is_dir() {
+                walk(root, &path)?;
+            }
+        }
+        Ok(())
+    }
+    walk(worktree, worktree)
 }
 
 /// Whether a symlink at `link_rel` inside `root` pointing to `target` stays
@@ -514,7 +550,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
         }
     };
 
-    // Validate every path before touching disk.
+    // Validate every path and verify checked-out symlinks before touching disk.
     for change in &cp.dirty {
         let path = match change {
             FileChange::Delete { path } | FileChange::Write { path, .. } => path,
@@ -524,6 +560,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     for ex in &cp.excluded {
         let _ = safe_rel_path(&ex.path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
     }
+    verify_worktree_symlinks(worktree)?;
 
     // Pass 1: apply non-symlink writes and deletions, checking every ancestor
     // with `symlink_metadata` so no write or delete ever traverses a symlink.
@@ -534,7 +571,10 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
                 let rel = safe_rel_path(path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
                 let full = ensure_no_symlink_ancestors(worktree, &rel, false)?;
                 if let Ok(meta) = std::fs::symlink_metadata(&full) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                    if meta.file_type().is_symlink() {
+                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("delete target {path} is a symlink") });
+                    }
+                    if meta.is_dir() {
                         return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("delete target {path} is a directory") });
                     }
                     let _ = std::fs::remove_file(&full);
@@ -577,12 +617,15 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     }
 
     // Pass 2: remove excluded paths (e.g., oversized tracked files or
-    // submodules), refusing any path that traverses a symlink.
+    // submodules), refusing any path that traverses or targets a symlink.
     for ex in &cp.excluded {
         let rel = safe_rel_path(&ex.path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
         let full = ensure_no_symlink_ancestors(worktree, &rel, false)?;
         if let Ok(meta) = std::fs::symlink_metadata(&full) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("excluded path {} is a symlink", ex.path) });
+            }
+            if meta.is_dir() {
                 let _ = std::fs::remove_dir_all(&full);
             } else {
                 let _ = std::fs::remove_file(&full);

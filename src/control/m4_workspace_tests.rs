@@ -3400,3 +3400,166 @@ async fn r1_should_fix_and_nits_regressions() {
     assert_eq!(st_over, StatusCode::TOO_MANY_REQUESTS, "exceeding MAX_CHUNK_SESSIONS_PER_WORKER must be refused");
     let _ = me_mv;
 }
+
+// ---- Round 2 review probes (regression tests, r2-B1-r2 / r2-SF1 / r2-SF3) --------------
+
+fn q_cp(dirty: Vec<FileChange>, files: Option<Digest>, excluded: Vec<(&str,)>) -> Checkpoint {
+    let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+    Checkpoint {
+        v: 1,
+        lineage: "build:D-q".into(),
+        generation: 1,
+        repo: "acme/api".into(),
+        base: oid.clone(),
+        tip: oid.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(b"x"), bytes: 1, base: oid.clone(), refs: BTreeMap::new() },
+        dirty,
+        files,
+        excluded: excluded.into_iter().map(|(p,)| crate::execution::workspace::Excluded { path: p.into(), why: ExcludeWhy::Ignored }).collect(),
+        tree: Digest::of(b"whatever"),
+        creator: AttemptRef { run: RunId(random_id()), n: 1 },
+        worker: WorkerId(random_id()),
+        at: "2026-12-15T00:00:00.000Z".into(),
+    }
+}
+
+fn q_root(tag: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("wh-m4c2-{tag}-{}", random_id().short()));
+    let wt = root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(root.join("victim/deep")).unwrap();
+    std::fs::write(root.join("victim/deep/keep.txt"), b"precious").unwrap();
+    std::fs::write(root.join("victim/top.txt"), b"precious").unwrap();
+    (root, wt)
+}
+
+/// Q1 (r2-B1-r2): trailing `/.` or `/` on `excluded` must be refused and leave victim untouched;
+/// tracked escaping symlinks and symlink removals on normalized paths are also refused.
+#[test]
+fn probe_q1_excluded_trailing_dot_refused_and_victim_untouched() {
+    for suffix in ["/.", "/", ""] {
+        let (root, wt) = q_root("q1");
+        std::os::unix::fs::symlink(root.join("victim"), wt.join("esc")).unwrap();
+        let ex = format!("esc{suffix}");
+        let cp = q_cp(vec![], None, vec![(ex.as_str(),)]);
+        let res = wcp::apply_and_verify(&wt, &cp, None);
+        let keep = root.join("victim/deep/keep.txt").exists();
+        let top = root.join("victim/top.txt").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(res.is_err(), "Q1 [{ex}] must be refused");
+        assert!(keep && top, "Q1 [{ex}] must not delete victim files");
+    }
+    // Even with no dirty/excluded entries, an escaping tracked symlink in wt is refused.
+    let (root, wt) = q_root("q1-tracked");
+    std::os::unix::fs::symlink(root.join("victim"), wt.join("esc")).unwrap();
+    let cp = q_cp(vec![], None, vec![]);
+    let res = wcp::apply_and_verify(&wt, &cp, None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "escaping tracked symlink in worktree must be refused");
+
+    // Removing an in-tree symlink via Delete or excluded is also refused.
+    let (root, wt) = q_root("q1-rmlink");
+    std::fs::write(wt.join("ok.txt"), b"ok").unwrap();
+    std::os::unix::fs::symlink("ok.txt", wt.join("inlink")).unwrap();
+    let cp_del = q_cp(vec![FileChange::Delete { path: "inlink".into() }], None, vec![]);
+    assert!(wcp::apply_and_verify(&wt, &cp_del, None).is_err(), "Delete on symlink must be refused");
+    let cp_ex = q_cp(vec![], None, vec![("inlink",)]);
+    assert!(wcp::apply_and_verify(&wt, &cp_ex, None).is_err(), "excluded on symlink must be refused");
+    assert!(std::fs::symlink_metadata(wt.join("inlink")).is_ok(), "symlink must remain untouched");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Q1b (r2-B1-r2): relative symlink target `../victim` with `excluded: "esc/."` must be refused.
+#[test]
+fn probe_q1b_excluded_trailing_dot_relative_target_refused() {
+    let (root, wt) = q_root("q1b");
+    std::os::unix::fs::symlink("../victim", wt.join("esc")).unwrap();
+    let cp = q_cp(vec![], None, vec![("esc/.",)]);
+    let res = wcp::apply_and_verify(&wt, &cp, None);
+    let keep = root.join("victim/deep/keep.txt").exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "Q1b must be refused");
+    assert!(keep, "Q1b must not delete victim files");
+}
+
+/// Q6 (r2-B1-r2, hub end-to-end): committed escaping symlink `esc -> victim` + `excluded: "esc/."`
+/// must be refused by `verify_with` and leave victim files untouched and pointer unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_q6_hub_verify_excluded_trailing_dot_refused_and_victim_kept() {
+    let git = GitFixture::new("q6");
+    let victim = git.root.join("hub-victim");
+    std::fs::create_dir_all(victim.join("deep")).unwrap();
+    std::fs::write(victim.join("deep/keep.txt"), b"precious").unwrap();
+    std::fs::write(victim.join("top.txt"), b"precious").unwrap();
+    std::os::unix::fs::symlink(&victim, git.clone.join("esc")).unwrap();
+    git_in(&git.clone, &git.env, &["add", "esc"]);
+    git_in(&git.clone, &git.env, &["commit", "-m", "esc"]);
+    let c3 = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+    let (w_id, me) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-Q6".into()), Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-Q6"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-Q6", w_id, me, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-Q6", me, &at).unwrap();
+        (w_id, me)
+    };
+    let gen_now = lineages::get(shared.lock().store.conn(), "build:D-Q6").unwrap().unwrap();
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &c3, false, "refs/heads/wh/D-Q6").unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-Q6".into(),
+        generation: gen_now.generation,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: c3.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![],
+        files: None,
+        excluded: vec![crate::execution::workspace::Excluded { path: "esc/.".into(), why: ExcludeWhy::Ignored }],
+        tree,
+        creator: me,
+        worker: w_id,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let raw = serde_json::to_vec(&cp).unwrap();
+    let cpd = Digest::of(&raw);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(cpd.hex(), &raw, &at)?;
+                checkpoints::take(tx, w_id, me, &cpd, &at)
+            })
+            .unwrap();
+    }
+    let out = checkpoints::verify_with(&shared, &bsettings, &cpd).await.unwrap();
+    let ptr = lineages::get(shared.lock().store.conn(), "build:D-Q6").unwrap().unwrap().checkpoint;
+    assert!(matches!(out, checkpoints::VerifyOutcome::Refused(_)), "Q6 must be refused, got {out:?}");
+    assert_eq!(ptr, None, "Q6 must never move pointer");
+    assert!(victim.join("top.txt").exists() && victim.join("deep/keep.txt").exists(), "Q6 must leave victim files untouched");
+}
