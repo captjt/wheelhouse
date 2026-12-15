@@ -269,6 +269,12 @@ impl Embedded {
         let control = core.store.write(|tx| cs::control_id(tx.conn()))?;
         Ok(Embedded { shared: shared.clone(), control, worker: w.worker, outbox: core.runs.outbox.clone(), w: Some(w.clone()) })
     }
+
+    #[cfg(test)]
+    pub fn for_test(shared: Shared, control: ControlId, worker: WorkerId) -> Embedded {
+        let outbox = shared.lock().runs.outbox.clone();
+        Embedded { shared, control, worker, outbox, w: None }
+    }
 }
 
 /// The embedded worker's grant as stored, if it reads as one.
@@ -314,6 +320,7 @@ impl ControlLink for Embedded {
             let mut core = self.shared.lock();
             let (connection, authority, acks, resume, grant, features) = core.store.write(|tx| {
                 let c = tx.conn();
+                let prev_features = cs::principal_features(c, &principal)?;
                 let features = super::worker_api::negotiated_features(c, &principal, r.capabilities.as_ref(), minor)?;
                 let features_json = serde_json::to_string(&features)?;
                 c.execute(
@@ -331,7 +338,9 @@ impl ControlLink for Embedded {
                 cs::ack_commands(c, &principal, r.cursors.commands_acked)?;
                 cs::supersede_unsupported_outbox(c, &principal, &features)?;
                 super::lineages::on_worker_registered(c, worker, &at)?;
-                super::worker_api::requeue_superseded(c, &principal, worker, &features, &at)?;
+                if !features.is_subset(&prev_features) {
+                    let _ = crate::control::outbox::requeue_superseded(c, &principal, &at)?;
+                }
                 let mut acks = Vec::new();
                 for sc in &r.cursors.written {
                     let committed: Option<i64> =

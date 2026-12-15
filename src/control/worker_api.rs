@@ -1339,6 +1339,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // negotiated features (§18.12, V19) are written on each Register
         // (keeping the prior features when `capabilities` is None).
         let worker_principal = cs::worker_principal(w);
+        let prev_features = cs::principal_features(c, &worker_principal)?;
         let features = negotiated_features(c, &worker_principal, r.capabilities.as_ref(), minor)?;
         let features_json = serde_json::to_string(&features)?;
         c.execute(
@@ -1401,7 +1402,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // feature is negotiated again; revive step-2 parked lineages on this home.
         cs::supersede_unsupported_outbox(c, &cs::worker_principal(w), &features)?;
         super::lineages::on_worker_registered(c, w, &at)?;
-        requeue_superseded(c, &cs::worker_principal(w), w, &features, &at)?;
+        if !features.is_subset(&prev_features) {
+            let _ = crate::control::outbox::requeue_superseded(c, &worker_principal, &at)?;
+        }
         let mut acks = Vec::new();
         for sc in &r.cursors.written {
             let committed: Option<i64> =
@@ -1468,72 +1471,6 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     w.signature = Some(enroll::sign_lines(&key, &w.signed_lines()));
     say!("workers: {} ({}) registered: connection {connection}, boot {}", who.label, who.worker.short(), r.boot.short());
     Ok(w)
-}
-
-/// V19: replay commands superseded during a previous feature downgrade once the
-/// worker registers with the required feature again, and clear stale ones.
-pub(crate) fn requeue_superseded(c: &rusqlite::Connection, principal: &str, worker: WorkerId, features: &BTreeSet<String>, at: &str) -> Result<usize> {
-    let rows = cs::outbox_superseded(c, principal, cs::SUPERSEDED_FEATURE)?;
-    let mut replayed = 0usize;
-    for row in rows {
-        let wc = row.original;
-        if let Some(feat) = wc.body.feature()
-            && !features.contains(feat)
-        {
-            continue;
-        }
-        let still_live = |a: AttemptRef| -> Result<bool> { Ok(cs::attempt(c, a)?.is_some_and(|x| x.worker_id == Some(worker) && x.phase != AttemptPhase::Ended)) };
-        let mut push = |lane: crate::execution::wire::Lane, attempt: Option<AttemptRef>, rev: Option<u64>, body: Command| -> Result<()> {
-            match cs::outbox_push(c, principal, lane, attempt, rev, body, at) {
-                Ok(_) => {
-                    replayed += 1;
-                    Ok(())
-                }
-                Err(cs::OutboxError::UnsupportedFeature { .. }) => Ok(()),
-                Err(cs::OutboxError::Db(e)) => Err(e),
-            }
-        };
-        match wc.body {
-            Command::ReleaseLineage(rl) => {
-                push(crate::execution::wire::Lane::Control, None, None, Command::ReleaseLineage(rl))?;
-            }
-            Command::Finish(f) => {
-                if still_live(f.attempt)? {
-                    push(crate::execution::wire::Lane::Control, Some(f.attempt), wc.expected_revision, Command::Finish(f))?;
-                }
-            }
-            Command::Refresh(rf) => {
-                if still_live(rf.attempt)? {
-                    push(crate::execution::wire::Lane::Control, Some(rf.attempt), wc.expected_revision, Command::Refresh(rf))?;
-                }
-            }
-            Command::Prepare(p) => {
-                let reserved = cs::attempt(c, p.attempt)?.is_some_and(|x| x.worker_id == Some(worker) && x.phase == AttemptPhase::Reserved);
-                if reserved {
-                    push(crate::execution::wire::Lane::Run, Some(p.attempt), wc.expected_revision, Command::Prepare(p))?;
-                }
-            }
-            Command::Activate(act) => {
-                let not_done = c
-                    .query_row("SELECT state FROM exec_activations WHERE activation_id = ?1", [act.activation.hex()], |r| r.get::<_, String>(0))
-                    .optional()?
-                    .is_none_or(|s| s == "issued");
-                if still_live(act.attempt)? && not_done {
-                    push(crate::execution::wire::Lane::Control, Some(act.attempt), wc.expected_revision, Command::Activate(act))?;
-                }
-            }
-            Command::RunChecks(rc) => {
-                let live_gen = super::lineages::get(c, &rc.lineage)?
-                    .is_some_and(|l| l.state == crate::execution::views::LineageState::Live && l.worker_id == Some(worker) && l.generation == rc.generation);
-                if live_gen {
-                    push(crate::execution::wire::Lane::Control, None, None, Command::RunChecks(rc))?;
-                }
-            }
-            _ => {}
-        }
-        cs::clear_superseded_outbox(c, principal, row.cmd_seq)?;
-    }
-    Ok(replayed)
 }
 
 /// Queue `Inspect {attempt}` for `worker` unless one is pending for it

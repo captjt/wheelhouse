@@ -3860,10 +3860,9 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
     assert_eq!(superseded.len(), 1, "Activate carrying results must be superseded when results.v1 drops");
     assert!(!cs::outbox_pending(c, &principal).unwrap().iter().any(|wc| matches!(wc.body, Command::Activate(_))), "superseded Activate must be rewritten in place to ReleaseOffer");
 
-    // Worker upgrades back with `results.v1`: `requeue_superseded` must replay Activate on Control lane.
-    let full = full_features();
-    let replayed = worker_api::requeue_superseded(c, &principal, w_id, &full, &at).unwrap();
-    assert_eq!(replayed, 1, "requeue_superseded must replay superseded Activate");
+    // Worker upgrades back with `results.v1`: `outbox::requeue_superseded` must replay Activate on Control lane.
+    let stats = super::outbox::requeue_superseded(c, &principal, &at).unwrap();
+    assert_eq!(stats.requeued, 1, "requeue_superseded must replay superseded Activate");
     let pending = cs::outbox_pending(c, &principal).unwrap();
     assert!(
         pending.iter().any(|wc| wc.lane == Lane::Control && matches!(&wc.body, Command::Activate(a) if a.activation == act_id && a.results.len() == 1)),
@@ -4630,4 +4629,295 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     assert!(sfs::read_regular_file_at_path(&fifo, 64 * 1024).is_err());
     assert!(t0.elapsed() < Duration::from_secs(1), "FIFO .git read must not block");
     let _ = std::fs::remove_dir_all(&root11);
+}
+
+/// Round 7 merge (V19 single outbox requeue): a second Register (even when
+/// features grow again) never re-queues a previously re-queued row twice,
+/// preserves original lane and expected_revision, skips still-unsupported
+/// commands, and enforces per-command liveness rules while clearing dead rows.
+#[tokio::test]
+async fn r7_second_register_never_requeues_a_row_twice() {
+    use crate::execution::ids::{ActivationId, BindingId, BootId};
+    use crate::execution::wire::{Activate, CapacityNow, CheckDef, Cursors, Finish, Inventory, Launch, Prepare, Principal, Refresh, Register, ReleaseLineage, RunChecks};
+    use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+    use crate::worker::link::ControlLink;
+
+    let shared = hub();
+    let (wid, cid, principal, act_id, live_att, ended_att, reserved_att) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let at = core.clock.wall();
+        let cid = cs::control_id(core.store.conn()).unwrap();
+        let wid = WorkerId(cs::new_id());
+        cs::enroll_embedded(core.store.conn(), wid, "r7-emb", "k1", &at).unwrap();
+        let mut all = full_features();
+        all.insert("checks.v1".into());
+        core.store.conn().execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&all).unwrap()]).unwrap();
+        let principal = cs::worker_principal(wid);
+
+        let head = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+        let run1 = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &head, None, None, Policy::default());
+        let run2 = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &head, None, None, Policy::default());
+        let run3 = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &head, None, None, Policy::default());
+        let live_att = AttemptRef { run: run1, n: 1 };
+        let ended_att = AttemptRef { run: run2, n: 1 };
+        let reserved_att = AttemptRef { run: run3, n: 1 };
+        let c = core.store.conn();
+        let live_offer = OfferId(cs::new_id());
+        let reserved_offer = OfferId(cs::new_id());
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: live_att.run,
+                n: 1,
+                worker_id: wid,
+                kind: AttemptKind::Embedded,
+                phase: AttemptPhase::Running,
+                offer_id: Some(live_offer),
+                workspace_key: Some("git:acme/api:isolated"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: ended_att.run,
+                n: 1,
+                worker_id: wid,
+                kind: AttemptKind::Embedded,
+                phase: AttemptPhase::Ended,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:isolated"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: reserved_att.run,
+                n: 1,
+                worker_id: wid,
+                kind: AttemptKind::Embedded,
+                phase: AttemptPhase::Reserved,
+                offer_id: Some(reserved_offer),
+                workspace_key: Some("git:acme/api:isolated:r7-reserved"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, created_at, updated_at)
+             VALUES ('build:r7-live', 'acme/api', ?1, ?2, 1, 'live', 1, ?3, ?3)",
+            params![docket, wid.hex(), at],
+        )
+        .unwrap();
+
+        // Queue:
+        // 1. ReleaseLineage (always live, Control lane, lineages.v1)
+        // 2. Activate with results (live attempt, Control lane, expected_revision = Some(7), results.v1)
+        // 3. RunChecks for live lineage (Run lane, expected_revision = None, checks.v1)
+        // 4. Refresh for ended attempt (dead, refresh.v1 -> must be dropped and cleared)
+        // 5. Finish for live attempt (live, Control lane, expected_revision = Some(9), finish.v1)
+        // 6. Prepare with checkpoint for Reserved attempt (live, Run lane, expected_revision = Some(4), checkpoints.v1)
+        // 7. Prepare with checkpoint for Running attempt (no longer Reserved -> must be dropped and cleared)
+        let cp_digest = Digest::of(b"r7-cp");
+        let act_id = ActivationId(cs::new_id());
+        cs::outbox_push(c, &principal, Lane::Control, None, None, Command::ReleaseLineage(ReleaseLineage { lineage: "build:r7-rel".into(), generation: 1 }), &at).unwrap();
+        cs::outbox_push(
+            c,
+            &principal,
+            Lane::Control,
+            Some(live_att),
+            Some(7),
+            Command::Activate(Activate {
+                attempt: live_att,
+                activation: act_id,
+                binding: BindingId(cs::new_id()),
+                generation: 1,
+                intent_revision: 7,
+                ttl_ms: 60_000,
+                launch: Launch { argv: vec!["true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+                results: vec![ResultSpec {
+                    name: "r".into(),
+                    files: vec!["r.json".into()],
+                    marker: Marker { file: "READY".into(), prefix: "READY".into() },
+                    required: true,
+                    bundle: false,
+                }],
+                docket: Some(docket),
+                lineage_generation: None,
+            }),
+            &at,
+        )
+        .unwrap();
+        cs::outbox_push(
+            c,
+            &principal,
+            Lane::Run,
+            None,
+            None,
+            Command::RunChecks(RunChecks {
+                lineage: "build:r7-live".into(),
+                generation: 1,
+                head: head.clone(),
+                checks: vec![CheckDef { name: "t".into(), run: "true".into(), timeout_s: 30, required: true, digest: Digest::of(b"t\ntrue\n30") }],
+            }),
+            &at,
+        )
+        .unwrap();
+        cs::outbox_push(
+            c,
+            &principal,
+            Lane::Control,
+            Some(ended_att),
+            Some(3),
+            Command::Refresh(Refresh { attempt: ended_att, source: CodeSource::LocalClone { repo: "acme/api".into() }, head, git_ref: "refs/wh/round-head".into() }),
+            &at,
+        )
+        .unwrap();
+        cs::outbox_push(c, &principal, Lane::Control, Some(live_att), Some(9), Command::Finish(Finish { attempt: live_att, generation: 1 }), &at).unwrap();
+        cs::outbox_push(
+            c,
+            &principal,
+            Lane::Run,
+            Some(reserved_att),
+            Some(4),
+            Command::Prepare(Prepare {
+                offer: reserved_offer,
+                attempt: reserved_att,
+                lease_ms: 60_000,
+                source: None,
+                inputs: vec![],
+                checkpoint: Some(cp_digest.clone()),
+                lineage_generation: None,
+            }),
+            &at,
+        )
+        .unwrap();
+        cs::outbox_push(
+            c,
+            &principal,
+            Lane::Run,
+            Some(live_att),
+            Some(5),
+            Command::Prepare(Prepare {
+                offer: live_offer,
+                attempt: live_att,
+                lease_ms: 60_000,
+                source: None,
+                inputs: vec![],
+                checkpoint: Some(cp_digest),
+                lineage_generation: None,
+            }),
+            &at,
+        )
+        .unwrap();
+
+        (wid, cid, principal, act_id, live_att, ended_att, reserved_att)
+    };
+
+    let emb = super::embedded::Embedded::for_test(shared.clone(), cid, wid);
+    let make_reg = |minor_max: u16, feats: BTreeSet<String>| Register {
+        v: 1,
+        minor_min: 0,
+        minor_max,
+        control: cid,
+        principal: Principal::Worker { worker: wid, enrollment: 1 },
+        boot: BootId(cs::new_id()),
+        capabilities: Some(Capabilities {
+            protocol: ProtocolRange { major: 1, minor_min: 0, minor_max },
+            features: feats,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            runtimes: Vec::new(),
+            agents: Vec::new(),
+            tools: BTreeSet::new(),
+            workspace: WorkspaceCaps { folder: true, modes: BTreeSet::new(), local_clone: true, bundles: true, repos: BTreeSet::new() },
+            limits: Limits { slots: 2, disk_free_mb: 10_000, max_bundle_mb: 64 },
+            ephemeral: false,
+        }),
+        pools: Vec::new(),
+        inventory: Inventory {
+            revision: 1,
+            base: None,
+            runtimes: Vec::new(),
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            capacity: CapacityNow { slots_free: 2, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 10_000, draining: false },
+        },
+        cursors: Cursors { commands_acked: 0, written: Vec::new() },
+    };
+
+    // 1. Downgrade to minor 0 -> all 7 minor-1 commands are superseded.
+    emb.register(make_reg(0, BTreeSet::new())).await.unwrap();
+    {
+        let core = shared.lock();
+        let sup = cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap();
+        assert_eq!(sup.len(), 7, "all 7 minor-1 rows must be superseded on downgrade");
+    }
+
+    // 2. Register #1 restores `lineages.v1` and `results.v1`:
+    //    - ReleaseLineage and Activate re-queue once with original lane + expected_revision.
+    //    - Dead Refresh (ended_att) and non-Reserved Prepare (live_att) are dropped and cleared.
+    //    - RunChecks (checks.v1), Finish (finish.v1), and Reserved Prepare (inputs.v1) remain marked.
+    let step1: BTreeSet<String> = ["activation.exec_gate", "lineages.v1", "results.v1"].into_iter().map(String::from).collect();
+    emb.register(make_reg(1, step1)).await.unwrap();
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let sup = cs::outbox_superseded(c, &principal, cs::SUPERSEDED_FEATURE).unwrap();
+        assert_eq!(sup.len(), 3, "only still-unsupported RunChecks, Finish, and Reserved Prepare remain marked");
+        let pending = cs::outbox_pending(c, &principal).unwrap();
+        assert_eq!(pending.iter().filter(|wc| matches!(wc.body, Command::ReleaseLineage(_))).count(), 1);
+        let acts: Vec<_> = pending.iter().filter(|wc| matches!(&wc.body, Command::Activate(a) if a.activation == act_id)).collect();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].lane, Lane::Control);
+        assert_eq!(acts[0].expected_revision, Some(7));
+        assert!(!pending.iter().any(|wc| matches!(&wc.body, Command::Refresh(r) if r.attempt == ended_att)));
+        assert!(!pending.iter().any(|wc| matches!(&wc.body, Command::Prepare(p) if p.attempt == live_att)));
+    }
+
+    // 3. Register #2 grows features again (`checks.v1`, `finish.v1`, `inputs.v1`):
+    //    - RunChecks (Lane::Run), Finish (Lane::Control, rev 9), and Reserved Prepare (Lane::Run, rev 4) re-queue once.
+    //    - ReleaseLineage and Activate are NOT re-queued a second time!
+    let mut all_with_checks = full_features();
+    all_with_checks.insert("checks.v1".into());
+    emb.register(make_reg(1, all_with_checks.clone())).await.unwrap();
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        assert!(cs::outbox_superseded(c, &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty(), "superseded queue must drain completely");
+        let pending = cs::outbox_pending(c, &principal).unwrap();
+        assert_eq!(pending.iter().filter(|wc| matches!(wc.body, Command::ReleaseLineage(_))).count(), 1, "ReleaseLineage must not be re-queued twice");
+        assert_eq!(pending.iter().filter(|wc| matches!(&wc.body, Command::Activate(a) if a.activation == act_id)).count(), 1, "Activate must not be re-queued twice");
+        let checks: Vec<_> = pending.iter().filter(|wc| matches!(wc.body, Command::RunChecks(_))).collect();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].lane, Lane::Run, "RunChecks must keep its original Run lane");
+        let fins: Vec<_> = pending.iter().filter(|wc| matches!(&wc.body, Command::Finish(f) if f.attempt == live_att)).collect();
+        assert_eq!(fins.len(), 1);
+        assert_eq!(fins[0].lane, Lane::Control);
+        assert_eq!(fins[0].expected_revision, Some(9));
+        let preps: Vec<_> = pending.iter().filter(|wc| matches!(&wc.body, Command::Prepare(p) if p.attempt == reserved_att)).collect();
+        assert_eq!(preps.len(), 1);
+        assert_eq!(preps[0].lane, Lane::Run);
+        assert_eq!(preps[0].expected_revision, Some(4));
+        assert!(!pending.iter().any(|wc| matches!(&wc.body, Command::Prepare(p) if p.attempt == live_att)));
+    }
+
+    // 4. Register #3 with the same full features re-queues nothing.
+    emb.register(make_reg(1, all_with_checks)).await.unwrap();
+    {
+        let core = shared.lock();
+        let pending = cs::outbox_pending(core.store.conn(), &principal).unwrap();
+        assert_eq!(pending.iter().filter(|wc| matches!(wc.body, Command::ReleaseLineage(_))).count(), 1);
+        assert_eq!(pending.iter().filter(|wc| matches!(&wc.body, Command::Activate(a) if a.activation == act_id)).count(), 1);
+        assert_eq!(pending.iter().filter(|wc| matches!(wc.body, Command::RunChecks(_))).count(), 1);
+        assert_eq!(pending.iter().filter(|wc| matches!(&wc.body, Command::Finish(f) if f.attempt == live_att)).count(), 1);
+        assert_eq!(pending.iter().filter(|wc| matches!(&wc.body, Command::Prepare(p) if p.attempt == reserved_att)).count(), 1);
+    }
 }

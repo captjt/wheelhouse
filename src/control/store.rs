@@ -981,7 +981,7 @@ pub fn rotate_meta(c: &Connection) -> Result<(String, String, u64)> {
     let (epoch, made) = (new_epoch(), new_instance());
     let tx = c.unchecked_transaction()?;
     let authority = authority(&tx)? + 1;
-    for (k, v) in [(META_CHANGES_EPOCH, epoch.clone()), (META_STORE_INSTANCE, made.clone()), (META_AUTHORITY, authority.to_string())] {
+    for (k, v) in [(META_CHANGES_EPOCH, epoch.clone()), (META_STORE_INSTANCE, made.clone()), (META_AUTHORITY, authority.to_string()), (META_AUTHORITY_AT, crate::time::now_ms())] {
         tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![k, v])?;
     }
     tx.commit()?;
@@ -1004,6 +1004,7 @@ pub fn write_instance(file: &std::path::Path, v: &str) -> Result<()> {
 /// generation; and its embedded worker.
 pub const META_CONTROL: &str = "exec.control_id";
 pub const META_AUTHORITY: &str = "exec.authority";
+pub const META_AUTHORITY_AT: &str = "exec.authority_at";
 pub const META_EMBEDDED: &str = "exec.embedded_worker";
 
 /// A new 128-bit ID: 32 lowercase hex on the wire (§2.1).
