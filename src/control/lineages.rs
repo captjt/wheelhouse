@@ -369,8 +369,31 @@ pub fn preview_move(core: &Core, lineage: &str, _to: Option<WorkerId>) -> std::r
     Ok(PreviewMove { checkpoint: cp_d.clone(), tip: manifest.tip, excluded: manifest.excluded, lost_attempt, expected_checkpoint: cp_d })
 }
 
+struct OwnerCmd<'a> {
+    command_id: CommandId,
+    subject: &'a str,
+    body_digest: &'a Digest,
+}
+
+struct BranchCommit<'a> {
+    cp_bytes: &'a [u8],
+    bundle_bytes: &'a [u8],
+}
+
+enum CommitOutcome {
+    Applied(LineageView),
+    Replayed(String),
+}
+
 /// Move `lineage` to a new home (§26.5 steps 1–4).
 pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::result::Result<LineageView, ApiError> {
+    match move_lineage_inner(core, lineage, req, None)? {
+        CommitOutcome::Applied(v) => Ok(v),
+        CommitOutcome::Replayed(s) => serde_json::from_str(&s).map_err(|e| api_error(ErrorCode::Unavailable, format!("replayed lineage view: {e}"))),
+    }
+}
+
+fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: Option<OwnerCmd<'_>>) -> std::result::Result<CommitOutcome, ApiError> {
     let at = core.clock.wall();
     let (row, cp_d, manifest, lost_attempt) = {
         let c = core.store.conn();
@@ -384,8 +407,8 @@ pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::resul
             e.revision = Some(row.revision);
             return Err(e);
         }
-        if row.state == LineageState::Ended {
-            return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} has already ended.")));
+        if !matches!(row.state, LineageState::Live | LineageState::Parked) {
+            return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} cannot be moved from state {}.", cs::word(&row.state))));
         }
         if is_busy(c, &row.repo, lineage).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))? {
             return Err(api_error(ErrorCode::InvalidState, format!("lineage_busy: an active or held attempt still owns {lineage}.")));
@@ -447,26 +470,75 @@ pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::resul
         (row, chosen, manifest, lost)
     };
 
-    commit_move(core, &row, &cp_d, &manifest, lost_attempt, None, &at)
+    commit_move(core, &row, &[LineageState::Live, LineageState::Parked], &cp_d, &manifest, lost_attempt, None, None, owner_cmd, &at)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn commit_move(
     core: &mut Core,
     row: &LineageRow,
+    allowed_states: &[LineageState],
     cp_d: &Digest,
     manifest: &Checkpoint,
     lost_attempt: Option<AttemptRef>,
     from_branch: Option<&str>,
+    branch_commit: Option<BranchCommit<'_>>,
+    owner_cmd: Option<OwnerCmd<'_>>,
     at: &str,
-) -> std::result::Result<LineageView, ApiError> {
-    let old_gen = row.generation;
-    let new_gen = old_gen + 1;
-    let old_home = row.worker_id;
-    let prev_worker = old_home.or(row.prev_worker);
+) -> std::result::Result<CommitOutcome, ApiError> {
     let excluded_paths: Vec<String> = manifest.excluded.iter().map(|e| e.path.clone()).collect();
+    let mut api_err: Option<ApiError> = None;
     let res = core.commit(&[Who::Hub], |tx, s| {
         let c = tx.conn();
+        // 1. Deduplicate owner commands atomically inside the commit transaction (r1-B3).
+        if let Some(oc) = &owner_cmd {
+            let existing: Option<(String, String, String)> = c
+                .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = 'owner' AND command_id = ?1", [oc.command_id.hex()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((old_sub, old_d, resp)) = existing {
+                if old_sub == oc.subject && old_d == oc.body_digest.as_str() {
+                    return Ok(CommitOutcome::Replayed(resp));
+                }
+                api_err = Some(api_error(ErrorCode::RequestConflict, "That command_id was already used with a different body."));
+                return Err(anyhow!("owner command conflict"));
+            }
+        }
+        // 2. Re-check revision, allowed state, and busy status inside the transaction (r1-B3).
+        let Some(current) = get(c, &row.lineage)? else {
+            api_err = Some(api_error(ErrorCode::NotFound, format!("There's no lineage {}.", row.lineage)));
+            return Err(anyhow!("lineage missing"));
+        };
+        if current.revision != row.revision {
+            let mut e = api_error(ErrorCode::StaleRevision, format!("Lineage {} changed since revision {}.", row.lineage, row.revision));
+            e.revision = Some(current.revision);
+            api_err = Some(e);
+            return Err(anyhow!("lineage stale revision"));
+        }
+        if !allowed_states.contains(&current.state) {
+            api_err = Some(api_error(ErrorCode::InvalidState, format!("Lineage {} is {} and cannot run this command.", row.lineage, cs::word(&current.state))));
+            return Err(anyhow!("lineage invalid state"));
+        }
+        if is_busy(c, &current.repo, &current.lineage)? {
+            api_err = Some(api_error(ErrorCode::InvalidState, format!("lineage_busy: an active or held attempt still owns {}.", row.lineage)));
+            return Err(anyhow!("lineage busy"));
+        }
+        // 3. Persist branch checkpoint blobs + row atomically when restoring from a branch.
+        if let Some(bc) = &branch_commit {
+            tx.put_blob(manifest.bundle.digest.hex(), bc.bundle_bytes, at)?;
+            tx.put_blob(cp_d.hex(), bc.cp_bytes, at)?;
+            tx.conn().execute(
+                "INSERT OR IGNORE INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, reason, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'verified', NULL, ?9)",
+                params![cp_d.as_str(), manifest.lineage, manifest.generation, manifest.creator.run.hex(), manifest.creator.n, manifest.worker.hex(), manifest.tip.as_str(), manifest.tree.as_str(), at],
+            )?;
+        }
+        let c = tx.conn();
+        let old_gen = current.generation;
+        let new_gen = old_gen + 1;
+        let old_home = current.worker_id;
+        let prev_worker = old_home.or(current.prev_worker);
         let from_label = match prev_worker {
             Some(w) => cs::worker(c, w)?.map(|r| r.label).unwrap_or_else(|| w.short()),
             None => String::new(),
@@ -474,13 +546,13 @@ fn commit_move(
         c.execute(
             "UPDATE exec_lineages SET worker_id = NULL, prev_worker = ?2, generation = ?3, checkpoint = ?4, state = 'moving', reason = NULL, revision = revision + 1, updated_at = ?5
              WHERE lineage = ?1",
-            params![row.lineage, prev_worker.map(|w| w.hex()), new_gen, cp_d.as_str(), at],
+            params![current.lineage, prev_worker.map(|w| w.hex()), new_gen, cp_d.as_str(), at],
         )?;
         let mut data = json!({
             "what": "lineage",
             "v": 1,
             "event": "moved",
-            "lineage": row.lineage,
+            "lineage": current.lineage,
             "from": from_label,
             "generation": new_gen,
             "checkpoint": cp_d.as_str(),
@@ -492,27 +564,40 @@ fn commit_move(
         if let Some(lost) = lost_attempt {
             data["lost_attempt"] = json!({ "run": lost.run.hex(), "n": lost.n });
         }
-        // Only write a record entry if the docket exists (unit tests may create bare lineage rows).
-        if tx.state(&row.docket)?.is_some() {
-            let run_id = row.last_writer.map(|a| a.run).unwrap_or(RunId(Id128::from_bytes([0; 16])));
-            record_outbox::write(tx, s, RunEntry { docket: &row.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: run_id, n: None })?;
+        if tx.state(&current.docket)?.is_some() {
+            let run_id = current.last_writer.map(|a| a.run).unwrap_or(RunId(Id128::from_bytes([0; 16])));
+            record_outbox::write(tx, s, RunEntry { docket: &current.docket, kind: "observed", body: None, data, blobs: Vec::new(), run: run_id, n: None })?;
         }
         if let Some(w) = old_home {
-            queue_release_lineage(tx.conn(), w, &row.lineage, old_gen, at)?;
-            void_pending_checks(tx.conn(), w, &row.lineage, old_gen)?;
+            queue_release_lineage(tx.conn(), w, &current.lineage, old_gen, at)?;
+            void_pending_checks(tx.conn(), w, &current.lineage, old_gen)?;
         }
-        let view = views::lineage_view(tx.conn(), &row.lineage)?.ok_or_else(|| anyhow!("lineage {} disappeared", row.lineage))?;
-        Ok(view)
+        let view = views::lineage_view(tx.conn(), &current.lineage)?.ok_or_else(|| anyhow!("lineage {} disappeared", current.lineage))?;
+        if let Some(oc) = &owner_cmd {
+            let resp_json = serde_json::to_string(&view)?;
+            tx.conn().execute(
+                "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
+                params![oc.command_id.hex(), oc.subject, oc.body_digest.as_str(), resp_json, at],
+            )?;
+        }
+        Ok(CommitOutcome::Applied(view))
     });
-    let view = match res {
-        Ok((v, _)) => v,
-        Err(e) => return Err(api_error(ErrorCode::Unavailable, format!("moving lineage {}: {e:#}", row.lineage))),
+    let outcome = match res {
+        Ok((o, _)) => o,
+        Err(e) => {
+            if let Some(ae) = api_err {
+                return Err(ae);
+            }
+            return Err(api_error(ErrorCode::Unavailable, format!("moving lineage {}: {e:#}", row.lineage)));
+        }
     };
-    // §29.4 kill point: the move committed, `Prepare` not sent yet.
-    crate::fault::point("lineage.move");
-    core.runs.outbox.notify_waiters();
-    core.runs.wake();
-    Ok(view)
+    if matches!(outcome, CommitOutcome::Applied(_)) {
+        // §29.4 kill point: the move committed, `Prepare` not sent yet.
+        crate::fault::point("lineage.move");
+        core.runs.outbox.notify_waiters();
+        core.runs.wake();
+    }
+    Ok(outcome)
 }
 
 /// Restore a parked lineage from a remote branch tip on GitHub (§26.5, M4r1-S5).
@@ -525,6 +610,19 @@ pub async fn restore_from_branch(shared: &Shared, lineage: &str, req: &RestoreBr
 
 /// `restore_from_branch` with explicit clone [`BundleSettings`].
 pub async fn restore_from_branch_with(shared: &Shared, settings: &BundleSettings, lineage: &str, req: &RestoreBranchReq) -> std::result::Result<LineageView, ApiError> {
+    match restore_from_branch_inner(shared, settings, lineage, req, None).await? {
+        CommitOutcome::Applied(v) => Ok(v),
+        CommitOutcome::Replayed(s) => serde_json::from_str(&s).map_err(|e| api_error(ErrorCode::Unavailable, format!("replayed lineage view: {e}"))),
+    }
+}
+
+async fn restore_from_branch_inner(
+    shared: &Shared,
+    settings: &BundleSettings,
+    lineage: &str,
+    req: &RestoreBranchReq,
+    owner_cmd: Option<OwnerCmd<'_>>,
+) -> std::result::Result<CommitOutcome, ApiError> {
     let (row, branch, lost_attempt, control_worker, at) = {
         let core = shared.lock();
         let c = core.store.conn();
@@ -538,8 +636,9 @@ pub async fn restore_from_branch_with(shared: &Shared, settings: &BundleSettings
             e.revision = Some(row.revision);
             return Err(e);
         }
-        if row.state == LineageState::Ended {
-            return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} has already ended.")));
+        // §26.5 (r1-B3): `restore_from_branch` is only for a parked lineage.
+        if row.state != LineageState::Parked {
+            return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} must be parked to restore from a branch (currently {}).", cs::word(&row.state))));
         }
         if is_busy(c, &row.repo, lineage).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))? {
             return Err(api_error(ErrorCode::InvalidState, format!("lineage_busy: an attempt still holds {lineage}.")));
@@ -561,12 +660,15 @@ pub async fn restore_from_branch_with(shared: &Shared, settings: &BundleSettings
     // Off the lock: ls-remote & fetch branch tip, cut bundle & compute tree digest.
     let (cp, cp_bytes, bundle_bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
         let clone = settings.resolve_clone(&repo).ok_or_else(|| anyhow!("control plane has no clone configured for {repo}"))?;
+        let lock = bundles::clone_lock(&clone);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let full_ref = if branch_c.starts_with("refs/heads/") { branch_c.clone() } else { format!("refs/heads/{branch_c}") };
         let ls = bundles::run_git(&settings.git, &settings.env, &clone, &["ls-remote", "origin", &full_ref]).context("ls-remote failed")?;
         let tip_hex = ls.lines().next().and_then(|l| l.split_whitespace().next()).ok_or_else(|| anyhow!("remote branch {full_ref} not found on origin"))?;
         let tip = GitOid::parse(tip_hex).map_err(|e| anyhow!("invalid remote tip {tip_hex:?}: {e}"))?;
         bundles::run_git(&settings.git, &settings.env, &clone, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", tip.as_str()])
             .context("fetching remote branch tip")?;
+        drop(_held);
         checkpoints::make_branch_checkpoint(&settings, &lineage_s, old_gen, &repo, &tip, &tip, &full_ref, creator, control_worker, &at_c)
     })
     .await
@@ -575,20 +677,18 @@ pub async fn restore_from_branch_with(shared: &Shared, settings: &BundleSettings
 
     let cp_digest = Digest::of(&cp_bytes);
     let mut core = shared.lock();
-    core.store
-        .write(|tx| {
-            tx.put_blob(cp.bundle.digest.hex(), &bundle_bytes, &at)?;
-            tx.put_blob(cp_digest.hex(), &cp_bytes, &at)?;
-            tx.conn().execute(
-                "INSERT OR IGNORE INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, reason, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'verified', NULL, ?9)",
-                params![cp_digest.as_str(), cp.lineage, cp.generation, cp.creator.run.hex(), cp.creator.n, cp.worker.hex(), cp.tip.as_str(), cp.tree.as_str(), at,],
-            )?;
-            Ok(())
-        })
-        .map_err(|e| api_error(ErrorCode::Unavailable, format!("storing branch checkpoint: {e:#}")))?;
-
-    commit_move(&mut core, &row, &cp_digest, &cp, Some(lost_attempt), Some(&branch), &at)
+    commit_move(
+        &mut core,
+        &row,
+        &[LineageState::Parked],
+        &cp_digest,
+        &cp,
+        Some(lost_attempt),
+        Some(&branch),
+        Some(BranchCommit { cp_bytes: &cp_bytes, bundle_bytes: &bundle_bytes }),
+        owner_cmd,
+        &at,
+    )
 }
 
 /// Automatic move check run from `dispatch::drive` (§26.5, M4r1-S5):
@@ -642,7 +742,7 @@ pub fn auto_move(core: &mut Core, clock: &dyn Clock, auto_move_ms: u64) -> Resul
     };
     let mut moved = 0usize;
     for (row, cp_d, manifest) in candidates {
-        match commit_move(core, &row, &cp_d, &manifest, None, None, &at) {
+        match commit_move(core, &row, &[LineageState::Live], &cp_d, &manifest, None, None, None, None, &at) {
             Ok(_) => {
                 say!("lineages: {} automatically moved from {} (generation {})", row.lineage, row.worker_id.map(|w| w.short()).unwrap_or_default(), row.generation + 1);
                 moved += 1;
@@ -713,56 +813,66 @@ async fn get_route(State(shared): State<Shared>, Path(lineage): Path<String>) ->
 }
 
 async fn command_route(State(shared): State<Shared>, Path(lineage): Path<String>, body: axum::body::Bytes) -> Response {
-    let cmd: LineageCommandBody = match serde_json::from_slice(&body) {
+    let settings = bundles::current_settings();
+    handle_command_with(&shared, &settings, &lineage, &body).await
+}
+
+/// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings.
+pub async fn handle_command_with(shared: &Shared, settings: &BundleSettings, lineage: &str, body: &[u8]) -> Response {
+    let cmd: LineageCommandBody = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => return api_err_resp(api_error(ErrorCode::Malformed, format!("That isn't a lineage command: {e}."))),
     };
     let subject = format!("lineage:{lineage}");
-    let body_digest = Digest::of(&body);
+    let body_digest = Digest::of(body);
 
     // `preview_move` writes nothing and does not record an owner command.
     if cmd.action == "preview_move" {
         let core = shared.lock();
-        return match preview_move(&core, &lineage, cmd.to) {
+        return match preview_move(&core, lineage, cmd.to) {
             Ok(p) => (StatusCode::OK, axum::Json(p)).into_response(),
             Err(e) => api_err_resp(e),
         };
     }
 
-    // Check `exec_owner_commands` replay for mutating commands.
+    // Fast-path `exec_owner_commands` replay check for mutating commands (also checked inside commit tx).
     {
         let core = shared.lock();
-        let existing: Option<(String, String)> = core
+        let existing: Option<(String, String, String)> = core
             .store
             .conn()
-            .query_row("SELECT body_digest, response FROM exec_owner_commands WHERE command_id = ?1 AND subject = ?2", params![cmd.command_id.hex(), subject], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+            .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = 'owner' AND command_id = ?1", [cmd.command_id.hex()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()
             .ok()
             .flatten();
-        if let Some((old_d, resp)) = existing {
-            if old_d == body_digest.as_str() {
+        if let Some((old_sub, old_d, resp)) = existing {
+            if old_sub == subject && old_d == body_digest.as_str() {
                 return (StatusCode::OK, [("content-type", "application/json"), ("x-wh-replayed", "true")], resp).into_response();
             }
             return api_err_resp(api_error(ErrorCode::RequestConflict, "That command_id was already used with a different body."));
         }
     }
 
+    let owner_cmd = OwnerCmd { command_id: cmd.command_id, subject: &subject, body_digest: &body_digest };
     let result = match cmd.action.as_str() {
         "move" => {
             let mut core = shared.lock();
-            move_lineage(
+            move_lineage_inner(
                 &mut core,
-                &lineage,
+                lineage,
                 &MoveReq { to: cmd.to, expected_checkpoint: cmd.expected_checkpoint, accept_loss: cmd.accept_loss, expected_revision: cmd.expected_revision, reason: cmd.reason },
+                Some(owner_cmd),
             )
         }
         "restore_from_branch" => {
-            restore_from_branch(
-                &shared,
-                &lineage,
+            restore_from_branch_inner(
+                shared,
+                settings,
+                lineage,
                 &RestoreBranchReq { branch: cmd.branch, accept_loss: cmd.accept_loss, expected_revision: cmd.expected_revision, reason: cmd.reason },
+                Some(owner_cmd),
             )
             .await
         }
@@ -770,19 +880,11 @@ async fn command_route(State(shared): State<Shared>, Path(lineage): Path<String>
     };
 
     match result {
-        Ok(view) => {
+        Ok(CommitOutcome::Applied(view)) => {
             let resp_json = serde_json::to_string(&view).unwrap_or_default();
-            let mut core = shared.lock();
-            let at = core.clock.wall();
-            let _ = core.store.write(|tx| {
-                tx.conn().execute(
-                    "INSERT OR IGNORE INTO exec_owner_commands (command_id, subject, action, body_digest, response, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![cmd.command_id.hex(), subject, cmd.action, body_digest.as_str(), resp_json, at],
-                )?;
-                Ok(())
-            });
             (StatusCode::OK, [("content-type", "application/json")], resp_json).into_response()
         }
+        Ok(CommitOutcome::Replayed(resp)) => (StatusCode::OK, [("content-type", "application/json"), ("x-wh-replayed", "true")], resp).into_response(),
         Err(e) => api_err_resp(e),
     }
 }

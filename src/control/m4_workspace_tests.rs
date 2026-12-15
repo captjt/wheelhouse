@@ -2615,3 +2615,139 @@ async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
     let (st, _, _) = send(&shared, caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+/// r1-B3: `restore_from_branch` requires `parked`, rechecks revision/state/busy
+/// inside `commit_move`, records `command_id` in the same transaction so two
+/// concurrent identical commands make one move, and never revives an `ended` lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands() {
+    let git = GitFixture::new("b3");
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+
+    // 1. Live lineage refused by `restore_from_branch` (must be parked).
+    let (w_id, me1) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-B3".into()), Policy::default());
+        let me1 = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt { run_id: run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Ended, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-B3"), placement: None, at: &at },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-B3", w_id, me1, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-B3", me1, &at).unwrap();
+        (w_id, me1)
+    };
+    let live_err = lineages::restore_from_branch_with(
+        &shared,
+        &bsettings,
+        "build:D-B3",
+        &RestoreBranchReq { branch: Some("main".into()), accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), expected_revision: None, reason: "must fail live".into() },
+    )
+    .await;
+    assert!(live_err.is_err(), "restore_from_branch on a live lineage must be refused");
+
+    // 2. Step-2 park, then home re-registers DURING the off-lock fetch -> restore refused!
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.conn().execute("UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'", [&at])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let lock = bundles::clone_lock(&git.clone);
+    let held = lock.lock().unwrap();
+    let shared_c = shared.clone();
+    let bsettings_c = bsettings.clone();
+    let restore_task = tokio::spawn(async move {
+        lineages::restore_from_branch_with(
+            &shared_c,
+            &bsettings_c,
+            "build:D-B3",
+            &RestoreBranchReq { branch: Some("main".into()), accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), expected_revision: None, reason: "raced with home".into() },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store.write(|tx| lineages::on_worker_registered(tx.conn(), w_id, &at)).unwrap();
+    }
+    drop(held);
+    let raced = restore_task.await.unwrap();
+    assert!(raced.is_err(), "restore_from_branch must be refused when home re-registers during fetch");
+    let row = lineages::get(shared.lock().store.conn(), "build:D-B3").unwrap().unwrap();
+    assert_eq!((row.state, row.generation, row.worker_id), (LineageState::Live, 1, Some(w_id)));
+
+    // 3. Two concurrent identical `restore_from_branch` commands with the same command_id make ONE move!
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.conn().execute("UPDATE exec_lineages SET state = 'parked', reason = 'checkpoint_incomplete', revision = revision + 1, updated_at = ?1 WHERE lineage = 'build:D-B3'", [&at])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let cmd_id = CommandId(random_id());
+    let body = serde_json::to_vec(&json!({
+        "command_id": cmd_id.hex(),
+        "action": "restore_from_branch",
+        "branch": "main",
+        "accept_loss": { "lost_attempt": { "run": me1.run.hex(), "n": me1.n } },
+        "reason": "concurrent dedupe"
+    }))
+    .unwrap();
+    let held2 = lock.lock().unwrap();
+    let s1 = shared.clone();
+    let s2 = shared.clone();
+    let b1 = bsettings.clone();
+    let b2 = bsettings.clone();
+    let body1 = body.clone();
+    let body2 = body.clone();
+    let t1 = tokio::spawn(async move { lineages::handle_command_with(&s1, &b1, "build:D-B3", &body1).await });
+    let t2 = tokio::spawn(async move { lineages::handle_command_with(&s2, &b2, "build:D-B3", &body2).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    drop(held2);
+    let (r1, r2) = tokio::join!(t1, t2);
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let replayed_count = usize::from(r1.headers().get("x-wh-replayed").is_some()) + usize::from(r2.headers().get("x-wh-replayed").is_some());
+    assert_eq!(replayed_count, 1, "exactly one of the two concurrent identical commands must be replayed");
+    let row = lineages::get(shared.lock().store.conn(), "build:D-B3").unwrap().unwrap();
+    assert_eq!((row.state, row.generation), (LineageState::Moving, 2), "two identical commands must make only one move");
+
+    // 4. An `ended` lineage is never revived by `restore_from_branch` or `move_lineage`.
+    {
+        let mut core = shared.lock();
+        lineages::end(&mut core, "build:D-B3").unwrap();
+    }
+    let ended_restore = lineages::restore_from_branch_with(
+        &shared,
+        &bsettings,
+        "build:D-B3",
+        &RestoreBranchReq { branch: Some("main".into()), accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), expected_revision: None, reason: "ended".into() },
+    )
+    .await;
+    assert!(ended_restore.is_err());
+    let ended_move = lineages::move_lineage(
+        &mut shared.lock(),
+        "build:D-B3",
+        &MoveReq { accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }), reason: "ended".into(), ..Default::default() },
+    );
+    assert!(ended_move.is_err());
+    let row = lineages::get(shared.lock().store.conn(), "build:D-B3").unwrap().unwrap();
+    assert_eq!(row.state, LineageState::Ended);
+}
