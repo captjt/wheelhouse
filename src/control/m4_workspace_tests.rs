@@ -3695,3 +3695,101 @@ async fn r2_sf2_restore_from_branch_unlocks_ls_remote_and_times_out() {
     assert!(t1.elapsed() < Duration::from_secs(3), "fetch timeout should not wait 10s, took {:?}", t1.elapsed());
     assert!(bundles::clone_lock(&git.clone).try_lock().is_ok(), "clone_lock must be released after fetch timeout");
 }
+
+/// r2-SF3: a symlinked result file, symlinked parent, symlinked marker, or non-regular file
+/// is refused (`O_NOFOLLOW` + ancestor walk) and nothing is uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_sf3_symlinked_result_is_refused_and_nothing_uploaded() {
+    let root = std::env::temp_dir().join(format!("wh-m4c2-sf3-{}", random_id().short()));
+    let ws = root.join("ws");
+    let secret_dir = root.join("secret-dir");
+    let secret = secret_dir.join("id_ed25519");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(&secret, b"TOP-SECRET-KEY\n").unwrap();
+    std::fs::write(ws.join("READY"), b"READY_TO_POST 111\n").unwrap();
+
+    // 1. Symlinked leaf result file.
+    std::os::unix::fs::symlink(&secret, ws.join("draft.json")).unwrap();
+    let spec_leaf = ResultSpec {
+        name: "draft".into(),
+        files: vec!["draft.json".into()],
+        marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() },
+        required: true,
+        bundle: false,
+    };
+    assert!(wres::stable_read(&ws, &spec_leaf, Duration::ZERO).await.unwrap().is_none(), "symlinked result file must be refused");
+
+    // 2. Symlinked parent directory (`esc -> secret-dir`, result `esc/id_ed25519`).
+    std::os::unix::fs::symlink(&secret_dir, ws.join("esc")).unwrap();
+    let spec_parent = ResultSpec {
+        name: "parent".into(),
+        files: vec!["esc/id_ed25519".into()],
+        marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() },
+        required: true,
+        bundle: false,
+    };
+    assert!(wres::stable_read(&ws, &spec_parent, Duration::ZERO).await.unwrap().is_none(), "symlinked parent must be refused");
+
+    // 3. Symlinked marker file.
+    let ext_marker = root.join("ext-ready");
+    std::fs::write(&ext_marker, b"READY_TO_POST 222\n").unwrap();
+    std::os::unix::fs::symlink(&ext_marker, ws.join("LINK_READY")).unwrap();
+    std::fs::write(ws.join("ok.txt"), b"ok").unwrap();
+    let spec_marker = ResultSpec {
+        name: "marker".into(),
+        files: vec!["ok.txt".into()],
+        marker: Marker { file: "LINK_READY".into(), prefix: "READY_TO_POST".into() },
+        required: true,
+        bundle: false,
+    };
+    assert!(wres::stable_read(&ws, &spec_marker, Duration::ZERO).await.unwrap().is_none(), "symlinked marker must be refused");
+
+    // 4. Non-regular file (directory) named as result file.
+    std::fs::create_dir_all(ws.join("dir_as_file")).unwrap();
+    let spec_dir = ResultSpec {
+        name: "dir".into(),
+        files: vec!["dir_as_file".into()],
+        marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() },
+        required: true,
+        bundle: false,
+    };
+    assert!(wres::stable_read(&ws, &spec_dir, Duration::ZERO).await.unwrap().is_none(), "directory as result file must be refused");
+
+    // 5. End-to-end `check_attempt`: nothing uploaded to hub, zero `ResultReady` events sent.
+    let shared = hub();
+    let worker = standin_worker(&root, "sf3", None, vec![], &shared);
+    let (cid, me, docket) = {
+        let mut core = shared.lock();
+        let cid = cs::control_id(core.store.conn()).unwrap();
+        let key = Key::generate("test");
+        let w_id = register_worker_caps(&mut core, "sf3", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
+        let docket = open_docket(&mut core);
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &GitOid::parse("1111111111111111111111111111111111111111").unwrap(), None, None, Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        cs::insert_attempt(
+            core.store.conn(),
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Embedded,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:isolated"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        (cid, me, docket)
+    };
+    let watch =
+        wres::WatchSpec { control: cid, attempt: me, cwd: ws.to_string_lossy().into_owned(), docket, base: None, specs: vec![spec_leaf, spec_parent, spec_marker, spec_dir] };
+    let secret_digest = Digest::of(b"TOP-SECRET-KEY\n");
+    let sent = wres::check_attempt(&worker, &watch, Duration::ZERO).await.unwrap();
+    assert_eq!(sent, 0, "no symlinked or non-regular result may be uploaded");
+    assert!(shared.lock().store.blob(secret_digest.hex()).unwrap().is_none(), "secret blob must never exist on hub");
+    let _ = std::fs::remove_dir_all(&root);
+}
