@@ -15,6 +15,7 @@ $WH_FAKE_GH holds:
   comments.json       PR review comments (replies)
   issue_comments.json issue/PR comments
   branches.json       optional {"owner/repo:branch": "sha"} for head.sha fallback
+  page-size           optional max items per page for Link rel="next" pagination
   writes.jsonl        every write: pr, review, reply, comment, rerequest
 
 Fault files in $WH_FAKE_GH:
@@ -22,9 +23,12 @@ Fault files in $WH_FAKE_GH:
                       (content "once" removes the file after firing once)
   list-lag-s          hide objects newer than N seconds from list responses
   list-5xx            list endpoints answer HTTP 502
-  rate-limit          writes answer HTTP 429 (or 403 with x-ratelimit-remaining: 0
-                      if content starts with "403")
+  list-rate-limit     list endpoints answer HTTP 429 / 403 primary or secondary rate limit
+  rate-limit          writes answer HTTP 429, or 403 with x-ratelimit-remaining: 0
+                      ("403 [sec]"), or 403 secondary rate limit ("secondary [sec]")
+  503-retry-after     writes answer HTTP 503 with Retry-After header (seconds, default 30)
   already-exists      POST repos/{r}/pulls answers HTTP 422 "A pull request already exists"
+                      (also automatic when an open PR already exists for the same repo+head)
   unauthorized        API calls answer HTTP 401
   refuse              writes answer HTTP 422 (or the status code in the file)
 """
@@ -141,17 +145,79 @@ def maybe_drop_after_write(gh_dir):
     sys.exit(1)
 
 
+def emit_rate_limit(include, raw_text):
+    raw = (raw_text or "").strip().split()
+    retry_after = raw[1] if len(raw) > 1 else "60"
+    if raw and raw[0].lower() == "secondary":
+        emit_http(
+            include,
+            403,
+            {
+                "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+                "documentation_url": "https://docs.github.com/free-pro-team@latest/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits",
+            },
+            headers={"retry-after": retry_after},
+        )
+    code = 403 if (raw and raw[0] == "403") else 429
+    hdrs = {"retry-after": retry_after}
+    if code == 403:
+        hdrs["x-ratelimit-remaining"] = "0"
+    emit_http(include, code, {"message": "API rate limit exceeded"}, headers=hdrs)
+
+
+def check_list_faults(gh_dir, include):
+    if has_fault(gh_dir, "list-5xx"):
+        emit_http(include, 502, {"message": "Bad Gateway"})
+    if has_fault(gh_dir, "list-rate-limit"):
+        emit_rate_limit(include, read_text(fault_path(gh_dir, "list-rate-limit"), ""))
+
+
+def emit_paginated_list(gh_dir, include, path, query, items):
+    try:
+        page = max(1, int(query.get("page", ["1"])[0]))
+    except ValueError:
+        page = 1
+    try:
+        per_page = max(1, int(query.get("per_page", ["100"])[0]))
+    except ValueError:
+        per_page = 100
+    cfg_ps = read_text(os.path.join(gh_dir, "page-size"))
+    if cfg_ps is not None and cfg_ps.strip().isdigit():
+        ps = int(cfg_ps.strip())
+        if ps > 0:
+            per_page = min(per_page, ps)
+    start = (page - 1) * per_page
+    end = start + per_page
+    chunk = items[start:end]
+    hdrs = {}
+    if end < len(items):
+        params = []
+        for k, vals in query.items():
+            if k in ("page", "per_page"):
+                continue
+            for v in vals:
+                params.append((k, v))
+        params.append(("per_page", str(per_page)))
+        params.append(("page", str(page + 1)))
+        qs = urllib.parse.urlencode(params)
+        hdrs["link"] = f'<https://api.github.com/{path}?{qs}>; rel="next"'
+    emit_http(include, 200, chunk, headers=hdrs or None)
+
+
 def check_write_faults(gh_dir, include):
     if has_fault(gh_dir, "unauthorized"):
         emit_http(include, 401, {"message": "Bad credentials"})
     if has_fault(gh_dir, "rate-limit"):
-        raw = (read_text(fault_path(gh_dir, "rate-limit"), "") or "").strip().split()
-        code = 403 if (raw and raw[0] == "403") else 429
-        retry_after = raw[1] if len(raw) > 1 else "60"
-        hdrs = {"retry-after": retry_after}
-        if code == 403:
-            hdrs["x-ratelimit-remaining"] = "0"
-        emit_http(include, code, {"message": "API rate limit exceeded"}, headers=hdrs)
+        emit_rate_limit(include, read_text(fault_path(gh_dir, "rate-limit"), ""))
+    if has_fault(gh_dir, "503-retry-after"):
+        raw = (read_text(fault_path(gh_dir, "503-retry-after"), "") or "").strip()
+        retry_after = raw if raw.isdigit() else "30"
+        emit_http(
+            include,
+            503,
+            {"message": "Service Unavailable"},
+            headers={"retry-after": retry_after},
+        )
     if has_fault(gh_dir, "refuse"):
         raw = (read_text(fault_path(gh_dir, "refuse"), "") or "").strip()
         code = 422
@@ -319,8 +385,7 @@ def handle_api(gh_dir, login, args):
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls", path)
         if m:
             repo = m.group(1)
-            if has_fault(gh_dir, "list-5xx"):
-                emit_http(include, 502, {"message": "Bad Gateway"})
+            check_list_faults(gh_dir, include)
             head_q = query.get("head", [None])[0]
             if head_q and ":" in head_q:
                 head_q = head_q.split(":", 1)[1]
@@ -337,7 +402,7 @@ def handle_api(gh_dir, login, args):
                 if not list_visible(gh_dir, p):
                     continue
                 out.append(p)
-            emit_http(include, 200, out)
+            emit_paginated_list(gh_dir, include, path, query, out)
 
         # GET repos/{owner}/{name}/pulls/{n} or repos/{owner}/{name}/issues/{n}
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/(?:pulls|issues)/(\d+)", path)
@@ -353,8 +418,7 @@ def handle_api(gh_dir, login, args):
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/reviews", path)
         if m:
             repo, num = m.group(1), int(m.group(2))
-            if has_fault(gh_dir, "list-5xx"):
-                emit_http(include, 502, {"message": "Bad Gateway"})
+            check_list_faults(gh_dir, include)
             reviews = read_json(os.path.join(gh_dir, "reviews.json"), [])
             out = [
                 r
@@ -363,14 +427,13 @@ def handle_api(gh_dir, login, args):
                 and int(r.get("pr", 0)) == num
                 and list_visible(gh_dir, r)
             ]
-            emit_http(include, 200, out)
+            emit_paginated_list(gh_dir, include, path, query, out)
 
         # GET repos/{owner}/{name}/pulls/{n}/comments
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/comments", path)
         if m:
             repo, num = m.group(1), int(m.group(2))
-            if has_fault(gh_dir, "list-5xx"):
-                emit_http(include, 502, {"message": "Bad Gateway"})
+            check_list_faults(gh_dir, include)
             comments = read_json(os.path.join(gh_dir, "comments.json"), [])
             out = [
                 c
@@ -379,14 +442,13 @@ def handle_api(gh_dir, login, args):
                 and int(c.get("pr", 0)) == num
                 and list_visible(gh_dir, c)
             ]
-            emit_http(include, 200, out)
+            emit_paginated_list(gh_dir, include, path, query, out)
 
         # GET repos/{owner}/{name}/issues/{n}/comments
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/issues/(\d+)/comments", path)
         if m:
             repo, num = m.group(1), int(m.group(2))
-            if has_fault(gh_dir, "list-5xx"):
-                emit_http(include, 502, {"message": "Bad Gateway"})
+            check_list_faults(gh_dir, include)
             comments = read_json(os.path.join(gh_dir, "issue_comments.json"), [])
             out = [
                 c
@@ -395,7 +457,7 @@ def handle_api(gh_dir, login, args):
                 and int(c.get("number", c.get("pr", 0))) == num
                 and list_visible(gh_dir, c)
             ]
-            emit_http(include, 200, out)
+            emit_paginated_list(gh_dir, include, path, query, out)
 
         sys.stderr.write(f"gh: not in the stand-in: api GET {path}\n")
         sys.exit(1)
@@ -413,7 +475,14 @@ def handle_api(gh_dir, login, args):
             title = body_data.get("title", "")
             body_text = body_data.get("body", "")
             draft = bool(body_data.get("draft", False))
-            if has_fault(gh_dir, "already-exists"):
+            prs = read_json(os.path.join(gh_dir, "prs.json"), [])
+            duplicate_open = any(
+                pr_matches_repo(norm, repo)
+                and norm["state"] == "open"
+                and norm["head"]["ref"] == head_branch
+                for norm in (normalize_pr(p) for p in prs)
+            )
+            if has_fault(gh_dir, "already-exists") or (head_branch and duplicate_open):
                 owner = repo.split("/", 1)[0]
                 emit_http(
                     include,
@@ -429,7 +498,6 @@ def handle_api(gh_dir, login, args):
                         ],
                     },
                 )
-            prs = read_json(os.path.join(gh_dir, "prs.json"), [])
             next_num_raw = read_text(os.path.join(gh_dir, "next_pr_number"))
             if next_num_raw and next_num_raw.strip().isdigit():
                 num = int(next_num_raw.strip())

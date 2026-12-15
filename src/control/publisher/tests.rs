@@ -2784,3 +2784,77 @@ async fn r1_lookup_and_tick_nits() {
     assert_eq!(row.state, EffectState::Unknown, "panicked send task must transition Sending -> Unknown (E8)");
     assert_eq!(row.reason, Some(ReasonCode::LookupNeeded));
 }
+
+// ---- Regression test (fake-gh nits): Link pagination, 503 with Retry-After,
+// secondary rate-limit wording, rate-limited lists, and automatic 422 on a
+// second open PR for the same head branch.
+#[tokio::test]
+async fn r1_fake_gh_nits_pagination_503_secondary_list_rate_limit_and_auto_422() {
+    let w = TestWorld::new("r1-fake-gh", "2026-12-13T12:00:00.000Z");
+    let op = "build:D-40:a1:paged:v1";
+
+    // 1. Link pagination: 5 comments with page-size = 2 -> target is on page 3.
+    std::fs::write(w.gh_dir.join("page-size"), "2\n").unwrap();
+    let comments: Vec<Value> = (1..=5)
+        .map(|i| {
+            let body = if i == 5 { format!("Found on page 3.\n\n{}", effect_marker(op)) } else { format!("Comment {i}") };
+            json!({
+                "repo": "acme/api", "number": 61, "id": 7000 + i,
+                "body": body,
+                "user": {"login": "you"},
+                "html_url": format!("https://github.com/acme/api/pull/61#issuecomment-{}", 7000 + i)
+            })
+        })
+        .collect();
+    std::fs::write(w.gh_dir.join("issue_comments.json"), serde_json::to_string(&comments).unwrap()).unwrap();
+    let payload = Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Found on page 3.\n\n{}", effect_marker(op)) };
+    let out = lookup::check(&*w.cred, &payload, op, false, None, None).await;
+    assert_eq!(
+        out.lookup,
+        Lookup::Found { receipt: ProviderReceipt::Comment { id: 7005, url: "https://github.com/acme/api/pull/61#issuecomment-7005".into() } },
+        "lookup must follow Link rel=\"next\" across 3 pages"
+    );
+
+    // 2. Lists rate-limited (`list-rate-limit`): lookup returns Failed, never Absent.
+    std::fs::write(w.gh_dir.join("list-rate-limit"), "secondary 30").unwrap();
+    let rl_out = lookup::check(&*w.cred, &payload, op, false, None, None).await;
+    assert!(matches!(rl_out.lookup, Lookup::Failed { .. }), "rate-limited list must return Lookup::Failed, got: {rl_out:?}");
+    std::fs::remove_file(w.gh_dir.join("list-rate-limit")).unwrap();
+
+    // 3. 503 with Retry-After -> SendVerdict::Defer with exact wait.
+    std::fs::write(w.gh_dir.join("503-retry-after"), "45").unwrap();
+    let err_503 = w.cred.api("POST", "repos/acme/api/issues/61/comments", Some(json!({"body": "x"}).to_string())).await.unwrap_err();
+    let ProviderError::Http(resp_503) = err_503 else { panic!("expected Http 503, got {err_503:?}") };
+    assert_eq!(resp_503.status, 503);
+    assert_eq!(resp_503.headers.get("retry-after").map(String::as_str), Some("45"));
+    assert!(matches!(classify_http(EffectKind::IssueComment, &payload, &resp_503), SendVerdict::Defer { retry_after_ms: 45_000, alert: None, .. }));
+    std::fs::remove_file(w.gh_dir.join("503-retry-after")).unwrap();
+
+    // 4. Secondary rate-limit wording -> 403 without x-ratelimit-remaining -> Defer + RateLimit alert.
+    std::fs::write(w.gh_dir.join("rate-limit"), "secondary 90").unwrap();
+    let err_sec = w.cred.api("POST", "repos/acme/api/issues/61/comments", Some(json!({"body": "x"}).to_string())).await.unwrap_err();
+    let ProviderError::Http(resp_sec) = err_sec else { panic!("expected Http 403 secondary, got {err_sec:?}") };
+    assert_eq!(resp_sec.status, 403);
+    assert!(!resp_sec.headers.contains_key("x-ratelimit-remaining"));
+    assert!(resp_sec.body.to_ascii_lowercase().contains("secondary rate limit"));
+    assert!(matches!(classify_http(EffectKind::IssueComment, &payload, &resp_sec), SendVerdict::Defer { retry_after_ms: 90_000, alert: Some((AlertKind::RateLimit, _)), .. }));
+    std::fs::remove_file(w.gh_dir.join("rate-limit")).unwrap();
+
+    // 5. Second open PR on the same head branch answers 422 on its own (no `already-exists` file).
+    let pr_body = json!({"title": "First", "head": "wh/D-40", "base": "main", "body": "B", "draft": false}).to_string();
+    let first = w.cred.api("POST", "repos/acme/api/pulls", Some(pr_body.clone())).await.unwrap();
+    assert_eq!(first.status, 201);
+    let second = w.cred.api("POST", "repos/acme/api/pulls", Some(pr_body)).await.unwrap_err();
+    let ProviderError::Http(resp_422) = second else { panic!("expected Http 422, got {second:?}") };
+    assert_eq!(resp_422.status, 422);
+    let pr_payload = Payload::PrCreate {
+        repo: "acme/api".into(),
+        base: "main".into(),
+        branch: "wh/D-40".into(),
+        head: w.tip_sha.clone(),
+        title: "First".into(),
+        body: Digest::of(b"B"),
+        draft: false,
+    };
+    assert_eq!(classify_http(EffectKind::PrCreate, &pr_payload, &resp_422), SendVerdict::AlreadyExists);
+}
