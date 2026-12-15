@@ -432,6 +432,14 @@ impl Root {
         }
     }
 
+    /// Create missing parent directories for `rel` confined under `self` via
+    /// `mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` (r5-B).
+    pub fn ensure_parent_dir(&self, rel: &str) -> Result<(), SafeFsError> {
+        let segs = validate_rel_path(rel)?;
+        let _ = self.open_parent_dir(&segs, true)?;
+        Ok(())
+    }
+
     /// Create or replace a symlink at `rel` pointing to `target` using `symlinkat`
     /// relative to a pinned parent dirfd. Refuses directories and targets naming `.git`.
     pub fn create_symlink(&self, rel: &str, target: &str) -> Result<(), SafeFsError> {
@@ -489,21 +497,38 @@ impl Root {
         if target.as_os_str().is_empty() || target_touches_dot_git(target) {
             return false;
         }
-        // Confirm all ancestors of `link_rel` are real non-symlink directories via `openat`.
+        // Confirm every existing ancestor of `link_rel` is a real non-symlink
+        // directory via `openat`; if a trailing parent folder doesn't exist yet
+        // (r5-B, e.g. `tools/run -> ../scripts/run.sh`), resolve the existing
+        // prefix via `realpath` and join the remaining validated normal segments.
         let Some(link_str) = link_rel.to_str() else { return false };
         let Ok(segs) = validate_rel_path(link_str) else { return false };
-        if self.open_parent_dir(&segs, false).is_err() {
-            return false;
+        let (_, parents) = segs.split_last().expect("validated non-empty");
+        let mut cur_dir = DirHandle::Borrowed(self.fd.as_fd_borrowed());
+        let mut existing_count = 0usize;
+        for seg in parents {
+            let Ok(c_seg) = CString::new(seg.as_bytes()) else { return false };
+            match open_dir_at(cur_dir.as_fd(), &c_seg, seg) {
+                Ok(fd) => {
+                    cur_dir = DirHandle::Owned(fd);
+                    existing_count += 1;
+                }
+                Err(SafeFsError::NotFound) => break,
+                Err(_) => return false,
+            }
         }
-        let parent_path = match link_rel.parent() {
-            Some(p) if !p.as_os_str().is_empty() => self.canon.join(p),
-            _ => self.canon.clone(),
-        };
-        let Ok(canon_parent) = realpath_of(&parent_path) else {
+        let mut existing_path = self.canon.clone();
+        for seg in &parents[..existing_count] {
+            existing_path.push(seg);
+        }
+        let Ok(mut canon_parent) = realpath_of(&existing_path) else {
             return false;
         };
         if !canon_parent.starts_with(&self.canon) {
             return false;
+        }
+        for seg in &parents[existing_count..] {
+            canon_parent.push(seg);
         }
 
         let mut initial = Vec::new();
@@ -589,8 +614,7 @@ impl Root {
             return false;
         }
         if !missing_seen {
-            let joined = canon_parent.join(target);
-            match realpath_of(&joined) {
+            match realpath_of(&cur) {
                 Ok(real) => real.starts_with(&self.canon),
                 Err(_) => false,
             }

@@ -4292,3 +4292,62 @@ async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_tar
     assert!(matches!(out, checkpoints::VerifyOutcome::Verified { .. }), "verify should succeed with LFS smudge skipped, got {out:?}");
     assert!(!canary.exists(), "LFS smudge filter must NEVER execute during verify checkout");
 }
+
+// ---- Round 5 adversarial probes (r5-B / r5-SF1..SF5 / r5-Nits) -------------------------
+
+/// N4 & N4b (r5-B): legitimate in-tree relative symlinks (including a symlink inside a brand-new
+/// directory that holds no other file, e.g. `tools/run -> ../scripts/run.sh`) restore and verify.
+#[test]
+fn probe_s5_n4_and_n4b_legit_symlinks_in_new_dirs_restore_and_verify() {
+    use crate::worker::safe_fs as sfs;
+
+    // N4: suite of legitimate relative, chained, absolute-canon, and absolute-noncanon links.
+    let (root, wt) = q_root("s5n4");
+    std::fs::create_dir_all(wt.join("node_modules/x/bin")).unwrap();
+    std::fs::write(wt.join("node_modules/x/bin/x"), b"#!/bin/sh\n").unwrap();
+    std::fs::create_dir_all(wt.join("node_modules/.bin")).unwrap();
+    let canon = std::fs::canonicalize(&wt).unwrap();
+    let abs_noncanon = wt.join("node_modules/x").to_string_lossy().into_owned();
+    let entries: Vec<(String, String)> = vec![
+        ("node_modules/.bin/x".into(), "../x/bin/x".into()),
+        ("self".into(), ".".into()),
+        ("dang".into(), "missing/file".into()),
+        ("chain/a".into(), "../node_modules/.bin/x".into()),
+        ("abs_canon".into(), canon.join("node_modules/x/bin").to_string_lossy().into_owned()),
+        ("abs_var".into(), abs_noncanon),
+        ("dirlink".into(), "node_modules/x".into()),
+        ("via_dirlink".into(), "dirlink/bin/x".into()),
+        ("up_and_down".into(), "node_modules/../node_modules/x".into()),
+    ];
+    let r = sfs::Root::open(&wt).unwrap();
+    for (p, t) in &entries {
+        assert!(r.symlink_resolves_inside(Path::new(p), Path::new(t)), "N4 symlink {p} -> {t} must resolve inside root");
+    }
+    let ents: Vec<(&str, u32, &[u8])> = entries.iter().map(|(p, t)| (p.as_str(), 0o120000u32, t.as_bytes())).collect();
+    let tar = wcp::pack(ents.clone()).unwrap();
+    let dirty = ents.iter().map(|(p, m, b)| FileChange::Write { path: p.to_string(), mode: *m, digest: Digest::of(b), bytes: b.len() as u64, untracked: true }).collect();
+    let mut cp = q_cp(dirty, Some(Digest::of(&tar)), vec![]);
+    let mut tree_rows: Vec<(u32, Digest, String)> = vec![(0o100644, Digest::of(b"#!/bin/sh\n"), "node_modules/x/bin/x".into())];
+    for (p, t) in &entries {
+        tree_rows.push((0o120000, Digest::of(t.as_bytes()), p.clone()));
+    }
+    cp.tree = tree_digest(tree_rows.iter().map(|(m, d, p)| (*m, d, p.as_str())));
+    wcp::apply_and_verify(&wt, &cp, Some(&tar)).expect("N4 legitimate symlinks must restore and verify");
+    wcp::verify_worktree_symlinks(&wt).expect("N4 post-restore verify_worktree_symlinks must pass");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // N4b: scan + restore round-trip of `tools/run -> ../scripts/run.sh` in a new directory.
+    let git = GitFixture::new("s5n4b");
+    std::fs::create_dir_all(git.clone.join("tools")).unwrap();
+    std::os::unix::fs::symlink("../scripts/run.sh", git.clone.join("tools/run")).unwrap();
+    let s = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2).unwrap();
+    assert!(s.excluded.is_empty(), "N4b must not exclude tools/run: {:?}", s.excluded);
+    let ents: Vec<(&str, u32, &[u8])> = s.write_bytes.iter().map(|(p, (m, b))| (p.as_str(), *m, b.as_slice())).collect();
+    let tar = wcp::pack(ents).unwrap();
+    let rwt = git.root.join("restore-wt");
+    git_in(&git.clone, &git.env, &["worktree", "add", "--quiet", "--detach", rwt.to_str().unwrap(), git.c2.as_str()]);
+    let mut cp = q_cp(s.dirty.clone(), Some(Digest::of(&tar)), vec![]);
+    cp.tree = s.tree.clone();
+    wcp::apply_and_verify(&rwt, &cp, Some(&tar)).expect("N4b symlink in new folder must restore and verify");
+    assert_eq!(std::fs::read_link(rwt.join("tools/run")).unwrap(), Path::new("../scripts/run.sh"));
+}

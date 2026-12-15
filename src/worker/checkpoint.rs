@@ -477,8 +477,10 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
         root.remove_entry_recursive_no_symlink(&ex.path).map_err(map_apply_fs_err)?;
     }
 
-    // Pass 3: apply symlink entries last via `symlinkat`.
+    // Pass 3: apply symlink entries last via `symlinkat`, creating missing parent
+    // directories confined first so links in new folders resolve cleanly (r5-B).
     for (path, target_str) in &deferred_symlinks {
+        root.ensure_parent_dir(path).map_err(map_apply_fs_err)?;
         if !root.symlink_resolves_inside(Path::new(path), Path::new(target_str)) {
             return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} escapes worktree") });
         }
