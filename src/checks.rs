@@ -25,6 +25,7 @@ use crate::execution::workspace::{Checkpoint, ReturnBundle};
 use crate::hub::{Shared, Who};
 use crate::record::Entry;
 use crate::review::rounds::git;
+use tokio::io::AsyncReadExt;
 
 /// The most of a check's output that's kept locally: its end, where failures are.
 pub const OUTPUT_MAX: usize = 256 * 1024;
@@ -192,28 +193,170 @@ fn walled(cmd: &mut tokio::process::Command, dir: &Path, path: &[String]) {
         .kill_on_drop(true);
 }
 
+/// Bounded tail ring buffer: retains only the last `cap` bytes without ever
+/// allocating more than `cap` bytes while a check streams output (r1-S3).
+struct RingTail {
+    buf: Vec<u8>,
+    head: usize,
+    cap: usize,
+}
+
+impl RingTail {
+    fn new(cap: usize) -> Self {
+        RingTail { buf: Vec::new(), head: 0, cap }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if self.cap == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.cap {
+            let tail = &data[data.len() - self.cap..];
+            self.buf.clear();
+            self.buf.reserve_exact(self.cap.saturating_sub(self.buf.capacity()));
+            self.buf.extend_from_slice(tail);
+            self.head = 0;
+            return;
+        }
+        if self.buf.len() < self.cap {
+            let free = self.cap - self.buf.len();
+            let take = data.len().min(free);
+            self.buf.extend_from_slice(&data[..take]);
+            if take == data.len() {
+                return;
+            }
+            // Buffer is now full; overwrite from `head` with the remaining bytes.
+            for &b in &data[take..] {
+                self.buf[self.head] = b;
+                self.head = (self.head + 1) % self.cap;
+            }
+        } else {
+            for &b in data {
+                self.buf[self.head] = b;
+                self.head = (self.head + 1) % self.cap;
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        if self.buf.len() < self.cap || self.head == 0 {
+            return self.buf;
+        }
+        let mut out = Vec::with_capacity(self.buf.len());
+        out.extend_from_slice(&self.buf[self.head..]);
+        out.extend_from_slice(&self.buf[..self.head]);
+        out
+    }
+}
+
+/// Kills a spawned check's entire process group (`killpg`) on timeout or drop
+/// so backgrounded children never outlive the check (r1-S2).
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        let pgid = child.id().and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0);
+        ProcessGroupGuard { pgid }
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn killpg(pgrp: i32, sig: i32) -> i32;
+                }
+                const SIGKILL: i32 = 9;
+                // SAFETY: `pgid` was created with `process_group(0)` and has not been reaped.
+                unsafe {
+                    killpg(pgid, SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn drain_into_ring<R: tokio::io::AsyncRead + Unpin>(mut reader: R, ring: Arc<Mutex<RingTail>>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => ring.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]),
+        }
+    }
+}
+
 /// One check's result behind the wall: its exit (none when it timed out),
-/// its output truncated to the last `output_max` bytes, and how long it took.
+/// its output streamed into a bounded tail buffer (`output_max`), and how long
+/// it took. Spawns in its own process group (`process_group(0)`) and kills the
+/// entire group on timeout or drop (r1-S2, r1-S3).
 pub(crate) async fn run_walled(command: &str, timeout_s: u64, dir: &Path, path: &[String], output_max: usize) -> (Option<i32>, Vec<u8>, Duration) {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = tokio::process::Command::new(shell);
     cmd.arg("-lc").arg(command);
     walled(&mut cmd, dir, path);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     let started = Instant::now();
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (Some(127), format!("couldn't start the check: {e}").into_bytes(), started.elapsed()),
     };
-    match tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let mut all = out.stdout;
-            all.extend_from_slice(&out.stderr);
-            let tail = if all.len() > output_max { all[all.len() - output_max..].to_vec() } else { all };
-            (Some(out.status.code().unwrap_or(-1)), tail, started.elapsed())
+    let mut pg = ProcessGroupGuard::new(&child);
+    let ring = Arc::new(Mutex::new(RingTail::new(output_max)));
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_fut = {
+        let ring = ring.clone();
+        async move {
+            if let Some(r) = stdout {
+                drain_into_ring(r, ring).await;
+            }
         }
-        Ok(Err(e)) => (Some(-1), format!("the check didn't finish: {e}").into_bytes(), started.elapsed()),
-        Err(_) => (None, format!("timed out after {}s", timeout_s).into_bytes(), started.elapsed()),
+    };
+    let err_fut = {
+        let ring = ring.clone();
+        async move {
+            if let Some(r) = stderr {
+                drain_into_ring(r, ring).await;
+            }
+        }
+    };
+
+    let timed = tokio::time::timeout(Duration::from_secs(timeout_s), async {
+        let (status, (), ()) = tokio::join!(child.wait(), out_fut, err_fut);
+        status
+    })
+    .await;
+
+    match timed {
+        Ok(Ok(status)) => {
+            pg.disarm();
+            let tail = std::mem::replace(&mut *ring.lock().unwrap_or_else(|e| e.into_inner()), RingTail::new(0)).into_vec();
+            (Some(status.code().unwrap_or(-1)), tail, started.elapsed())
+        }
+        Ok(Err(e)) => {
+            pg.kill_now();
+            (Some(-1), format!("the check didn't finish: {e}").into_bytes(), started.elapsed())
+        }
+        Err(_) => {
+            pg.kill_now();
+            let _ = child.wait().await;
+            (None, format!("timed out after {}s", timeout_s).into_bytes(), started.elapsed())
+        }
     }
 }
 
@@ -766,5 +909,68 @@ mod tests {
         assert_eq!(out.len(), 64);
         assert!(String::from_utf8_lossy(&out).ends_with("TAIL_MARKER"));
         assert!(!String::from_utf8_lossy(&out).contains("HEAD_MARKER"));
+    }
+
+    /// r1-S2: a timeout kills the entire process group, leaving no backgrounded
+    /// children (`sleep 4711 & sleep 4712`) alive.
+    #[tokio::test]
+    async fn r1_s2_timeout_kills_entire_process_group() {
+        struct CleanSleeps;
+        impl Drop for CleanSleeps {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("pkill").args(["-9", "-f", "sleep 471[12]"]).output();
+            }
+        }
+        let _clean = CleanSleeps;
+        let dir = std::env::temp_dir().join(format!("wh-check-pg-{}", crate::control::store::new_id().hex()));
+        let _gone = crate::hub::TestDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exit, out, _) = run_walled("sleep 4711 & sleep 4712", 1, &dir, &[], OUTPUT_MAX).await;
+        assert_eq!(exit, None);
+        assert!(String::from_utf8_lossy(&out).contains("timed out"), "{}", String::from_utf8_lossy(&out));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pg = std::process::Command::new("pgrep").args(["-f", "sleep 471[12]"]).output().unwrap();
+        assert!(!pg.status.success(), "leftover child processes after timeout: {}", String::from_utf8_lossy(&pg.stdout));
+    }
+
+    /// r1-S3: `yes` for 2 s streams into a bounded ring buffer rather than
+    /// buffering unbounded output in memory while running.
+    #[tokio::test]
+    async fn r1_s3_yes_for_2s_stays_bounded_in_memory() {
+        fn rss_kib() -> Option<u64> {
+            let pid = std::process::id().to_string();
+            let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok()?;
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        }
+        let dir = std::env::temp_dir().join(format!("wh-check-yes-{}", crate::control::store::new_id().hex()));
+        let _gone = crate::hub::TestDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = rss_kib();
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(before.unwrap_or(0)));
+        let peak_bg = peak.clone();
+        let sampler = tokio::spawn(async move {
+            loop {
+                if let Some(r) = rss_kib() {
+                    peak_bg.fetch_max(r, std::sync::atomic::Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let (exit, out, _) = run_walled("yes", 2, &dir, &[], 4096).await;
+        sampler.abort();
+        assert_eq!(exit, None);
+        assert!(String::from_utf8_lossy(&out).contains("timed out"));
+        if let Some(b) = before {
+            let grew_kib = peak.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(b);
+            assert!(grew_kib < 32 * 1024, "peak RSS grew by {grew_kib} KiB during 2s of `yes` (expected bounded streaming buffer)");
+        }
+        // Also verify RingTail stays bounded under repeated large writes.
+        let mut ring = RingTail::new(64);
+        for _ in 0..1024 {
+            ring.push(&[b'x'; 4096]);
+        }
+        assert!(ring.buf.len() <= 64);
+        assert!(ring.buf.capacity() <= 64);
+        assert_eq!(ring.into_vec().len(), 64);
     }
 }
