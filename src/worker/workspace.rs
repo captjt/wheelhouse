@@ -420,9 +420,11 @@ fn resolve_in(base: &Path, p: &str) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
 }
 
-/// The `gitdir:` a `.git` file names, resolved.
+/// The `gitdir:` a `.git` file names, resolved. Read via `safe_fs` (`O_NOFOLLOW | O_NONBLOCK`,
+/// `S_IFREG`, bounded) so a FIFO `.git` can never hang the worker (r5-Nit).
 fn gitdir_of(dotgit: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(dotgit).ok()?;
+    let bytes = super::safe_fs::read_regular_file_at_path(dotgit, 64 * 1024).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let dir = text.lines().next()?.strip_prefix("gitdir:")?;
     Some(resolve_in(dotgit.parent()?, dir))
 }
@@ -783,7 +785,9 @@ impl Worker {
             fs_root.write_file(&rel_s, &bytes, 0o644, true).map_err(|e| match e {
                 super::safe_fs::SafeFsError::InvalidPath(d)
                 | super::safe_fs::SafeFsError::NameTooLong(d)
+                | super::safe_fs::SafeFsError::TooDeep(d)
                 | super::safe_fs::SafeFsError::SymlinkParent(d)
+                | super::safe_fs::SafeFsError::NotADirectory(d)
                 | super::safe_fs::SafeFsError::SymlinkLeaf(d)
                 | super::safe_fs::SafeFsError::IsDirectory(d)
                 | super::safe_fs::SafeFsError::EscapesRoot(d) => Refusal::new(ReasonCode::InvalidInput, true, d),
@@ -2129,11 +2133,10 @@ pub fn list(w: &Worker) -> Result<Vec<WorkspaceStatus>> {
 }
 
 fn bytes_of(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
-    if !meta.is_dir() {
-        return meta.len();
+    if let Ok(root) = super::safe_fs::Root::open(path) {
+        return root.total_bytes();
     }
-    std::fs::read_dir(path).map(|rd| rd.filter_map(|e| e.ok()).map(|e| bytes_of(&e.path())).sum()).unwrap_or(0)
+    std::fs::symlink_metadata(path).map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0)
 }
 
 // ---- re-registering when the repos change (§18.11) --------------------------------

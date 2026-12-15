@@ -24,13 +24,15 @@ use std::ffi::{CStr, CString, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum single path component length allowed by POSIX/APFS/ext4 (r4-Nit).
 pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// Maximum directory nesting depth allowed beneath a workspace root (r5-Nit, N5).
+pub const MAX_DIR_DEPTH: usize = 256;
 
 /// macOS `O_NOFOLLOW_ANY` (`<sys/fcntl.h>`): fail with `ELOOP` if any path
 /// component (ancestor or leaf) is a symlink. Supported on macOS 11+ (Darwin 20+).
@@ -67,6 +69,7 @@ const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub enum SafeFsError {
     InvalidPath(String),
     NameTooLong(String),
+    TooDeep(String),
     SymlinkParent(String),
     NotADirectory(String),
     SymlinkLeaf(String),
@@ -84,6 +87,7 @@ impl fmt::Display for SafeFsError {
         match self {
             SafeFsError::InvalidPath(msg)
             | SafeFsError::NameTooLong(msg)
+            | SafeFsError::TooDeep(msg)
             | SafeFsError::SymlinkParent(msg)
             | SafeFsError::NotADirectory(msg)
             | SafeFsError::SymlinkLeaf(msg)
@@ -203,6 +207,9 @@ pub fn validate_rel_path(path: &str) -> Result<Vec<String>, SafeFsError> {
     if rebuilt.as_os_str().is_empty() || rebuilt.to_str() != Some(path) {
         return Err(SafeFsError::InvalidPath(format!("path {path:?} is not normalized")));
     }
+    if segs.len() > MAX_DIR_DEPTH {
+        return Err(SafeFsError::TooDeep(format!("path {path:?} exceeds max depth {MAX_DIR_DEPTH}")));
+    }
     Ok(segs)
 }
 
@@ -222,6 +229,30 @@ pub fn realpath_of(path: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
+/// Read a regular file at `path` (such as a worktree's `.git` pointer file)
+/// without following a symlink at the final component and without blocking on
+/// a FIFO (`O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`, bounded to `max_bytes`, r5-Nit).
+pub fn read_regular_file_at_path(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
+    let last_os = path.file_name().ok_or_else(|| SafeFsError::InvalidPath(format!("path {} has no filename", path.display())))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| SafeFsError::InvalidPath("parent contains NUL".into()))?;
+    let last_c = CString::new(last_os.as_bytes()).map_err(|_| SafeFsError::InvalidPath("filename contains NUL".into()))?;
+    // SAFETY: `parent_c` is NUL-terminated; returned fd is checked >= 0.
+    let raw_parent = unsafe { libc::open(parent_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if raw_parent < 0 {
+        return Err(map_io_err(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw_parent` is a newly opened directory fd owned here.
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+    let label = path.to_string_lossy();
+    let fd = open_leaf_nofollow_nonblock(parent_fd.as_fd(), &last_c, &label)?;
+    let st = fstat_fd(fd.as_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SafeFsError::NotRegularFile(format!("path {} is not a regular file", path.display())));
+    }
+    read_fd_bounded(fd, &label, st.st_size, Some(max_bytes))
+}
+
 enum DirHandle<'a> {
     Borrowed(BorrowedFd<'a>),
     Owned(OwnedFd),
@@ -231,19 +262,8 @@ impl DirHandle<'_> {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
             DirHandle::Borrowed(fd) => *fd,
-            DirHandle::Owned(fd) => fd.as_fd_borrowed(),
+            DirHandle::Owned(fd) => fd.as_fd(),
         }
-    }
-}
-
-trait OwnedFdExt {
-    fn as_fd_borrowed(&self) -> BorrowedFd<'_>;
-}
-
-impl OwnedFdExt for OwnedFd {
-    fn as_fd_borrowed(&self) -> BorrowedFd<'_> {
-        // SAFETY: `self` owns a valid open file descriptor for the borrow lifetime.
-        unsafe { BorrowedFd::borrow_raw(self.as_raw_fd()) }
     }
 }
 
@@ -286,8 +306,8 @@ impl Root {
             }
             // SAFETY: `raw` is a newly opened directory fd owned here.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let fd_st = fstat_fd(fd.as_fd_borrowed())?;
-            let at_st = fstatat_nofollow(parent_fd.as_fd_borrowed(), &last_c)?;
+            let fd_st = fstat_fd(fd.as_fd())?;
+            let at_st = fstatat_nofollow(parent_fd.as_fd(), &last_c)?;
             if at_st.st_dev != fd_st.st_dev || at_st.st_ino != fd_st.st_ino {
                 return Err(SafeFsError::SymlinkLeaf(format!("root {} changed during open", path.display())));
             }
@@ -309,7 +329,7 @@ impl Root {
             }
             // SAFETY: `raw` is a newly opened directory fd owned here.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let fd_st = fstat_fd(fd.as_fd_borrowed())?;
+            let fd_st = fstat_fd(fd.as_fd())?;
             let canon_st = lstat_path(&canon)?;
             if canon_st.st_dev != fd_st.st_dev || canon_st.st_ino != fd_st.st_ino {
                 return Err(SafeFsError::SymlinkLeaf(format!("root {} identity mismatch", path.display())));
@@ -354,7 +374,10 @@ impl Root {
         if forbid_hardlinks {
             let (parent, leaf) = self.open_parent_dir(&segs, false)?;
             let fd = open_leaf_nofollow_nonblock(parent.as_fd(), &leaf, rel)?;
-            let st = fstat_fd(fd.as_fd_borrowed())?;
+            let st = fstat_fd(fd.as_fd())?;
+            if st.st_dev != self.dev {
+                return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+            }
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
             }
@@ -362,7 +385,10 @@ impl Root {
             return read_fd_bounded(fd, rel, st.st_size, max_bytes);
         }
         let fd = self.open_leaf_read_direct(rel, &segs)?;
-        let st = fstat_fd(fd.as_fd_borrowed())?;
+        let st = fstat_fd(fd.as_fd())?;
+        if st.st_dev != self.dev {
+            return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+        }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
         }
@@ -386,6 +412,9 @@ impl Root {
             Err(SafeFsError::NotFound) => return Ok(ScannedEntry::Missing),
             Err(e) => return Err(e),
         };
+        if lstat.st_dev != self.dev {
+            return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+        }
         let ftype = lstat.st_mode & libc::S_IFMT;
         if ftype == libc::S_IFLNK {
             let target = readlinkat_os(parent.as_fd(), &leaf)?;
@@ -398,7 +427,10 @@ impl Root {
             return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
         }
         let fd = open_leaf_nofollow_nonblock(parent.as_fd(), &leaf, rel)?;
-        let st = fstat_fd(fd.as_fd_borrowed())?;
+        let st = fstat_fd(fd.as_fd())?;
+        if st.st_dev != self.dev {
+            return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+        }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
         }
@@ -508,10 +540,10 @@ impl Root {
         unlinkat_raw(parent.as_fd(), &leaf, 0)
     }
 
-    /// Remove a regular file or recursively remove a directory at `rel`, walking
-    /// every nested directory via dirfds (`openat(O_DIRECTORY | O_NOFOLLOW)`) and
-    /// `unlinkat` without ever following a symlink. Refuses if the top-level leaf
-    /// at `rel` is itself a symlink.
+    /// Remove a regular file or recursively remove a directory at `rel` using an
+    /// iterative O(1)-fd post-order walk (`openat(O_DIRECTORY | O_NOFOLLOW)` +
+    /// `unlinkat`, bounded by `MAX_DIR_DEPTH`, same `st_dev`), never following a
+    /// symlink. Refuses if the top-level leaf at `rel` is itself a symlink.
     pub fn remove_entry_recursive_no_symlink(&self, rel: &str) -> Result<(), SafeFsError> {
         let segs = validate_rel_path(rel)?;
         let (parent, leaf) = match self.open_parent_dir(&segs, false) {
@@ -529,14 +561,60 @@ impl Root {
             return Err(SafeFsError::SymlinkLeaf(format!("excluded path {rel} is a symlink")));
         }
         if ft == libc::S_IFDIR {
-            let dir_fd = open_dir_at(parent.as_fd(), &leaf, rel)?;
-            remove_dir_contents_at(dir_fd.as_fd_borrowed())?;
-            drop(dir_fd);
-            unlinkat_raw(parent.as_fd(), &leaf, libc::AT_REMOVEDIR)?;
+            drop(parent);
+            let mut stack: Vec<(Vec<String>, bool)> = vec![(segs.clone(), false)];
+            while let Some((dir_segs, ready_to_rmdir)) = stack.pop() {
+                if dir_segs.len() > MAX_DIR_DEPTH {
+                    return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+                }
+                if ready_to_rmdir {
+                    let (p, l) = match self.open_parent_dir(&dir_segs, false) {
+                        Ok(v) => v,
+                        Err(SafeFsError::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    unlinkat_raw(p.as_fd(), &l, libc::AT_REMOVEDIR)?;
+                    continue;
+                }
+                let dir_fd = match self.open_dir_rel(&dir_segs) {
+                    Ok(fd) => fd,
+                    Err(SafeFsError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                let names = read_dir_names(dir_fd.as_fd())?;
+                let mut child_dirs: Vec<Vec<String>> = Vec::new();
+                for name in names {
+                    let st = match fstatat_nofollow(dir_fd.as_fd(), &name) {
+                        Ok(st) => st,
+                        Err(SafeFsError::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                        if st.st_dev != self.dev {
+                            return Err(SafeFsError::EscapesRoot("directory removal crosses filesystem mount".into()));
+                        }
+                        if dir_segs.len() >= MAX_DIR_DEPTH {
+                            return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+                        }
+                        let name_s = name.to_str().map_err(|_| SafeFsError::InvalidPath("non-UTF-8 filename".into()))?.to_string();
+                        let mut next = dir_segs.clone();
+                        next.push(name_s);
+                        child_dirs.push(next);
+                    } else {
+                        // Regular files and symlinks inside an excluded dir: unlinks the entry itself, never follows symlinks.
+                        unlinkat_raw(dir_fd.as_fd(), &name, 0)?;
+                    }
+                }
+                drop(dir_fd);
+                stack.push((dir_segs, true));
+                for sub in child_dirs {
+                    stack.push((sub, false));
+                }
+            }
         } else {
             unlinkat_raw(parent.as_fd(), &leaf, 0)?;
+            drop(parent);
         }
-        drop(parent);
         self.prune_empty_parents(&segs);
         Ok(())
     }
@@ -631,11 +709,11 @@ impl Root {
         let Some(link_str) = link_rel.to_str() else { return false };
         let Ok(segs) = validate_rel_path(link_str) else { return false };
         let (_, parents) = segs.split_last().expect("validated non-empty");
-        let mut cur_dir = DirHandle::Borrowed(self.fd.as_fd_borrowed());
+        let mut cur_dir = DirHandle::Borrowed(self.fd.as_fd());
         let mut existing_count = 0usize;
         for seg in parents {
             let Ok(c_seg) = CString::new(seg.as_bytes()) else { return false };
-            match open_dir_at(cur_dir.as_fd(), &c_seg, seg) {
+            match open_dir_at(cur_dir.as_fd(), &c_seg, seg, self.dev) {
                 Ok(fd) => {
                     cur_dir = DirHandle::Owned(fd);
                     existing_count += 1;
@@ -648,8 +726,13 @@ impl Root {
         for seg in &parents[..existing_count] {
             existing_path.push(seg);
         }
-        let Ok(mut canon_parent) = realpath_of(&existing_path) else {
-            return false;
+        let mut canon_parent = match realpath_of(&existing_path) {
+            Ok(p) => p,
+            // When `existing_path` exceeds PATH_MAX (r5-Nit, N8), every component up to
+            // `existing_count` was already opened via `open_dir_at(O_NOFOLLOW | O_DIRECTORY)`
+            // on `self.dev`, so `existing_path` is already canonical under `self.canon`.
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => existing_path,
+            Err(_) => return false,
         };
         if !canon_parent.starts_with(&self.canon) {
             return false;
@@ -663,7 +746,7 @@ impl Root {
             return false;
         }
         let mut queue: VecDeque<Seg> = initial.into();
-        let mut cur = canon_parent.clone();
+        let mut cur = canon_parent;
         let mut missing_seen = false;
         let mut hops: usize = 0;
 
@@ -696,14 +779,38 @@ impl Root {
                         }
                         continue;
                     }
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
+                    let stat_kind = match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => Some((true, false)),
+                        Ok(meta) => Some((false, meta.is_dir())),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        // Long path > PATH_MAX inside `self.canon`: stat relative to `self.fd` via dirfds (N8).
+                        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) && cur.starts_with(&self.canon) => {
+                            let Ok(rel_cur) = cur.strip_prefix(&self.canon) else { return false };
+                            match self.fstatat_rel_path(rel_cur) {
+                                Ok(st) => {
+                                    let ft = st.st_mode & libc::S_IFMT;
+                                    Some((ft == libc::S_IFLNK, ft == libc::S_IFDIR))
+                                }
+                                Err(SafeFsError::NotFound) => None,
+                                Err(_) => return false,
+                            }
+                        }
+                        Err(_) => return false,
+                    };
+                    match stat_kind {
+                        Some((true, _)) => {
                             hops += 1;
                             if hops > 40 {
                                 return false;
                             }
-                            let Ok(link_target) = std::fs::read_link(&cur) else {
-                                return false;
+                            let link_target = match std::fs::read_link(&cur) {
+                                Ok(t) => t,
+                                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) && cur.starts_with(&self.canon) => {
+                                    let Ok(rel_cur) = cur.strip_prefix(&self.canon) else { return false };
+                                    let Ok(t) = self.readlink_rel_path(rel_cur) else { return false };
+                                    t
+                                }
+                                Err(_) => return false,
                             };
                             if target_touches_dot_git(&link_target) {
                                 return false;
@@ -717,21 +824,20 @@ impl Root {
                                 queue.push_front(item);
                             }
                         }
-                        Ok(meta) => {
-                            if !meta.is_dir() && !queue.is_empty() {
+                        Some((false, is_dir)) => {
+                            if !is_dir && !queue.is_empty() {
                                 missing_seen = true;
                                 if !cur.starts_with(&self.canon) {
                                     return false;
                                 }
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        None => {
                             missing_seen = true;
                             if !cur.starts_with(&self.canon) {
                                 return false;
                             }
                         }
-                        Err(_) => return false,
                     }
                 }
             }
@@ -743,6 +849,11 @@ impl Root {
         if !missing_seen {
             match realpath_of(&cur) {
                 Ok(real) => real.starts_with(&self.canon),
+                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                    // Already resolved component-by-component with zero remaining symlinks inside `self.canon`.
+                    let Ok(rel_cur) = cur.strip_prefix(&self.canon) else { return false };
+                    self.fstatat_rel_path(rel_cur).is_ok()
+                }
                 Err(_) => false,
             }
         } else {
@@ -750,91 +861,247 @@ impl Root {
         }
     }
 
-    /// Walk every entry under `self` via dirfds (skipping ONLY top-level `.git`;
-    /// `.tmp/inputs` IS checked) and refuse any symlink whose real-filesystem
-    /// resolution escapes `self.canon`, touches `.git`, or has `..` after a
-    /// missing component (r4-B1-r3).
+    /// Walk every entry under `self` iteratively via O(1) dirfds (skipping ONLY
+    /// top-level `.git`; `.tmp/inputs` IS checked), refusing depth > `MAX_DIR_DEPTH`,
+    /// mount crossings, and any symlink escaping `self.canon`, touching `.git`,
+    /// or containing `..` after a missing component (r4-B1-r3, r5-Nit).
     pub fn verify_all_symlinks(&self) -> Result<(), SafeFsError> {
-        self.verify_symlinks_in_dir(self.fd.as_fd_borrowed(), Path::new(""))
-    }
-
-    fn verify_symlinks_in_dir(&self, dir: BorrowedFd<'_>, rel_dir: &Path) -> Result<(), SafeFsError> {
-        for name in read_dir_names(dir)? {
-            let Some(name_str) = name.to_str().ok() else {
-                return Err(SafeFsError::InvalidPath("non-UTF-8 filename in worktree".into()));
-            };
-            // Skip only the worktree's top-level `.git` metadata entry.
-            if rel_dir.as_os_str().is_empty() && name_str == ".git" {
-                continue;
+        let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+        while let Some(dir_segs) = stack.pop() {
+            if dir_segs.len() > MAX_DIR_DEPTH {
+                return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
             }
-            let st = fstatat_nofollow(dir, &name)?;
-            let ft = st.st_mode & libc::S_IFMT;
-            let rel = if rel_dir.as_os_str().is_empty() { PathBuf::from(name_str) } else { rel_dir.join(name_str) };
-            if ft == libc::S_IFLNK {
-                let target = readlinkat_os(dir, &name)?;
-                if !self.symlink_resolves_inside(&rel, &target) {
-                    return Err(SafeFsError::EscapesRoot(format!("symlink {} escapes worktree", rel.display())));
+            let dir_handle = self.open_dir_rel(&dir_segs)?;
+            let names = read_dir_names(dir_handle.as_fd())?;
+            let mut subdirs: Vec<Vec<String>> = Vec::new();
+            for name in names {
+                let Ok(name_str) = name.to_str() else {
+                    return Err(SafeFsError::InvalidPath("non-UTF-8 filename in worktree".into()));
+                };
+                if dir_segs.is_empty() && name_str == ".git" {
+                    continue;
                 }
-            } else if ft == libc::S_IFDIR {
-                let sub = open_dir_at(dir, &name, &rel.to_string_lossy())?;
-                self.verify_symlinks_in_dir(sub.as_fd_borrowed(), &rel)?;
+                let st = fstatat_nofollow(dir_handle.as_fd(), &name)?;
+                if st.st_dev != self.dev {
+                    return Err(SafeFsError::EscapesRoot(format!("entry {name_str} crosses filesystem mount")));
+                }
+                let ft = st.st_mode & libc::S_IFMT;
+                if ft == libc::S_IFLNK {
+                    let mut rel = PathBuf::new();
+                    for s in &dir_segs {
+                        rel.push(s);
+                    }
+                    rel.push(name_str);
+                    let target = readlinkat_os(dir_handle.as_fd(), &name)?;
+                    if !self.symlink_resolves_inside(&rel, &target) {
+                        return Err(SafeFsError::EscapesRoot(format!("symlink {} escapes worktree", rel.display())));
+                    }
+                } else if ft == libc::S_IFDIR {
+                    if dir_segs.len() >= MAX_DIR_DEPTH {
+                        return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+                    }
+                    let mut next = dir_segs.clone();
+                    next.push(name_str.to_string());
+                    subdirs.push(next);
+                }
+            }
+            drop(dir_handle);
+            for sub in subdirs {
+                stack.push(sub);
             }
         }
         Ok(())
     }
 
-    /// Walk every regular file and symlink under `self` via dirfds (skipping
-    /// `.git` lookalikes and `.tmp/inputs/**`), streaming SHA-256 hashes over
-    /// a fixed 64 KiB buffer so memory stays O(1) per file (r5-SF2).
+    /// Walk every regular file and symlink under `self` iteratively via O(1)
+    /// dirfds (skipping `.git` lookalikes, backslash names, and `.tmp/inputs/**`),
+    /// streaming SHA-256 hashes over a fixed 64 KiB buffer (r5-SF2, r5-Nit).
     pub fn walk_tree(&self) -> Result<Vec<WalkedEntry>, SafeFsError> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
-        self.walk_tree_in_dir(self.fd.as_fd_borrowed(), "", &mut buf, &mut out)?;
+        let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+        while let Some(dir_segs) = stack.pop() {
+            if dir_segs.len() > MAX_DIR_DEPTH {
+                return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+            }
+            let dir_handle = self.open_dir_rel(&dir_segs)?;
+            let names = read_dir_names(dir_handle.as_fd())?;
+            let rel_prefix = dir_segs.join("/");
+            let mut subdirs: Vec<Vec<String>> = Vec::new();
+            for name in names {
+                let Ok(name_str) = name.to_str() else {
+                    return Err(SafeFsError::InvalidPath("non-UTF-8 filename in worktree".into()));
+                };
+                if is_dot_git_component(name_str) || name_str.contains('\\') || name_str.len() > MAX_COMPONENT_BYTES {
+                    continue;
+                }
+                let rel = if rel_prefix.is_empty() { name_str.to_string() } else { format!("{rel_prefix}/{name_str}") };
+                if rel == ".tmp/inputs" || rel.starts_with(".tmp/inputs/") {
+                    continue;
+                }
+                let st = fstatat_nofollow(dir_handle.as_fd(), &name)?;
+                if st.st_dev != self.dev {
+                    return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+                }
+                let ft = st.st_mode & libc::S_IFMT;
+                if ft == libc::S_IFLNK {
+                    let target = readlinkat_os(dir_handle.as_fd(), &name)?;
+                    let digest = crate::execution::ids::Digest::of(target.to_string_lossy().as_bytes());
+                    out.push(WalkedEntry { rel, mode: 0o120000, digest });
+                } else if ft == libc::S_IFDIR {
+                    if dir_segs.len() >= MAX_DIR_DEPTH {
+                        return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+                    }
+                    let mut next = dir_segs.clone();
+                    next.push(name_str.to_string());
+                    subdirs.push(next);
+                } else if ft == libc::S_IFREG {
+                    let fd = open_leaf_nofollow_nonblock(dir_handle.as_fd(), &name, &rel)?;
+                    let fst = fstat_fd(fd.as_fd())?;
+                    if fst.st_dev != self.dev {
+                        return Err(SafeFsError::EscapesRoot(format!("path {rel} crosses filesystem mount")));
+                    }
+                    if (fst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                        return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
+                    }
+                    let digest = hash_fd_streaming(fd, &mut buf)?;
+                    let mode = if fst.st_mode & 0o111 != 0 { 0o100755 } else { 0o100644 };
+                    out.push(WalkedEntry { rel, mode, digest });
+                }
+            }
+            drop(dir_handle);
+            for sub in subdirs {
+                stack.push(sub);
+            }
+        }
         Ok(out)
     }
 
-    fn walk_tree_in_dir(&self, dir: BorrowedFd<'_>, rel_dir: &str, buf: &mut [u8], out: &mut Vec<WalkedEntry>) -> Result<(), SafeFsError> {
-        for name in read_dir_names(dir)? {
-            let Some(name_str) = name.to_str().ok() else {
-                return Err(SafeFsError::InvalidPath("non-UTF-8 filename in worktree".into()));
-            };
-            if is_dot_git_component(name_str) {
-                continue;
+    /// Sweep any leftover `.wh-tmp-*` regular files left behind by an interrupted
+    /// apply, walking iteratively via O(1) dirfds without following symlinks (r5-Nit).
+    pub fn sweep_tmp_files(&self) -> Result<(), SafeFsError> {
+        let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+        while let Some(dir_segs) = stack.pop() {
+            if dir_segs.len() > MAX_DIR_DEPTH {
+                return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
             }
-            let rel = if rel_dir.is_empty() { name_str.to_string() } else { format!("{rel_dir}/{name_str}") };
-            if rel == ".tmp/inputs" || rel.starts_with(".tmp/inputs/") {
-                continue;
-            }
-            let st = fstatat_nofollow(dir, &name)?;
-            let ft = st.st_mode & libc::S_IFMT;
-            if ft == libc::S_IFLNK {
-                let target = readlinkat_os(dir, &name)?;
-                let digest = crate::execution::ids::Digest::of(target.to_string_lossy().as_bytes());
-                out.push(WalkedEntry { rel, mode: 0o120000, digest });
-            } else if ft == libc::S_IFDIR {
-                let sub = open_dir_at(dir, &name, &rel)?;
-                self.walk_tree_in_dir(sub.as_fd_borrowed(), &rel, buf, out)?;
-            } else if ft == libc::S_IFREG {
-                let fd = open_leaf_nofollow_nonblock(dir, &name, &rel)?;
-                let fst = fstat_fd(fd.as_fd_borrowed())?;
-                if (fst.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                    return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
+            let dir_handle = self.open_dir_rel(&dir_segs)?;
+            let names = read_dir_names(dir_handle.as_fd())?;
+            let mut subdirs: Vec<Vec<String>> = Vec::new();
+            for name in names {
+                let Ok(name_str) = name.to_str() else { continue };
+                if dir_segs.is_empty() && name_str == ".git" {
+                    continue;
                 }
-                let digest = hash_fd_streaming(fd, buf)?;
-                let mode = if fst.st_mode & 0o111 != 0 { 0o100755 } else { 0o100644 };
-                out.push(WalkedEntry { rel, mode, digest });
+                let Ok(st) = fstatat_nofollow(dir_handle.as_fd(), &name) else { continue };
+                if st.st_dev != self.dev {
+                    continue;
+                }
+                let ft = st.st_mode & libc::S_IFMT;
+                if ft == libc::S_IFREG && name_str.starts_with(".wh-tmp-") {
+                    let _ = unlinkat_raw(dir_handle.as_fd(), &name, 0);
+                } else if ft == libc::S_IFDIR && dir_segs.len() < MAX_DIR_DEPTH {
+                    let mut next = dir_segs.clone();
+                    next.push(name_str.to_string());
+                    subdirs.push(next);
+                }
+            }
+            drop(dir_handle);
+            for sub in subdirs {
+                stack.push(sub);
             }
         }
         Ok(())
     }
 
+    /// Sum byte sizes of entries under `self` iteratively via O(1) dirfds
+    /// (bounded by `MAX_DIR_DEPTH`, same `st_dev`, never following symlinks, r5-Nit).
+    pub fn total_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+        while let Some(dir_segs) = stack.pop() {
+            if dir_segs.len() > MAX_DIR_DEPTH {
+                continue;
+            }
+            let Ok(dir_handle) = self.open_dir_rel(&dir_segs) else { continue };
+            let Ok(names) = read_dir_names(dir_handle.as_fd()) else { continue };
+            let mut subdirs: Vec<Vec<String>> = Vec::new();
+            for name in names {
+                let Ok(st) = fstatat_nofollow(dir_handle.as_fd(), &name) else { continue };
+                if st.st_dev != self.dev {
+                    continue;
+                }
+                let ft = st.st_mode & libc::S_IFMT;
+                if ft == libc::S_IFDIR {
+                    if dir_segs.len() < MAX_DIR_DEPTH
+                        && let Ok(name_str) = name.to_str()
+                    {
+                        let mut next = dir_segs.clone();
+                        next.push(name_str.to_string());
+                        subdirs.push(next);
+                    }
+                } else if st.st_size > 0 {
+                    total = total.saturating_add(st.st_size as u64);
+                }
+            }
+            drop(dir_handle);
+            for sub in subdirs {
+                stack.push(sub);
+            }
+        }
+        total
+    }
+
+    fn fstatat_rel_path(&self, rel: &Path) -> Result<libc::stat, SafeFsError> {
+        let segs: Vec<String> = rel
+            .components()
+            .map(|c| match c {
+                Component::Normal(s) => s.to_str().map(str::to_string).ok_or_else(|| SafeFsError::InvalidPath("non-UTF-8 path".into())),
+                _ => Err(SafeFsError::InvalidPath("disallowed component".into())),
+            })
+            .collect::<Result<_, _>>()?;
+        if segs.is_empty() {
+            return fstat_fd(self.fd.as_fd());
+        }
+        let (parent, leaf) = self.open_parent_dir(&segs, false)?;
+        fstatat_nofollow(parent.as_fd(), &leaf)
+    }
+
+    fn readlink_rel_path(&self, rel: &Path) -> Result<PathBuf, SafeFsError> {
+        let segs: Vec<String> = rel
+            .components()
+            .map(|c| match c {
+                Component::Normal(s) => s.to_str().map(str::to_string).ok_or_else(|| SafeFsError::InvalidPath("non-UTF-8 path".into())),
+                _ => Err(SafeFsError::InvalidPath("disallowed component".into())),
+            })
+            .collect::<Result<_, _>>()?;
+        let (parent, leaf) = self.open_parent_dir(&segs, false)?;
+        readlinkat_os(parent.as_fd(), &leaf)
+    }
+
+    fn open_dir_rel<'a>(&'a self, segs: &[String]) -> Result<DirHandle<'a>, SafeFsError> {
+        if segs.len() > MAX_DIR_DEPTH {
+            return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+        }
+        let mut cur = DirHandle::Borrowed(self.fd.as_fd());
+        for seg in segs {
+            let c_seg = CString::new(seg.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
+            let next = open_dir_at(cur.as_fd(), &c_seg, seg, self.dev)?;
+            cur = DirHandle::Owned(next);
+        }
+        Ok(cur)
+    }
+
     fn open_parent_dir<'a>(&'a self, segs: &[String], create_parents: bool) -> Result<(DirHandle<'a>, CString), SafeFsError> {
+        if segs.len() > MAX_DIR_DEPTH {
+            return Err(SafeFsError::TooDeep(format!("directory depth exceeds {MAX_DIR_DEPTH}")));
+        }
         let (leaf_str, parents) = segs.split_last().ok_or_else(|| SafeFsError::InvalidPath("empty relative path".into()))?;
         let leaf = CString::new(leaf_str.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
-        let mut cur = DirHandle::Borrowed(self.fd.as_fd_borrowed());
+        let mut cur = DirHandle::Borrowed(self.fd.as_fd());
         for seg in parents {
             let c_seg = CString::new(seg.as_bytes()).map_err(|_| SafeFsError::InvalidPath("path contains NUL".into()))?;
-            let next = match open_dir_at(cur.as_fd(), &c_seg, seg) {
+            let next = match open_dir_at(cur.as_fd(), &c_seg, seg, self.dev) {
                 Ok(fd) => fd,
                 Err(SafeFsError::NotFound) if create_parents => {
                     // SAFETY: `cur` is a valid dirfd and `c_seg` is a validated component.
@@ -845,7 +1112,7 @@ impl Root {
                             return Err(map_io_err(e));
                         }
                     }
-                    open_dir_at(cur.as_fd(), &c_seg, seg)?
+                    open_dir_at(cur.as_fd(), &c_seg, seg, self.dev)?
                 }
                 Err(e) => return Err(e),
             };
@@ -911,7 +1178,7 @@ impl Root {
     }
 }
 
-fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr, label: &str) -> Result<OwnedFd, SafeFsError> {
+fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr, label: &str, expected_dev: libc::dev_t) -> Result<OwnedFd, SafeFsError> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `parent` is a valid dirfd and `name` is a NUL-terminated component.
     let raw = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
@@ -936,7 +1203,12 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr, label: &str) -> Result<Owned
         });
     }
     // SAFETY: `raw` is a newly opened directory fd.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(fd.as_fd())?;
+    if st.st_dev != expected_dev {
+        return Err(SafeFsError::EscapesRoot(format!("directory {label} crosses filesystem mount")));
+    }
+    Ok(fd)
 }
 
 fn open_leaf_nofollow_nonblock(parent: BorrowedFd<'_>, leaf: &CStr, rel: &str) -> Result<OwnedFd, SafeFsError> {
@@ -1012,7 +1284,7 @@ fn readlinkat_os(parent: BorrowedFd<'_>, name: &CStr) -> Result<PathBuf, SafeFsE
     loop {
         let mut buf = vec![0u8; cap];
         // SAFETY: `parent` is a valid dirfd, `name` is NUL-terminated, `buf` has `cap` writable bytes.
-        let n = unsafe { libc::readlinkat(parent.as_fd_raw(), name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        let n = unsafe { libc::readlinkat(parent.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
         if n < 0 {
             return Err(map_io_err(io::Error::last_os_error()));
         }
@@ -1028,16 +1300,6 @@ fn readlinkat_os(parent: BorrowedFd<'_>, name: &CStr) -> Result<PathBuf, SafeFsE
     }
 }
 
-trait BorrowedFdRaw {
-    fn as_fd_raw(&self) -> libc::c_int;
-}
-
-impl BorrowedFdRaw for BorrowedFd<'_> {
-    fn as_fd_raw(&self) -> libc::c_int {
-        self.as_raw_fd()
-    }
-}
-
 fn unlinkat_raw(parent: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> Result<(), SafeFsError> {
     // SAFETY: `parent` is a valid dirfd and `name` is NUL-terminated.
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
@@ -1050,16 +1312,27 @@ fn unlinkat_raw(parent: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> Resu
     Ok(())
 }
 
+fn set_errno(val: libc::c_int) {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    // SAFETY: `__error` returns a valid thread-local pointer to `errno`.
+    unsafe {
+        *libc::__error() = val;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location` returns a valid thread-local pointer to `errno`.
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+}
+
 fn read_dir_names(dir: BorrowedFd<'_>) -> Result<Vec<CString>, SafeFsError> {
-    // Duplicate `dir` so `fdopendir` owns its own descriptor and `closedir` never closes `dir`.
-    // SAFETY: `dir` is an open directory fd.
-    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    // Open an independent directory file description via `openat(dir, ".", ...)`
+    // so `fdopendir`/`readdir` has its own read offset and never shares `dir`'s (r5-Nit).
+    // SAFETY: `dir` is an open directory fd and `c"."` is NUL-terminated.
+    let dup = unsafe { libc::openat(dir.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if dup < 0 {
         return Err(map_io_err(io::Error::last_os_error()));
     }
-    // Rewind the duped fd to offset 0 in case the directory was previously read.
-    // SAFETY: `dup` is a valid open directory fd.
-    unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
     // SAFETY: `dup` transfers ownership to `fdopendir`.
     let raw_dir = unsafe { libc::fdopendir(dup) };
     if raw_dir.is_null() {
@@ -1078,9 +1351,15 @@ fn read_dir_names(dir: BorrowedFd<'_>) -> Result<Vec<CString>, SafeFsError> {
     let guard = DirGuard(raw_dir);
     let mut names = Vec::new();
     loop {
+        // Clear `errno` before `readdir` and check after NULL so I/O errors are never truncated (r5-Nit).
+        set_errno(0);
         // SAFETY: `guard.0` is an open `DIR*`.
         let ent = unsafe { libc::readdir(guard.0) };
         if ent.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(map_io_err(err));
+            }
             break;
         }
         // SAFETY: `ent` is valid until the next `readdir` call; `d_name` is NUL-terminated.
@@ -1092,27 +1371,6 @@ fn read_dir_names(dir: BorrowedFd<'_>) -> Result<Vec<CString>, SafeFsError> {
         names.push(c_name.to_owned());
     }
     Ok(names)
-}
-
-fn remove_dir_contents_at(dir: BorrowedFd<'_>) -> Result<(), SafeFsError> {
-    for name in read_dir_names(dir)? {
-        let st = match fstatat_nofollow(dir, &name) {
-            Ok(st) => st,
-            Err(SafeFsError::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            let label = name.to_string_lossy();
-            let sub = open_dir_at(dir, &name, &label)?;
-            remove_dir_contents_at(sub.as_fd_borrowed())?;
-            drop(sub);
-            unlinkat_raw(dir, &name, libc::AT_REMOVEDIR)?;
-        } else {
-            // Regular files, symlinks inside an excluded dir, etc.: unlinks the entry itself, never follows symlinks.
-            unlinkat_raw(dir, &name, 0)?;
-        }
-    }
-    Ok(())
 }
 
 fn hash_fd_streaming(fd: OwnedFd, buf: &mut [u8]) -> Result<crate::execution::ids::Digest, SafeFsError> {
@@ -1153,9 +1411,7 @@ fn read_fd_bounded(fd: OwnedFd, rel: &str, stat_size: libc::off_t, max_bytes: Op
 }
 
 fn unique_tmp_name() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(".wh-tmp-{}-{n}", std::process::id())
+    format!(".wh-tmp-{}", super::journal::random_id().hex())
 }
 
 fn map_io_err(err: io::Error) -> SafeFsError {
@@ -1171,7 +1427,7 @@ fn map_io_err(err: io::Error) -> SafeFsError {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     fn tmp_root(tag: &str) -> (PathBuf, PathBuf) {

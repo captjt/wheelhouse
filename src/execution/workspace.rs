@@ -104,6 +104,9 @@ pub enum ExcludeWhy {
     SymlinkOutside,
     Lfs,
     Submodule,
+    HardLink,
+    SpecialFile,
+    UnsafePath,
 }
 
 /// §26.5's tree digest domain line (`wh-tree/v1\n`).

@@ -34,6 +34,12 @@ pub const STABLE_WAIT: Duration = Duration::from_secs(2);
 /// `wj_meta` key prefix for active result watch specs so they survive restarts.
 pub const WATCH_PREFIX: &str = "results.";
 
+/// Maximum size of a single uploaded result file (contract default: 25 MiB, r5-Nit).
+pub const MAX_RESULT_FILE_BYTES: u64 = crate::artifacts::MAX as u64;
+
+/// Maximum size of a result marker file (1 MiB, r5-Nit).
+pub const MAX_MARKER_BYTES: u64 = 1024 * 1024;
+
 #[derive(Default)]
 struct ResultsState {
     finished: HashSet<AttemptRef>,
@@ -152,7 +158,7 @@ pub struct Snapshot {
 }
 
 fn read_once_root(root: &safe_fs::Root, spec: &ResultSpec) -> Result<Option<Snapshot>> {
-    let Ok(marker_bytes) = root.read_regular_file(&spec.marker.file, None, true) else {
+    let Ok(marker_bytes) = root.read_regular_file(&spec.marker.file, Some(MAX_MARKER_BYTES), true) else {
         return Ok(None);
     };
     let Ok(marker_text) = String::from_utf8(marker_bytes) else {
@@ -164,7 +170,7 @@ fn read_once_root(root: &safe_fs::Root, spec: &ResultSpec) -> Result<Option<Snap
     }
     let mut files = Vec::with_capacity(spec.files.len());
     for f in &spec.files {
-        let Ok(bytes) = root.read_regular_file(f, None, true) else {
+        let Ok(bytes) = root.read_regular_file(f, Some(MAX_RESULT_FILE_BYTES), true) else {
             return Ok(None);
         };
         let d = Digest::of(&bytes);

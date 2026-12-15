@@ -116,7 +116,7 @@ pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
 
 fn map_apply_fs_err(err: SafeFsError) -> Refusal {
     match err {
-        SafeFsError::NameTooLong(d) => Refusal { reason: ReasonCode::InvalidInput, permanent: true, detail: d },
+        SafeFsError::NameTooLong(d) | SafeFsError::TooDeep(d) => Refusal { reason: ReasonCode::InvalidInput, permanent: true, detail: d },
         SafeFsError::InvalidPath(d)
         | SafeFsError::SymlinkParent(d)
         | SafeFsError::NotADirectory(d)
@@ -350,8 +350,9 @@ fn read_worktree_entry(root: &safe_fs::Root, rel: &str) -> Result<EntryRead> {
         Err(SafeFsError::NotADirectory(_)) => Ok(EntryRead::Missing),
         Err(SafeFsError::Oversized { .. }) => Ok(EntryRead::Excluded(ExcludeWhy::Oversized)),
         Err(SafeFsError::IsDirectory(_)) => Ok(EntryRead::Missing),
-        Err(SafeFsError::HardLink(msg)) => bail!("refusing hard-linked file in worktree: {msg}"),
-        Err(SafeFsError::NotRegularFile(msg)) => bail!("refusing non-regular file in worktree: {msg}"),
+        Err(SafeFsError::HardLink(_)) => Ok(EntryRead::Excluded(ExcludeWhy::HardLink)),
+        Err(SafeFsError::NotRegularFile(_)) => Ok(EntryRead::Excluded(ExcludeWhy::SpecialFile)),
+        Err(SafeFsError::InvalidPath(_) | SafeFsError::NameTooLong(_) | SafeFsError::TooDeep(_)) => Ok(EntryRead::Excluded(ExcludeWhy::UnsafePath)),
         Err(e) => Err(anyhow!("scanning {rel}: {e}")),
     }
 }
@@ -431,6 +432,12 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
         }
     }
     for ex in &cp.excluded {
+        if ex.why == ExcludeWhy::UnsafePath {
+            if ex.path.is_empty() || ex.path.contains('\0') || ex.path == ".git" || ex.path.split('/').any(|s| s == "..") {
+                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("excluded unsafe path {:?}", ex.path) });
+            }
+            continue;
+        }
         safe_fs::validate_rel_path(&ex.path).map_err(map_apply_fs_err)?;
         if is_tmp_inputs_path(&ex.path) {
             return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("excluded path {} targets reserved .tmp/inputs", ex.path) });
@@ -439,6 +446,8 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     if root.lstat_exists(".tmp/inputs").map_err(map_apply_fs_err)? {
         return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "tracked entries under .tmp/inputs are not allowed".into() });
     }
+    // Sweep any leftover `.wh-tmp-*` regular files from an interrupted apply (r5-Nit).
+    root.sweep_tmp_files().map_err(map_apply_fs_err)?;
     root.verify_all_symlinks().map_err(map_apply_fs_err)?;
 
     // Pass 1a: apply all deletions first (unlinking tracked regular files or
@@ -452,6 +461,9 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     // Pass 1b: remove excluded paths via dirfd walk before writes so a tracked
     // folder replaced by a regular file is cleared confined first (r5-SF4).
     for ex in &cp.excluded {
+        if ex.why == ExcludeWhy::UnsafePath {
+            continue;
+        }
         root.remove_entry_recursive_no_symlink(&ex.path).map_err(map_apply_fs_err)?;
     }
 

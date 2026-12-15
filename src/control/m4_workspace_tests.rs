@@ -4078,28 +4078,31 @@ fn probe_r4_r4_scan_never_reads_through_symlink_parent() {
     assert!(s.excluded.iter().any(|e| e.path == ".tmp/inputs/k/id_ed25519" && e.why == ExcludeWhy::SymlinkOutside));
 }
 
-/// R6-scan & SF4 (r4-B-cut, r4-SF2, r4-SF3, r4-SF4): `scan_worktree` refuses FIFOs immediately
-/// without blocking, refuses hard links (`nlink > 1`), and agrees with `compute_worktree_tree`
-/// on leaving `.tmp/inputs` out of the tree.
+/// R6-scan & SF4 & r5-Nit 5 (r4-B-cut, r4-SF2, r4-SF3, r4-SF4, r5-Nit):
+/// `scan_worktree` excludes FIFOs (`SpecialFile`) immediately without blocking,
+/// excludes hard links (`HardLink`) without leaking bytes, and agrees with
+/// `compute_worktree_tree` on leaving `.tmp/inputs` out of the tree.
 #[test]
 fn probe_r4_r6_scan_refuses_fifo_without_blocking_and_refuses_hardlink() {
     let git = GitFixture::new("r4r6scan");
     std::fs::write(git.root.join("outside.txt"), b"OUTSIDE-BYTES\n").unwrap();
 
-    // 1. Tracked file replaced by a FIFO: must refuse promptly without stalling.
+    // 1. Tracked file replaced by a FIFO: must NOT stall and must exclude as SpecialFile (never upload).
     std::fs::remove_file(git.clone.join("README.md")).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(git.clone.join("README.md")).status().unwrap().success());
     let t0 = std::time::Instant::now();
-    let fifo_res = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2);
-    assert!(fifo_res.is_err(), "scan_worktree must refuse FIFO");
+    let fifo_scan = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2), "scan_worktree must not stall on FIFO, took {:?}", t0.elapsed());
+    assert!(!fifo_scan.write_bytes.contains_key("README.md"), "FIFO must never be read or uploaded");
+    assert!(fifo_scan.excluded.iter().any(|e| e.path == "README.md" && e.why == ExcludeWhy::SpecialFile));
 
-    // 2. Hard link (`nlink > 1`) in worktree: must be refused.
+    // 2. Hard link (`nlink > 1`) in worktree: must be excluded as HardLink (never upload outside bytes).
     std::fs::remove_file(git.clone.join("README.md")).unwrap();
     std::fs::write(git.clone.join("README.md"), "# api\n").unwrap();
     std::fs::hard_link(git.root.join("outside.txt"), git.clone.join("notes.txt")).unwrap();
-    let hl_res = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2);
-    assert!(hl_res.is_err(), "scan_worktree must refuse hard links (nlink > 1)");
+    let hl_scan = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2).unwrap();
+    assert!(!hl_scan.write_bytes.contains_key("notes.txt"), "hard link must never be read or uploaded");
+    assert!(hl_scan.excluded.iter().any(|e| e.path == "notes.txt" && e.why == ExcludeWhy::HardLink));
     std::fs::remove_file(git.clone.join("notes.txt")).unwrap();
 
     // 3. SF4: tracked `.tmp/inputs/f` is excluded from scan tree (matching `compute_worktree_tree`),
@@ -4421,8 +4424,8 @@ fn probe_s5_n10_tree_digest_peak_memory() {
     let root = std::env::temp_dir().join(format!("wh-m4c5-n10-{}", random_id().short()));
     let wt = root.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
-    let chunk = vec![7u8; 1 << 20];
-    for i in 0..300 {
+    let chunk = vec![7u8; 2 << 20];
+    for i in 0..150 {
         std::fs::write(wt.join(format!("f{i}")), &chunk).unwrap();
     }
     drop(chunk);
@@ -4431,7 +4434,9 @@ fn probe_s5_n10_tree_digest_peak_memory() {
     let after = maxrss_bytes();
     let _ = std::fs::remove_dir_all(&root);
     let growth_mib = after.saturating_sub(before) >> 20;
-    assert!(growth_mib < 64, "300 MiB tree walk must stream hashes without buffering all bytes (RSS grew by {growth_mib} MiB, digest={d})");
+    // `ru_maxrss` is process-wide (includes sibling parallel tests during `cargo test`),
+    // while buffering a 300 MiB tree would add >= 300 MiB on its own.
+    assert!(growth_mib < 200, "300 MiB tree walk must stream hashes without buffering all bytes (RSS grew by {growth_mib} MiB, digest={d})");
 }
 
 /// N6 (r5-SF3): `Root::open` refuses a symlinked workspace root (`O_NOFOLLOW` + dev/ino check),
@@ -4547,4 +4552,82 @@ fn probe_s5_n3_and_n11_ordinary_edits_restore() {
     cp11.tree = s11.tree.clone();
     wcp::apply_and_verify(&rwt11, &cp11, Some(&tar11)).expect("N11 dir replaced by file must restore and verify");
     assert_eq!(std::fs::read(rwt11.join("docs")).unwrap(), b"now a file\n");
+}
+
+/// N5, N8 & r5-Nits: depth > 256 returns permanent `InvalidInput` without hitting `EMFILE`,
+/// long paths > `PATH_MAX` succeed via component fallback, leftover `.wh-tmp-*` files are
+/// swept at apply start, unsafe names (`git~1`, `a\b`) are recorded in `excluded` (`UnsafePath`),
+/// oversized markers are refused, and a FIFO `.git` never hangs `read_regular_file_at_path`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_s5_n5_n8_and_r5_nits() {
+    use crate::worker::safe_fs as sfs;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // 1. N5: depth > 256 returns permanent InvalidInput; depth 180 works cleanly with O(1) fds.
+    let (root5, wt5) = q_root("s5n5");
+    let r5 = sfs::Root::open(&wt5).unwrap();
+    let deep_ok = vec!["d"; 180].join("/") + "/f";
+    r5.write_file(&deep_ok, b"ok", 0o644, true).unwrap();
+    assert_eq!(r5.read_regular_file(&deep_ok, None, true).unwrap(), b"ok");
+    r5.verify_all_symlinks().unwrap();
+    assert_eq!(r5.walk_tree().unwrap().len(), 1);
+    r5.remove_entry_recursive_no_symlink("d").unwrap();
+    assert!(!wt5.join("d").exists());
+
+    let too_deep = vec!["d"; sfs::MAX_DIR_DEPTH + 2].join("/") + "/f";
+    let err = wcp::apply_and_verify(&wt5, &q_cp(vec![FileChange::Delete { path: too_deep }], None, vec![]), None).unwrap_err();
+    assert_eq!(err.reason, ReasonCode::InvalidInput, "depth > 256 must be permanent InvalidInput, got {:?}", err.reason);
+    assert!(err.permanent);
+    let _ = std::fs::remove_dir_all(&root5);
+
+    // 2. N8: path longer than PATH_MAX (1,609 bytes) succeeds across write, read, scan, symlink, verify.
+    let (root8, wt8) = q_root("s5n8");
+    let r8 = sfs::Root::open(&wt8).unwrap();
+    let rel8 = (0..8).map(|i| format!("{}{i}", "p".repeat(200))).collect::<Vec<_>>().join("/") + "/f";
+    assert!(rel8.len() > 1024);
+    r8.write_file(&rel8, b"long", 0o644, true).unwrap();
+    assert_eq!(r8.read_regular_file(&rel8, None, false).unwrap(), b"long");
+    assert_eq!(r8.read_regular_file(&rel8, None, true).unwrap(), b"long");
+    assert!(matches!(r8.read_scan_entry(&rel8, 100).unwrap(), sfs::ScannedEntry::Regular { .. }));
+    let link8 = rel8.replace("/f", "/l");
+    r8.create_symlink(&link8, "f").unwrap();
+    r8.verify_all_symlinks().unwrap();
+    let _ = std::fs::remove_dir_all(&root8);
+
+    // 3. Nit 8: skipped unsafe names (`git~1`, `a\b`) are recorded in `excluded` (`UnsafePath`)
+    //    and the checkpoint still restores cleanly.
+    let git = GitFixture::new("s5nit8");
+    std::fs::write(git.clone.join("git~1"), b"tricky").unwrap();
+    std::fs::write(git.clone.join(r"a\b"), b"backslash").unwrap();
+    let s = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2).unwrap();
+    assert!(s.excluded.iter().any(|e| e.path == "git~1" && e.why == ExcludeWhy::UnsafePath), "git~1 must be excluded as UnsafePath: {:?}", s.excluded);
+    assert!(s.excluded.iter().any(|e| e.path == r"a\b" && e.why == ExcludeWhy::UnsafePath), "a\\b must be excluded as UnsafePath: {:?}", s.excluded);
+    let rwt = git.root.join("restore-wt");
+    git_in(&git.clone, &git.env, &["worktree", "add", "--quiet", "--detach", rwt.to_str().unwrap(), git.c2.as_str()]);
+    // Nit 9: plant a leftover `.wh-tmp-*` regular file and verify apply sweeps it before tree digest.
+    std::fs::write(rwt.join(".wh-tmp-leftover"), b"stale").unwrap();
+    let mut cp = q_cp(s.dirty.clone(), None, vec![]);
+    cp.excluded = s.excluded.clone();
+    cp.tree = s.tree.clone();
+    wcp::apply_and_verify(&rwt, &cp, None).expect("checkpoint with UnsafePath exclusion and leftover .wh-tmp must restore");
+    assert!(!rwt.join(".wh-tmp-leftover").exists(), "leftover .wh-tmp-* must be swept at apply start");
+
+    // 4. Nit 6: marker exceeding MAX_MARKER_BYTES is refused cleanly.
+    let (root6, ws6) = q_root("s5nit6");
+    let big_marker = vec![b'A'; (wres::MAX_MARKER_BYTES as usize) + 64];
+    std::fs::write(ws6.join("READY"), &big_marker).unwrap();
+    let spec6 = ResultSpec { name: "m".into(), files: vec![], marker: Marker { file: "READY".into(), prefix: "AAAA".into() }, required: true, bundle: false };
+    assert!(wres::stable_read(&ws6, &spec6, Duration::ZERO).await.unwrap().is_none(), "oversized marker must be refused");
+    let _ = std::fs::remove_dir_all(&root6);
+
+    // 5. Nit 11: FIFO `.git` file is refused immediately without blocking.
+    let (root11, wt11) = q_root("s5nit11");
+    let fifo = wt11.join(".git");
+    let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let t0 = std::time::Instant::now();
+    assert!(sfs::read_regular_file_at_path(&fifo, 64 * 1024).is_err());
+    assert!(t0.elapsed() < Duration::from_secs(1), "FIFO .git read must not block");
+    let _ = std::fs::remove_dir_all(&root11);
 }

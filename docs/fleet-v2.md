@@ -5745,7 +5745,7 @@ pub struct Excluded { pub path: String, pub why: ExcludeWhy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExcludeWhy { Ignored, Oversized, SymlinkOutside, Lfs, Submodule }
+pub enum ExcludeWhy { Ignored, Oversized, SymlinkOutside, Lfs, Submodule, HardLink, SpecialFile, UnsafePath }
 ```
 
 **The tree digest (M4r1-S6).** Over every file **a restore produces**, in byte order of their paths: the tracked files at `tip`, with `dirty` applied (untracked writes included), **minus** every `excluded` path:
