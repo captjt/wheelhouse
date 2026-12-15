@@ -4181,3 +4181,114 @@ async fn probe_r4_r5b_and_r6_results_atomic_no_toctou_fifo_and_hardlink() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// r4-Nits: verify & restore never run LFS smudge filters, >255-byte component is a
+/// permanent `InvalidInput`, `.git:` streams are refused, and symlink targets naming `.git`
+/// are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_target() {
+    // Nit 2: path component over 255 bytes is a permanent `InvalidInput` (never retryable `PrepareFailed`).
+    let (root, wt) = q_root("r4nit2");
+    let too_long = "a".repeat(256);
+    let cp_long = q_cp(vec![FileChange::Delete { path: too_long.clone() }], None, vec![]);
+    let err = wcp::apply_and_verify(&wt, &cp_long, None).unwrap_err();
+    assert_eq!(err.reason, ReasonCode::InvalidInput, "component > 255 bytes must return InvalidInput, got {:?}", err.reason);
+    assert!(err.permanent, "component > 255 bytes must be permanent");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Nit 3: `.git:` and NTFS alternate data streams are refused.
+    for s in [".git:x", ".git::$INDEX_ALLOCATION", ".GIT:stream", "dir/.git:alt/f"] {
+        assert!(wcp::safe_rel_path(s).is_err(), "stream path {s:?} must be refused");
+    }
+
+    // Nit 4: checkpoint symlink whose target names `.git` in any component is refused.
+    let (root, wt) = q_root("r4nit4");
+    std::fs::write(wt.join(".git"), b"gitdir: /real/admin\n").unwrap();
+    for bad_target in [".git", ".GIT", "sub/.git/hooks", "../wt/.git"] {
+        let (w, b) = r4_symlink_write("badlink", bad_target);
+        let tar = wcp::pack([("badlink", 0o120000u32, b.as_slice())]).unwrap();
+        let cp = q_cp(vec![w], Some(Digest::of(&tar)), vec![]);
+        let res = wcp::apply_and_verify(&wt, &cp, Some(&tar));
+        assert!(res.is_err(), "symlink target {bad_target:?} naming .git must be refused");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Nit 1: hub verify disables LFS smudge/process filters so configured LFS filters never execute.
+    let git = GitFixture::new("r4nit1");
+    let canary = git.root.join("lfs-ran");
+    std::fs::write(git.clone.join(".gitattributes"), b"*.bin filter=lfs diff=lfs merge=lfs -text\n").unwrap();
+    std::fs::write(git.clone.join("data.bin"), b"pointer-content\n").unwrap();
+    git_in(&git.clone, &git.env, &["add", ".gitattributes", "data.bin"]);
+    git_in(&git.clone, &git.env, &["commit", "-m", "lfs file"]);
+    let c3 = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
+    // Configure a smudge canary on the clone: if LFS runs during verify checkout, it creates `canary`.
+    let smudge_cmd = format!("sh -c 'touch \"{}\"; cat'", canary.display());
+    git_in(&git.clone, &git.env, &["config", "filter.lfs.smudge", &smudge_cmd]);
+    git_in(&git.clone, &git.env, &["config", "filter.lfs.required", "true"]);
+
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+    let (w_id, me) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-LFS".into()), Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-LFS"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-LFS", w_id, me, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-LFS", me, &at).unwrap();
+        (w_id, me)
+    };
+    let gen_now = lineages::get(shared.lock().store.conn(), "build:D-LFS").unwrap().unwrap();
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &c3, false, "refs/heads/wh/D-LFS").unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-LFS".into(),
+        generation: gen_now.generation,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: c3.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![],
+        files: None,
+        excluded: vec![],
+        tree,
+        creator: me,
+        worker: w_id,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let raw = serde_json::to_vec(&cp).unwrap();
+    let cpd = Digest::of(&raw);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(cpd.hex(), &raw, &at)?;
+                checkpoints::take(tx, w_id, me, &cpd, &at)
+            })
+            .unwrap();
+    }
+    let out = checkpoints::verify_with(&shared, &bsettings, &cpd).await.unwrap();
+    assert!(matches!(out, checkpoints::VerifyOutcome::Verified { .. }), "verify should succeed with LFS smudge skipped, got {out:?}");
+    assert!(!canary.exists(), "LFS smudge filter must NEVER execute during verify checkout");
+}

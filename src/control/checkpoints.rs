@@ -347,11 +347,29 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
         return Err(ReasonCode::CheckpointMismatch);
     }
 
-    // Scratch worktree at `cp.tip` to recompute tree digest (§26.5 step 3).
+    // Scratch worktree at `cp.tip` to recompute tree digest (§26.5 step 3, r4-Nit: disable LFS smudge).
     let wt: PathBuf = tmp_dir.join("wt");
     let wt_str = wt.to_string_lossy().into_owned();
-    let add = ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &wt_str, cp.tip.as_str()];
-    if let Err(e) = bundles::run_git(&settings.git, &settings.env, &clone, &add) {
+    let checkout_env = no_lfs_env(&settings.env);
+    let add = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "advice.detachedHead=false",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.required=false",
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        &wt_str,
+        cp.tip.as_str(),
+    ];
+    if let Err(e) = bundles::run_git(&settings.git, &checkout_env, &clone, &add) {
         say!("checkpoints: scratch worktree failed for {digest_hex}: {e:#}");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ReasonCode::CheckpointIncomplete);
@@ -616,8 +634,26 @@ pub(crate) fn make_branch_checkpoint(
     std::fs::create_dir_all(&tmp_dir)?;
     let wt = tmp_dir.join("wt");
     let wt_str = wt.to_string_lossy().into_owned();
-    let add = ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &wt_str, tip.as_str()];
-    let tree = match bundles::run_git(&settings.git, &settings.env, &clone, &add) {
+    let checkout_env = no_lfs_env(&settings.env);
+    let add = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "advice.detachedHead=false",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.required=false",
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        &wt_str,
+        tip.as_str(),
+    ];
+    let tree = match bundles::run_git(&settings.git, &checkout_env, &clone, &add) {
         Ok(_) => {
             let t = crate::worker::checkpoint::compute_worktree_tree(&wt);
             let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
@@ -650,4 +686,12 @@ pub(crate) fn make_branch_checkpoint(
     };
     let cp_bytes = serde_json::to_vec(&cp)?;
     Ok((cp, cp_bytes, bundle_bytes))
+}
+
+/// Clone `env` with `GIT_LFS_SKIP_SMUDGE=1` so verify and restore checkouts
+/// never invoke Git LFS smudge/process filters (r4-Nit).
+fn no_lfs_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "GIT_LFS_SKIP_SMUDGE").cloned().collect();
+    out.push(("GIT_LFS_SKIP_SMUDGE".into(), "1".into()));
+    out
 }

@@ -402,6 +402,13 @@ impl Git {
         self.env.push(("GIT_SSH_COMMAND".into(), format!("{own} -o BatchMode=yes")));
         self
     }
+
+    /// Set `GIT_LFS_SKIP_SMUDGE=1` so restore checkouts never execute LFS filters (r4-Nit).
+    fn skip_lfs_smudge(mut self) -> Git {
+        self.env.retain(|(k, _)| k != "GIT_LFS_SKIP_SMUDGE");
+        self.env.push(("GIT_LFS_SKIP_SMUDGE".into(), "1".into()));
+        self
+    }
 }
 
 // ---- clones, their git dirs, and their locks -------------------------------------
@@ -1146,17 +1153,59 @@ impl Worker {
                 git.quiet(&repo_dir, &["-c", "core.hooksPath=/dev/null", "clone", "--shared", "--no-checkout", "--quiet", &repo_s, &dest_s], GIT_TIMEOUT)
                     .await
                     .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("blind clone from repo failed: {}", e.text())))?;
-                git.quiet(path, &["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head.as_str()], GIT_TIMEOUT)
+                let checkout_git = if is_restore { git.clone().skip_lfs_smudge() } else { git.clone() };
+                let checkout_args: Vec<&str> = if is_restore {
+                    vec![
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "advice.detachedHead=false",
+                        "-c",
+                        "filter.lfs.process=",
+                        "-c",
+                        "filter.lfs.smudge=",
+                        "-c",
+                        "filter.lfs.required=false",
+                        "checkout",
+                        "--quiet",
+                        "--detach",
+                        head.as_str(),
+                    ]
+                } else {
+                    vec!["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head.as_str()]
+                };
+                checkout_git
+                    .quiet(path, &checkout_args, GIT_TIMEOUT)
                     .await
                     .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("checkout {head} failed: {}", e.text())))?;
             } else {
-                git.quiet(
-                    &repo_dir,
-                    &["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &dest_s, head.as_str()],
-                    GIT_TIMEOUT,
-                )
-                .await
-                .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("worktree add failed: {}", e.text())))?;
+                let checkout_git = if is_restore { git.clone().skip_lfs_smudge() } else { git.clone() };
+                let add_args: Vec<&str> = if is_restore {
+                    vec![
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "advice.detachedHead=false",
+                        "-c",
+                        "filter.lfs.process=",
+                        "-c",
+                        "filter.lfs.smudge=",
+                        "-c",
+                        "filter.lfs.required=false",
+                        "worktree",
+                        "add",
+                        "--quiet",
+                        "--detach",
+                        &dest_s,
+                        head.as_str(),
+                    ]
+                } else {
+                    vec!["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &dest_s, head.as_str()]
+                };
+                checkout_git
+                    .quiet(&repo_dir, &add_args, GIT_TIMEOUT)
+                    .await
+                    .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("worktree add failed: {}", e.text())))?;
             }
         } else {
             // Full bundle (§26.4): works on an empty worker with no local clone,
@@ -1171,9 +1220,28 @@ impl Worker {
                     .await
                     .map_err(|e| Refusal::new(bad_reason, true, format!("bundle fetch failed: {}", e.text())))?;
                 let _ = git.run(path, &["update-ref", "-d", &target_ref], GIT_TIMEOUT).await;
-                git.quiet(path, &["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head.as_str()], GIT_TIMEOUT)
-                    .await
-                    .map_err(|e| Refusal::new(bad_reason, true, format!("checkout {head} failed: {}", e.text())))?;
+                let checkout_git = if is_restore { git.clone().skip_lfs_smudge() } else { git.clone() };
+                let checkout_args: Vec<&str> = if is_restore {
+                    vec![
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "advice.detachedHead=false",
+                        "-c",
+                        "filter.lfs.process=",
+                        "-c",
+                        "filter.lfs.smudge=",
+                        "-c",
+                        "filter.lfs.required=false",
+                        "checkout",
+                        "--quiet",
+                        "--detach",
+                        head.as_str(),
+                    ]
+                } else {
+                    vec!["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head.as_str()]
+                };
+                checkout_git.quiet(path, &checkout_args, GIT_TIMEOUT).await.map_err(|e| Refusal::new(bad_reason, true, format!("checkout {head} failed: {}", e.text())))?;
             } else {
                 let cache = self.bundle_cache_dir(repo);
                 if let Some(p) = cache.parent() {
@@ -1197,13 +1265,33 @@ impl Worker {
                 if !git.has_commit(&cache, head.as_str()).await {
                     return Err(Refusal::new(bad_reason, true, format!("full bundle did not provide commit {head}")));
                 }
-                git.quiet(
-                    &cache,
-                    &["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &dest_s, head.as_str()],
-                    GIT_TIMEOUT,
-                )
-                .await
-                .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("worktree add from cache failed: {}", e.text())))?;
+                let checkout_git = if is_restore { git.clone().skip_lfs_smudge() } else { git.clone() };
+                let add_args: Vec<&str> = if is_restore {
+                    vec![
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "advice.detachedHead=false",
+                        "-c",
+                        "filter.lfs.process=",
+                        "-c",
+                        "filter.lfs.smudge=",
+                        "-c",
+                        "filter.lfs.required=false",
+                        "worktree",
+                        "add",
+                        "--quiet",
+                        "--detach",
+                        &dest_s,
+                        head.as_str(),
+                    ]
+                } else {
+                    vec!["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &dest_s, head.as_str()]
+                };
+                checkout_git
+                    .quiet(&cache, &add_args, GIT_TIMEOUT)
+                    .await
+                    .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("worktree add from cache failed: {}", e.text())))?;
             }
         }
         match git.run(path, &["rev-parse", "HEAD"], GIT_TIMEOUT).await {
