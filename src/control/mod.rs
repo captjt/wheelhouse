@@ -42,6 +42,7 @@
 //! - `health`: `wh doctor`'s fleet checks and the fleet's attention items
 //!   (§23.3, M3).
 //! - `hooks`: durable controller hooks for settled effects (§25.8, M4).
+//! - `effects`: the effect ledger, state machine, transactions and routes (§25.4, §25.8, §28.4, M4).
 //! - `role`: whether this hub takes new controller work (§25.1, M4).
 
 pub mod accept;
@@ -54,6 +55,7 @@ pub mod bindings;
 pub mod changes;
 pub mod compact;
 pub mod dispatch;
+pub mod effects;
 pub mod embedded;
 pub mod enroll;
 pub mod forward;
