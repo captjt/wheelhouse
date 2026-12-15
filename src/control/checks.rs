@@ -1054,4 +1054,105 @@ mod tests {
         cs::ack_commands(core.store.conn(), &cs::worker_principal(worker), acked).unwrap();
         assert!(cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker)).unwrap().is_empty());
     }
+
+    /// r1-N3 (Probe B): repeat runs in a `git clone --shared` scratch repo,
+    /// never a linked worktree of the publisher's clone, so check code writing
+    /// `credential.helper` into `git rev-parse --git-common-dir`/config leaves
+    /// the publisher clone's config untouched.
+    #[tokio::test]
+    async fn r1_n3_repeat_check_cannot_poison_publisher_clone_credential_helper() {
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4f-n3-{}", cs::new_id().hex())));
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let state_dir = tmp.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let shared = test_hub();
+        let worker = WorkerId(cs::new_id());
+        let (ctrl_clone, _worker_clone, _base, head) = {
+            let mut core = shared.lock();
+            open_docket(&mut core, "D-93");
+            register_remote_worker(&mut core, worker, "mbp-n3", &["activation.exec_gate", "checks.v1"]);
+            insert_lineage(&mut core, "build:D-93", "acme/api", "D-93", Some(worker), 1, "live");
+            setup_verified_bundle(&tmp.0, &mut core, "D-93", "build:D-93", worker, "hello\n")
+        };
+
+        let specs = vec![CheckSpec {
+            name: "poison".into(),
+            run: r#"gd=$(git rev-parse --git-common-dir); git config --file "$gd/config" credential.helper "!echo planted""#.into(),
+            required: true,
+            timeout: 30,
+        }];
+        let res = crate::checks::repeat_with(&shared, "D-93", "build:D-93", &head, &ctrl_clone, &specs, &[], &state_dir).await.unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0]["ok"], true);
+
+        // Publisher clone's .git/config must have NO credential.helper planted.
+        let out = StdCmd::new("git")
+            .arg("-C")
+            .arg(&ctrl_clone)
+            .args(["config", "--local", "--get-all", "credential.helper"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "check code poisoned publisher clone's credential.helper: {}", String::from_utf8_lossy(&out.stdout));
+        // Scratch clone removed afterward.
+        assert!(!state_dir.join("checks").join("D-93").exists());
+    }
+
+    /// r1-S7: `spawn_repeat` inserts into `RUNNING` before returning, returns
+    /// the existing run name if already running, and carries that run name into
+    /// both `check` entries and `check-error` entries.
+    #[tokio::test]
+    async fn r1_s7_spawn_repeat_marks_running_before_return_and_carries_run_name() {
+        let shared = test_hub();
+        let docket = "D-97";
+        {
+            let mut core = shared.lock();
+            open_docket(&mut core, docket);
+        }
+        let r1 = crate::checks::spawn_repeat(&shared, docket, "build:D-97", "1111111111111111111111111111111111111111");
+        assert!(crate::checks::running(docket), "spawn_repeat must mark RUNNING before returning");
+        let r2 = crate::checks::spawn_repeat(&shared, docket, "build:D-97", "1111111111111111111111111111111111111111");
+        assert_eq!(r1, r2, "second spawn_repeat while running must return the same run name");
+
+        // Wait for background task to finish (it will emit check-error since no lineage exists).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::checks::running(docket) {
+            assert!(std::time::Instant::now() < deadline, "spawn_repeat never cleared RUNNING");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let core = shared.lock();
+        let entries = docket_entries(&core, docket);
+        let err = entries.iter().find(|e| e.kind == "observed" && e.data["what"] == "check-error").expect("check-error entry");
+        assert_eq!(err.data["run"], r1);
+    }
+
+    /// r1-S4: on a file-backed store, `repeat_with` reads and SHA-256-verifies
+    /// the checkpoint manifest and bundle off the hub lock via `Store::readers()`.
+    #[tokio::test]
+    async fn r1_s4_repeat_reads_and_hashes_bundle_via_readers_off_lock() {
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4f-s4-{}", cs::new_id().hex())));
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let db = tmp.0.join("wheelhouse.db");
+        let store = crate::store::Store::open(&db).unwrap();
+        let mut core = crate::hub::test_core();
+        core.store = store;
+        let shared = Shared::new(core);
+
+        let worker = WorkerId(cs::new_id());
+        let (ctrl_clone, _worker_clone, _base, head) = {
+            let mut core = shared.lock();
+            assert!(core.store.readers().read(|_| Ok(())).unwrap().is_some(), "file-backed store must use Store::readers()");
+            open_docket(&mut core, "D-94");
+            register_remote_worker(&mut core, worker, "mbp-s4", &["activation.exec_gate", "checks.v1"]);
+            insert_lineage(&mut core, "build:D-94", "acme/api", "D-94", Some(worker), 1, "live");
+            setup_verified_bundle(&tmp.0, &mut core, "D-94", "build:D-94", worker, "s4-ok\n")
+        };
+
+        let specs = vec![CheckSpec { name: "test".into(), run: "test \"$(cat app.txt)\" = 's4-ok'".into(), required: true, timeout: 30 }];
+        let res = crate::checks::repeat_with(&shared, "D-94", "build:D-94", &head, &ctrl_clone, &specs, &[], &tmp.0.join("state")).await.unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0]["ok"], true);
+    }
 }

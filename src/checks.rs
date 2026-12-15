@@ -13,9 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::build::config::CheckSpec;
@@ -458,14 +458,6 @@ pub fn spawn(shared: &Shared, docket: &str, t: Target, why: &str) -> String {
     run
 }
 
-/// Per-clone lock serializing bundle fetches and worktree add/remove on the
-/// control plane's own clone during `repeat`.
-fn repeat_clone_lock(clone: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-    let key = std::fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
-    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
-}
-
 /// Removes `docket` from `RUNNING` even if an async repeat returns early or is dropped.
 struct RunningGuard(String);
 
@@ -473,6 +465,16 @@ impl Drop for RunningGuard {
     fn drop(&mut self) {
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
+}
+
+/// Metadata collected briefly under the hub lock so blob reading and SHA-256
+/// verification run off the lock via `Store::readers()` (r1-S4).
+struct BundleCandidates {
+    repo: String,
+    build_base: Option<String>,
+    cp_digests: Vec<String>,
+    result_bundles: Vec<String>,
+    readers: Arc<crate::store::Readers>,
 }
 
 /// Verified bundle bytes and metadata needed to repeat a lineage's checks at `head`.
@@ -483,10 +485,9 @@ struct VerifiedBundle {
     bytes: Vec<u8>,
 }
 
-/// Look up the lineage's latest verified bundle that supplies `head`, reading
-/// from `exec_checkpoints` (state = `verified`) first and admitted `exec_results`
-/// bundles second. Verifies each blob's SHA-256 digest before returning.
-fn load_verified_bundle(core: &crate::hub::Core, docket: &str, lineage: &str, head: &GitOid) -> Result<VerifiedBundle> {
+/// Collect candidate checkpoint/result metadata under the hub lock (no blob
+/// bytes read and no hashing while holding the lock, r1-S4).
+fn collect_bundle_candidates(core: &crate::hub::Core, docket: &str, lineage: &str, head: &GitOid) -> Result<BundleCandidates> {
     let c = core.store.conn();
     let row: Option<(String, String, Option<String>)> =
         c.query_row("SELECT repo, docket, checkpoint FROM exec_lineages WHERE lineage = ?1", [lineage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
@@ -498,8 +499,6 @@ fn load_verified_bundle(core: &crate::hub::Core, docket: &str, lineage: &str, he
     }
     let build_base = crate::build::get(core, docket)?.and_then(|t| t.base_head);
 
-    // 1. Verified checkpoints for this lineage, preferring tip == head and the
-    //    lineage's current checkpoint pointer.
     let cp_digests: Vec<String> = {
         let mut st = c.prepare(
             "SELECT digest FROM exec_checkpoints
@@ -508,30 +507,7 @@ fn load_verified_bundle(core: &crate::hub::Core, docket: &str, lineage: &str, he
         )?;
         st.query_map(params![lineage, head.as_str(), current_cp.as_deref().unwrap_or("")], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
-    for digest_str in cp_digests {
-        let Ok(cp_digest) = ExecDigest::parse(&digest_str) else { continue };
-        let Some(manifest_bytes) = core.store.blob(cp_digest.hex())? else { continue };
-        if ExecDigest::of(&manifest_bytes) != cp_digest {
-            continue;
-        }
-        let Ok(cp) = serde_json::from_slice::<Checkpoint>(&manifest_bytes) else { continue };
-        if cp.lineage != lineage {
-            continue;
-        }
-        // Only use a checkpoint whose tip is `head` or whose bundle refs carry `head`.
-        if cp.tip != *head && !cp.bundle.refs.values().any(|oid| oid == head) {
-            continue;
-        }
-        let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else { continue };
-        if ExecDigest::of(&bundle_bytes) != cp.bundle.digest {
-            continue;
-        }
-        let base = build_base.clone().or_else(|| Some(cp.base.as_str().to_string()));
-        return Ok(VerifiedBundle { repo, base, bundle: cp.bundle, bytes: bundle_bytes });
-    }
 
-    // 2. Fallback: an admitted result's ReturnBundle for a run on this docket
-    //    whose refs name `head`.
     let result_bundles: Vec<String> = {
         let mut st = c.prepare(
             "SELECT er.bundle FROM exec_results er
@@ -541,62 +517,144 @@ fn load_verified_bundle(core: &crate::hub::Core, docket: &str, lineage: &str, he
         )?;
         st.query_map([docket], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
-    for bundle_json in result_bundles {
-        let Ok(rb) = serde_json::from_str::<ReturnBundle>(&bundle_json) else { continue };
-        if !rb.refs.values().any(|oid| oid == head) {
-            continue;
-        }
-        let Some(bundle_bytes) = core.store.blob(rb.digest.hex())? else { continue };
-        if ExecDigest::of(&bundle_bytes) != rb.digest {
-            continue;
-        }
-        let base = build_base.clone().or_else(|| Some(rb.base.as_str().to_string()));
-        return Ok(VerifiedBundle { repo, base, bundle: rb, bytes: bundle_bytes });
-    }
 
-    bail!("no verified bundle for {lineage} at {head}")
+    Ok(BundleCandidates { repo, build_base, cp_digests, result_bundles, readers: core.store.readers() })
+}
+
+/// Read blob bytes off the hub lock via `Store::readers()` when backed by a
+/// file, falling back to reading raw bytes under the lock only for in-memory
+/// test stores (never hashing under the lock, r1-S4). M4-C can swap in a
+/// chunked blob reader here once >25 MiB chunked storage lands.
+fn read_blob_off_lock(shared: &Shared, readers: &crate::store::Readers, hex: &str) -> Result<Option<Vec<u8>>> {
+    if let Some(got) = readers.read(|c| Ok(c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [hex], |r| r.get::<_, Vec<u8>>(0)).optional()?))? {
+        return Ok(got);
+    }
+    shared.lock().store.blob(hex)
+}
+
+/// Load and SHA-256-verify the lineage's bundle off the hub lock (r1-S4).
+///
+/// 1. Checks `exec_checkpoints` (`state = 'verified'`) first.
+/// 2. Falls back to an admitted `exec_results.bundle`: integrity rests on the
+///    commit id (`head`, checked against the bundle's objects and `rev-parse
+///    HEAD` in the scratch clone), not on the bundle's source (r1-N4).
+async fn load_verified_bundle_off_lock(shared: Shared, candidates: BundleCandidates, lineage: String, head: GitOid) -> Result<VerifiedBundle> {
+    tokio::task::spawn_blocking(move || {
+        for digest_str in &candidates.cp_digests {
+            let Ok(cp_digest) = ExecDigest::parse(digest_str) else { continue };
+            let Some(manifest_bytes) = read_blob_off_lock(&shared, &candidates.readers, cp_digest.hex())? else { continue };
+            if ExecDigest::of(&manifest_bytes) != cp_digest {
+                continue;
+            }
+            let Ok(cp) = serde_json::from_slice::<Checkpoint>(&manifest_bytes) else { continue };
+            if cp.lineage != lineage {
+                continue;
+            }
+            if cp.tip != head && !cp.bundle.refs.values().any(|oid| *oid == head) {
+                continue;
+            }
+            let Some(bundle_bytes) = read_blob_off_lock(&shared, &candidates.readers, cp.bundle.digest.hex())? else { continue };
+            if ExecDigest::of(&bundle_bytes) != cp.bundle.digest {
+                continue;
+            }
+            let base = candidates.build_base.clone().or_else(|| Some(cp.base.as_str().to_string()));
+            return Ok(VerifiedBundle { repo: candidates.repo, base, bundle: cp.bundle, bytes: bundle_bytes });
+        }
+
+        // Fallback: admitted result ReturnBundle. Integrity rests on the commit id
+        // (`head`), verified by git object hash and `rev-parse HEAD`, not on the
+        // bundle's source (r1-N4).
+        for bundle_json in &candidates.result_bundles {
+            let Ok(rb) = serde_json::from_str::<ReturnBundle>(bundle_json) else { continue };
+            if !rb.refs.values().any(|oid| *oid == head) {
+                continue;
+            }
+            let Some(bundle_bytes) = read_blob_off_lock(&shared, &candidates.readers, rb.digest.hex())? else { continue };
+            if ExecDigest::of(&bundle_bytes) != rb.digest {
+                continue;
+            }
+            let base = candidates.build_base.clone().or_else(|| Some(rb.base.as_str().to_string()));
+            return Ok(VerifiedBundle { repo: candidates.repo, base, bundle: rb, bytes: bundle_bytes });
+        }
+
+        bail!("no verified bundle for {lineage} at {head}")
+    })
+    .await?
 }
 
 fn safe_path_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
 }
 
-/// Best-effort cleanup of `<WH_STATE>/checks/<docket>` if `repeat_with` is
-/// dropped/cancelled mid-run.
-struct RepeatScratchGuard(Option<PathBuf>);
-
-impl RepeatScratchGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
+/// Unconditionally deletes the repeat's scratch clone directory on drop (r1-N2, r1-N3).
+struct RepeatScratchGuard(PathBuf);
 
 impl Drop for RepeatScratchGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take()
-            && std::fs::symlink_metadata(&p).is_ok()
-        {
-            let _ = std::fs::remove_dir_all(&p);
+        if std::fs::symlink_metadata(&self.0).is_ok() {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 }
 
-/// Remove a repeat scratch worktree and its temporary ref under the clone lock.
-async fn cleanup_repeat_worktree(clone: &Path, wt: &Path, refname: &str) {
-    let wt_s = wt.to_string_lossy().into_owned();
-    let _ = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "worktree", "remove", "--force", &wt_s]).await;
-    if std::fs::symlink_metadata(wt).is_ok() {
-        let _ = std::fs::remove_dir_all(wt);
+/// Run git for `repeat` with `SAFE_GIT` flags, inert attributes/filters, and
+/// no global/system config (r1-N3).
+async fn repeat_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("git");
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
     }
-    let _ = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "update-ref", "-d", refname]).await;
+    cmd.args(crate::review::rounds::SAFE_GIT)
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "advice.detachedHead=false",
+        ])
+        .args(args)
+        .env("PATH", crate::review::github::command_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env_remove("CDPATH")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+        cmd.env_remove(v);
+    }
+    let child = cmd.spawn().context("running git for repeat")?;
+    let out =
+        tokio::time::timeout(Duration::from_secs(300), child.wait_with_output()).await.map_err(|_| anyhow!("git {} timed out", args.first().copied().unwrap_or_default()))??;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("{}", if err.is_empty() { format!("git exited with {}", out.status) } else { crate::runtime::redact_secrets(&err) });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Repeat a lineage's checks on the control plane (§26.7): fetch the lineage's
-/// latest verified bundle into a scratch worktree of the control plane's own
-/// clone (`<WH_STATE>/checks/<docket>`), check out `head`, run `checks::run`
-/// behind `checks::walled`, and remove the scratch worktree. Writes witnessed
-/// `check` entries that `passed_at` reads.
+/// Repeat a lineage's checks on the control plane (§26.7, r1-N3): clone the
+/// control plane's checkout into an isolated `git clone --shared` scratch repo
+/// at `<WH_STATE>/checks/<docket>`, fetch the lineage's verified bundle into
+/// that scratch repo, check out `head` by id, run `checks::run` behind
+/// `checks::walled`, and remove the scratch repo. Writes witnessed `check`
+/// entries that `passed_at` reads.
 pub async fn repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) -> Result<Vec<Value>> {
+    repeat_with_optional_run(shared, docket, lineage, head, None).await
+}
+
+async fn repeat_with_optional_run(shared: &Shared, docket: &str, lineage: &str, head: &str, run_id: Option<String>) -> Result<Vec<Value>> {
     let head = GitOid::parse(head).map_err(|e| anyhow!("invalid head for repeat: {e}"))?;
     let cfg = crate::build::config(shared)?;
     let repo = {
@@ -608,11 +666,12 @@ pub async fn repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) ->
             .ok_or_else(|| anyhow!("no lineage {lineage}"))?
     };
     let r = cfg.repos.get(&repo).ok_or_else(|| anyhow!("{repo} isn't configured in build.lua"))?;
-    repeat_with(shared, docket, lineage, &head, &r.checkout, &r.checks, &cfg.path_dirs, &crate::paths::state_dir()).await
+    repeat_with_run(shared, docket, lineage, &head, &r.checkout, &r.checks, &cfg.path_dirs, &crate::paths::state_dir(), run_id).await
 }
 
 /// Testable core of [`repeat`], taking the control plane's clone, check specs,
 /// PATH directories and state directory explicitly.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub async fn repeat_with(
     shared: &Shared,
@@ -624,8 +683,23 @@ pub async fn repeat_with(
     path_dirs: &[String],
     state_dir: &Path,
 ) -> Result<Vec<Value>> {
+    repeat_with_run(shared, docket, lineage, head, clone, specs, path_dirs, state_dir, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn repeat_with_run(
+    shared: &Shared,
+    docket: &str,
+    lineage: &str,
+    head: &GitOid,
+    clone: &Path,
+    specs: &[CheckSpec],
+    path_dirs: &[String],
+    state_dir: &Path,
+    caller_run: Option<String>,
+) -> Result<Vec<Value>> {
     if !safe_path_component(docket) {
-        bail!("invalid docket name for checks worktree: {docket:?}");
+        bail!("invalid docket name for checks scratch repo: {docket:?}");
     }
     if specs.is_empty() {
         bail!("no checks configured to repeat for {docket}");
@@ -633,9 +707,27 @@ pub async fn repeat_with(
     if !clone.is_dir() {
         bail!("the control plane's clone at {} doesn't exist", clone.display());
     }
-    let (vb, why, reported_passed) = {
+
+    // Reserve RUNNING only if the caller (`spawn_repeat`) did not already register it (r1-S7).
+    let (run, _running) = match caller_run {
+        Some(r) => (r, None),
+        None => {
+            let r = run_name(docket);
+            {
+                let mut going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+                if going.contains_key(docket) {
+                    bail!("checks are already running for {docket}");
+                }
+                going.insert(docket.to_string(), r.clone());
+            }
+            (r, Some(RunningGuard(docket.to_string())))
+        }
+    };
+
+    // Brief lock: metadata only; blob read and SHA-256 verification happen off the lock (r1-S4).
+    let (candidates, why, reported_passed) = {
         let core = shared.lock();
-        let vb = load_verified_bundle(&core, docket, lineage, head)?;
+        let candidates = collect_bundle_candidates(&core, docket, lineage, head)?;
         let entries: Vec<Entry> = core.store.entries(docket)?.iter().filter_map(|s| s.entry().ok()).collect();
         let reports = latest_reports(&entries, head.as_str());
         let mut passed = BTreeMap::new();
@@ -651,23 +743,10 @@ pub async fn repeat_with(
             Some(label) => format!("repeat of {label}'s report"),
             None => "repeat".into(),
         };
-        (vb, why, passed)
+        (candidates, why, passed)
     };
+    let vb = load_verified_bundle_off_lock(shared.clone(), candidates, lineage.to_string(), head.clone()).await?;
 
-    let run = run_name(docket);
-    {
-        let mut going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if going.contains_key(docket) {
-            bail!("checks are already running for {docket}");
-        }
-        going.insert(docket.to_string(), run.clone());
-    }
-    let _running = RunningGuard(docket.to_string());
-
-    let checks_root = state_dir.join("checks");
-    std::fs::create_dir_all(&checks_root).with_context(|| format!("making {}", checks_root.display()))?;
-    let wt = checks_root.join(docket);
-    let refname = format!("refs/wh/checks/{docket}");
     let src_ref = vb
         .bundle
         .refs
@@ -675,90 +754,67 @@ pub async fn repeat_with(
         .find_map(|(r, oid)| (oid == head).then(|| r.clone()))
         .or_else(|| vb.bundle.refs.keys().next().cloned())
         .ok_or_else(|| anyhow!("the verified bundle for {lineage} has no refs"))?;
-
-    let lock = repeat_clone_lock(clone);
-    let mut wt_guard = RepeatScratchGuard(Some(wt.clone()));
-    {
-        let _held = lock.lock().await;
-        let bundle_file = checks_root.join(format!(".bundle-{docket}-{}.bundle", crate::control::store::new_id().hex()));
-        std::fs::write(&bundle_file, &vb.bytes).with_context(|| format!("writing {}", bundle_file.display()))?;
-        let bundle_s = bundle_file.to_string_lossy().into_owned();
-        let refspec = format!("+{src_ref}:{refname}");
-        let fetch_res = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle_s, &refspec]).await;
-        let _ = std::fs::remove_file(&bundle_file);
-        fetch_res.with_context(|| format!("fetching verified bundle for {lineage}"))?;
-
-        let commit_spec = format!("{}^{{commit}}", head.as_str());
-        git(clone, &["cat-file", "-e", &commit_spec]).await.with_context(|| format!("commit {head} not in verified bundle for {lineage}"))?;
-
-        if std::fs::symlink_metadata(&wt).is_ok() {
-            cleanup_repeat_worktree(clone, &wt, &refname).await;
-            // Re-fetch ref isn't needed for detached checkout of `head`, which is already in the object store.
-        }
-        let wt_s = wt.to_string_lossy().into_owned();
-        let add_res = git(
-            clone,
-            &[
-                "-c",
-                "maintenance.auto=false",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "worktree.useRelativePaths=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "advice.detachedHead=false",
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                &wt_s,
-                head.as_str(),
-            ],
-        )
-        .await;
-        if let Err(e) = add_res {
-            cleanup_repeat_worktree(clone, &wt, &refname).await;
-            wt_guard.disarm();
-            return Err(e).context("creating repeat scratch worktree");
-        }
-        let got_head = git(&wt, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
-        if got_head.as_deref().ok() != Some(head.as_str()) {
-            cleanup_repeat_worktree(clone, &wt, &refname).await;
-            wt_guard.disarm();
-            bail!("repeat scratch worktree checked out {:?}, expected {head}", got_head);
-        }
+    if src_ref.is_empty() || src_ref.starts_with('-') || src_ref.contains([':', '\0', '\n', '\r']) {
+        bail!("invalid bundle ref {src_ref:?} for {lineage}");
     }
 
-    let target = Target { repo: vb.repo, dir: wt.clone(), base: vb.base, specs: specs.to_vec(), path: path_dirs.to_vec() };
+    let checks_root = state_dir.join("checks");
+    std::fs::create_dir_all(&checks_root).with_context(|| format!("making {}", checks_root.display()))?;
+    let scratch = checks_root.join(docket);
+    if std::fs::symlink_metadata(&scratch).is_ok() {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    let _scratch_guard = RepeatScratchGuard(scratch.clone());
+
+    // Isolated `git clone --shared --no-checkout` of the publisher's clone (r1-N3):
+    // has its own `.git/config` and never shares config with the publisher's clone.
+    let clone_s = clone.to_string_lossy().into_owned();
+    let scratch_s = scratch.to_string_lossy().into_owned();
+    repeat_git(None, &["clone", "--quiet", "--shared", "--no-checkout", "--", &clone_s, &scratch_s]).await.context("cloning scratch repo for repeat")?;
+
+    let bundle_file = checks_root.join(format!(".bundle-{docket}-{}.bundle", crate::control::store::new_id().hex()));
+    std::fs::write(&bundle_file, &vb.bytes).with_context(|| format!("writing {}", bundle_file.display()))?;
+    let bundle_s = bundle_file.to_string_lossy().into_owned();
+    let refname = format!("refs/wh/checks/{docket}");
+    let refspec = format!("+{src_ref}:{refname}");
+    let fetch_res = repeat_git(Some(&scratch), &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", &bundle_s, &refspec]).await;
+    let _ = std::fs::remove_file(&bundle_file);
+    fetch_res.with_context(|| format!("fetching verified bundle for {lineage}"))?;
+
+    let commit_spec = format!("{}^{{commit}}", head.as_str());
+    repeat_git(Some(&scratch), &["cat-file", "-e", &commit_spec]).await.with_context(|| format!("commit {head} not in verified bundle for {lineage}"))?;
+    repeat_git(Some(&scratch), &["checkout", "--quiet", "--detach", head.as_str()]).await.context("checking out head in repeat scratch repo")?;
+
+    let got_head = repeat_git(Some(&scratch), &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string())?;
+    if got_head != head.as_str() {
+        bail!("repeat scratch repo checked out {got_head}, expected {head}");
+    }
+
+    let target = Target { repo: vb.repo, dir: scratch.clone(), base: vb.base, specs: specs.to_vec(), path: path_dirs.to_vec() };
     let out = run_inner(shared, docket, &target, &run, &why, Some(&reported_passed)).await;
 
-    {
-        let _held = lock.lock().await;
-        cleanup_repeat_worktree(clone, &wt, &refname).await;
-        wt_guard.disarm();
-    }
-
+    drop(_scratch_guard);
     shared.lock().build.check_now.notify_one();
     out
 }
 
-/// Start [`repeat`] in the background; returns the run name if started, or the
-/// name of an already-running check for `docket`.
+/// Start [`repeat`] in the background; matches [`spawn`]'s contract (r1-S7):
+/// marks `RUNNING` before returning, returns the existing run name if already
+/// running, and passes that exact run name into `repeat` and `check-error`.
 #[allow(dead_code)] // M4-E calls it to trigger background repeats from Build's loop.
 pub fn spawn_repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) -> String {
+    let run = run_name(docket);
     {
-        let going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = going.get(docket) {
             return r.clone();
         }
+        going.insert(docket.to_string(), run.clone());
     }
-    let (s, d, l, h) = (shared.clone(), docket.to_string(), lineage.to_string(), head.to_string());
-    let run = run_name(docket);
-    let r = run.clone();
+    let (s, d, l, h, r) = (shared.clone(), docket.to_string(), lineage.to_string(), head.to_string(), run.clone());
     tokio::spawn(async move {
-        if let Err(e) = repeat(&s, &d, &l, &h).await {
+        let _guard = RunningGuard(d.clone());
+        if let Err(e) = repeat_with_optional_run(&s, &d, &l, &h, Some(r.clone())).await {
             say!("checks: repeat {d} ({l}): {e:#}");
             let mut core = s.lock();
             let _ = core.append(&d, "observed", &Who::Hub, Some(format!("The repeated checks didn't run: {e:#}")), json!({ "what": "check-error", "run": r }));
