@@ -239,6 +239,7 @@ fn accept(
             origin_worker: placing.origin_worker,
         },
     )?;
+    super::lineages::ensure_in_tx(c, &sub.spec.workspace, &docket, run_id, &at)?;
     let row = cs::run(c, run_id)?.ok_or_else(|| anyhow!("run {run_id} wasn't kept"))?;
     let body = answer(&row, sub.request_id)?;
     c.execute(

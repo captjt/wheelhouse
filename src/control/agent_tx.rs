@@ -127,7 +127,7 @@ pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
                 let (outcome, why) = match (end.why, run.desired) {
                     (ReasonCode::ExecFailed, _) => (Outcome::Failed, ReasonCode::ExecFailed),
                     (_, Desired::Cancel) => (Outcome::Canceled, ReasonCode::CanceledByOwner),
-                    (why, Desired::Run) => (Outcome::Exited, why),
+                    (why, Desired::Run) => super::results::resolve_outcome(tx.conn(), &run, a.attempt_ref(), Outcome::Exited, why)?,
                 };
                 let receipt = if end.no_receipt { None } else { receipt(tx, s, &run, &a, &b, outcome, why, end.receipts)? };
                 let fx = Effects { end: Some(End { receipt, ..End::new(outcome, why) }), release: Some(release), ..Default::default() };
@@ -433,6 +433,22 @@ fn receipt(
     let stream = format!("attempt:{}", a.attempt_ref());
     let through: i64 =
         c.query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", rusqlite::params![cs::worker_principal(worker), stream], |r| r.get(0)).unwrap_or(0);
+    let workspace = match a.workspace_key.as_deref() {
+        Some(k) if k.contains(":isolated:") || k.contains(":blind:") => {
+            if matches!(reason, ReasonCode::NewSession | ReasonCode::Left | ReasonCode::JoinedElsewhere) {
+                WorkspaceDisposition::Retained
+            } else {
+                WorkspaceDisposition::Released
+            }
+        }
+        _ => WorkspaceDisposition::Kept,
+    };
+    let outputs: Vec<crate::execution::ids::Digest> = c
+        .prepare("SELECT digest FROM exec_checkpoints WHERE run_id = ?1 AND n = ?2 ORDER BY at")?
+        .query_map(rusqlite::params![a.run_id.hex(), a.n], |row| row.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .filter_map(|d| crate::execution::ids::Digest::parse(&d).ok())
+        .collect();
     let r = |class| Receipt {
         v: 1,
         class,
@@ -447,8 +463,8 @@ fn receipt(
         reason,
         exit: None,
         events_through: through as u64,
-        workspace: WorkspaceDisposition::Kept,
-        outputs: Vec::new(),
+        workspace,
+        outputs: outputs.clone(),
         at: crate::time::now_ms(),
     };
     Ok(match a.kind {

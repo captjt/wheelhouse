@@ -544,6 +544,18 @@ fn load_key(path: &Path) -> Result<Key> {
     }
 }
 
+/// One row of `wj_results` (§26.6, M4r1-S16): durable result version tracking
+/// so a version number never changes content across a worker crash/restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultRecord {
+    pub control: ControlId,
+    pub attempt: AttemptRef,
+    pub name: String,
+    pub version: u32,
+    pub digest: String,
+    pub sent: bool,
+}
+
 /// One journal transaction's operations.
 pub struct Tx<'a> {
     tx: rusqlite::Transaction<'a>,
@@ -1081,6 +1093,55 @@ impl Tx<'_> {
             params![control.hex(), name, next + 1],
         )?;
         Ok(WireEvent { stream: stream.clone(), seq: next as u64, event, lane, digest, bytes })
+    }
+
+    // ---- results (`wj_results`, §26.6, M4r1-S16) ----
+
+    /// Every journaled version of result `name` for `(control, attempt)`, in version order.
+    pub fn result_versions(&self, control: ControlId, attempt: AttemptRef, name: &str) -> Result<Vec<ResultRecord>> {
+        let mut st = self.tx.prepare("SELECT version, digest, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 ORDER BY version")?;
+        let rows = st.query_map(params![control.hex(), attempt.run.hex(), attempt.n, name], |r| {
+            Ok(ResultRecord { control, attempt, name: name.to_string(), version: r.get::<_, u32>(0)?, digest: r.get::<_, String>(1)?, sent: r.get::<_, i64>(2)? != 0 })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record or look up a result snapshot by its combined `digest` (§26.6):
+    /// - If `digest` already has a row for `(control, attempt, name)`, returns
+    ///   `(existing_version, already_sent)` so content keeps its version after a crash.
+    /// - Otherwise allocates `max(version) + 1` (starting at 1), inserts with `sent = 0`,
+    ///   and returns `(new_version, false)`.
+    pub fn record_result(&self, control: ControlId, attempt: AttemptRef, name: &str, digest: &str) -> Result<(u32, bool)> {
+        let existing: Option<(u32, i64)> = self
+            .tx
+            .query_row(
+                "SELECT version, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 AND digest = ?5 ORDER BY version LIMIT 1",
+                params![control.hex(), attempt.run.hex(), attempt.n, name, digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ver, sent)) = existing {
+            return Ok((ver, sent != 0));
+        }
+        let next: u32 = self.tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4",
+            params![control.hex(), attempt.run.hex(), attempt.n, name],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![control.hex(), attempt.run.hex(), attempt.n, name, next, digest],
+        )?;
+        Ok((next, false))
+    }
+
+    /// Mark `(control, attempt, name, version)` as sent after journaling `ResultReady`.
+    pub fn mark_result_sent(&self, control: ControlId, attempt: AttemptRef, name: &str, version: u32) -> Result<()> {
+        self.tx.execute(
+            "UPDATE wj_results SET sent = 1 WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 AND version = ?5",
+            params![control.hex(), attempt.run.hex(), attempt.n, name, version],
+        )?;
+        Ok(())
     }
 }
 

@@ -1,0 +1,496 @@
+//! Control-plane checkpoint admission, verification and blob GC
+//! (docs/fleet-v2.md §26.5, §29.4, M4r1-B5, M4r1-S6, r2-N4).
+//!
+//! - [`take`] admits `EventBody::CheckpointReady` into `exec_checkpoints` as
+//!   `pending`.
+//! - [`verify`] runs off the hub lock: checks every blob's presence, digest
+//!   and size; fetches the bundle into the control plane's own clone and checks
+//!   `tip` descends from `base`; checks out a scratch worktree at `tip`,
+//!   applies the tar, deletions and exclusions, and recomputes §26.5's
+//!   `tree_digest`. Under the lock, marks `verified` and advances
+//!   `exec_lineages.checkpoint` only for the current generation and a creator
+//!   that is `last_writer` or has a higher `lineage_seq`.
+//! - [`pinned_blobs`] and [`gc_blobs`] ensure blob GC always preserves every
+//!   lineage's current checkpoint manifest and its referenced blobs (r1-S2).
+
+use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use super::admit::Disposition;
+use super::bundles::{self, Settings};
+use super::store as cs;
+use crate::execution::codes::ReasonCode;
+use crate::execution::ids::{AttemptRef, Digest, GitOid, RunId, WorkerId};
+use crate::execution::workspace::{CHECKPOINT_VERSION, Checkpoint};
+use crate::hub::Shared;
+use crate::store::Tx;
+
+/// Outcome of [`verify`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    /// Verified; `pointer_moved` is true when `exec_lineages.checkpoint` moved to it.
+    Verified { pointer_moved: bool },
+    /// Refused with its reason (`checkpoint_incomplete` or `checkpoint_mismatch`).
+    Refused(ReasonCode),
+    /// No such checkpoint row (or already settled).
+    Skipped,
+}
+
+/// Admit `EventBody::CheckpointReady { checkpoint }` in `admit::batch`'s
+/// transaction (§26.5, §28.1). Inserts a `pending` row in `exec_checkpoints`.
+pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Digest, at: &str) -> Result<(Disposition, Option<ReasonCode>)> {
+    let c = tx.conn();
+    let Some(a) = cs::attempt(c, attempt)? else {
+        return Ok((Disposition::Refused, Some(ReasonCode::Other)));
+    };
+    if a.worker_id != Some(worker) {
+        return Ok((Disposition::Refused, Some(ReasonCode::IdentityConflict)));
+    }
+    let Some(raw) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+        return Ok((Disposition::Refused, Some(ReasonCode::CheckpointIncomplete)));
+    };
+    if Digest::of(&raw) != *digest {
+        return Ok((Disposition::Refused, Some(ReasonCode::CheckpointIncomplete)));
+    }
+    let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw) else {
+        return Ok((Disposition::Refused, Some(ReasonCode::CheckpointIncomplete)));
+    };
+    if cp.v != CHECKPOINT_VERSION || cp.creator != attempt || cp.worker != worker {
+        return Ok((Disposition::Refused, Some(ReasonCode::IdentityConflict)));
+    }
+    // Lineage must exist.
+    let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_lineages WHERE lineage = ?1)", [&cp.lineage], |r| r.get(0))?;
+    if !exists {
+        return Ok((Disposition::Refused, Some(ReasonCode::Other)));
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, reason, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10)",
+        params![
+            digest.as_str(),
+            cp.lineage,
+            cp.generation,
+            attempt.run.hex(),
+            attempt.n,
+            worker.hex(),
+            cp.tip.as_str(),
+            cp.tree.as_str(),
+            cp.files.as_ref().map(Digest::as_str),
+            at,
+        ],
+    )?;
+    Ok((Disposition::Admitted, None))
+}
+
+/// Verify a `pending` checkpoint off the hub lock (§26.5, M4r1-S6).
+pub async fn verify(shared: &Shared, digest: &Digest) -> Result<VerifyOutcome> {
+    let settings = bundles::current_settings();
+    verify_with(shared, &settings, digest).await
+}
+
+/// `verify` with explicit clone [`Settings`].
+pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) -> Result<VerifyOutcome> {
+    // Step 1: read checkpoint row and all referenced blobs under the lock.
+    let loaded = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let state: Option<String> = c.query_row("SELECT state FROM exec_checkpoints WHERE digest = ?1", [digest.as_str()], |r| r.get(0)).optional()?;
+        match state.as_deref() {
+            Some("pending") => {}
+            _ => return Ok(VerifyOutcome::Skipped),
+        }
+        let Some(cp_bytes) = core.store.blob(digest.hex())? else {
+            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        };
+        if Digest::of(&cp_bytes) != *digest {
+            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        }
+        let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
+            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        };
+        let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else {
+            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        };
+        if bundle_bytes.len() as u64 != cp.bundle.bytes || Digest::of(&bundle_bytes) != cp.bundle.digest {
+            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        }
+        let tar_bytes = match &cp.files {
+            Some(fd) => {
+                let Some(b) = core.store.blob(fd.hex())? else {
+                    return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+                };
+                if Digest::of(&b) != *fd {
+                    return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        (cp, bundle_bytes, tar_bytes)
+    };
+
+    let (cp, bundle_bytes, tar_bytes) = loaded;
+    let settings = settings.clone();
+    let digest_hex = digest.hex().to_string();
+    let cp_check = cp.clone();
+
+    // Steps 2 & 3: off the lock, verify bundle in control plane's clone and
+    // recompute the restored tree in a scratch worktree.
+    let checked = tokio::task::spawn_blocking(move || verify_git_and_tree(&settings, &digest_hex, &cp_check, &bundle_bytes, tar_bytes.as_deref()))
+        .await
+        .context("checkpoint verify task failed")?;
+
+    if let Err(reason) = checked {
+        return mark_refused(shared, digest, reason);
+    }
+
+    // Step 4: under the lock, mark verified and conditionally move the lineage pointer.
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let pointer_moved = core.store.write(|tx| {
+        let c = tx.conn();
+        c.execute("UPDATE exec_checkpoints SET state = 'verified', reason = NULL WHERE digest = ?1", [digest.as_str()])?;
+        advance_pointer(c, &cp, digest, &at)
+    })?;
+    Ok(VerifyOutcome::Verified { pointer_moved })
+}
+
+/// Verify all currently `pending` checkpoints in `exec_checkpoints`.
+pub async fn verify_pending(shared: &Shared) -> Result<Vec<(Digest, VerifyOutcome)>> {
+    let settings = bundles::current_settings();
+    verify_pending_with(shared, &settings).await
+}
+
+/// `verify_pending` with explicit clone [`Settings`].
+pub async fn verify_pending_with(shared: &Shared, settings: &Settings) -> Result<Vec<(Digest, VerifyOutcome)>> {
+    let pending: Vec<Digest> = {
+        let core = shared.lock();
+        let mut st = core.store.conn().prepare("SELECT digest FROM exec_checkpoints WHERE state = 'pending' ORDER BY at, digest")?;
+        let raw: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        raw.into_iter().filter_map(|s| Digest::parse(&s).ok()).collect()
+    };
+    let mut out = Vec::new();
+    for d in pending {
+        let res = verify_with(shared, settings, &d).await?;
+        out.push((d, res));
+    }
+    Ok(out)
+}
+
+fn mark_refused(shared: &Shared, digest: &Digest, reason: ReasonCode) -> Result<VerifyOutcome> {
+    let mut core = shared.lock();
+    core.store.write(|tx| {
+        tx.conn().execute("UPDATE exec_checkpoints SET state = 'refused', reason = ?2 WHERE digest = ?1", params![digest.as_str(), cs::word(&reason)])?;
+        Ok(())
+    })?;
+    Ok(VerifyOutcome::Refused(reason))
+}
+
+/// Off-lock verification: fetch bundle into control-plane clone, verify tip &
+/// ancestry, apply tar/deletes/exclusions in a scratch worktree, recompute tree.
+fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, bundle_bytes: &[u8], tar_bytes: Option<&[u8]>) -> std::result::Result<(), ReasonCode> {
+    let Some(clone) = settings.resolve_clone(&cp.repo) else {
+        say!("checkpoints: no control-plane clone for {} to verify {digest_hex}", cp.repo);
+        return Err(ReasonCode::CheckpointIncomplete);
+    };
+    let lock = bundles::clone_lock(&clone);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let tmp_dir = std::env::temp_dir().join(format!("wh-cp-verify-{}-{}", &digest_hex[..12.min(digest_hex.len())], cs::new_id().hex()));
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return Err(ReasonCode::CheckpointIncomplete);
+    }
+    let bundle_file = tmp_dir.join("cp.bundle");
+    if std::fs::write(&bundle_file, bundle_bytes).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointIncomplete);
+    }
+
+    let Some((src_ref, _)) = cp.bundle.refs.iter().next() else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointIncomplete);
+    };
+    let target_ref = format!("refs/wh/checkpoints/{digest_hex}");
+    let refspec = format!("+{src_ref}:{target_ref}");
+    let bundle_str = bundle_file.to_string_lossy().into_owned();
+
+    // `git fetch <bundle>` verifies the bundle against the clone's objects.
+    if let Err(e) = bundles::run_git(&settings.git, &settings.env, &clone, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle_str, &refspec]) {
+        say!("checkpoints: bundle fetch failed for {digest_hex}: {e:#}");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointIncomplete);
+    }
+
+    // Verify fetched ref equals `cp.tip` and descends from `cp.base`.
+    let got_tip = bundles::run_git(&settings.git, &settings.env, &clone, &["rev-parse", &target_ref]).map(|s| s.trim().to_string()).unwrap_or_default();
+    if got_tip != cp.tip.as_str() {
+        say!("checkpoints: bundle tip {got_tip} != manifest tip {} for {digest_hex}", cp.tip);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointMismatch);
+    }
+    if bundles::run_git(&settings.git, &settings.env, &clone, &["merge-base", "--is-ancestor", cp.base.as_str(), cp.tip.as_str()]).is_err() {
+        say!("checkpoints: tip {} does not descend from base {} for {digest_hex}", cp.tip, cp.base);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointMismatch);
+    }
+
+    // Scratch worktree at `cp.tip` to recompute tree digest (§26.5 step 3).
+    let wt: PathBuf = tmp_dir.join("wt");
+    let wt_str = wt.to_string_lossy().into_owned();
+    let add = ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &wt_str, cp.tip.as_str()];
+    if let Err(e) = bundles::run_git(&settings.git, &settings.env, &clone, &add) {
+        say!("checkpoints: scratch worktree failed for {digest_hex}: {e:#}");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ReasonCode::CheckpointIncomplete);
+    }
+
+    let verified = crate::worker::checkpoint::apply_and_verify(&wt, cp, tar_bytes);
+
+    // Clean up scratch worktree before returning.
+    let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    match verified {
+        Ok(_) => Ok(()),
+        Err(refusal) => {
+            say!("checkpoints: tree verification failed for {digest_hex}: {}", refusal.detail);
+            Err(refusal.reason)
+        }
+    }
+}
+
+/// §26.5 pointer rule (M4r1-B5, r2-N4): move `exec_lineages.checkpoint` only if:
+/// - `cp.generation == lineage.generation`, AND
+/// - `cp.creator` is `last_writer` OR its `exec_attempts.lineage_seq` is
+///   strictly greater than the current pointer's creator's `lineage_seq` (and
+///   not older than `last_writer`'s `lineage_seq`).
+fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str) -> Result<bool> {
+    type LinRow = (u32, Option<String>, Option<String>, Option<u32>);
+    let Some((gen_now, cur_cp, lw_run, lw_n)): Option<LinRow> = c
+        .query_row("SELECT generation, checkpoint, last_writer_run, last_writer_n FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if cp.generation != gen_now {
+        return Ok(false);
+    }
+    let last_writer = match (lw_run.as_deref(), lw_n) {
+        (Some(r), Some(n)) => RunId::parse(r).ok().map(|run| AttemptRef { run, n }),
+        _ => None,
+    };
+    let is_last_writer = last_writer == Some(cp.creator);
+    let creator_seq = attempt_lineage_seq(c, cp.creator)?;
+    let last_writer_seq = match last_writer {
+        Some(lw) => attempt_lineage_seq(c, lw)?,
+        None => None,
+    };
+    let cur_seq = match cur_cp.as_deref() {
+        Some(cur_d) => {
+            let cur_creator: Option<(String, u32)> = c.query_row("SELECT run_id, n FROM exec_checkpoints WHERE digest = ?1", [cur_d], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match cur_creator {
+                Some((r, n)) => match RunId::parse(&r).ok() {
+                    Some(run) => attempt_lineage_seq(c, AttemptRef { run, n })?,
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        None => None,
+    };
+
+    let should_move = if is_last_writer {
+        // Same creator can update pointer with a newer checkpoint (e.g. re-cut).
+        creator_seq.is_none() || cur_seq.is_none() || creator_seq >= cur_seq
+    } else {
+        // Strictly higher `lineage_seq` than current pointer AND not behind `last_writer`.
+        match (creator_seq, cur_seq, last_writer_seq) {
+            (Some(cs), Some(ps), Some(lws)) => cs > ps && cs >= lws,
+            (Some(cs), Some(ps), None) => cs > ps,
+            (Some(cs), None, Some(lws)) => cs >= lws,
+            (Some(_), None, None) => true,
+            _ => false,
+        }
+    };
+    if !should_move {
+        return Ok(false);
+    }
+    c.execute("UPDATE exec_lineages SET checkpoint = ?2, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1", params![cp.lineage, digest.as_str(), at])?;
+    Ok(true)
+}
+
+fn attempt_lineage_seq(c: &Connection, a: AttemptRef) -> Result<Option<u64>> {
+    let v: Option<Option<i64>> = c.query_row("SELECT lineage_seq FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run.hex(), a.n], |r| r.get(0)).optional()?;
+    Ok(v.flatten().map(|n| n.max(0) as u64))
+}
+
+/// Every blob digest (bare lowercase hex) that must be kept by blob GC:
+/// - every lineage's current `exec_lineages.checkpoint` manifest and its
+///   `bundle` and `files` blobs (M4-A Round 4 / r1-S2);
+/// - every verified/pending checkpoint of non-ended lineages;
+/// - every admitted/late `exec_results` file and bundle blob;
+/// - every `exec_receipts` blob;
+/// - every `staged_images` blob.
+pub fn pinned_blobs(c: &Connection) -> Result<BTreeSet<String>> {
+    let mut keep = BTreeSet::new();
+    let mut add_digest = |s: &str| {
+        if let Ok(d) = Digest::parse(s) {
+            keep.insert(d.hex().to_string());
+        } else {
+            let trimmed = s.trim_start_matches("sha256:").to_ascii_lowercase();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                keep.insert(trimmed);
+            }
+        }
+    };
+
+    // 1. Every lineage's current checkpoint manifest (even on ended lineages while the row exists),
+    //    plus the bundle and files tar referenced inside that manifest.
+    let mut st = c.prepare("SELECT checkpoint FROM exec_lineages WHERE checkpoint IS NOT NULL")?;
+    let lin_cps: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for cp_str in lin_cps {
+        add_digest(&cp_str);
+        if let Ok(d) = Digest::parse(&cp_str)
+            && let Some(raw) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [d.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()?
+            && let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw)
+        {
+            add_digest(cp.bundle.digest.as_str());
+            if let Some(f) = &cp.files {
+                add_digest(f.as_str());
+            }
+        }
+    }
+
+    // 2. Checkpoints of active (non-ended) lineages.
+    let mut st = c.prepare(
+        "SELECT c.digest, c.files FROM exec_checkpoints c JOIN exec_lineages l ON l.lineage = c.lineage
+         WHERE l.state <> 'ended' AND c.state IN ('pending', 'verified')",
+    )?;
+    let cp_rows: Vec<(String, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (d, f) in cp_rows {
+        add_digest(&d);
+        if let Some(f) = f {
+            add_digest(&f);
+        }
+    }
+
+    // 3. Result files and return bundles.
+    let mut st = c.prepare("SELECT files, bundle FROM exec_results")?;
+    let res_rows: Vec<(String, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (files_json, bundle_json) in res_rows {
+        if let Ok(files) = serde_json::from_str::<Vec<crate::execution::wire::FileRef>>(&files_json) {
+            for f in files {
+                add_digest(f.digest.as_str());
+            }
+        }
+        if let Some(bj) = bundle_json
+            && let Ok(b) = serde_json::from_str::<crate::execution::workspace::ReturnBundle>(&bj)
+        {
+            add_digest(b.digest.as_str());
+        }
+    }
+
+    // 4. Receipts and staged images.
+    let mut st = c.prepare("SELECT digest FROM exec_receipts")?;
+    for d in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+        add_digest(&d);
+    }
+    let mut st = c.prepare("SELECT digest FROM staged_images")?;
+    for d in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+        add_digest(&d);
+    }
+
+    Ok(keep)
+}
+
+/// Garbage-collect unreferenced blobs older than `older_than` (RFC 3339),
+/// always preserving [`pinned_blobs`] (including every lineage's current
+/// checkpoint manifest, r1-S2) and any blob referenced by record entries.
+pub fn gc_blobs(c: &Connection, older_than: &str) -> Result<usize> {
+    let mut pinned = pinned_blobs(c)?;
+    // Also preserve blobs referenced by record entries.
+    let mut st = c.prepare("SELECT envelope FROM entries")?;
+    for env_str in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+        if let Ok(env) = serde_json::from_str::<crate::record::Envelope>(&env_str)
+            && let Ok(bytes) = env.payload_bytes()
+            && let Ok(e) = serde_json::from_slice::<crate::record::Entry>(&bytes)
+        {
+            for b in e.blobs {
+                pinned.insert(b.trim_start_matches("sha256:").to_ascii_lowercase());
+            }
+        }
+    }
+    let mut st = c.prepare("SELECT digest FROM blobs WHERE added_at < ?1")?;
+    let old: Vec<String> = st.query_map([older_than], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut removed = 0usize;
+    for hex in old {
+        if !pinned.contains(&hex) {
+            removed += c.execute("DELETE FROM blobs WHERE digest = ?1", [&hex])?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Build a `Checkpoint` manifest for `restore_from_branch` (clean tree at `tip`,
+/// no dirty files, no exclusions) from the control plane's clone off the lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_branch_checkpoint(
+    settings: &Settings,
+    lineage: &str,
+    generation: u32,
+    repo: &str,
+    base: &GitOid,
+    tip: &GitOid,
+    ref_name: &str,
+    creator: AttemptRef,
+    worker: WorkerId,
+    at: &str,
+) -> Result<(Checkpoint, Vec<u8>, Vec<u8>)> {
+    let clone = settings.resolve_clone(repo).ok_or_else(|| anyhow!("control plane has no clone configured for {repo}"))?;
+    let (bundle_bytes, bundle_refs, _) = bundles::cut_bundle(&clone, &settings.git, &settings.env, Some(base), tip, false, ref_name)?;
+    let bundle_digest = Digest::of(&bundle_bytes);
+
+    // Compute tree digest at `tip` using a scratch worktree.
+    let lock = bundles::clone_lock(&clone);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!("wh-branch-cp-{}", cs::new_id().hex()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let wt = tmp_dir.join("wt");
+    let wt_str = wt.to_string_lossy().into_owned();
+    let add = ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "worktree", "add", "--quiet", "--detach", &wt_str, tip.as_str()];
+    let tree = match bundles::run_git(&settings.git, &settings.env, &clone, &add) {
+        Ok(_) => {
+            let t = crate::worker::checkpoint::compute_worktree_tree(&wt);
+            let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            t?
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
+
+    let cp = Checkpoint {
+        v: CHECKPOINT_VERSION,
+        lineage: lineage.to_string(),
+        generation,
+        repo: repo.to_string(),
+        base: base.clone(),
+        tip: tip.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: bundle_digest, bytes: bundle_bytes.len() as u64, base: base.clone(), refs: bundle_refs },
+        dirty: Vec::new(),
+        files: None,
+        excluded: Vec::new(),
+        tree,
+        creator,
+        worker,
+        at: at.to_string(),
+    };
+    let cp_bytes = serde_json::to_vec(&cp)?;
+    Ok((cp, cp_bytes, bundle_bytes))
+}

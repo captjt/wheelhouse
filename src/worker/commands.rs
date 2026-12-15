@@ -15,14 +15,21 @@ use crate::execution::spec::WorkspaceSpec;
 use crate::execution::transition::MAX_SPAWN;
 use crate::execution::wire::{Activate, Bind, Cancel, Command, EventBody, Lane, Offer, Prepare, ReleaseOffer, Settle, Stream, WireCommand, WorkspaceDisposition};
 
+/// Internal `Launch.env` keys stripped by `worker::commands::activate` before
+/// handing the launch to the wrapper: carries M4 result watch specs, docket,
+/// and lineage generation without altering minor-0/minor-1 wire structs.
+pub const ENV_RESULT_SPECS: &str = "__WH_INTERNAL_RESULTS";
+pub const ENV_LINEAGE_GEN: &str = "__WH_INTERNAL_LINEAGE_GEN";
+pub const ENV_DOCKET: &str = "__WH_INTERNAL_DOCKET";
+
 /// What a Prepare's check came to, beyond a refusal.
 enum Prepared {
     /// A Prepare for an offer prepared, or being prepared, already.
     Again,
-    /// A folder, ready now.
-    Folder(String),
-    /// An isolated worktree, made by a task of its own.
-    Git { repo: String, head: crate::execution::ids::GitOid },
+    /// A folder, ready now (with optional inputs to materialize).
+    Folder(String, Vec<crate::execution::wire::InputRef>),
+    /// A Git workspace (isolated, blind, or writable), made by a task of its own.
+    Git(Box<super::workspace::GitPrepareReq>),
 }
 
 impl Worker {
@@ -109,19 +116,12 @@ impl Worker {
                 })?;
                 self.events.notify_waiters();
             }
-            // M4 minor-1 commands: implemented by M4-C and M4-F.
-            Command::Refresh(_) | Command::RunChecks(_) | Command::ReleaseLineage(_) | Command::Finish(_) => {
-                self.tx(|t| {
-                    t.put_command(control, cmd, "rejected")?;
-                    t.event(
-                        control,
-                        &Stream::Principal,
-                        Lane::Control,
-                        &EventBody::CommandRejected { command: cmd.command, reason: ReasonCode::MissingFeature, detail: "this worker doesn't handle minor-1 commands yet".into() },
-                    )
-                })?;
-                self.events.notify_waiters();
-            }
+            // M4 minor-1 commands (§28.1).
+            Command::Refresh(r) => self.refresh(control, cmd, r)?,
+            Command::ReleaseLineage(rl) => self.release_lineage_cmd(control, cmd, rl)?,
+            Command::Finish(f) => self.finish_cmd(control, cmd, f).await?,
+            // M4-F's call site: `worker::checks::run` plugs in here.
+            Command::RunChecks(rc) => self.run_checks(control, cmd, rc)?,
         }
         Ok(())
     }
@@ -190,7 +190,10 @@ impl Worker {
         })?;
         if reserved {
             crate::fault::point("reserve.journal");
-            self.mem(|m| m.spaces.insert(o.offer, (o.workspace.clone(), None)));
+            self.mem(|m| {
+                m.spaces.insert(o.offer, (o.workspace.clone(), None));
+                m.dockets.insert(o.offer, o.docket.clone());
+            });
         }
         self.events.notify_waiters();
         Ok(())
@@ -203,7 +206,11 @@ impl Worker {
     /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
-        let (space, ready) = self.mem(|m| m.spaces.get(&p.offer).map(|s| (Some(s.0.clone()), s.1.is_some())).unwrap_or_default());
+        let (space, ready, docket) = self.mem(|m| {
+            let (sp, rd) = m.spaces.get(&p.offer).map(|s| (Some(s.0.clone()), s.1.is_some())).unwrap_or_default();
+            let d = m.dockets.get(&p.offer).cloned().unwrap_or_default();
+            (sp, rd, d)
+        });
         let making = self.making_now(p.attempt);
         let stream = Stream::Attempt { attempt: p.attempt };
         let prepared = self.tx(|t| {
@@ -231,12 +238,34 @@ impl Worker {
             }
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
-                    t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None, tree: None })?;
-                    Ok(Some(Prepared::Folder(path)))
+                    if let Err(r) = super::workspace::validate_inputs(&p.inputs) {
+                        return failed(r.reason, r.permanent, r.detail);
+                    }
+                    if p.inputs.is_empty() {
+                        t.event(control, &stream, Lane::Run, &EventBody::Prepared { cwd: path.clone(), head: None, tree: None })?;
+                    } else {
+                        t.set_reservation(p.offer, ReservationState::Preparing)?;
+                        t.event(control, &stream, Lane::Run, &EventBody::Preparing { lease_ms: p.lease_ms })?;
+                    }
+                    Ok(Some(Prepared::Folder(path, p.inputs.clone())))
                 }
                 Some(WorkspaceSpec::Folder { path }) => failed(ReasonCode::PrepareFailed, true, format!("{path} isn't a folder on this Mac")),
-                Some(WorkspaceSpec::Git { repo, head, mode, .. }) => match super::workspace::check(p.source.as_ref(), &repo, mode) {
-                    Ok(()) => Ok(Some(Prepared::Git { repo, head })),
+                Some(WorkspaceSpec::Git { repo, base, head, mode, lineage }) => match super::workspace::check(p.source.as_ref(), &repo, mode, &p.inputs, p.checkpoint.as_ref()) {
+                    Ok(()) => Ok(Some(Prepared::Git(Box::new(super::workspace::GitPrepareReq {
+                        control,
+                        offer: p.offer,
+                        attempt: p.attempt,
+                        repo,
+                        base,
+                        head,
+                        mode,
+                        lineage,
+                        source: p.source.clone(),
+                        inputs: p.inputs.clone(),
+                        checkpoint: p.checkpoint.clone(),
+                        lease_ms: p.lease_ms,
+                        docket,
+                    })))),
                     Err(r) => failed(r.reason, r.permanent, r.detail),
                 },
                 None => failed(ReasonCode::OfferExpired, false, "this worker restarted since the offer".into()),
@@ -244,12 +273,50 @@ impl Worker {
         })?;
         match prepared {
             Some(Prepared::Again) => say!("worker: a second Prepare for {} is ignored: it's prepared, or being prepared, already", p.attempt),
-            Some(Prepared::Folder(cwd)) => self.mem(|m| {
+            Some(Prepared::Folder(cwd, inputs)) if inputs.is_empty() => self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&p.offer) {
                     s.1 = Some(cwd);
                 }
             }),
-            Some(Prepared::Git { repo, head }) => self.start_prepare(control, p.offer, p.attempt, repo, head, p.lease_ms),
+            Some(Prepared::Folder(cwd, inputs)) => {
+                let w = self.clone();
+                let offer = p.offer;
+                let attempt = p.attempt;
+                tokio::spawn(async move {
+                    let res = w.materialize_inputs(control, attempt, std::path::Path::new(&cwd), &inputs).await;
+                    let _ = w.tx(|t| {
+                        let ours = t.reservation(offer)?.filter(|r| r.control == control && r.boot == w.boot && r.state == ReservationState::Preparing);
+                        if ours.is_none() {
+                            return Ok(());
+                        }
+                        match &res {
+                            Ok(()) => {
+                                t.set_reservation(offer, ReservationState::Held)?;
+                                t.event(control, &Stream::Attempt { attempt }, Lane::Run, &EventBody::Prepared { cwd: cwd.clone(), head: None, tree: None })?;
+                            }
+                            Err(r) => {
+                                t.set_reservation(offer, ReservationState::Released)?;
+                                t.event(
+                                    control,
+                                    &Stream::Attempt { attempt },
+                                    Lane::Run,
+                                    &EventBody::PrepareFailed { reason: r.reason, permanent: r.permanent, detail: r.detail.clone() },
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    });
+                    if res.is_ok() {
+                        w.mem(|m| {
+                            if let Some(s) = m.spaces.get_mut(&offer) {
+                                s.1 = Some(cwd);
+                            }
+                        });
+                    }
+                    w.events.notify_waiters();
+                });
+            }
+            Some(Prepared::Git(req)) => self.start_prepare(*req),
             None => {}
         }
         self.events.notify_waiters();
@@ -490,6 +557,34 @@ impl Worker {
         if let Some(cwd) = &cwd {
             a.launch.cwd.clone_from(cwd);
         }
+        // Extract and strip internal M4 instruction env keys before storing the
+        // activation so the agent process never sees them.
+        let result_specs_raw = a.launch.env.remove(ENV_RESULT_SPECS);
+        let lineage_gen_raw = a.launch.env.remove(ENV_LINEAGE_GEN);
+        let docket_raw = a.launch.env.remove(ENV_DOCKET);
+        if let Some(raw) = result_specs_raw
+            && let Ok(specs) = serde_json::from_str::<Vec<crate::execution::spec::ResultSpec>>(&raw)
+            && !specs.is_empty()
+            && let Some(ws_cwd) = &cwd
+        {
+            let meta = self.workspace_meta(control, a.attempt);
+            let watch = super::results::WatchSpec {
+                control,
+                attempt: a.attempt,
+                cwd: ws_cwd.clone(),
+                docket: docket_raw.or_else(|| meta.as_ref().map(|m| m.docket.clone())).unwrap_or_default(),
+                base: meta.as_ref().and_then(|m| m.base.clone()),
+                specs,
+            };
+            let _ = super::results::save_watch(self, &watch);
+        }
+        if let Some(gen_s) = lineage_gen_raw
+            && let Ok(g) = gen_s.parse::<u32>()
+            && let Some(mut meta) = self.workspace_meta(control, a.attempt)
+        {
+            meta.generation = Some(g);
+            let _ = self.save_workspace_meta(control, a.attempt, &meta);
+        }
         let a = &a;
         let refused = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -654,6 +749,94 @@ impl Worker {
         })?;
         self.events.notify_waiters();
         Ok(())
+    }
+
+    /// §26.8, §28.1: `Command::Refresh` fetches new commits into `r.git_ref`
+    /// without touching the working tree, then journals `EventBody::Refreshed`.
+    fn refresh(&self, control: ControlId, cmd: &WireCommand, r: &crate::execution::wire::Refresh) -> Result<()> {
+        self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+        let w = self.clone();
+        let r = r.clone();
+        tokio::spawn(async move {
+            if let Err(e) = w.refresh_workspace(control, &r).await {
+                say!("worker: refresh for {} failed: {e:#}", r.attempt);
+            }
+        });
+        Ok(())
+    }
+
+    /// §26.5, §28.1: `Command::ReleaseLineage` releases exactly one generation's
+    /// worktree of a lineage; newer generations are never touched.
+    fn release_lineage_cmd(&self, control: ControlId, cmd: &WireCommand, rl: &crate::execution::wire::ReleaseLineage) -> Result<()> {
+        self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+        let w = self.clone();
+        let lineage = rl.lineage.clone();
+        let generation = rl.generation;
+        tokio::spawn(async move {
+            if let Err(e) = w.release_lineage(&lineage, generation).await {
+                say!("worker: release lineage {lineage} gen {generation} failed: {e:#}");
+            }
+        });
+        Ok(())
+    }
+
+    /// §26.2, §28.1 (M4r1-S15): `Command::Finish` closes the attempt's pane and
+    /// ends a remote attempt with `Outcome::Exited, ReasonCode::Finished` (after
+    /// final result check and optional checkpoint cut); the control plane's A19
+    /// promotes it to `Outcome::Completed` when required results are admitted.
+    async fn finish_cmd(&self, control: ControlId, cmd: &WireCommand, f: &crate::execution::wire::Finish) -> Result<()> {
+        let launches = self.tx(|t| {
+            t.put_command(control, cmd, "accepted")?;
+            t.launches_of(control, f.attempt)
+        })?;
+        let Some(l) = launches.into_iter().filter(|l| l.void.is_none() && l.generation == f.generation).max_by_key(|l| l.spawn) else {
+            return Ok(());
+        };
+        if let Some(block) = l.block() {
+            let _ = self.close_with_proof(l.session(), block).await;
+        }
+        if self.is_remote(control) {
+            let outputs = self.before_attempt_end(control, f.attempt).await;
+            self.end_remote_with_outputs(&l, crate::execution::codes::Outcome::Exited, ReasonCode::Finished, outputs)?;
+        } else {
+            let _ = self.before_attempt_end(control, f.attempt).await;
+        }
+        Ok(())
+    }
+
+    /// M4-F call site (§15.4, §26.7): `worker::checks::run` plugs in here.
+    fn run_checks(&self, control: ControlId, cmd: &WireCommand, _rc: &crate::execution::wire::RunChecks) -> Result<()> {
+        self.tx(|t| {
+            t.put_command(control, cmd, "rejected")?;
+            t.event(
+                control,
+                &Stream::Principal,
+                Lane::Control,
+                &EventBody::CommandRejected { command: cmd.command, reason: ReasonCode::MissingFeature, detail: "this worker doesn't handle checks.v1 yet".into() },
+            )
+        })?;
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// Final result check and (for a writable lineage) checkpoint cut before an
+    /// attempt ends (§26.5, §26.6). Returns any checkpoint manifest digests to
+    /// include in the receipt's `outputs`.
+    pub(super) async fn before_attempt_end(&self, control: ControlId, attempt: AttemptRef) -> Vec<crate::execution::ids::Digest> {
+        let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
+        let _ = super::results::forget_watch(self, control, attempt);
+        let mut outputs = Vec::new();
+        if let Some(meta) = self.workspace_meta(control, attempt)
+            && meta.mode == crate::execution::spec::IsolationMode::Writable
+            && let (Some(lineage), Some(base)) = (meta.lineage, meta.base)
+        {
+            let pending = super::checkpoint::PendingCut { control, attempt, lineage, generation: meta.generation.unwrap_or(1), repo: meta.repo, base, worktree: meta.cwd };
+            match super::checkpoint::cut(self, &pending).await {
+                Ok(d) => outputs.push(d),
+                Err(e) => say!("worker: cutting checkpoint for {attempt}: {e:#}"),
+            }
+        }
+        outputs
     }
 }
 

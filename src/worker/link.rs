@@ -233,7 +233,7 @@ impl Worker {
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate".to_string()].into(),
+            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "lineages.v1", "finish.v1"].into_iter().map(String::from).collect(),
             os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
             arch: std::env::consts::ARCH.into(),
             runtimes: vec![self.rex.capability()],
@@ -242,9 +242,9 @@ impl Worker {
             workspace: {
                 let repos = self.settings.repos.map(|list| list()).unwrap_or_default();
                 let clones = !repos.is_empty();
-                WorkspaceCaps { folder: true, modes: if clones { [IsolationMode::Isolated].into() } else { Default::default() }, local_clone: clones, bundles: false, repos }
+                WorkspaceCaps { folder: true, modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into(), local_clone: clones, bundles: true, repos }
             },
-            limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(&crate::paths::state_dir())), max_bundle_mb: 0 },
+            limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(&crate::paths::state_dir())), max_bundle_mb: 1024 },
             ephemeral: false,
         }
     }

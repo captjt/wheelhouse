@@ -35,6 +35,9 @@ use crate::record::fold::AgentRef;
 /// enough for a restart in the same pane. Only time it's shown gone counts
 /// (`Grace`).
 pub(crate) const GRACE: Duration = Duration::from_secs(6);
+/// Extra wait past `GRACE` before A19t releases an embedded attempt that has
+/// required results still being read by `worker::results` (§26.6, §27.3).
+pub(crate) const RESULT_WAIT: Duration = Duration::from_secs(30);
 /// How long a turn's end waits for the other half (the hook's message, or
 /// the status change) before it's written alone.
 const TURN_WAIT: Duration = Duration::from_secs(3);
@@ -119,9 +122,51 @@ impl Grace {
         }
     }
 
+    /// Elapsed time shown gone so far.
+    fn elapsed(&self) -> Duration {
+        self.counted + self.since.map_or(Duration::ZERO, |s| now().saturating_duration_since(s))
+    }
+
     /// Over: shown gone now, for the whole grace.
     fn over(&self) -> bool {
         self.since.is_some_and(|s| self.counted + now().saturating_duration_since(s) >= GRACE)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam overriding whether `worker::results` has finished its final pass
+    /// for an attempt during A19t's result wait (`Some(bool)` overrides the worker handle).
+    pub(crate) static TEST_RESULTS_FINISHED: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `block` is an embedded attempt with required results whose final
+/// result read has not finished yet and is still within `GRACE + RESULT_WAIT`
+/// (§26.6, §27.3). Lock-free check on `worker::results::Results`.
+fn waiting_for_results(core: &Core, block: &str, g: &Grace) -> bool {
+    if g.elapsed() >= GRACE + RESULT_WAIT {
+        return false;
+    }
+    let c = core.store.conn();
+    let Ok(Some(b)) = cs::binding_by_block(c, block) else { return false };
+    let Ok(Some(a)) = cs::attempt(c, b.attempt_ref()) else { return false };
+    if a.kind != crate::execution::transition::AttemptKind::Embedded {
+        return false;
+    }
+    let Ok(Some(run)) = cs::run(c, b.run_id) else { return false };
+    if run.desired != crate::execution::state::Desired::Run || !crate::control::results::has_required_results(&run) {
+        return false;
+    }
+    if crate::control::results::all_required_admitted(c, &run, a.attempt_ref()).unwrap_or(false) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(done) = TEST_RESULTS_FINISHED.with(|cell| *cell.borrow()) {
+        return !done;
+    }
+    match core.runs.worker.as_ref() {
+        Some(w) => !w.results_handle().finished(a.attempt_ref()),
+        None => false,
     }
 }
 
@@ -536,7 +581,8 @@ pub fn tick(core: &mut Core) {
     for b in &missing {
         judge(core, b);
     }
-    let gone: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.as_ref().is_some_and(Grace::over)).map(|(b, _)| b.clone()).collect();
+    let gone: Vec<String> =
+        core.agents.by_block.iter().filter(|(b, t)| t.missing.as_ref().is_some_and(|g| g.over() && !waiting_for_results(core, b, g))).map(|(b, _)| b.clone()).collect();
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
         if let Err(e) = release(core, &b, reason) {

@@ -2601,7 +2601,13 @@ async fn capabilities_report_slots_repos_and_disk() {
     let caps = h.w.capabilities();
     assert_eq!(caps.limits.slots, 6);
     assert_eq!(caps.workspace.repos, two());
-    assert!(caps.workspace.local_clone && caps.workspace.modes == [crate::execution::spec::IsolationMode::Isolated].into());
+    assert!(
+        caps.workspace.local_clone
+            && caps.workspace.bundles
+            && caps.workspace.modes
+                == [crate::execution::spec::IsolationMode::Isolated, crate::execution::spec::IsolationMode::Blind, crate::execution::spec::IsolationMode::Writable,].into()
+    );
+    assert_eq!(caps.limits.max_bundle_mb, 1024);
     assert!(caps.workspace.folder, "registered folders, as M1");
     assert!(caps.limits.disk_free_mb > 0, "this Mac's disk reads");
     let inv = h.w.inventory(h.control).unwrap();
@@ -2614,7 +2620,13 @@ async fn capabilities_report_slots_repos_and_disk() {
     let plain = Harness::new("caps-plain", json!({}), |_| {}).await;
     let caps = plain.w.capabilities();
     assert_eq!(caps.limits.slots, u32::MAX);
-    assert!(caps.workspace.repos.is_empty() && !caps.workspace.local_clone && caps.workspace.modes.is_empty());
+    assert!(
+        caps.workspace.repos.is_empty()
+            && !caps.workspace.local_clone
+            && caps.workspace.bundles
+            && caps.workspace.modes
+                == [crate::execution::spec::IsolationMode::Isolated, crate::execution::spec::IsolationMode::Blind, crate::execution::spec::IsolationMode::Writable,].into()
+    );
     let wire = serde_json::to_value(&caps.workspace).unwrap();
     assert!(wire.get("repos").is_none(), "an older control plane reads the same bytes");
 }

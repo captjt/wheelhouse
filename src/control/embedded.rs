@@ -64,6 +64,7 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
     // journal, never under the hub lock (§8.1).
     w.set_own_control(control)?;
     w.set_admit(Arc::new(HubAdmit(shared.clone())));
+    w.set_blobs(Arc::new(HubBlobs(shared.clone())));
     Ok(())
 }
 
@@ -148,6 +149,35 @@ pub async fn run(shared: Shared) {
 }
 
 // ---- admission (B2, N1, N10) ----------------------------------------------------------
+
+/// `worker::Blobs` for the embedded worker: direct access to the hub's blob
+/// store, checking the same digest rules without HTTP (§26.5).
+pub struct HubBlobs(pub Shared);
+
+impl crate::worker::Blobs for HubBlobs {
+    fn get_blob(&self, attempt: crate::execution::ids::AttemptRef, digest: &crate::execution::ids::Digest) -> Result<(Vec<u8>, Option<u32>)> {
+        let core = self.0.lock();
+        let bytes = core.store.blob(digest.hex())?.ok_or_else(|| anyhow::anyhow!("blob {digest} not found"))?;
+        let generation = super::worker_api::attempt_lineage_generation(core.store.conn(), attempt);
+        Ok((bytes, generation))
+    }
+
+    fn put_blob(&self, _attempt: crate::execution::ids::AttemptRef, digest: &crate::execution::ids::Digest, _purpose: &str, bytes: &[u8]) -> Result<()> {
+        anyhow::ensure!(crate::execution::ids::Digest::of(bytes) == *digest, "blob bytes do not match {digest}");
+        let mut core = self.0.lock();
+        let at = core.clock.wall();
+        core.store.put_blob(digest.hex(), bytes, &at)?;
+        Ok(())
+    }
+
+    fn put_lineage_blob(&self, _lineage: &str, _generation: u32, _head: &str, digest: &crate::execution::ids::Digest, bytes: &[u8]) -> Result<()> {
+        anyhow::ensure!(crate::execution::ids::Digest::of(bytes) == *digest, "blob bytes do not match {digest}");
+        let mut core = self.0.lock();
+        let at = core.clock.wall();
+        core.store.put_blob(digest.hex(), bytes, &at)?;
+        Ok(())
+    }
+}
 
 /// `worker::Admit` for the hub the worker runs in.
 pub struct HubAdmit(pub Shared);
@@ -301,6 +331,8 @@ impl ControlLink for Embedded {
                 }
                 cs::ack_commands(c, &principal, r.cursors.commands_acked)?;
                 cs::supersede_unsupported_outbox(c, &principal, &features)?;
+                super::lineages::on_worker_registered(c, worker, &at)?;
+                super::worker_api::requeue_superseded(c, &principal, worker, &features, &at)?;
                 let mut acks = Vec::new();
                 for sc in &r.cursors.written {
                     let committed: Option<i64> =
