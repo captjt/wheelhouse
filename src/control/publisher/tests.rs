@@ -623,7 +623,12 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
                         pr: 62,
                         head: head62.clone(),
                         marker: format!("round=1 head={head62} v=1"),
-                        review: json!({"event": "APPROVE", "commit_id": head62.as_str(), "body": "Looks right.", "comments": []}),
+                        review: json!({
+                            "event": "APPROVE",
+                            "commit_id": head62.as_str(),
+                            "body": format!("Looks right.\n\n<!-- pr-review round=1 head={head62} v=1 -->"),
+                            "comments": []
+                        }),
                     },
                     parent: None,
                 },

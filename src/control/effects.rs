@@ -607,34 +607,80 @@ pub fn next_op_key(op_key: &str) -> Option<String> {
     Some(format!("{base}:v{}", n.checked_add(1)?))
 }
 
-/// Rewrite version-bound markers inside `payload` when bumping from `old_op_key` to `new_op_key`.
-pub fn bump_payload_version(old_op_key: &str, new_op_key: &str, payload: &Payload) -> Payload {
+/// Extract the `v=<n>` token from a `review_post` marker string (whitespace-delimited, `n >= 1`).
+fn parse_marker_version(marker: &str) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    for tok in marker.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("v=") {
+            let n: u32 = rest.parse().ok()?;
+            if n == 0 || n.to_string() != rest {
+                return None;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(n);
+        }
+    }
+    found
+}
+
+/// Validate a Git branch name against `git check-ref-format --branch` rules.
+pub fn branch_ok(branch: &str) -> bool {
+    if branch.is_empty() || branch == "@" || branch.starts_with('-') || branch.starts_with('/') || branch.ends_with('/') || branch.starts_with('.') || branch.ends_with('.') {
+        return false;
+    }
+    if branch.contains("..") || branch.contains("//") || branch.contains("@{") {
+        return false;
+    }
+    if branch.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')) {
+        return false;
+    }
+    for part in branch.split('/') {
+        if part.is_empty() || part.starts_with('.') || part.ends_with('.') || part.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rewrite version-bound markers inside `payload` when bumping from `old_op_key` to `new_op_key` (r1-S6).
+/// Refuses a `ReviewPost` marker that has no valid `v=<n>` token.
+pub fn bump_payload_version(old_op_key: &str, new_op_key: &str, payload: &Payload) -> Result<Payload> {
     let old_marker = effect_marker(old_op_key);
     let new_marker = effect_marker(new_op_key);
     match payload {
         Payload::CommentReply { repo, pr, reply_to, body } => {
             let new_body = if body.contains(&old_marker) { body.replace(&old_marker, &new_marker) } else { format!("{body}\n\n{new_marker}") };
-            Payload::CommentReply { repo: repo.clone(), pr: *pr, reply_to: *reply_to, body: new_body }
+            Ok(Payload::CommentReply { repo: repo.clone(), pr: *pr, reply_to: *reply_to, body: new_body })
         }
         Payload::IssueComment { repo, number, body } => {
             let new_body = if body.contains(&old_marker) { body.replace(&old_marker, &new_marker) } else { format!("{body}\n\n{new_marker}") };
-            Payload::IssueComment { repo: repo.clone(), number: *number, body: new_body }
+            Ok(Payload::IssueComment { repo: repo.clone(), number: *number, body: new_body })
         }
         Payload::ReviewPost { repo, pr, head, marker, review } => {
-            let new_v = parse_op_key(new_op_key).map(|(_, v)| v).unwrap_or(2);
-            let old_v = parse_op_key(old_op_key).map(|(_, v)| v).unwrap_or(1);
-            let old_v_tok = format!(" v={old_v}");
-            let new_v_tok = format!(" v={new_v}");
-            let new_marker_s = marker.replace(&old_v_tok, &new_v_tok);
+            let Some((_, old_v)) = parse_op_key(old_op_key) else {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {old_op_key:?} has no valid :v<n> suffix.")));
+            };
+            let Some((_, new_v)) = parse_op_key(new_op_key) else {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {new_op_key:?} has no valid :v<n> suffix.")));
+            };
+            let Some(marker_v) = parse_marker_version(marker) else {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} is missing a v=<n> token.")));
+            };
+            if marker_v != old_v {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has v={marker_v}, expected v={old_v}.")));
+            }
+            let new_marker_s = marker.split_whitespace().map(|tok| if tok.starts_with("v=") { format!("v={new_v}") } else { tok.to_string() }).collect::<Vec<_>>().join(" ");
             let mut new_review = review.clone();
             if let Some(body) = new_review.get("body").and_then(Value::as_str) {
                 let old_html = format!("<!-- pr-review {marker} -->");
                 let new_html = format!("<!-- pr-review {new_marker_s} -->");
                 new_review["body"] = Value::String(body.replace(&old_html, &new_html));
             }
-            Payload::ReviewPost { repo: repo.clone(), pr: *pr, head: head.clone(), marker: new_marker_s, review: new_review }
+            Ok(Payload::ReviewPost { repo: repo.clone(), pr: *pr, head: head.clone(), marker: new_marker_s, review: new_review })
         }
-        other => other.clone(),
+        other => Ok(other.clone()),
     }
 }
 
@@ -682,16 +728,52 @@ pub fn propose(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal) -> Result<Effe
 
 /// E1 at an explicit timestamp `at` (for deterministic tests and `FakeClock`).
 pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -> Result<EffectId> {
-    // 1. Validate op_key ends in :v<n>.
+    // 1. Validate op_key ends in :v<n>, repo is strictly owner/name, branches pass
+    //    git check-ref-format, and payloads carry their required markers (r1-S6).
     let Some((base, ver)) = parse_op_key(&p.op_key) else {
         return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {:?} must end in :v<n> (n >= 1).", p.op_key)));
     };
     let repo_lower = p.repo.trim().to_ascii_lowercase();
-    if repo_lower.is_empty() || !repo_lower.contains('/') {
-        return Err(refused(ErrorCode::InvalidSpec, format!("Effect repo {:?} must be owner/name.", p.repo)));
+    if !crate::fleet::controllers::repo_ok(&repo_lower) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Effect repo {:?} must be a valid owner/name.", p.repo)));
     }
     if payload_repo(&p.payload).to_ascii_lowercase() != repo_lower {
         return Err(refused(ErrorCode::InvalidSpec, format!("Effect repo {:?} does not match payload repo {:?}.", p.repo, payload_repo(&p.payload))));
+    }
+    match &p.payload {
+        Payload::Push { branch, .. } => {
+            if !branch_ok(branch) {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Push branch {branch:?} is not a valid git branch name.")));
+            }
+        }
+        Payload::PrCreate { base: pr_base, branch, .. } => {
+            if !branch_ok(branch) {
+                return Err(refused(ErrorCode::InvalidSpec, format!("PR head branch {branch:?} is not a valid git branch name.")));
+            }
+            if !branch_ok(pr_base) {
+                return Err(refused(ErrorCode::InvalidSpec, format!("PR base branch {pr_base:?} is not a valid git branch name.")));
+            }
+        }
+        Payload::CommentReply { body, .. } | Payload::IssueComment { body, .. } => {
+            let expected = effect_marker(&p.op_key);
+            if !body.ends_with(&expected) {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Comment body must end with {expected}.")));
+            }
+        }
+        Payload::ReviewPost { marker, review, .. } => {
+            let Some(marker_v) = parse_marker_version(marker) else {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} must contain v={ver}.")));
+            };
+            if marker_v != ver {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has v={marker_v}, which does not match op_key version v{ver}.")));
+            }
+            let expected_tag = format!("<!-- pr-review {marker} -->");
+            let has_tag = review.get("body").and_then(Value::as_str).is_some_and(|b| b.contains(&expected_tag));
+            if !has_tag {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review body must contain {expected_tag}.")));
+            }
+        }
+        Payload::ReviewersRequest { .. } => {}
     }
 
     // 2. Check docket is writable here or queues its entries (pen away is allowed, M4r1-S10).
@@ -1098,26 +1180,26 @@ where
 }
 
 /// Wait for `e` to reach a terminal state, up to `timeout`, on its watch (§25.8).
-pub async fn settled(shared: &Shared, e: EffectId, timeout: Duration) -> EffectView {
+/// Returns an error if `e` does not exist or cannot be read.
+pub async fn settled(shared: &Shared, e: EffectId, timeout: Duration) -> Result<EffectView> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut rx = watch_effect(e);
     loop {
         let view = {
             let core = shared.lock();
-            views::effect_view(core.store.conn(), e).ok().flatten()
+            views::effect_view(core.store.conn(), e)?
         };
-        if let Some(v) = view {
-            if v.state.is_terminal() {
-                return v;
-            }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return v;
-            }
-            let _ = tokio::time::timeout(left.min(Duration::from_secs(2)), rx.changed()).await;
-        } else {
-            panic!("effects::settled called for unknown effect {e}");
+        let Some(v) = view else {
+            return Err(anyhow!("there is no effect {}", e.short()));
+        };
+        if v.state.is_terminal() {
+            return Ok(v);
         }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Ok(v);
+        }
+        let _ = tokio::time::timeout(left.min(Duration::from_secs(2)), rx.changed()).await;
     }
 }
 
@@ -1379,7 +1461,7 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
     let at = core.clock.wall();
     let owner = core.owner.clone();
 
-    let res = core.commit(&[Who::Hub], |tx, s| {
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         if let Some(prev) = replayed(tx.conn(), req.command_id, &subject, &digest)? {
             return Ok(CommandOutcome { body: prev, replayed: true, wake_publisher: false, drive_hooks: false, proposed: None });
         }
@@ -1394,7 +1476,27 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
 
         match req.action.as_str() {
             "authorize" => {
-                let basis = Basis { kind: BasisKind::Approval, entry: None, detail: req.reason.clone().unwrap_or_else(|| "approved by owner".into()) };
+                let detail = req.reason.clone().unwrap_or_else(|| "approved by owner".into());
+                // Write the owner's `approval` entry on the record and store its id in Basis.entry.
+                let staged = s
+                    .sign(
+                        tx,
+                        &row.docket,
+                        "approval",
+                        &Who::Owner,
+                        None,
+                        json!({
+                            "what": "effect",
+                            "effect": id.hex(),
+                            "op_key": row.op_key,
+                            "payload": row.payload.as_str(),
+                            "detail": detail,
+                        }),
+                        Vec::new(),
+                    )
+                    .map_err(|e| refused(ErrorCode::DocketNotWritable, format!("{} cannot record approval here: {e}", row.docket)))?;
+                let stored = tx.append_staged(&staged)?;
+                let basis = Basis { kind: BasisKind::Approval, entry: Some(stored.id), detail };
                 authorize_checked(tx, s, id, basis, None, &at)?;
                 wake_publisher = true;
             }
@@ -1432,25 +1534,22 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
                     if row.state == Unknown {
                         drive_hooks = true;
                     }
+                } else if ctrl == "review" {
+                    return Err(refused(ErrorCode::InvalidState, "Review hasn't taken over this effect yet."));
+                } else if ctrl == "build" {
+                    return Err(refused(ErrorCode::InvalidState, "Build hasn't taken over this effect yet."));
                 } else {
-                    // Fallback when no controller RetryHandler is registered:
-                    // re-propose v<n+1> from the stored payload with bumped markers
-                    // so E14 still completes atomically in one transaction.
+                    // Owner effects keep the version-bumped fallback (r1-Open2).
                     let old_payload = payload_of(tx.conn(), &row.payload)?;
                     let old_op_key = row.op_key.clone();
                     let old_parent = row.parent;
                     let old_run = row.run_id;
                     let old_target = row.target.clone();
-                    let ctrl_static: &'static str = match ctrl.as_str() {
-                        "review" => "review",
-                        "build" => "build",
-                        _ => hooks::OWNER_CONTROLLER,
-                    };
                     let new_id = retry_in(tx, s, id, &at, |tx, s, old, next_key| {
-                        let bumped = bump_payload_version(&old_op_key, next_key, &old_payload);
+                        let bumped = bump_payload_version(&old_op_key, next_key, &old_payload)?;
                         let prop = Proposal {
                             op_key: next_key.to_string(),
-                            controller: ctrl_static,
+                            controller: hooks::OWNER_CONTROLLER,
                             docket: old.docket.clone(),
                             run: old_run,
                             repo: old.repo.clone(),
@@ -1848,7 +1947,215 @@ mod tests {
         assert_eq!(res2.headers().get("x-wh-replayed").and_then(|v| v.to_str().ok()), Some("true"));
         let b2 = axum::body::to_bytes(res2.into_body(), 1 << 20).await.unwrap();
         assert_eq!(b1, b2);
+        // Owner authorize wrote an approval entry on the record and stored its sha256 id in Basis.entry.
+        let basis_entry = v1["basis"]["entry"].as_str().expect("authorize must record Basis.entry");
+        assert!(basis_entry.starts_with("sha256:"), "expected sha256 entry id, got {basis_entry:?}");
+        let entries = shared.lock().store.entries("D-50").unwrap();
+        assert!(
+            entries.iter().any(|e| e.id == basis_entry && e.entry().ok().is_some_and(|ent| ent.kind == "approval" && ent.actor.typ == "person")),
+            "approval entry signed by owner must exist on record with matching id"
+        );
 
         clear_lookups(id);
+    }
+
+    /// r1-S6 & repo/branch validation: propose_at refuses missing/mismatched markers,
+    /// invalid repos, and invalid git branch names; bump_payload_version refuses missing `v=`.
+    #[test]
+    fn r1_s6_markers_and_repo_branch_validation() {
+        let mut core = test_core();
+        core.commit(&[Who::Hub], |tx, s| {
+            // 1. CommentReply without trailing effect_marker -> InvalidSpec.
+            let op_r = "review:acme/api#61:r1:reply:9001:v1";
+            let bad_reply = Proposal {
+                op_key: op_r.into(),
+                controller: "review",
+                docket: "D-60".into(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#61".into(),
+                payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: "Missing marker.".into() },
+                parent: None,
+            };
+            assert_eq!(propose_at(tx, s, &bad_reply, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
+
+            // 2. IssueComment with marker in the middle (not at end) -> InvalidSpec.
+            let op_c = "build:D-60:a1:answers:v1";
+            let bad_comment = Proposal {
+                op_key: op_c.into(),
+                controller: "build",
+                docket: "D-60".into(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#61".into(),
+                payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("{} trailing", effect_marker(op_c)) },
+                parent: None,
+            };
+            assert_eq!(propose_at(tx, s, &bad_comment, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
+
+            // 3. ReviewPost without <!-- pr-review {marker} --> in body -> InvalidSpec.
+            let op_rev = "review:acme/api#61:r1:post:v1";
+            let bad_rev_body = Proposal {
+                op_key: op_rev.into(),
+                controller: "review",
+                docket: "D-60".into(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#61".into(),
+                payload: Payload::ReviewPost {
+                    repo: "acme/api".into(),
+                    pr: 61,
+                    head: oid(SHA1),
+                    marker: format!("round=1 head={SHA1} v=1"),
+                    review: json!({"event": "COMMENT", "commit_id": SHA1, "body": "No HTML tag.", "comments": []}),
+                },
+                parent: None,
+            };
+            assert_eq!(propose_at(tx, s, &bad_rev_body, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
+
+            // 4. ReviewPost with mismatched v=2 on :v1 op_key -> InvalidSpec.
+            let bad_rev_ver = Proposal {
+                op_key: op_rev.into(),
+                controller: "review",
+                docket: "D-60".into(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#61".into(),
+                payload: Payload::ReviewPost {
+                    repo: "acme/api".into(),
+                    pr: 61,
+                    head: oid(SHA1),
+                    marker: format!("round=1 head={SHA1} v=2"),
+                    review: json!({"event": "COMMENT", "commit_id": SHA1, "body": format!("Hi\n<!-- pr-review round=1 head={SHA1} v=2 -->"), "comments": []}),
+                },
+                parent: None,
+            };
+            assert_eq!(propose_at(tx, s, &bad_rev_ver, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
+
+            // 5. bump_payload_version refuses a ReviewPost marker missing `v=`.
+            let no_v_payload = Payload::ReviewPost {
+                repo: "acme/api".into(),
+                pr: 61,
+                head: oid(SHA1),
+                marker: format!("round=1 head={SHA1}"),
+                review: json!({"event": "COMMENT", "body": format!("<!-- pr-review round=1 head={SHA1} -->")}),
+            };
+            assert!(bump_payload_version(op_rev, "review:acme/api#61:r1:post:v2", &no_v_payload).is_err());
+
+            // 6. Invalid repo names -> InvalidSpec.
+            for bad_repo in ["acme", "acme/api/extra", "../evil/repo", "acme/a b", "acme/api?x=1"] {
+                let mut p = push_proposal("build:D-60:push:b:v1", "D-60");
+                p.repo = bad_repo.into();
+                if let Payload::Push { ref mut repo, .. } = p.payload {
+                    *repo = bad_repo.into();
+                }
+                assert_eq!(propose_at(tx, s, &p, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec, "bad repo {bad_repo:?}");
+            }
+
+            // 7. Invalid branch names -> InvalidSpec.
+            for bad_branch in ["", "@", "-bad", "a..b", "a//b", "a/b.lock", "a@{1}", "a b", "a~1", "/lead", "trail/"] {
+                assert!(!branch_ok(bad_branch), "expected invalid branch {bad_branch:?}");
+                let mut p = push_proposal("build:D-60:push:b:v1", "D-60");
+                if let Payload::Push { ref mut branch, .. } = p.payload {
+                    *branch = bad_branch.into();
+                }
+                assert_eq!(propose_at(tx, s, &p, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec, "bad branch {bad_branch:?}");
+            }
+            assert!(branch_ok("wh/D-40"));
+            assert!(branch_ok("feat/eng-445-retries"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// r1-Open2 & settled() nit: retry without a registered handler answers 409 invalid_state
+    /// for review/build effects, keeps fallback for owner effects, and settled() returns Err on unknown ID.
+    #[tokio::test]
+    async fn r1_open2_retry_handler_and_settled_returns_err() {
+        let shared = Shared::new(test_core());
+
+        // settled() on unknown effect returns Err instead of panicking.
+        let unknown = EffectId(cs::new_id());
+        assert!(settled(&shared, unknown, Duration::from_millis(20)).await.is_err());
+
+        let op_rev = "review:acme/api#61:r1:reply:9001:v1";
+        let op_bld = "build:D-61:a1:answers:v1";
+        let op_own = "owner:D-61:note:v1";
+
+        let (rev_id, bld_id, own_id) = {
+            let mut core = shared.lock();
+            core.commit(&[Who::Hub], |tx, s| {
+                let r = propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: op_rev.into(),
+                        controller: "review",
+                        docket: "D-61".into(),
+                        run: None,
+                        repo: "acme/api".into(),
+                        target: "acme/api#61".into(),
+                        payload: Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("Hi.\n\n{}", effect_marker(op_rev)) },
+                        parent: None,
+                    },
+                    AT,
+                )?;
+                let b = propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: op_bld.into(),
+                        controller: "build",
+                        docket: "D-61".into(),
+                        run: None,
+                        repo: "acme/api".into(),
+                        target: "acme/api#61".into(),
+                        payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Ans.\n\n{}", effect_marker(op_bld)) },
+                        parent: None,
+                    },
+                    AT,
+                )?;
+                let o = propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: op_own.into(),
+                        controller: hooks::OWNER_CONTROLLER,
+                        docket: "D-61".into(),
+                        run: None,
+                        repo: "acme/api".into(),
+                        target: "acme/api#61".into(),
+                        payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Note.\n\n{}", effect_marker(op_own)) },
+                        parent: None,
+                    },
+                    AT,
+                )?;
+                for id in [r, b, o] {
+                    tx.conn().execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused' WHERE effect_id = ?1", [id.hex()])?;
+                }
+                Ok((r, b, o))
+            })
+            .unwrap()
+            .0
+        };
+
+        let make_retry =
+            || EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: 1, resolve_as: None, receipt: None, reason: None, block: None };
+
+        // Review and build without a registered RetryHandler answer 409 invalid_state.
+        let err_r = apply_owner_command(&shared, rev_id, &make_retry()).err().expect("review retry without handler must fail");
+        assert_eq!(err_r.code, ErrorCode::InvalidState);
+        assert!(err_r.message.contains("Review hasn't taken over"));
+
+        let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without handler must fail");
+        assert_eq!(err_b.code, ErrorCode::InvalidState);
+        assert!(err_b.message.contains("Build hasn't taken over"));
+
+        // Owner effect keeps fallback and proposes v2 with bumped marker.
+        let out_o = apply_owner_command(&shared, own_id, &make_retry()).unwrap();
+        let new_id = out_o.proposed.expect("owner retry must propose v2");
+        let new_row = get(shared.lock().store.conn(), new_id).unwrap().unwrap();
+        assert_eq!(new_row.op_key, "owner:D-61:note:v2");
+        assert_eq!(new_row.state, Proposed);
     }
 }
