@@ -1041,7 +1041,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                     core.link.foreign_changed.notify_one();
                     let cleared = core.live.clear_worker(worker);
                     if !cleared.is_empty() {
-                        core.live_changed();
+                        core.live_changed_for(&cleared);
                         for d in cleared {
                             let _ = core.events.send(json!({ "type": "docket", "docket": d }));
                         }

@@ -6,6 +6,7 @@ import {
   remoteAgents,
   resolveDelivery,
   sendAnswer,
+  shouldReloadRemote,
   Taps,
   type Answered,
   type Choice,
@@ -28,7 +29,9 @@ const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 /**
  * A docket's agents that another Mac's worker drives: its live runs bound
  * on a worker that isn't this hub's own, enriched with each run's
- * `control::live` state/prompt and any T11 `blocked_by` from `GET /api/v1/runs/{run}`.
+ * `control::live` state/prompt/seen and any T11 `blocked_by` from one
+ * `GET /api/v1/runs?docket=…&status=live` read (r1-S5: no per-run fan-out
+ * and no `placement::explain_on`).
  */
 export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: RemoteAgent[]; reload: () => void } {
   const own = !docketFrom(d.id);
@@ -36,6 +39,7 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
   const bound = !!runs?.some((r) => r.status !== "ended" && !!currentAttempt(r)?.binding?.binding);
   const { data } = useData<{ workers: WorkerView[] }>(bound ? "/api/v1/workers" : null, followRuns, { every: 30_000 });
   const base = useMemo(() => remoteAgents(runs, data?.workers), [runs, data]);
+  const runIds = useMemo(() => new Set(base.map((r) => r.run)), [base]);
   const idsKey = base
     .map((r) => r.run)
     .sort()
@@ -45,7 +49,7 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
   const reload = useCallback(() => setBump((n) => n + 1), []);
   useChanges((c) => {
     if (!idsKey) return;
-    if (c.all || c.refresh || c.live || c.dockets.has(d.id) || c.runs.size > 0 || c.changesSeq !== null) {
+    if (shouldReloadRemote(c, d.id, runIds)) {
       setBump((n) => n + 1);
     }
   });
@@ -55,27 +59,22 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
       return;
     }
     let alive = true;
-    const ids = idsKey.split(",");
-    void Promise.all(
-      ids.map(async (id) => {
-        try {
-          const g = await fetchV1(`/api/v1/runs/${encodeURIComponent(id)}`);
-          if (g.status === 200 && g.body && typeof g.body === "object") return [id, g.body as RunState] as const;
-        } catch {
-          /* transient read failure */
-        }
-        return null;
-      }),
-    ).then((rows) => {
-      if (!alive) return;
-      const next: Record<string, RunState> = {};
-      for (const row of rows) if (row) next[row[0]] = row[1];
-      setDetails(next);
-    });
+    void fetchV1(`/api/v1/runs?docket=${encodeURIComponent(d.id)}&status=live`)
+      .then((g) => {
+        if (!alive || g.status !== 200 || !g.body || typeof g.body !== "object") return;
+        const list = (g.body as { runs?: RunState[] }).runs;
+        if (!Array.isArray(list)) return;
+        const next: Record<string, RunState> = {};
+        for (const r of list) next[r.run] = r;
+        setDetails(next);
+      })
+      .catch(() => {
+        /* transient read failure */
+      });
     return () => {
       alive = false;
     };
-  }, [idsKey, bump]);
+  }, [d.id, idsKey, bump]);
   const merged = useMemo(() => {
     if (!runs) return runs;
     return runs.map((r) => {

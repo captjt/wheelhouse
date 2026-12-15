@@ -202,10 +202,10 @@ fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
 /// What changed when a worker's inventory updated [`Bindings`].
 #[derive(Clone, Debug, Default)]
 pub struct InventoryLive {
-    /// Dockets whose waiting permission prompt appeared, changed or cleared.
+    /// Dockets whose waiting permission prompt (or blocked state) appeared, changed or cleared.
     pub prompt_dockets: Vec<String>,
-    /// Whether any binding's live state changed.
-    pub state_changed: bool,
+    /// Dockets whose live state changed (r1-S5: scoped `live` event).
+    pub state_dockets: Vec<String>,
 }
 
 /// `control::live::Bindings`: one [`View`] per remote binding, for this
@@ -297,8 +297,8 @@ impl Bindings {
                 if (v.prompt != old_prompt || was_blocked != now_blocked) && !out.prompt_dockets.contains(&a.docket) {
                     out.prompt_dockets.push(a.docket.clone());
                 }
-                if v.state != old_state {
-                    out.state_changed = true;
+                if v.state != old_state && !out.state_dockets.contains(&a.docket) {
+                    out.state_dockets.push(a.docket.clone());
                 }
             }
             if complete {
@@ -310,7 +310,9 @@ impl Bindings {
                             if was_blocked {
                                 v.state = None;
                             }
-                            out.state_changed = true;
+                            if !out.state_dockets.contains(&v.docket) {
+                                out.state_dockets.push(v.docket.clone());
+                            }
                             if !out.prompt_dockets.contains(&v.docket) {
                                 out.prompt_dockets.push(v.docket.clone());
                             }

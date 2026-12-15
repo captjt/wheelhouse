@@ -152,8 +152,12 @@ export type RunState = {
   allocations?: RunAllocation[];
   /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
-  /** A live remote binding's status and waiting permission prompt (`control::live`, B6). */
-  live?: { state?: string | null; prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null } | null;
+  /** A live remote binding's status, waiting permission prompt, and observation (`control::live`, B6, r1-S1). */
+  live?: {
+    state?: string | null;
+    prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null;
+    seen?: Observation | null;
+  } | null;
 };
 
 /** `{"error": ApiError}`'s inside (§3.5). */

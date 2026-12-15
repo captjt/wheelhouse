@@ -485,9 +485,17 @@ pub fn deliver(shared: &Shared, b: BindingId, req: &DeliveryRequest) -> std::res
 /// more typing.
 pub fn expire(shared: &Shared, id: DeliveryId) -> Result<bool> {
     let mut core = shared.lock();
-    let done = core.store.write(|tx| expire_in(tx.conn(), id))?;
+    let (done, docket) = core.store.write(|tx| {
+        let docket = row(tx.conn(), id)?.and_then(|r| cs::binding(tx.conn(), r.binding).ok().flatten()).and_then(|b| cs::run(tx.conn(), b.run_id).ok().flatten()).map(|r| r.docket);
+        let done = expire_in(tx.conn(), id)?;
+        Ok((done, docket))
+    })?;
     if done {
-        core.live_changed();
+        if let Some(d) = docket {
+            core.live_changed_for(&[d]);
+        } else {
+            core.live_changed();
+        }
     }
     Ok(done)
 }
@@ -596,7 +604,12 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
             Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
-    core.live_changed();
+    let docket = cs::binding(core.store.conn(), b).ok().flatten().and_then(|br| cs::run(core.store.conn(), br.run_id).ok().flatten()).map(|r| r.docket);
+    if let Some(d) = docket {
+        core.live_changed_for(&[d]);
+    } else {
+        core.live_changed();
+    }
     let mut v = json!({ "delivery": id, "state": "resolved" });
     if taken {
         v["note"] = json!("Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane.");

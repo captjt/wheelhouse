@@ -10,11 +10,12 @@ import { QuestionPicker } from "./Picker";
 import { Prose, isPhone, useToast } from "./ui";
 import {
   blockWords,
-  pickRemoteAgent,
+  isUnreachable,
   remoteBlockOf,
   remoteNowWords,
   remoteOptionLabel,
   remotePromptAsk,
+  resolveChatTarget,
   sendRemote,
 } from "./bindings";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
@@ -320,9 +321,18 @@ export const ChatView = forwardRef<
   const live = liveAgents(d);
   const { remote, reload: reloadRemote } = useRemoteAgentsWithReload(d);
   const [toKey, setTo] = useState<string | null>(null);
-  const pickedRemote = toKey?.startsWith("remote:") ? remote.find((r) => r.binding === toKey.slice(7)) : undefined;
-  const target = pickedRemote ? undefined : (live.find((a) => `local:${a.block}` === toKey) ?? live[0]);
-  const several = live.length + remote.length > 1;
+  const [blocks, setBlocks] = useState<Record<string, Block>>({});
+  const [remoteSent, setRemoteSent] = useState<{ id: string; text: string; to: string; state: "delivered" | "unclear" | "resolved" }[]>([]);
+  useEffect(() => {
+    setTo(null);
+    setBlocks({});
+    setRemoteSent([]);
+  }, [d.id]);
+  const resolved = resolveChatTarget(live, remote, toKey);
+  const pickedGone = resolved.kind === "gone";
+  const target = resolved.kind === "local" ? resolved.agent : undefined;
+  const ra = resolved.kind === "remote" ? resolved.agent : undefined;
+  const several = live.length + remote.length > 1 || (pickedGone && live.length + remote.length > 0);
   const app = live.length > 1 && target ? `${appName(target.app)} (${agentLabel(target)})` : appName(target?.app ?? d.agent?.app);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -333,18 +343,15 @@ export const ChatView = forwardRef<
   const box = useRef<HTMLTextAreaElement>(null);
   useImperativeHandle(ref, () => ({ focus: () => box.current?.focus() }), []);
   const asks = (hub.state?.messages ?? []).filter((m) => m.docket === d.id);
-  const tl = pickedRemote ? null : (target?.live ?? (live.length ? null : d.live));
+  const tl = resolved.kind === "local" ? (target?.live ?? null) : resolved.kind === "none" ? d.live : null;
   const state = tl?.state;
   const reason = staleReason(hub.state, tl);
   // An agent another Mac's worker drives (M2-D): typed to by its binding,
   // only when it's ready, never queued, and blocked while a message to it
   // may have gone in (T11).
-  const ra = !tl ? (pickedRemote ?? pickRemoteAgent(remote, null)) : undefined;
-  const [blocks, setBlocks] = useState<Record<string, Block>>({});
   const block = ra ? (blocks[ra.binding] ?? remoteBlockOf(ra)) : null;
-  const [remoteSent, setRemoteSent] = useState<{ id: string; text: string; to: string; state: "delivered" | "unclear" | "resolved" }[]>([]);
-  const canSend = (!!tl && state !== "error" && !reason) || (!tl && !!ra?.ready && !block);
-  const pickerValue = pickedRemote ? `remote:${pickedRemote.binding}` : target ? `local:${target.block}` : ra ? `remote:${ra.binding}` : "";
+  const canSend = !pickedGone && ((!!tl && state !== "error" && !reason) || (!tl && !!ra?.ready && !block));
+  const pickerValue = resolved.kind === "local" || resolved.kind === "remote" ? resolved.key : "";
   const mode = composeMode(state, d);
   const willQueue = mode === "queue";
   // At work on another Mac: its hub takes a message from here only between turns.
@@ -503,10 +510,11 @@ export const ChatView = forwardRef<
               <NowLine key={a.block} d={d} a={a} several={several} onTerminal={() => pane.view(d.id, a.block)} />
             ))}
             {remote.map((r) => {
+              const unreachable = isUnreachable(r);
               const ask = remotePromptAsk(d.id, r);
-              const working = r.ready && (r.liveState === "working" || r.liveState === "starting");
-              const blocked = !!ask || r.liveState === "blocked";
-              const idle = r.ready && (r.liveState === "idle" || r.liveState === "done");
+              const working = !unreachable && r.ready && (r.liveState === "working" || r.liveState === "starting");
+              const blocked = !unreachable && (!!ask || r.liveState === "blocked");
+              const idle = !unreachable && r.ready && (r.liveState === "idle" || r.liveState === "done");
               if (blocked) {
                 return (
                   <div key={r.binding} className="chat-now blocked chat-remote">
@@ -550,6 +558,11 @@ export const ChatView = forwardRef<
         </button>
       )}
       {reason && <div className="chat-stale-bar">{reason}</div>}
+      {pickedGone && (
+        <div className="chat-stale-bar" role="status">
+          The agent you picked left. {live.length + remote.length > 0 ? "Pick another agent below to keep going." : "No other agent is running on this docket."}
+        </div>
+      )}
       {block && (
         <DeliveryBlock
           key={`${block.binding}:${block.delivery ?? "unnamed"}`}
@@ -571,6 +584,11 @@ export const ChatView = forwardRef<
           <div className="chat-compose-bar">
             {several && (
               <select className="chat-to" value={pickerValue} onChange={(e) => setTo(e.target.value)} aria-label="Send to" title="Which agent this goes to">
+                {pickedGone && (
+                  <option value="" disabled>
+                    That agent left: pick who to message
+                  </option>
+                )}
                 {live.map((a) => (
                   <option key={`local:${a.block}`} value={`local:${a.block}`}>
                     {agentLabel(a)} · {appName(a.app)} · {runtimeTitle(runtimeOf(a.block))}
@@ -600,25 +618,27 @@ export const ChatView = forwardRef<
             value={text}
             rows={1}
             placeholder={
-              !tl
-                ? ra
-                  ? block
-                    ? "Resolve the message above to type more"
-                    : ra.ready
-                      ? several
-                        ? `Message ${ra.alias} on ${ra.worker}…`
-                        : `Message the agent on ${ra.worker}…`
-                      : (ra.why ?? `${app} isn't running`)
-                  : `${app} isn't running`
-                : state === "error"
-                  ? `${app} stopped with an error`
-                  : waits && away
-                    ? waitsWords(app, away)
-                    : willQueue
-                    ? `Queue for ${app}…`
-                    : state === "done"
-                      ? `Reply to ${app}…`
-                      : `Message ${app}…`
+              pickedGone
+                ? "Pick an agent above to send…"
+                : !tl
+                  ? ra
+                    ? block
+                      ? "Resolve the message above to type more"
+                      : ra.ready
+                        ? several
+                          ? `Message ${ra.alias} on ${ra.worker}…`
+                          : `Message the agent on ${ra.worker}…`
+                        : (ra.why ?? `${app} isn't running`)
+                    : `${app} isn't running`
+                  : state === "error"
+                    ? `${app} stopped with an error`
+                    : waits && away
+                      ? waitsWords(app, away)
+                      : willQueue
+                        ? `Queue for ${app}…`
+                        : state === "done"
+                          ? `Reply to ${app}…`
+                          : `Message ${app}…`
             }
             disabled={!canSend}
             onChange={(e) => {

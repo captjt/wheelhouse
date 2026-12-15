@@ -93,7 +93,7 @@ import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { runAliases, runLine } from "./runs";
-import { pickRemoteAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
+import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
 import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
@@ -264,7 +264,7 @@ export function DocketScreen({
     { paged: true },
   );
   const remote = useRemoteAgents({ id });
-  const primaryRemote = pickRemoteAgent(remote, null);
+  const primaryRemote = mostUrgentRemoteAgent(remote);
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
   useEffect(() => {
@@ -1575,16 +1575,8 @@ function AgentsProp({ d, remote = [] }: { d: Docket; remote?: RemoteAgent[] }) {
     .filter(mine);
   const left = (d.agents ?? []).filter((a) => !a.on && mine(a));
   const [earlier, setEarlier] = useState(false);
-  const usedRemote = new Set<string>();
-  const remoteFor = (a: DocketAgent): RemoteAgent | undefined => {
-    if (a.live || !a.host?.startsWith("worker:")) return undefined;
-    const label = a.host.slice("worker:".length);
-    const hit = remote.find((r) => r.worker === label && !usedRemote.has(r.binding));
-    if (hit) usedRemote.add(hit.binding);
-    return hit;
-  };
   const row = (a: DocketAgent) => {
-    const ra = remoteFor(a);
+    const ra = remoteForAgent(a, remote);
     const state = a.live?.state ?? (ra ? remoteLiveIcon(ra) : undefined);
     const rt = runtimeTitle(runtimeOf(a.block));
     const reason = staleReason(hub.state, a.live);

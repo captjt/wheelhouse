@@ -71,6 +71,9 @@ pub struct Core {
     /// Something live changed since the last `live` event went out: events
     /// go out at most a few times a second (`run_live`), not once per change.
     pub live_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Dockets whose live state changed without a global live sweep (r1-S5):
+    /// emitted as `{"type": "live", "dockets": [...]}` when `live_dirty` isn't set.
+    pub live_dockets: Arc<Mutex<BTreeSet<String>>>,
     /// Monotonic settings version (starts at 1, bumped on every settings change).
     pub settings_version: u64,
     /// Serializes settings file/doc writes and watcher polls off the main `Core`
@@ -253,6 +256,7 @@ impl Core {
             review: Default::default(),
             build: Default::default(),
             live_dirty: Default::default(),
+            live_dockets: Default::default(),
             settings_version: 1,
             settings_lock: Arc::new(Mutex::new(crate::watch::State::default())),
             listing: Default::default(),
@@ -597,6 +601,27 @@ impl Core {
         self.live_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Something live changed only on `dockets` (r1-S5). When no global
+    /// `live_changed()` also fired before the next beat, `run_live` sends
+    /// `{"type": "live", "dockets": [...]}` so other dockets don't refetch.
+    pub fn live_changed_for(&self, dockets: &[String]) {
+        if dockets.is_empty() {
+            return;
+        }
+        let mut set = self.live_dockets.lock().unwrap_or_else(|e| e.into_inner());
+        for d in dockets {
+            if !d.is_empty() {
+                set.insert(d.clone());
+            }
+        }
+    }
+
+    /// Take the pending `live` event payload, if any (tests).
+    #[cfg(test)]
+    pub(crate) fn take_live_event(&self) -> Option<Value> {
+        take_live_payload(&self.live_dirty, &self.live_dockets)
+    }
+
     /// Record a settings change from any source (API save, meta toggle, doc
     /// edit/reset, history restore, or file watcher), bumping `settings_version`
     /// and emitting a `settings` event (debounced to at most one every 200 ms).
@@ -801,16 +826,30 @@ impl Core {
 /// Send the `live` event when something live changed: at most every 300 ms,
 /// however many changes come in between, so a busy Rex doesn't make every
 /// app refetch on every keystroke.
+fn take_live_payload(dirty: &std::sync::atomic::AtomicBool, dockets: &Mutex<BTreeSet<String>>) -> Option<Value> {
+    let global = dirty.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let mut set = dockets.lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<String> = if set.is_empty() { Vec::new() } else { std::mem::take(&mut *set).into_iter().collect() };
+    drop(set);
+    if global {
+        Some(json!({ "type": "live" }))
+    } else if !list.is_empty() {
+        Some(json!({ "type": "live", "dockets": list }))
+    } else {
+        None
+    }
+}
+
 pub async fn run_live(shared: Shared) {
-    let (dirty, events) = {
+    let (dirty, dockets, events) = {
         let core = shared.lock();
-        (core.live_dirty.clone(), core.events.clone())
+        (core.live_dirty.clone(), core.live_dockets.clone(), core.events.clone())
     };
     let mut beat = tokio::time::interval(std::time::Duration::from_millis(300));
     loop {
         beat.tick().await;
-        if dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            let _ = events.send(json!({ "type": "live" }));
+        if let Some(ev) = take_live_payload(&dirty, &dockets) {
+            let _ = events.send(ev);
         }
     }
 }

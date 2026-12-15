@@ -1668,8 +1668,14 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
 fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
     match core.live.apply_inventory(core.store.conn(), worker, inv) {
         Ok(moved) => {
-            if moved.state_changed || !moved.prompt_dockets.is_empty() {
-                core.live_changed();
+            let mut live_dockets = moved.state_dockets;
+            for d in &moved.prompt_dockets {
+                if !live_dockets.contains(d) {
+                    live_dockets.push(d.clone());
+                }
+            }
+            if !live_dockets.is_empty() {
+                core.live_changed_for(&live_dockets);
             }
             for d in moved.prompt_dockets {
                 let _ = core.events.send(json!({ "type": "docket", "docket": d }));
@@ -1717,8 +1723,11 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         c.execute("UPDATE exec_workers SET obs_quality = 'current', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'current'", params![w.hex(), at])?;
         Ok((c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?, dockets))
     })?;
-    for d in &reconnected_dockets {
-        let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+    if !reconnected_dockets.is_empty() {
+        core.live_changed_for(&reconnected_dockets);
+        for d in &reconnected_dockets {
+            let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+        }
     }
     lock(&links.0.unreachable).remove(&w);
     // The inventory: a snapshot, or a delta on the last revision taken (§10.4 step 4).
@@ -1975,7 +1984,7 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
         })?;
         say!("workers: {} hasn't exchanged for {} s: its {n} live attempt(s) are unreachable", w.short(), stale.as_secs());
         if n > 0 || !dockets.is_empty() {
-            core.live_changed();
+            core.live_changed_for(&dockets);
             for d in dockets {
                 let _ = core.events.send(json!({ "type": "docket", "docket": d }));
             }

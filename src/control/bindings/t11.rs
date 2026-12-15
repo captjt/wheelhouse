@@ -704,3 +704,18 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     assert_eq!(found3[0].data["from"], "wheelhouse");
     assert!(found3[1].data["from"].is_null(), "later typed prompt is not labeled wheelhouse: {}", found3[1].data);
 }
+
+/// r1-S5: docket-scoped `live_changed_for` emits `{"type": "live", "dockets": [...]}`
+/// so other open dockets do not refetch their runs.
+#[tokio::test]
+async fn r1_s5_live_changed_for_emits_docket_scoped_live_event() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s5").await;
+    let (docket, _bound, block) = live(&a, &b, pin.worker).await;
+    // Drain any boot/start live event first.
+    let _ = a.shared.lock().take_live_event();
+    pane(&b, &block, json!([{ "id": "", "state": "working", "app": "claude-code", "updated_at": "2099-12-13T10:00:20Z" }]), None).await;
+    b.until("live state reaches working", || a.shared.lock().live.all().iter().any(|(_, v)| v.state.as_deref() == Some("working"))).await;
+    let ev = a.shared.lock().take_live_event().expect("scoped live event pending");
+    assert_eq!(ev, json!({ "type": "live", "dockets": [docket] }), "live event names its docket");
+}

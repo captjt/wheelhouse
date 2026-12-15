@@ -25,7 +25,7 @@ import {
   type Sent,
 } from "./runs";
 import { Modal, useToast } from "./ui";
-import { promptOf, type PromptAsk } from "./bindings";
+import { runDetailPrompts } from "./bindings";
 import {
   fetchRunPlacement,
   queueLine,
@@ -208,26 +208,8 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
-  // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
-  const attentionPrompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
-  const prompts = (() => {
-    const out = [...attentionPrompts];
-    const lp = r?.live?.prompt;
-    const cur = r ? currentAttempt(r) : undefined;
-    if (r && lp?.digest && cur?.binding?.binding && !out.some((p) => p.binding === cur.binding?.binding)) {
-      out.push({
-        docket: r.docket,
-        run: r.run,
-        alias: r.alias,
-        binding: cur.binding.binding,
-        generation: cur.binding.generation ?? 1,
-        worker: cur.worker_label || "another Mac",
-        prompt: { record: lp.record ?? "", updated_at: lp.updated_at, kind: lp.kind ?? "permission", words: lp.words ?? null, digest: lp.digest },
-        at: lp.updated_at ?? null,
-      });
-    }
-    return out;
-  })();
+  // Its agent on another Mac, waiting on a permission prompt or blocked without actions (M2-D, r1-N5).
+  const { asks: prompts, notices: promptNotices } = runDetailPrompts(r, hub.state?.attention ?? []);
 
   // Reset explanation when switching runs so a previous run's explanation never lingers.
   useEffect(() => {
@@ -280,6 +262,11 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
             )}
             {prompts.map((p) => (
               <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
+            ))}
+            {promptNotices.map((n, i) => (
+              <p key={`pn-${i}`} className="run-note">
+                {n}
+              </p>
             ))}
             <ul className="run-attempts">
               {(r.attempts ?? []).map((a) => {

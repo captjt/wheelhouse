@@ -534,7 +534,7 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
         Err(e) => return Err(e),
     };
     crate::agents::adopt(core, &run.docket, &agent, prompt.as_deref());
-    core.live_changed();
+    core.live_changed_for(std::slice::from_ref(&run.docket));
     Ok(Ok(Started { docket: run.docket.clone(), alias: run.alias(), block, edge: (applied.attempt.phase == AttemptPhase::Running).then_some(step.edge) }))
 }
 
@@ -746,7 +746,26 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
         Ok(out)
     })?;
     if !out.taken.is_empty() {
-        core.live_changed();
+        let mut dockets = Vec::new();
+        let mut scoped = true;
+        for t in &out.taken {
+            if let Stream::Attempt { attempt } = t.stream {
+                if let Ok(Some(run)) = cs::run(core.store.conn(), attempt.run) {
+                    if !dockets.contains(&run.docket) {
+                        dockets.push(run.docket);
+                    }
+                } else {
+                    scoped = false;
+                }
+            } else {
+                scoped = false;
+            }
+        }
+        if scoped && !dockets.is_empty() {
+            core.live_changed_for(&dockets);
+        } else {
+            core.live_changed();
+        }
     }
     Ok(out)
 }
