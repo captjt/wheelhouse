@@ -39,6 +39,9 @@ the run's revision at A10 by the count `api/success.json` pins; it was 3, and
 was made again with its signature (M2-A r1, lead). `wire/register-welcome.json`
 carries the reply's `x-wh-control-sig` over the Welcome's exact bytes (V14a),
 and `wire/lost-ack.json`'s conflict branch acknowledges the place as stored
-(M2-A r1, lead). The `wire/` files are replayed byte for byte through the
-control plane (`control::worker_api::fixtures`), and its writer makes them
-again: `cargo test write_the_wire_fixtures -- --ignored`.
+(M2-A r1, lead). `wire/exchange.json`'s local `/activate` notes that the
+worker sets `WH_SOCKET`, `WH_RUN`, `WH_BINDING` and `WH_RUN_TOKEN_FILE`
+itself, and its values win over the Activate's env (M2-C, lead). The `wire/`
+files are replayed byte for byte through the control plane
+(`control::worker_api::fixtures`), and its writer makes them again: `cargo
+test write_the_wire_fixtures -- --ignored`.

@@ -23,7 +23,7 @@ use crate::record::Entry;
 use crate::review::rounds::git;
 
 /// The most of a check's output that's kept: its end, where failures are.
-const OUTPUT_MAX: usize = 256 * 1024;
+pub const OUTPUT_MAX: usize = 256 * 1024;
 
 /// Dockets with a run going, and its name, so two never overlap.
 static RUNNING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -59,6 +59,61 @@ pub fn target(shared: &Shared, docket: &str) -> Result<Target> {
         }
     }
     bail!("{} isn't in one of Build's repos, so it has no checks", crate::paths::tilde(&cwd.to_string_lossy()))
+}
+
+/// The checks for a folder on this Mac: the Build repo whose checkout
+/// holds it, by this hub's own settings. A remote run's worker runs them
+/// in its run's folder (`wh check` from its pane, M2-C).
+pub fn target_for_dir(cfg: &crate::build::config::Config, cwd: &Path) -> Result<Target> {
+    // The same folder by any name it has here (`/var` is `/private/var`).
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    for (repo, r) in &cfg.repos {
+        if cwd.starts_with(&r.checkout) || real(cwd).starts_with(real(&r.checkout)) {
+            return Ok(Target { repo: repo.clone(), dir: cwd.to_path_buf(), base: None, specs: r.checks.clone(), path: cfg.path_dirs.clone() });
+        }
+    }
+    bail!("{} isn't in one of Build's repos, so it has no checks", crate::paths::tilde(&cwd.to_string_lossy()))
+}
+
+/// One check a worker ran for a remote run, before it's reported: what a
+/// `check` entry's data says, and its output's end.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    pub name: String,
+    pub command: String,
+    pub required: bool,
+    pub repo: String,
+    pub head: String,
+    pub dirty: bool,
+    pub exit: Option<i32>,
+    pub ms: u64,
+    pub output: Vec<u8>,
+}
+
+/// Run `t`'s checks here, behind the same wall, and send each result as
+/// it finishes: the worker reports it to the run's control plane, which
+/// keeps it as reported (M2-C), never witnessed.
+pub async fn run_here(t: &Target, each: tokio::sync::mpsc::UnboundedSender<Ran>) -> Result<()> {
+    if t.specs.is_empty() {
+        bail!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo);
+    }
+    let head = git(&t.dir, &["rev-parse", "HEAD"]).await.context("reading HEAD")?.trim().to_string();
+    let dirty = !git(&t.dir, &["status", "--porcelain", "--untracked-files=no"]).await.unwrap_or_default().trim().is_empty();
+    for spec in &t.specs {
+        let (exit, output, took) = run_one(spec, &t.dir, &t.path).await;
+        let _ = each.send(Ran {
+            name: spec.name.clone(),
+            command: spec.run.clone(),
+            required: spec.required,
+            repo: t.repo.clone(),
+            head: head.clone(),
+            dirty,
+            exit,
+            ms: took.as_millis() as u64,
+            output,
+        });
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -224,10 +279,12 @@ pub fn running(docket: &str) -> bool {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(docket)
 }
 
-/// Each check's latest result on a docket, by name.
+/// Each check's latest witnessed result on a docket, by name. One a remote
+/// run's worker reported (`reported_by`) isn't witnessed, and never counts
+/// here: a gate waits for a trusted runner (M4).
 pub fn latest(entries: &[Entry]) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    for e in entries.iter().filter(|e| e.kind == "check") {
+    for e in entries.iter().filter(|e| e.kind == "check" && e.data.get("reported_by").is_none()) {
         if let Some(n) = e.data["name"].as_str() {
             out.insert(n.to_string(), e.data.clone());
         }
@@ -250,9 +307,9 @@ pub fn passed_at(specs: &[CheckSpec], entries: &[Entry], head: &str) -> std::res
     if why.is_empty() { Ok(()) } else { Err(why.join(", ")) }
 }
 
-/// The entries of one run.
+/// The witnessed entries of one run: never a reported one (M2-C r1, S1).
 pub fn of_run<'a>(entries: &'a [Entry], run: &str) -> Vec<&'a Entry> {
-    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run).collect()
+    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run && e.data.get("reported_by").is_none()).collect()
 }
 
 /// The last lines of a check's output, for a prompt or a gate.

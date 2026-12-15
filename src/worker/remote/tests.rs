@@ -274,9 +274,12 @@ impl Mac {
         let sock = self.dir.0.join("w.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let app = super::super::local::router(self.w.clone());
+        // As `serve` mounts it: the agents' `/agent/v1/*` through the worker,
+        // each request knowing its peer's process (M2-C).
+        let app =
+            super::super::local::with_agents(super::super::local::router(self.w.clone()), self.w.clone(), Some(self.hub.clone())).layer(axum::Extension(crate::peer::OnSocket));
         self.worker_tasks.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = super::super::local::serve(listener, app).await;
         }));
         let _ = self.w.rex.refresh().await;
         let w = self.w.clone();

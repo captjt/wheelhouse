@@ -112,6 +112,29 @@ impl Laptop {
         (status, v)
     }
 
+    /// One call to B's router with unix-socket peer credentials (`pid`), as
+    /// `local::serve` passes them for a local process calling `/api/hook`.
+    pub(crate) async fn call_as(&self, pid: i32, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(body.map_or_else(axum::body::Body::empty, |b| axum::body::Body::from(b.to_string())))
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(crate::worker::local::Peer { pid: Some(pid), uid: None }));
+        let res = crate::server::router(self.s.shared.clone()).oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    pub(crate) fn pane_pid(&self, block: &str) -> i32 {
+        self.panes().into_iter().find(|p| p["block_id"] == block).and_then(|p| p["pid"].as_i64()).expect("pane pid") as i32
+    }
+
     pub(crate) async fn call_h(&self, method: &str, uri: &str, body: Option<Value>) -> (u16, Value, axum::http::HeaderMap) {
         use tower::ServiceExt;
         let req = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7500").header("x-wheelhouse", "1").header("content-type", "application/json");
@@ -240,13 +263,15 @@ async fn j1_both_ways_each_run_on_its_own_control_plane() {
     let (status, mine) = b.call("GET", &format!("/api/v1/runs/{}", local.hex()), None).await;
     assert_eq!((status, mine["docket"].as_str()), (200, Some(d.as_str())));
 
-    // B6: B's own hub never makes a docket for A's panes, and a hook from
-    // one (it lost WH_SOCKET) reaches A as a Hook event on its run's stream.
+    // B6 + S3: B's own hub never makes a docket for A's panes; a hook from
+    // one without peer credentials is refused 403, and one from the pane's
+    // own process (it lost WH_SOCKET) reaches A as a Hook event on its stream.
     let hook = json!({ "event": "UserPromptSubmit", "agent": "claude-code", "block": block, "payload": { "session_id": "s-r1", "prompt": "And the changelog", "cwd": work } });
-    let (status, v) = b.call("POST", "/api/hook", Some(hook)).await;
+    let (status, v) = b.call("POST", "/api/hook", Some(hook.clone())).await;
+    assert_eq!(status, 403, "no peer credentials: {v}");
+    let (status, v) = b.call_as(b.pane_pid(&block), "POST", "/api/hook", Some(hook)).await;
     assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "{v}");
-    b.s.until("A admits the Hook event", || h.a_events(remote, 1, "hook").iter().any(|e| e["data"]["payload"]["prompt"] == "And the changelog" && e["disposition"] == "admitted"))
-        .await;
+    b.s.until("A admits the Hook event", || h.a_events(remote, 1, "hook").iter().any(|e| e["data"]["prompt"] == "And the changelog" && e["disposition"] == "admitted")).await;
     assert_eq!(b.dockets(), std::slice::from_ref(&d), "B made no docket for A's panes");
     assert!(!b.s.shared.lock().agents.by_block.contains_key(&block), "B's tracker doesn't follow A's pane");
 
@@ -410,17 +435,20 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     let hand = v["docket"].as_str().map(str::to_string).or_else(|| crate::agents::docket_of(&b.s.shared.lock(), "block:hand")).expect("the unmanaged pane's docket");
     assert!(hand.starts_with("D-"), "B's, as before: {hand}");
 
-    // Hooks and a session fork in A's pane: each to A, never a docket here.
+    // Hooks in A's pane: refused without peer credentials (S3); from the
+    // pane's own process, each goes to A and never opens a docket on B.
+    let (status, v) = b.call("POST", "/api/hook", Some(hook(&managed, "SessionStart", json!({ "session_id": "s-m", "source": "startup", "cwd": work })))).await;
+    assert_eq!(status, 403, "no peer credentials: {v}");
+    let managed_pid = b.pane_pid(&managed);
     for (event, payload) in [
         ("SessionStart", json!({ "session_id": "s-m", "source": "startup", "cwd": work })),
         ("UserPromptSubmit", json!({ "session_id": "s-m", "prompt": "Go", "cwd": work })),
-        ("SessionStart", json!({ "session_id": "s-fork", "source": "resume", "cwd": work })),
-        ("Stop", json!({ "session_id": "s-fork", "cwd": work })),
+        ("Stop", json!({ "session_id": "s-m", "cwd": work })),
     ] {
-        let (status, v) = b.call("POST", "/api/hook", Some(hook(&managed, event, payload))).await;
+        let (status, v) = b.call_as(managed_pid, "POST", "/api/hook", Some(hook(&managed, event, payload))).await;
         assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "{event}: {v}");
     }
-    b.s.until("A admits the four Hook events", || h.a_events(run, 1, "hook").iter().filter(|e| e["disposition"] == "admitted").count() == 4).await;
+    b.s.until("A admits the three Hook events", || h.a_events(run, 1, "hook").iter().filter(|e| e["disposition"] == "admitted").count() == 3).await;
     // A session fork in B's own pane is B's tracker's, as before (B3).
     let (status, _) = b.call("POST", "/api/hook", Some(hook(&own, "SessionStart", json!({ "session_id": "s-own", "source": "startup", "cwd": work })))).await;
     assert_eq!(status, 200);
@@ -440,6 +468,11 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert_eq!(a_dockets, [h.a_run(run).docket], "A's run's docket only");
     // B's capacity, as each link sees it, counts the unmanaged agent.
     assert!(b.s.w.inventory(h.pin.control).unwrap().capacity.unmanaged_agents >= 1);
+    // A session fork in A's pane reaches A and ends the attempt `new_session` (B3).
+    let (status, v) = b.call_as(managed_pid, "POST", "/api/hook", Some(hook(&managed, "SessionStart", json!({ "session_id": "s-fork", "source": "resume", "cwd": work })))).await;
+    assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "session fork: {v}");
+    h.until_a_phase(run, AttemptPhase::Ended).await;
+    assert_eq!(a.attempt(run, 1).end_reason, Some(crate::execution::codes::ReasonCode::NewSession));
     crate::control::dispatch::tests::kill_pane_pid(u64::from(pid), &b.s.dir.0);
 }
 

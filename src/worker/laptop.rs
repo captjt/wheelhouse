@@ -215,16 +215,13 @@ async fn a_pane_held_for_another_control_plane_is_never_the_legacy_hubs() {
             (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null))
         }
     };
+    // Its hook, on the legacy socket's route without peer credentials:
+    // refused 403 (S3), nothing journaled, and never falls back to the tracker.
     let hook =
         serde_json::json!({ "event": "UserPromptSubmit", "agent": "claude-code", "block": block, "payload": { "session_id": "s-9", "prompt": "Fix the flaky test", "cwd": "/w" } });
     let (status, v) = post("/api/hook", hook).await;
-    assert_eq!(status, 200, "{v}");
-    assert_eq!(v["worker"], true, "{v}");
-    let events: Vec<Value> = w.journal(|j| j.unacked(studio)).unwrap().iter().map(|e| serde_json::from_str(&e.bytes).unwrap()).collect();
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!((events[0]["type"].as_str(), events[0]["event"].as_str(), events[0]["session"].as_str()), (Some("hook"), Some("UserPromptSubmit"), Some("s-9")));
-    assert_eq!(events[0]["data"]["payload"]["prompt"], "Fix the flaky test");
-    assert_eq!(w.journal(|j| j.unacked(studio)).unwrap()[0].stream, Stream::Attempt { attempt: a }, "on its run's stream");
+    assert_eq!(status, 403, "{v}");
+    assert!(w.journal(|j| j.unacked(studio)).unwrap().is_empty(), "nothing journaled without peer credentials");
     assert_eq!(dockets(&shared), 0, "a hook opened a docket");
     // Called directly, the tracker's hook writes nothing either.
     let v = crate::agents::hook(&mut shared.lock(), "SessionStart", "claude-code", block, &serde_json::json!({ "session_id": "s-9" })).unwrap();

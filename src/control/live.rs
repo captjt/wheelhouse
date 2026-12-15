@@ -1,0 +1,333 @@
+//! Remote bindings on the control plane (docs/fleet-v2.md §7.3, §10.7, B6).
+//!
+//! A binding on a remote worker never enters `core.agents.by_block`: its
+//! pane is on another Mac, and its block ID means nothing in this hub's
+//! mirror. What the control plane knows of it is here instead, keyed by
+//! binding:
+//!
+//! - [`Agent`]: who the remote agent is, from the run, the binding and its
+//!   worker (its docket, app, pane and address). Read from the store, so it
+//!   holds across a restart.
+//! - [`Bindings`]: what its worker's events said lately (the agent's
+//!   session, working or between turns, its last turn), for the web's and
+//!   the CLI's run views (M2-E phase 2 reads it). In memory, per boot.
+//! - [`hook`]: a remote `Hook` event, applied in the exchange's commit. It
+//!   writes the entries `agents::hook` would for a local pane: the claim
+//!   with the agent's session, a prompt's note, a turn.
+
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::store as cs;
+use crate::execution::ids::{AttemptRef, BindingId, RunId, WorkerId};
+use crate::execution::state::AttemptPhase;
+use crate::hub::{Signer, Who};
+use crate::store::Tx;
+
+/// A remote agent, as the control plane knows it.
+#[derive(Clone, Debug)]
+pub struct Agent {
+    pub binding: BindingId,
+    pub generation: u32,
+    pub attempt: AttemptRef,
+    pub run: RunId,
+    pub docket: String,
+    /// `claude-code`, `codex`, … (the run's spec).
+    pub app: String,
+    pub worker: WorkerId,
+    /// The worker's label (`mbp`).
+    pub worker_label: String,
+    /// The pane on the worker's Rex, as its worker named it.
+    pub block: String,
+    pub pane: String,
+    /// The agent's own session, from its first `SessionStart`.
+    pub session: Option<String>,
+    pub phase: AttemptPhase,
+    /// The run's prompt, if it was started with one.
+    pub prompt: Option<String>,
+}
+
+/// What a message to or from a remote agent names as its pane: its
+/// binding, never its block, which another Mac's Rex may also use. This
+/// hub's own delivery never finds such a pane in its mirror, so nothing it
+/// types can reach a local pane by mistake; a binding's delivery (M2-D)
+/// reads the binding back with [`binding_of_key`].
+pub fn message_key(binding: BindingId) -> String {
+    format!("binding:{}", binding.hex())
+}
+
+/// The binding a message key names, if it's one ([`message_key`]).
+pub fn binding_of_key(key: &str) -> Option<BindingId> {
+    key.strip_prefix("binding:").and_then(|h| BindingId::parse(h).ok())
+}
+
+impl Agent {
+    /// Its address in messages: the worker, then its pane (`mbp/S-61`).
+    pub fn addr(&self) -> String {
+        format!("{}/{}", self.worker_label, self.pane)
+    }
+
+    /// The actor its own words go on the record as: the agent, in its pane.
+    pub fn who(&self) -> Who {
+        Who::Agent { app: self.app.clone(), block: self.block.clone(), session: self.session.clone() }
+    }
+
+    /// Who it is to `crate::messages`.
+    pub fn caller(&self) -> crate::messages::Caller {
+        crate::messages::Caller { addr: self.addr(), block: Some(message_key(self.binding)), session: None, who: self.who() }
+    }
+
+    /// Whether its attempt is still one a token may act for.
+    pub fn live(&self) -> bool {
+        !matches!(self.phase, AttemptPhase::Ended)
+    }
+}
+
+/// The remote agent a binding holds, if it's a remote worker's (never the
+/// embedded one's: that pane is the tracker's).
+pub fn agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
+    let Some(b) = cs::binding(c, binding)? else { return Ok(None) };
+    if cs::embedded_worker(c)? == Some(b.worker_id) {
+        return Ok(None);
+    }
+    let (Some(run), Some(a), Some(w)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?, cs::worker(c, b.worker_id)?) else { return Ok(None) };
+    let spec = run.spec()?;
+    Ok(Some(Agent {
+        binding,
+        generation: b.generation,
+        attempt: b.attempt_ref(),
+        run: run.run_id,
+        docket: run.docket.clone(),
+        app: cs::word(&spec.agent.app),
+        worker: b.worker_id,
+        worker_label: w.label,
+        block: b.block.clone().unwrap_or_default(),
+        pane: if b.label.is_empty() { run.docket.clone() } else { b.label.clone() },
+        session: b.agent_session.clone(),
+        phase: a.phase,
+        prompt: spec.prompt.map(|p| p.text).filter(|p| !p.trim().is_empty()),
+    }))
+}
+
+/// The remote agent an attempt's binding holds now.
+pub fn agent_of(c: &Connection, a: AttemptRef) -> Result<Option<Agent>> {
+    match cs::binding_of(c, a)? {
+        Some(b) => agent(c, b.binding_id),
+        None => Ok(None),
+    }
+}
+
+// ---- what the worker's events said lately (B6) ---------------------------------------
+
+/// One remote binding as its worker's events left it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct View {
+    pub docket: String,
+    pub block: String,
+    pub worker: String,
+    /// The agent's own session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// `working` from a prompt to its turn's end, then `idle`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The last turn's summary, and when it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_at: Option<String>,
+    /// The run's prompt, until the agent's first prompt shows it: A11
+    /// noted it already, so that prompt isn't noted twice.
+    #[serde(skip)]
+    pending_prompt: Option<String>,
+}
+
+/// `control::live::Bindings`: one [`View`] per remote binding, for this
+/// boot. Its lock is a leaf.
+#[derive(Clone, Default)]
+pub struct Bindings(Arc<Mutex<HashMap<BindingId, View>>>);
+
+impl Bindings {
+    fn with<R>(&self, f: impl FnOnce(&mut HashMap<BindingId, View>) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// One binding's view, if its worker said anything this boot.
+    pub fn get(&self, b: BindingId) -> Option<View> {
+        self.with(|m| m.get(&b).cloned())
+    }
+
+    /// Every view, by binding.
+    pub fn all(&self) -> Vec<(BindingId, View)> {
+        self.with(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect())
+    }
+
+    /// Forget a binding that ended.
+    pub fn forget(&self, b: BindingId) {
+        self.with(|m| m.remove(&b));
+    }
+
+    fn update<R>(&self, a: &Agent, f: impl FnOnce(&mut View) -> R) -> R {
+        self.with(|m| {
+            let v = m.entry(a.binding).or_insert_with(|| View {
+                docket: a.docket.clone(),
+                block: a.block.clone(),
+                worker: a.worker_label.clone(),
+                session: a.session.clone(),
+                // A fresh agent's first prompt is the run's.
+                pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
+                ..View::default()
+            });
+            v.hook_at = Some(crate::time::now_ms());
+            f(v)
+        })
+    }
+}
+
+// ---- hooks (§10.7 step 3) --------------------------------------------------------------
+
+/// The most of a hook's text that's kept from one event: a prompt, or a
+/// turn's last message. The worker cuts them too, to fit an event (64 KiB).
+pub const HOOK_TEXT_MAX: usize = 16 * 1024;
+
+/// A remote `Hook` event on attempt `a`'s stream, applied in the exchange's
+/// commit: the entries `agents::hook` writes for a local pane, keyed by the
+/// binding (B6). `SessionStart` claims the session the first time (a later,
+/// different one is the worker's to end, B3: its `Ended` comes next);
+/// `UserPromptSubmit` notes the prompt (the run's own first prompt is on the
+/// record already, A11); `Stop` writes the turn. Nothing for an attempt
+/// that ended, or a docket this hub can't write now. Returns the entry it
+/// wrote, for `exec_events.entry`.
+pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef, event: &str, session: Option<&str>, p: &Value) -> Result<Option<String>> {
+    // Either shape a worker sends: the payload's fields beside `agent`
+    // (`worker::local::hook_data`), or the whole payload under `payload`.
+    let p = if p["payload"].is_object() { &p["payload"] } else { p };
+    let Some(mut agent) = agent_of(tx.conn(), a)? else { return Ok(None) };
+    if !agent.live() {
+        return Ok(None);
+    }
+    if s.writable(tx, &agent.docket).is_err() {
+        return Ok(None);
+    }
+    let session = session.or_else(|| p["session_id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    // Its view, as it is before this hook (a fresh agent's holds the run's
+    // prompt, which its first prompt shows).
+    live.update(&agent, |_| ());
+    match event {
+        "SessionStart" => {
+            let Some(sess) = session else { return Ok(None) };
+            if agent.session.is_some() {
+                // The same session again, or another one (`/clear`, a
+                // resume): the latter ends the attempt through its worker.
+                live.update(&agent, |v| v.state = None);
+                return Ok(None);
+            }
+            let source = p["source"].as_str().unwrap_or("startup");
+            let id = claim(tx, s, &mut agent, sess, source)?;
+            live.update(&agent, |v| {
+                v.session = Some(sess.to_string());
+                v.state = None;
+            });
+            Ok(Some(id))
+        }
+        "UserPromptSubmit" | "PreInvocation" => {
+            if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
+                return Ok(None);
+            }
+            let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
+            if prompt.is_empty() || crate::agents::from_the_harness(prompt) {
+                return Ok(None);
+            }
+            let mut first = None;
+            if let Some(sess) = session
+                && agent.session.is_none()
+            {
+                first = Some(claim(tx, s, &mut agent, sess, "startup")?);
+            }
+            let started = live.update(&agent, |v| {
+                v.state = Some("working".into());
+                if session.is_some() {
+                    v.session = agent.session.clone();
+                }
+                let pending = v.pending_prompt.take();
+                pending.as_deref().is_some_and(|x| crate::agents::holds(x, prompt) || x.trim() == prompt)
+            });
+            // The run's own prompt, on the record already from A11.
+            if started {
+                return Ok(first);
+            }
+            let block = agent.block.clone();
+            let entry = if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
+                put(tx, s, &agent, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?
+            } else {
+                let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": null }))?;
+                let untitled = tx.state(&agent.docket)?.is_some_and(|st| st.title_source == "pane");
+                if untitled && let Some(title) = crate::agents::title_from(prompt) {
+                    put(tx, s, &agent, "set", &Who::Hub, None, json!({ "title": title, "title_source": "prompt" }))?;
+                }
+                n
+            };
+            Ok(Some(entry))
+        }
+        "Stop" => {
+            if p["stop_hook_active"].as_bool() == Some(true) || p["continuationActive"].as_bool() == Some(true) {
+                return Ok(None);
+            }
+            if matches!(p["terminationReason"].as_str(), Some("USER_CANCELED" | "ERROR")) {
+                return Ok(None);
+            }
+            // Only the pane's own session's: a `claude -p` the agent runs
+            // inherits its pane, and fires these hooks mid-turn.
+            if session.is_none() || agent.session.as_deref() != session {
+                return Ok(None);
+            }
+            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|m| !m.trim().is_empty());
+            let summary = msg.as_deref().and_then(crate::agents::summarize);
+            let at = crate::time::now_ms();
+            live.update(&agent, |v| {
+                v.state = Some("idle".into());
+                v.turn_at = Some(at.clone());
+                if summary.is_some() {
+                    v.last_turn = summary.clone();
+                }
+            });
+            let Some(msg) = msg else { return Ok(None) };
+            let block = agent.block.clone();
+            Ok(Some(put(tx, s, &agent, "turn", &Who::Hub, Some(msg), json!({ "state": "done", "summary": summary, "block": block }))?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The claim of the agent's first session, as `agent_tx::claim_in` writes
+/// a local pane's: its session, its source, and the agent as the start's
+/// claim named it. The binding keeps the session (`agent_session`).
+fn claim(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &mut Agent, session: &str, source: &str) -> Result<String> {
+    let c = tx.conn();
+    c.execute(
+        "UPDATE exec_bindings SET agent_session = ?2, updated_at = ?3 WHERE binding_id = ?1 AND agent_session IS NULL",
+        params![agent.binding.hex(), session, crate::time::now_ms()],
+    )?;
+    let (Some(run), Some(b)) = (cs::run(c, agent.run)?, cs::binding(c, agent.binding)?) else { anyhow::bail!("{} has no binding", agent.attempt) };
+    let started = super::admit::remote_claim(c, &run, &b, agent.worker)?;
+    agent.session = Some(session.to_string());
+    put(tx, s, agent, "claim", &Who::Hub, None, json!({ "session": session, "source": source, "agent": started["agent"] }))
+}
+
+/// One entry of a remote hook's, as `agents::hook` writes it, plus
+/// `reported_by`: it rests on the worker's report, so it's marked said,
+/// never witnessed, whatever its actor (M2-C r1, S2).
+fn put(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &Agent, kind: &str, who: &Who, body: Option<String>, mut data: Value) -> Result<String> {
+    data["reported_by"] = json!({ "worker": agent.worker, "label": agent.worker_label });
+    let st = s.sign(tx, &agent.docket, kind, who, body, data, Vec::new())?;
+    Ok(tx.append_staged(&st)?.id)
+}
+
+#[cfg(test)]
+mod tests;

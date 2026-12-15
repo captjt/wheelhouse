@@ -281,12 +281,15 @@ impl Worker {
             // show stays Unknown. Offers wait for it (C5).
             if !booted && (self.observe.coverage() == Coverage::Complete || started.elapsed() >= self.settings.boot_wait) {
                 self.sweep(Pass::Boot).await;
+                self.prune_run_tokens();
                 booted = true;
             }
             if booted && last_tick.elapsed() >= self.settings.tick {
                 last_tick = Instant::now();
                 self.sweep(Pass::Tick).await;
                 self.retry_unproven().await;
+                // A run that ended or stopped keeps no token file (M2-C r1, S7).
+                self.prune_run_tokens();
             }
             tokio::time::sleep(SAMPLE.min(self.settings.tick)).await;
         }

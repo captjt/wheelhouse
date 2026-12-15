@@ -33,7 +33,8 @@ pub struct End {
     /// blob, named by `run ended` (§6.2).
     pub receipt: Option<(String, WorkerId)>,
     /// R4 may queue the run again: it ended `not_started` for a reason a
-    /// new attempt may not meet (a decline, an expired offer, a new boot).
+    /// new attempt may not meet (a decline, an expired offer, a new boot,
+    /// `activation_expired`).
     pub retryable: bool,
     /// R4 counts the requeue against `MAX_REQUEUES` (§27.2). Uncounted:
     /// `contended`, `withdrawn` (A3w), a grant decline, a decline from a
@@ -309,18 +310,22 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        // An offer or a reservation voided (A3) stays off the record (§6.3)
-        // unless the run ends with it (R6): placed again (R4), nothing is
-        // written (M1-F, lead). A3w's withdrawal (`quiet`) also stays off.
-        let off_record = quiet || (step.edge == Edge::A3 && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
+        // An offer or a reservation voided (A3), or an unconsumed activation
+        // voided at boot (A12, `activation_expired`, r5-S-C), stays off the
+        // record (§6.3) unless the run ends with it (R6): placed again (R4),
+        // nothing is written (M1-F, lead). A3w's withdrawal (`quiet`) also
+        // stays off.
+        let off_record = quiet || (matches!(step.edge, Edge::A3 | Edge::A12) && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
         if !off_record {
             put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         }
         // A docket made for a run that never started goes, the reason
-        // first (as start.rs does). Only while its pen is here: a status
+        // first (as start.rs does). Only when the run actually ended (never
+        // when A12 requeues via R4), and only while its pen is here: a status
         // isn't queued (§6.2).
         // V12: not while another run on it hasn't ended.
         if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns)
+            && r.status == RunStatus::Ended
             && run.made_docket
             && s.writable(tx, &run.docket).is_ok()
             && !cs::live_runs_on(tx.conn(), &run.docket, Some(run.run_id))?
@@ -603,6 +608,8 @@ pub fn conflict_key(s: &Stream) -> String {
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
     let Principal::Worker { worker, .. } = *principal else { bail!("providers come with M2") };
+    // A remote binding's hooks keep its view here (B6, `control::live`).
+    let live = core.live.clone();
     let at = core.clock.wall();
     let (out, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let mut out = Batch::default();
@@ -689,7 +696,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             // Nothing in a worker's event fails the batch, only the
             // database: what fails on it is refused, and its part of the
             // transaction undone (B-2).
-            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, worker, ev, &at)) {
+            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, &live, worker, ev, &at)) {
                 Ok(x) => x,
                 Err(e) if from_the_database(&e) => return Err(e),
                 Err(e) => {
@@ -780,7 +787,7 @@ fn refused(r: ReasonCode) -> Result<One> {
 }
 
 /// One event in its place: its checks, its edge, and what follows it.
-fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
+fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
     }
@@ -789,10 +796,15 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {
             // §4.2's events beside the table: a refused command is void;
-            // a delivery's or answer's disposition settles its row (M2-D).
-            // The rest (hooks, a provider's) come with M2.
+            // a delivery's or answer's disposition settles its row (M2-D);
+            // a remote agent's hook writes what `agents::hook` would, by
+            // its binding (§10.7 step 3, B6). A provider's come later.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
+            }
+            if let (EventBody::Hook { event, session, data }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let entry = super::live::hook(tx, s, live, *attempt, event, session.as_deref(), data)?;
+                return Ok((Disposition::Admitted, None, entry));
             }
             if let EventBody::Delivered { delivery, disposition } = &body {
                 crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
@@ -914,7 +926,11 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
             if !binds.iter().any(|x| x.binding == *b) {
                 return refused(ReasonCode::IdentityConflict);
             }
-            fx.end = Some(End::new(Outcome::NotStarted, *reason));
+            // An unconsumed activation voided at boot (`activation_expired`,
+            // §8.6 step 1) never started an agent: requeue the run (R4) so
+            // attempt 2 starts it, bounded by MAX_REQUEUES (r5-S-C).
+            let retryable = *reason == ReasonCode::ActivationExpired;
+            fx.end = Some(End { retryable, ..End::new(Outcome::NotStarted, *reason) });
             Event::WrapperGone
         }
         EventBody::NotAdmitted { binding: b, .. } => {
@@ -1109,7 +1125,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, ev: &WireEve
 
 /// The claim a remote attempt's start writes (A11's Record column): as
 /// `started_embedded`'s, its pane on the worker's Rex, named by the worker.
-fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::BindingRow, worker: WorkerId) -> Result<Value> {
+pub(crate) fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::BindingRow, worker: WorkerId) -> Result<Value> {
     let spec = run.spec()?;
     let policy = run.policy();
     let shown = policy.shown.clone().unwrap_or_else(|| match &spec.workspace {
@@ -1306,7 +1322,7 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
     if !open || s.writable(tx, &run.docket).is_err() {
         return Ok(false);
     }
-    let Some(launch) = run.policy().launch else {
+    let Some(mut launch) = run.policy().launch else {
         // Said once per attempt, not on every pass.
         static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<AttemptRef>>> = std::sync::OnceLock::new();
         if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(a.attempt_ref()) {
@@ -1314,6 +1330,16 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         }
         return Ok(false);
     };
+    // A remote worker's agent reaches `wh` with a run token (§10.7 step 1),
+    // and its run and binding are named in its environment; the worker
+    // adds its own socket and the token's file, and its values win (M2-C,
+    // the lead's word on M2-A's Open 4). The embedded worker's agent is a
+    // local pane's, as M1 has it.
+    if cs::embedded_worker(c)? != Some(w) {
+        launch.token = true;
+        launch.env.insert("WH_RUN".into(), a.run_id.hex());
+        launch.env.insert("WH_BINDING".into(), b.binding_id.hex());
+    }
     let id = ActivationId(cs::new_id());
     c.execute(
         "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",

@@ -29,8 +29,8 @@
 //!   Herdr terminals (which report no pid), and tailnet calls from a
 //!   worker Mac remain outside this check (see `docs/security.md`).
 //!
-//! M2-C's `worker::local::Peer` is the same peer, for the agent's routes:
-//! when it merges, one type serves both.
+//! `worker::local::Peer` re-exports this one, so the agent's routes (M2-C,
+//! V15) read the same peer.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

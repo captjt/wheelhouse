@@ -227,7 +227,7 @@ pub fn tell(core: &mut Core, docket: &str, subject: &str, body: &str, seq: i64, 
 
 /// The docket an `@D-12` address names, if it's one: `@12` is this hub's
 /// own number 12 (`D-12`, or `S-12` on a hub with prefix S).
-fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
+pub(crate) fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
     let d = to.trim().strip_prefix('@')?.trim().to_ascii_uppercase();
     Some(if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) { format!("{}-{d}", fleet.prefix()) } else { d })
 }
@@ -333,6 +333,13 @@ pub fn send(core: &mut Core, from: &Caller, to: &str, subject: Option<String>, b
 /// `send`, with more on its entry: `images`, which each hub writes out for
 /// its agents as it delivers the message.
 pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<String>, body: &str, options: Vec<String>, extra: Value) -> Result<Message> {
+    send_on(core, from, None, to, subject, body, options, extra)
+}
+
+/// `send_with`, its thread on `docket` when given: a remote agent's (by its
+/// run token, `control::agent_api`), whose pane isn't this hub's to look up.
+#[allow(clippy::too_many_arguments)]
+pub fn send_on(core: &mut Core, from: &Caller, docket: Option<&str>, to: &str, subject: Option<String>, body: &str, options: Vec<String>, extra: Value) -> Result<Message> {
     let body = body.trim_end().to_string();
     if body.trim().is_empty() {
         bail!("an empty message");
@@ -371,7 +378,10 @@ pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<Strin
         waiting_room(core, from, b, &to_addr)?;
     }
     // The thread lives on the sender's docket, or else the recipient's.
-    let docket = from.block.as_deref().and_then(|b| agents::docket_of(core, b)).or_else(|| to_block.as_deref().and_then(|b| agents::docket_of(core, b)));
+    let docket = docket
+        .map(str::to_string)
+        .or_else(|| from.block.as_deref().and_then(|b| agents::docket_of(core, b)))
+        .or_else(|| to_block.as_deref().and_then(|b| agents::docket_of(core, b)));
     let mut m = Message {
         from_addr: from.addr.clone(),
         from_block: from.block.clone(),

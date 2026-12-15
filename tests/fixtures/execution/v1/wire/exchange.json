@@ -221,6 +221,7 @@
     },
     {
       "path": "/worker/local/v1/activate",
+      "about": "The worker's own values: WH_SOCKET (its local endpoint, which only it knows), WH_RUN, WH_BINDING, and WH_RUN_TOKEN_FILE once it claimed the token (§10.7 step 1). It sets them at /activate, and they win over the Activate's env: the WH_SOCKET there is the Studio's guess (M2-C, the lead's word on M2-A's Open 4).",
       "body": {
         "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c"
       },

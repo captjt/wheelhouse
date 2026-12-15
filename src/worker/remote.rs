@@ -1060,7 +1060,7 @@ impl Worker {
     pub(super) async fn settle_remote(&self, l: &Launch, f: &super::recover::Facts, full: bool) -> Result<Option<Option<crate::execution::transition::Evidence>>> {
         use super::observe::Seen;
         use crate::execution::transition::Evidence;
-        if !self.is_remote(l.control) || !l.ran() {
+        if !self.is_remote(l.control) || !(l.ran() || l.exec_failed()) {
             return Ok(None);
         }
         // A cancel that asked to close its pane, not proven yet: again, each
@@ -1089,8 +1089,12 @@ impl Worker {
         if !full && since.elapsed() < self.settings.gone_grace {
             return Ok(Some(Some(Evidence::Doubt)));
         }
-        let closed = matches!(f.pane, Seen::Gone);
-        self.end_remote(l, closed)?;
+        if l.exec_failed() {
+            self.end_remote_with(l, Outcome::Failed, ReasonCode::ExecFailed)?;
+        } else {
+            let closed = matches!(f.pane, Seen::Gone);
+            self.end_remote(l, closed)?;
+        }
         Ok(Some(Some(Evidence::Gone)))
     }
 
@@ -1100,6 +1104,19 @@ impl Worker {
     /// Said even when its reservation went already (an `Ended` before the
     /// cancel came: the cancel's stop still needs its proof, A21).
     pub(super) fn end_remote(&self, l: &Launch, closed: bool) -> Result<()> {
+        self.end_remote_as(l, if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited })
+    }
+
+    /// `end_remote`, for `reason`: also a new session in the pane, which
+    /// ends the attempt as `/clear` ends a local one (B3, `new_session`).
+    pub(super) fn end_remote_as(&self, l: &Launch, reason: ReasonCode) -> Result<()> {
+        self.end_remote_with(l, Outcome::Exited, reason)
+    }
+
+    /// End a remote attempt with a worker-signed receipt naming `outcome`
+    /// and `reason` (A19): `Exited` on exit/close/new session, `Failed` on
+    /// post-admission `ExecFailed` (r5-S-B, §8.3 step 5).
+    pub(super) fn end_remote_with(&self, l: &Launch, outcome: Outcome, reason: ReasonCode) -> Result<()> {
         let stream = Stream::Attempt { attempt: l.attempt };
         let workspace = WorkspaceDisposition::Kept;
         // The pin read and the receipt signed under one journal lock: a
@@ -1132,8 +1149,8 @@ impl Worker {
                     boot: self.boot,
                     attempt: l.attempt,
                     binding: Some((l.binding, l.generation)),
-                    outcome: Outcome::Exited,
-                    reason: if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited },
+                    outcome,
+                    reason,
                     exit: None,
                     events_through: t.next_seq(l.control, &stream)?,
                     workspace,
@@ -1164,7 +1181,7 @@ impl Worker {
     /// end was said already (its process gone) says `Stopped` now. True
     /// when it handled the launch.
     pub(super) async fn stop_remote(&self, l: &Launch, close_pane: bool) -> Result<bool> {
-        if !self.is_remote(l.control) || !l.ran() {
+        if !self.is_remote(l.control) || !(l.ran() || l.exec_failed()) {
             return Ok(false);
         }
         let ended = self.read(|t| {

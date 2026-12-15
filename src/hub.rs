@@ -56,6 +56,9 @@ pub struct Core {
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
+    /// Remote bindings' views, fed by their workers' events (B6,
+    /// `control::live`); a remote block never enters `agents.by_block`.
+    pub live: crate::control::live::Bindings,
     /// The clock Fleet v2's timers read (docs/fleet-v2.md §18.14): the
     /// system's in `serve`, a `FakeClock` in a test or the simulator.
     pub clock: Arc<dyn crate::clock::Clock>,
@@ -244,6 +247,7 @@ impl Core {
             starting: Default::default(),
             runs: Default::default(),
             workers: crate::control::worker_api::Links::with_clock(clock.clone()),
+            live: Default::default(),
             clock,
             previews: Default::default(),
             review: Default::default(),

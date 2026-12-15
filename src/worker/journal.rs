@@ -276,6 +276,13 @@ impl Launch {
         matches!(self.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started))
     }
 
+    /// Whether a post-admission exec failure was journaled (`ExecReport::Failed`,
+    /// N10, r6-2): the attempt already admitted `Started` on the control plane,
+    /// so a remote worker settles it to `Failed/ExecFailed` once its process is gone.
+    pub fn exec_failed(&self) -> bool {
+        matches!(self.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Failed { .. }))
+    }
+
     /// §3.11's view, for the inventory and `wh worker status`.
     pub fn view(&self) -> JournalLaunch {
         JournalLaunch {

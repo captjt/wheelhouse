@@ -47,6 +47,11 @@ impl Stored {
 
 /// How an entry is known.
 pub fn mark(entry: &Entry) -> &'static str {
+    // What rests on a worker's report, not on what this hub saw (§6.2, Q3):
+    // a remote run's observed end, its checks.
+    if entry.data.get("reported_by").is_some_and(|r| !r.is_null()) {
+        return "said";
+    }
     match entry.actor.typ.as_str() {
         // Read from a source anyone can read again: Linear, GitHub.
         "hub" if entry.kind == "link" || matches!(entry.data["source"].as_str(), Some("linear" | "github")) => "checkable",
