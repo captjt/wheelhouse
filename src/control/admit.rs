@@ -1453,6 +1453,20 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         None
     };
     let docket = if !results.is_empty() || (writable_lineage.is_some() && supports("checkpoints.v1")) { Some(run.docket.clone()) } else { None };
+    if run.policy().rest.get("deliver_after_ready").and_then(serde_json::Value::as_bool) == Some(true)
+        && let Ok(spec) = run.spec()
+        && let Some(pr) = spec.prompt.filter(|p| !p.text.is_empty())
+    {
+        launch.then_deliver = Some(crate::execution::input::Delivery {
+            delivery: crate::execution::ids::DeliveryId(cs::new_id()),
+            binding: b.binding_id,
+            generation: b.generation,
+            kind: crate::execution::input::DeliveryKind::InitialPrompt,
+            text: pr.text,
+            wait_ms: 0,
+            dismiss_safe_dialogs: false,
+        });
+    }
     let id = ActivationId(cs::new_id());
     c.execute(
         "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",

@@ -215,7 +215,7 @@ async fn r2_s1_a_reported_check_is_never_witnessed() {
     let mut p = Pane::of(&b, run);
     let (rc, out, err) = p.wh(&format!("check {docket} --wait")).await;
     assert_eq!(rc, 0, "{out}{err}");
-    until("the check is on the record", || entries(&a, &docket).iter().any(|x| x.kind == "check")).await;
+    until("the check is on the record", || entries(&a, &docket).iter().any(|x| x.kind == "observed" && x.data["what"] == "check-report")).await;
     let core = a.shared.lock();
     let st = core.store.state(&docket).unwrap().unwrap();
     let numbered: Vec<(i64, crate::record::Entry)> = core.store.entries(&docket).unwrap().iter().filter_map(|s| Some((s.seq, s.entry().ok()?))).collect();

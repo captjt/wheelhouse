@@ -116,13 +116,34 @@ pub struct PolicyInput {
     pub place: Place,
     /// A fixed pane label (Build's `t.label(role)`); else the docket's.
     pub label: Option<String>,
+    /// Inputs copied into `Prepare.inputs` (§26.3, M4).
+    pub inputs: Vec<wire::InputRef>,
+    /// Results watched by the worker and admitted as `ResultReady` (§26.6, M4).
+    pub results: Vec<crate::execution::spec::ResultSpec>,
+    /// Protocol minor-1 features required on the worker (§26.2, M4).
+    pub features: BTreeSet<String>,
+    /// Extra environment variables unset on `Launch` (§25.2, M4).
+    pub unset: Vec<String>,
+    /// Extra environment variables set on `Launch` (§25.2, M4).
+    pub env: BTreeMap<String, String>,
 }
 
 impl PolicyInput {
     /// `wh start`'s, and the owner API's: the profile's argv, in a tab of
     /// the `wheelhouse` session, named after the docket.
     pub fn start() -> Self {
-        PolicyInput { launch: LaunchInput::Profile, deliver_after_ready: false, session_label: crate::start::SESSION.into(), place: Place::Tab, label: None }
+        PolicyInput {
+            launch: LaunchInput::Profile,
+            deliver_after_ready: false,
+            session_label: crate::start::SESSION.into(),
+            place: Place::Tab,
+            label: None,
+            inputs: Vec::new(),
+            results: Vec::new(),
+            features: BTreeSet::new(),
+            unset: Vec::new(),
+            env: BTreeMap::new(),
+        }
     }
 }
 
@@ -511,13 +532,28 @@ fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) 
                     v
                 }
             };
-            Some(wire::Launch { argv, env: Default::default(), unset: crate::start::REX_UNSET.iter().map(|s| s.to_string()).collect(), cwd, then_deliver: None, token: false })
+            let mut unset: Vec<String> = crate::start::REX_UNSET.iter().map(|s| s.to_string()).collect();
+            for u in &p.unset {
+                if !unset.contains(u) {
+                    unset.push(u.clone());
+                }
+            }
+            Some(wire::Launch { argv, env: p.env.clone(), unset, cwd, then_deliver: None, token: false })
         }
     };
     let mut rest = serde_json::Map::new();
     rest.insert("place".into(), serde_json::to_value(&p.place).unwrap_or(Value::Null));
     if p.deliver_after_ready {
         rest.insert("deliver_after_ready".into(), Value::Bool(true));
+    }
+    if !p.inputs.is_empty() {
+        rest.insert("inputs".into(), serde_json::to_value(&p.inputs).unwrap_or(Value::Null));
+    }
+    if !p.results.is_empty() {
+        rest.insert("results".into(), serde_json::to_value(&p.results).unwrap_or(Value::Null));
+    }
+    if !p.features.is_empty() {
+        rest.insert("features".into(), serde_json::to_value(&p.features).unwrap_or(Value::Null));
     }
     if let Placement::Basic { host } = &spec.placement
         && let Some(id) = hosts.get(host)

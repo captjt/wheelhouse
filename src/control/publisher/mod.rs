@@ -177,7 +177,9 @@ pub struct GhCredential {
 
 impl GhCredential {
     pub fn new() -> Self {
-        Self { gh_override: None, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
+        let wh_gh = std::env::var_os("WH_GH").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let gh_config_dir = if wh_gh.is_some() { None } else { Some(push::gh_config_dir(&crate::paths::state_dir())) };
+        Self { gh_override: wh_gh, gh_config_dir, owner_gh_dir: None, extra_env: Vec::new() }
     }
 
     fn bin(&self) -> std::result::Result<PathBuf, ProviderError> {

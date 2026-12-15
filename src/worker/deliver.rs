@@ -157,11 +157,12 @@ impl Worker {
         // Rule 5: an older generation, or a binding that isn't live (or is
         // another control plane's), is stale at once: never kept for later.
         let Some((_, session, block)) = self.live_at(control, d.binding, d.generation) else { return settle(DeliveryDisposition::Stale) };
-        let app = self.app_of(&block);
+        let mut app;
         // Rules 1 and 2: read, classify, type only at Ready.
         let wait = if d.wait_ms == 0 && d.kind == crate::execution::input::DeliveryKind::InitialPrompt { INITIAL_WAIT } else { Duration::from_millis(d.wait_ms) };
         let until = tokio::time::Instant::now() + wait;
         loop {
+            app = self.app_of(&block);
             let (readiness, lines) = self.rex.readiness(&session, &block, app).await;
             match readiness {
                 InputReadiness::Ready => break,
