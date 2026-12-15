@@ -2099,9 +2099,10 @@ impl From<anyhow::Error> for OutboxError {
     }
 }
 
-/// The negotiated features stored for `principal` (V19, r1-S3).
+/// The negotiated features stored for `principal` (V19, r1-S3, r2-nits).
 /// For `worker:<id>`, reads `exec_workers.features` when set by Register, else
-/// intersects `exec_workers.capabilities.features` with `feature_minor <= minor`.
+/// intersects `exec_workers.capabilities.features` with the control plane's
+/// `FEATURES` and `feature_minor <= minor`.
 pub fn principal_features(c: &Connection, principal: &str) -> Result<std::collections::BTreeSet<String>> {
     let Some(wid) = principal.strip_prefix("worker:") else {
         return Ok(std::collections::BTreeSet::new());
@@ -2121,7 +2122,7 @@ pub fn principal_features(c: &Connection, principal: &str) -> Result<std::collec
     let Ok(caps) = serde_json::from_str::<crate::execution::worker::Capabilities>(&caps_str) else {
         return Ok(std::collections::BTreeSet::new());
     };
-    Ok(caps.features.into_iter().filter(|f| crate::execution::wire::feature_minor(f) <= minor).collect())
+    Ok(caps.features.into_iter().filter(|f| crate::control::worker_api::FEATURES.contains(&f.as_str()) && crate::execution::wire::feature_minor(f) <= minor).collect())
 }
 
 /// Queue a command for a worker or provider, kept until acknowledged: the
@@ -2382,7 +2383,18 @@ pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId,
         let resolved_number = if let Ok(d) = Digest::parse(&payload_digest)
             && let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [d.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()?
         {
-            let payload: Payload = serde_json::from_slice(&bytes).with_context(|| format!("child effect {child_id}'s payload blob"))?;
+            let payload: Payload = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    let detail = format!("malformed payload blob: {e}");
+                    say!("effects: child {child_id} of parent {parent} has a malformed payload blob: {e}");
+                    c.execute(
+                        "UPDATE exec_effects SET reason = ?2, detail = ?3, revision = revision + 1, updated_at = ?4 WHERE effect_id = ?1",
+                        params![child_id, word(&crate::execution::codes::ReasonCode::InvalidInput), detail, at],
+                    )?;
+                    continue;
+                }
+            };
             match payload {
                 Payload::ReviewersRequest { pr: PrRef::Parent(pref), .. } => pref.resolve(&parent_receipt),
                 _ => None,

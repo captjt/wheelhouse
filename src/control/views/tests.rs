@@ -477,3 +477,63 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
     c.execute("DELETE FROM blobs WHERE digest = ?1", [&cp_hex]).unwrap();
     assert!(lineage_view(c, "build:D-40").is_err(), "missing manifest blob must surface an error");
 }
+
+/// r2-nits: a malformed child payload in `resolve_children` does not fail the
+/// parent's confirm; that child is marked with `reason` + `detail`, and valid
+/// sibling children still resolve.
+#[test]
+fn r2_nit4_resolve_children_marks_malformed_child_and_confirms_siblings() {
+    let s = crate::store::Store::in_memory().unwrap();
+    let c = s.conn();
+    let pr_id = EffectId(Id128::from_bytes([0x61; 16]));
+    let bad_id = EffectId(Id128::from_bytes([0x62; 16]));
+    let good_id = EffectId(Id128::from_bytes([0x63; 16]));
+
+    let bad_bytes = b"{not valid payload json";
+    let bad_digest = crate::execution::ids::Digest::of(bad_bytes);
+    let good_payload = crate::execution::effect::Payload::ReviewersRequest {
+        repo: "acme/api".into(),
+        pr: crate::execution::effect::PrRef::Parent(crate::execution::effect::ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }),
+        reviewers: vec!["alice".into()],
+    };
+    let good_bytes = serde_json::to_vec(&good_payload).unwrap();
+    let good_digest = crate::execution::ids::Digest::of(&good_bytes);
+    let pr_digest = crate::execution::ids::Digest::of(b"{}");
+
+    c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![bad_digest.hex(), bad_bytes.len() as i64, bad_bytes.as_slice(), AT]).unwrap();
+    c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![good_digest.hex(), good_bytes.len() as i64, good_bytes.as_slice(), AT]).unwrap();
+
+    let receipt = r#"{"kind":"pr","number":88,"url":"https://github.com/acme/api/pull/88","reused":false}"#;
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, receipt, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-50:open:pr:wh/D-50:v1', 'build', 'pr_create', 'D-50', 'acme/api', 'acme/api wh/D-50', ?2, 'confirmed', ?3, 2, ?4, ?4)",
+        params![pr_id.hex(), pr_digest.as_str(), receipt, AT],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, parent, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-50:open:rerequest:bad:v1', 'build', 'reviewers_request', 'D-50', 'acme/api', 'acme/api (the PR its parent opens)', ?2, 'authorized', ?3, 1, ?4, ?4)",
+        params![bad_id.hex(), bad_digest.as_str(), pr_id.hex(), AT],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, parent, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-50:open:rerequest:good:v1', 'build', 'reviewers_request', 'D-50', 'acme/api', 'acme/api (the PR its parent opens)', ?2, 'authorized', ?3, 1, ?4, ?4)",
+        params![good_id.hex(), good_digest.as_str(), pr_id.hex(), AT],
+    )
+    .unwrap();
+
+    // Must not fail the parent's confirm.
+    let updated = cs::resolve_children(c, pr_id, AT).expect("malformed child must not error out resolve_children");
+    assert_eq!(updated, 1, "valid sibling still resolved");
+
+    let good = effect_view(c, good_id).unwrap().unwrap();
+    assert_eq!(good.target, "acme/api#88");
+    assert_eq!(good.revision, 2);
+
+    let bad = effect_view(c, bad_id).unwrap().unwrap();
+    assert_eq!(bad.target, "acme/api (the PR its parent opens)");
+    assert_eq!(bad.reason, Some(crate::execution::codes::ReasonCode::InvalidInput));
+    assert!(bad.detail.as_deref().is_some_and(|d| d.contains("malformed payload")), "detail should describe malformed payload: {:?}", bad.detail);
+    assert_eq!(bad.revision, 2);
+}

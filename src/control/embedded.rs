@@ -33,10 +33,6 @@ use crate::hub::Shared;
 use crate::worker::link::{BoxFut, ControlLink};
 use crate::worker::{Admission, Admit, ExecStart, Worker};
 
-/// What this control plane says it can do to its own worker (§10.4's
-/// negotiation): the exec-gated activation (§8.3).
-const FEATURES: [&str; 1] = ["activation.exec_gate"];
-
 /// At boot, before the link registers (§8.1, §8.2): the control plane
 /// enrolls its embedded worker (`exec_workers`, `kind: embedded`, labeled
 /// with the fleet node id or `this-mac`, the owner's trust, every role),
@@ -269,17 +265,31 @@ impl ControlLink for Embedded {
             if worker != self.worker || r.control != self.control {
                 bail!("the embedded link is {}'s to {}, not {worker}'s to {}", self.worker, self.control, r.control);
             }
+            let Some(minor) = super::worker_api::negotiate(r.v, (r.minor_min, r.minor_max)) else {
+                bail!(
+                    "this control plane speaks protocol {}.0 to {}.{}; the worker speaks {}.{} to {}.{}",
+                    wire::PROTOCOL_MAJOR,
+                    wire::PROTOCOL_MAJOR,
+                    wire::PROTOCOL_MINOR,
+                    r.v,
+                    r.minor_min,
+                    r.v,
+                    r.minor_max
+                );
+            };
             let tag = r.principal.tag();
             let principal = cs::worker_principal(worker);
             let session = SessionId(cs::new_id());
             let at = crate::time::now_ms();
             let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose()?;
             let mut core = self.shared.lock();
-            let (connection, authority, acks, resume, grant) = core.store.write(|tx| {
+            let (connection, authority, acks, resume, grant, features) = core.store.write(|tx| {
                 let c = tx.conn();
+                let features = super::worker_api::negotiated_features(c, &principal, r.capabilities.as_ref(), minor)?;
+                let features_json = serde_json::to_string(&features)?;
                 c.execute(
-                    "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5 WHERE worker_id = ?1",
-                    params![worker.hex(), session.hex(), r.boot.hex(), caps, at],
+                    "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5, minor = ?6, features = ?7 WHERE worker_id = ?1",
+                    params![worker.hex(), session.hex(), r.boot.hex(), caps, at, i64::from(minor), features_json],
                 )?;
                 let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |x| x.get(0)).context("the embedded worker isn't enrolled")?;
                 for rt in r.inventory.runtimes.iter().filter(|rt| !rt.instance.is_empty()) {
@@ -290,6 +300,7 @@ impl ControlLink for Embedded {
                     )?;
                 }
                 cs::ack_commands(c, &principal, r.cursors.commands_acked)?;
+                cs::supersede_unsupported_outbox(c, &principal, &features)?;
                 let mut acks = Vec::new();
                 for sc in &r.cursors.written {
                     let committed: Option<i64> =
@@ -313,7 +324,7 @@ impl ControlLink for Embedded {
                     };
                     resume.push(ResumeVerdict { attempt, verdict });
                 }
-                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?))
+                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?, features))
             })?;
             // Its capacity and runtimes, for the views (§23.2): it has no
             // link of its own to show.
@@ -328,18 +339,8 @@ impl ControlLink for Embedded {
             if let (Some(g), Some(w)) = (&grant, &self.w) {
                 w.set_grant(self.control, r.principal.enrollment(), g.clone());
             }
-            let features = r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str())).cloned().collect()).unwrap_or_default();
             Ok(Welcome {
-                header: Header {
-                    v: wire::PROTOCOL_MAJOR,
-                    minor: wire::PROTOCOL_MINOR,
-                    control: self.control,
-                    authority,
-                    principal: r.principal,
-                    session,
-                    connection,
-                    boot: r.boot,
-                },
+                header: Header { v: wire::PROTOCOL_MAJOR, minor, control: self.control, authority, principal: r.principal, session, connection, boot: r.boot },
                 features,
                 grant,
                 tuning: wire::Tuning::default(),

@@ -938,3 +938,72 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
     assert_eq!(run.status, crate::execution::state::RunStatus::Queued, "attempt ended via A3 and run requeued");
     assert_eq!(run.requeues, 1);
 }
+
+/// r2-nits: `principal_features` fallback filters by the control plane's
+/// `FEATURES`, and `worker_api::register` keeps `features` when `capabilities`
+/// is `None` (just as `capabilities` is kept), without superseding pending rows.
+#[tokio::test]
+async fn r2_nit2_principal_features_fallback_and_register_none_capabilities() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let principal = cs::worker_principal(c.worker);
+    let base_caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+
+    // Fallback when exec_workers.features IS NULL must intersect with FEATURES.
+    {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let mut raw_caps = base_caps.clone();
+        raw_caps.features = ["activation.exec_gate", "lineages.v1", "bogus.v1"].into_iter().map(String::from).collect();
+        conn.execute(
+            "UPDATE exec_workers SET minor = 1, features = NULL, capabilities = ?2 WHERE worker_id = ?1",
+            rusqlite::params![c.worker.hex(), serde_json::to_string(&raw_caps).unwrap()],
+        )
+        .unwrap();
+        let pf = cs::principal_features(conn, &principal).unwrap();
+        assert!(pf.contains("activation.exec_gate"));
+        assert!(pf.contains("lineages.v1"));
+        assert!(!pf.contains("bogus.v1"), "fallback must filter by control plane FEATURES");
+    }
+
+    // Register at minor 1 with capabilities: Some(..), then push ReleaseLineage.
+    let boot = BootId(cs::new_id());
+    let mut r1 = c.register_body(boot, "host-mbp");
+    r1.minor_max = wire::PROTOCOL_MINOR;
+    let mut caps = base_caps;
+    caps.features = FEATURES.iter().map(|s| (*s).to_string()).collect();
+    r1.capabilities = Some(caps);
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r1).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert!(w1.features.contains("lineages.v1"));
+    {
+        let core = shared.lock();
+        cs::outbox_push(
+            core.store.conn(),
+            &principal,
+            Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            &crate::time::now_ms(),
+        )
+        .unwrap();
+    }
+
+    // Re-register at minor 1 with capabilities: None -> features kept, outbox NOT superseded.
+    let mut r_none = c.register_body(boot, "host-mbp");
+    r_none.minor_max = wire::PROTOCOL_MINOR;
+    r_none.capabilities = None;
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r_none).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w_none: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w_none.features, w1.features, "Register with capabilities: None must preserve negotiated features");
+    let core = shared.lock();
+    let conn = core.store.conn();
+    assert_eq!(cs::principal_features(conn, &principal).unwrap(), w1.features);
+    assert!(
+        cs::outbox_superseded(conn, &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty(),
+        "capabilities: None must not supersede pending commands for already-negotiated features"
+    );
+}

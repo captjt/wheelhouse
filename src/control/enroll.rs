@@ -857,7 +857,13 @@ pub fn move_enrollment(c: &Connection, worker: WorkerId, from: EnrollmentGen, to
         for (i, id) in moving.iter().enumerate() {
             let seq = i as i64 + 1;
             c.execute(
-                "UPDATE exec_outbox SET principal = ?2, cmd_seq = ?3, state = 'pending', body = json_set(body, '$.cmd_seq', ?3) WHERE command_id = ?1",
+                "UPDATE exec_outbox
+                 SET principal = ?2,
+                     cmd_seq = ?3,
+                     state = 'pending',
+                     body = json_set(body, '$.cmd_seq', ?3),
+                     superseded_body = CASE WHEN superseded_body IS NOT NULL THEN json_set(superseded_body, '$.cmd_seq', ?3) ELSE NULL END
+                 WHERE command_id = ?1",
                 params![id, live, seq],
             )?;
         }

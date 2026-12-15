@@ -455,3 +455,76 @@ fn r5_the_boot_step_runs_before_anything_is_served() {
     let served = main.find("supervise(\"the dispatcher\"").unwrap();
     assert!(booted < served, "install_booted before the dispatcher and the server");
 }
+
+/// r2-nits: embedded Register writes `exec_workers.minor` and `features`,
+/// returns the negotiated set in Welcome, preserves `features` when
+/// `capabilities` is None, and supersedes unsupported outbox rows on downgrade.
+#[tokio::test]
+async fn r2_nit1_embedded_register_writes_minor_features_and_supersedes_outbox() {
+    let core = crate::control::admit::tests::core();
+    let shared = Shared::new(core);
+    let l = link(&shared);
+    let principal = cs::worker_principal(worker());
+
+    // Register at minor 1 with minor-1 features plus an unknown feature.
+    let mut r1 = register(&l, &[], Vec::new());
+    r1.minor_min = 0;
+    r1.minor_max = wire::PROTOCOL_MINOR;
+    let fix: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/wire/register-welcome.json")).unwrap())
+            .unwrap();
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fix["register"]["capabilities"].clone()).unwrap();
+    caps.features = ["activation.exec_gate", "lineages.v1", "checkpoints.v1", "bogus.v9"].into_iter().map(String::from).collect();
+    r1.capabilities = Some(caps);
+    let w1 = l.register(r1).await.unwrap();
+    assert_eq!(w1.header.minor, wire::PROTOCOL_MINOR);
+    assert!(w1.features.contains("activation.exec_gate"));
+    assert!(w1.features.contains("lineages.v1"), "Welcome must carry negotiated minor-1 features");
+    assert!(w1.features.contains("checkpoints.v1"));
+    assert!(!w1.features.contains("bogus.v9"));
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let (minor, feat_json): (i64, Option<String>) =
+            c.query_row("SELECT minor, features FROM exec_workers WHERE worker_id = ?1", [worker().hex()], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+        assert_eq!(minor, i64::from(wire::PROTOCOL_MINOR), "exec_workers.minor written on embedded Register");
+        let stored: std::collections::BTreeSet<String> = serde_json::from_str(feat_json.as_deref().expect("exec_workers.features written")).unwrap();
+        assert_eq!(stored, w1.features);
+        // Pushing a minor-1 command succeeds once lineages.v1 is negotiated.
+        cs::outbox_push(
+            c,
+            &principal,
+            wire::Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            "2026-12-14T00:00:00.000Z",
+        )
+        .unwrap();
+    }
+
+    // Re-register at minor 1 with capabilities: None keeps features and does not supersede.
+    let mut r_keep = register(&l, &[], Vec::new());
+    r_keep.minor_min = 0;
+    r_keep.minor_max = wire::PROTOCOL_MINOR;
+    r_keep.capabilities = None;
+    let w_keep = l.register(r_keep).await.unwrap();
+    assert_eq!(w_keep.features, w1.features, "capabilities: None keeps negotiated features");
+    assert!(cs::outbox_superseded(shared.lock().store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
+
+    // Downgrade to minor 0: ReleaseLineage is superseded in place as ReleaseOffer.
+    let mut r0 = register(&l, &[], Vec::new());
+    r0.minor_min = 0;
+    r0.minor_max = 0;
+    r0.capabilities = None;
+    let w0 = l.register(r0).await.unwrap();
+    assert_eq!(w0.header.minor, 0);
+    assert!(w0.features.contains("activation.exec_gate"));
+    assert!(!w0.features.contains("lineages.v1"));
+    let core = shared.lock();
+    let c = core.store.conn();
+    let sup = cs::outbox_superseded(c, &principal, cs::SUPERSEDED_FEATURE).unwrap();
+    assert_eq!(sup.len(), 1, "embedded Register must supersede unsupported pending outbox rows");
+    let pending = cs::outbox_pending(c, &principal).unwrap();
+    assert!(matches!(pending[0].body, Command::ReleaseOffer(_)));
+}

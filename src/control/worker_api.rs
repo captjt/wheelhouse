@@ -1148,6 +1148,18 @@ pub fn negotiate(v: u16, theirs: (u16, u16)) -> Option<u16> {
     (minor >= theirs.0.max(ours.0)).then_some(minor)
 }
 
+/// Negotiate features for `principal` at protocol `minor` (§10.4, V19):
+/// when `caps` is present, intersect its features with `FEATURES` at `minor`;
+/// when `caps` is `None`, preserve the stored features (filtered by `FEATURES`
+/// and `minor`) just as `exec_workers.capabilities` is preserved.
+pub(crate) fn negotiated_features(c: &rusqlite::Connection, principal: &str, caps: Option<&crate::execution::worker::Capabilities>, minor: u16) -> Result<BTreeSet<String>> {
+    let offered: BTreeSet<String> = match caps {
+        Some(c) => c.features.clone(),
+        None => cs::principal_features(c, principal)?,
+    };
+    Ok(offered.into_iter().filter(|f| FEATURES.contains(&f.as_str()) && wire::feature_minor(f) <= minor).collect())
+}
+
 /// §10.4 under the hub lock, in one transaction: negotiation, the new
 /// session, the Rex installations, the verdicts, the acks; then the
 /// signed Welcome.
@@ -1175,8 +1187,6 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         )
         .into());
     };
-    let features: BTreeSet<String> =
-        r.capabilities.as_ref().map(|c| c.features.iter().filter(|f| FEATURES.contains(&f.as_str()) && wire::feature_minor(f) <= minor).cloned().collect()).unwrap_or_default();
     let tag = principal.tag();
     let session = SessionId(new_session_id());
     let at = crate::time::now_ms();
@@ -1225,7 +1235,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
         // Its observation is current from its Register on, and its minor and
-        // negotiated features (§18.12, V19): each written only when it changes.
+        // negotiated features (§18.12, V19) are written on each Register
+        // (keeping the prior features when `capabilities` is None).
+        let worker_principal = cs::worker_principal(w);
+        let features = negotiated_features(c, &worker_principal, r.capabilities.as_ref(), minor)?;
         let features_json = serde_json::to_string(&features)?;
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
@@ -1300,9 +1313,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts(tx.conn(), w)?;
-        Ok(Ok((connection as u64, acks, resume, grant, counts)))
+        Ok(Ok((connection as u64, acks, resume, grant, counts, features)))
     });
-    let (connection, acks, resume, grant, (pending, stopped)) = match res {
+    let (connection, acks, resume, grant, (pending, stopped), features) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),

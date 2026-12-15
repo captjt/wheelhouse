@@ -327,3 +327,58 @@ fn effective_engine_defaults_to_v2_or_legacy_on_herdr() {
     assert_eq!(effective_engine(None, false), ENGINE_V2);
     assert_eq!(effective_engine(None, true), ENGINE_LEGACY);
 }
+
+/// r2-nits: enrollment rotation renumbering a pending superseded outbox row
+/// updates `cmd_seq` inside `superseded_body` as well as `body`.
+#[test]
+fn r2_nit3_rotation_updates_superseded_body_cmd_seq() {
+    let s = store();
+    let c = s.conn();
+    let w = wid(21);
+    worker_row(c, w);
+    let principal = worker_principal(w);
+    c.execute("UPDATE exec_workers SET minor = 1, features = '[\"activation.exec_gate\",\"lineages.v1\"]' WHERE worker_id = ?1", [w.hex()]).unwrap();
+
+    // Push 4 minor-0 commands and ack them so the 5th lands at cmd_seq = 5.
+    for _ in 0..4 {
+        outbox_push(
+            c,
+            &principal,
+            crate::execution::wire::Lane::Control,
+            None,
+            None,
+            crate::execution::wire::Command::Inspect(crate::execution::wire::Inspect { attempt: None }),
+            AT,
+        )
+        .unwrap();
+    }
+    ack_commands(c, &principal, 4).unwrap();
+    let rl = outbox_push(
+        c,
+        &principal,
+        crate::execution::wire::Lane::Control,
+        None,
+        None,
+        crate::execution::wire::Command::ReleaseLineage(crate::execution::wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+        AT,
+    )
+    .unwrap();
+    assert_eq!(rl.cmd_seq, 5);
+
+    // Supersede it at minor 0 while still pending.
+    let minor0: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string()].into();
+    let sup_before = supersede_unsupported_outbox(c, &principal, &minor0).unwrap();
+    assert_eq!(sup_before.len(), 1);
+    assert_eq!(sup_before[0].cmd_seq, 5);
+
+    // Rotate enrollment with archive_old = true: pending row renumbers 5 -> 1.
+    let moved = crate::control::enroll::move_enrollment(c, w, 1, 2, true, AT).unwrap();
+    assert_eq!(moved, 1);
+    let pending = outbox_pending(c, &principal).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].cmd_seq, 1);
+    let sup_after = outbox_superseded(c, &principal, SUPERSEDED_FEATURE).unwrap();
+    assert_eq!(sup_after.len(), 1);
+    assert_eq!(sup_after[0].cmd_seq, 1);
+    assert_eq!(sup_after[0].original.cmd_seq, 1, "superseded_body.cmd_seq must be renumbered too");
+}
