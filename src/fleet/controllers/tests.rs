@@ -496,3 +496,24 @@ fn a_peers_words_show_as_text_only() {
     let e = read_handover(Ctl::Build, "studio", "mbp", "mbp", &busy, &set(&[]), &set(&[]), Opts::default()).unwrap_err().to_string();
     assert!(e.contains("(D-2)") && !e.contains('\u{1b}'), "{e}");
 }
+
+/// §25.1 (M4r1-B4, #23): a hub linked via `execution.control` refuses `wh review on`
+/// and `wh build resume`, even before fleet peering is checked.
+#[tokio::test]
+async fn linked_hub_refuses_turning_controllers_on() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (dir, _env) = stand_in_config("linked-refuse");
+    let settings_path = dir.0.join("cfg/settings.json");
+    let shared = Shared::new(test_core());
+
+    // Without execution.control, prepare_on passes (not in a fleet).
+    assert!(prepare_on(&shared, Ctl::Review, Opts::default()).await.is_ok());
+    assert!(prepare_on(&shared, Ctl::Build, Opts::default()).await.is_ok());
+
+    // With execution.control set, both Review and Build are refused with §25.1's words.
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+    for c in Ctl::ALL {
+        let err = prepare_on(&shared, c, Opts::default()).await.unwrap_err().to_string();
+        assert_eq!(err, "Review and Build take new work on the Studio (studio): turn them on there", "for {c:?}");
+    }
+}

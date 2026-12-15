@@ -42,6 +42,7 @@
 //! - `health`: `wh doctor`'s fleet checks and the fleet's attention items
 //!   (§23.3, M3).
 //! - `hooks`: durable controller hooks for settled effects (§25.8, M4).
+//! - `role`: whether this hub takes new controller work (§25.1, M4).
 
 pub mod accept;
 pub mod admission;
@@ -64,6 +65,7 @@ pub mod normalize;
 pub mod placement;
 pub mod pools;
 pub mod record_outbox;
+pub mod role;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;
 pub mod store;
