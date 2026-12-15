@@ -18,6 +18,7 @@
 //! - Regular-file reads verify `S_IFREG` via `fstat` on the open fd (refusing
 //!   FIFOs, devices, and sockets immediately) and optionally refuse `nlink > 1`.
 
+use sha2::Digest as _;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};
 use std::fmt;
@@ -87,11 +88,13 @@ pub enum ScannedEntry {
     Missing,
 }
 
-/// Entry kind observed during [`Root::walk_tree`].
+/// Entry hashed on the fly during [`Root::walk_tree`] without buffering file
+/// contents in memory (r5-SF2).
 #[derive(Debug)]
-pub enum WalkedEntry {
-    Regular { rel: String, mode: u32, bytes: Vec<u8> },
-    Symlink { rel: String, target: PathBuf },
+pub struct WalkedEntry {
+    pub rel: String,
+    pub mode: u32,
+    pub digest: crate::execution::ids::Digest,
 }
 
 /// Whether a single path component names `.git` under case-insensitive,
@@ -663,15 +666,16 @@ impl Root {
     }
 
     /// Walk every regular file and symlink under `self` via dirfds (skipping
-    /// `.git` lookalikes and `.tmp/inputs/**`), reading regular files with
-    /// `openat(O_NOFOLLOW | O_NONBLOCK)` + `fstat` and symlinks with `readlinkat`.
+    /// `.git` lookalikes and `.tmp/inputs/**`), streaming SHA-256 hashes over
+    /// a fixed 64 KiB buffer so memory stays O(1) per file (r5-SF2).
     pub fn walk_tree(&self) -> Result<Vec<WalkedEntry>, SafeFsError> {
         let mut out = Vec::new();
-        self.walk_tree_in_dir(self.fd.as_fd_borrowed(), "", &mut out)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        self.walk_tree_in_dir(self.fd.as_fd_borrowed(), "", &mut buf, &mut out)?;
         Ok(out)
     }
 
-    fn walk_tree_in_dir(&self, dir: BorrowedFd<'_>, rel_dir: &str, out: &mut Vec<WalkedEntry>) -> Result<(), SafeFsError> {
+    fn walk_tree_in_dir(&self, dir: BorrowedFd<'_>, rel_dir: &str, buf: &mut [u8], out: &mut Vec<WalkedEntry>) -> Result<(), SafeFsError> {
         for name in read_dir_names(dir)? {
             let Some(name_str) = name.to_str().ok() else {
                 return Err(SafeFsError::InvalidPath("non-UTF-8 filename in worktree".into()));
@@ -687,19 +691,20 @@ impl Root {
             let ft = st.st_mode & libc::S_IFMT;
             if ft == libc::S_IFLNK {
                 let target = readlinkat_os(dir, &name)?;
-                out.push(WalkedEntry::Symlink { rel, target });
+                let digest = crate::execution::ids::Digest::of(target.to_string_lossy().as_bytes());
+                out.push(WalkedEntry { rel, mode: 0o120000, digest });
             } else if ft == libc::S_IFDIR {
                 let sub = open_dir_at(dir, &name, &rel)?;
-                self.walk_tree_in_dir(sub.as_fd_borrowed(), &rel, out)?;
+                self.walk_tree_in_dir(sub.as_fd_borrowed(), &rel, buf, out)?;
             } else if ft == libc::S_IFREG {
                 let fd = open_leaf_nofollow_nonblock(dir, &name, &rel)?;
                 let fst = fstat_fd(fd.as_fd_borrowed())?;
                 if (fst.st_mode & libc::S_IFMT) != libc::S_IFREG {
                     return Err(SafeFsError::NotRegularFile(format!("path {rel} is not a regular file")));
                 }
-                let bytes = read_fd_bounded(fd, &rel, fst.st_size, None)?;
+                let digest = hash_fd_streaming(fd, buf)?;
                 let mode = if fst.st_mode & 0o111 != 0 { 0o100755 } else { 0o100644 };
-                out.push(WalkedEntry::Regular { rel, mode, bytes });
+                out.push(WalkedEntry { rel, mode, digest });
             }
         }
         Ok(())
@@ -969,6 +974,20 @@ fn remove_dir_contents_at(dir: BorrowedFd<'_>) -> Result<(), SafeFsError> {
         }
     }
     Ok(())
+}
+
+fn hash_fd_streaming(fd: OwnedFd, buf: &mut [u8]) -> Result<crate::execution::ids::Digest, SafeFsError> {
+    let mut file = File::from(fd);
+    let mut hasher = sha2::Sha256::new();
+    loop {
+        let n = file.read(buf).map_err(map_io_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex = crate::record::hex::encode(&hasher.finalize());
+    crate::execution::ids::Digest::parse(&format!("sha256:{hex}")).map_err(|e| SafeFsError::InvalidPath(e.to_string()))
 }
 
 fn read_fd_bounded(fd: OwnedFd, rel: &str, stat_size: libc::off_t, max_bytes: Option<u64>) -> Result<Vec<u8>, SafeFsError> {

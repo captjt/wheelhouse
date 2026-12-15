@@ -510,19 +510,7 @@ pub fn compute_worktree_tree(worktree: &Path) -> Result<Digest> {
 
 fn compute_worktree_tree_from_root(root: &safe_fs::Root) -> std::result::Result<Digest, SafeFsError> {
     let walked = root.walk_tree()?;
-    let mut entries: Vec<(u32, Digest, String)> = Vec::with_capacity(walked.len());
-    for item in walked {
-        match item {
-            safe_fs::WalkedEntry::Regular { rel, mode, bytes } => {
-                entries.push((mode, Digest::of(&bytes), rel));
-            }
-            safe_fs::WalkedEntry::Symlink { rel, target } => {
-                let d = Digest::of(target.to_string_lossy().as_bytes());
-                entries.push((0o120000, d, rel));
-            }
-        }
-    }
-    Ok(tree_digest(entries.iter().map(|(m, d, p)| (*m, d, p.as_str()))))
+    Ok(tree_digest(walked.iter().map(|e| (e.mode, &e.digest, e.rel.as_str()))))
 }
 
 /// Persisted in `wj_meta` while a checkpoint cut is in progress so a crash at

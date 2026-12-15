@@ -4398,3 +4398,35 @@ fn probe_s5_n1_hardlink_toctou_results_and_scan() {
     assert_eq!(leaked_res, 0, "N1 hard-link race must never leak via read_regular_file");
     assert_eq!(leaked_scan, 0, "N1 hard-link race must never leak via read_scan_entry");
 }
+
+/// N10 (r5-SF2): `compute_worktree_tree` streams SHA-256 as it walks so a 300 MiB tree
+/// does not buffer file contents in RAM.
+#[test]
+fn probe_s5_n10_tree_digest_peak_memory() {
+    fn maxrss_bytes() -> u64 {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        #[cfg(target_os = "macos")]
+        {
+            ru.ru_maxrss as u64
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (ru.ru_maxrss as u64).saturating_mul(1024)
+        }
+    }
+    let root = std::env::temp_dir().join(format!("wh-m4c5-n10-{}", random_id().short()));
+    let wt = root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let chunk = vec![7u8; 1 << 20];
+    for i in 0..300 {
+        std::fs::write(wt.join(format!("f{i}")), &chunk).unwrap();
+    }
+    drop(chunk);
+    let before = maxrss_bytes();
+    let d = wcp::compute_worktree_tree(&wt).unwrap();
+    let after = maxrss_bytes();
+    let _ = std::fs::remove_dir_all(&root);
+    let growth_mib = after.saturating_sub(before) >> 20;
+    assert!(growth_mib < 64, "300 MiB tree walk must stream hashes without buffering all bytes (RSS grew by {growth_mib} MiB, digest={d})");
+}
