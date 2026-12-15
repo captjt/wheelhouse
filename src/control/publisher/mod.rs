@@ -36,7 +36,7 @@ use crate::control::store as cs;
 use crate::control::views;
 use crate::execution::codes::ReasonCode;
 use crate::execution::effect::{ABSENCE_AFTER_MS, EffectKind, EffectState, Lookup, MAX_SENDS, Payload, PrRef, ProviderReceipt};
-use crate::execution::ids::{EffectId, GitOid};
+use crate::execution::ids::{ControlId, EffectId, GitOid};
 use crate::hub::{Shared, Who};
 use crate::review::github;
 use crate::settings::registry;
@@ -336,35 +336,42 @@ pub struct PublisherAlert {
     pub since: String,
 }
 
-fn alerts_store() -> &'static Mutex<BTreeMap<AlertKind, PublisherAlert>> {
-    static A: OnceLock<Mutex<BTreeMap<AlertKind, PublisherAlert>>> = OnceLock::new();
+fn alerts_store() -> &'static Mutex<BTreeMap<(ControlId, AlertKind), PublisherAlert>> {
+    static A: OnceLock<Mutex<BTreeMap<(ControlId, AlertKind), PublisherAlert>>> = OnceLock::new();
     A.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn local_fail_since() -> &'static Mutex<Option<String>> {
-    static L: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    L.get_or_init(|| Mutex::new(None))
+fn local_fail_since() -> &'static Mutex<HashMap<ControlId, String>> {
+    static L: OnceLock<Mutex<HashMap<ControlId, String>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn raise_alert(kind: AlertKind, text: String, at: &str) {
+fn raise_alert(control_id: ControlId, kind: AlertKind, text: String, at: &str) {
     let mut m = alerts_store().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = m.entry(kind).or_insert_with(|| PublisherAlert { kind, text: String::new(), since: at.to_string() });
+    let entry = m.entry((control_id, kind)).or_insert_with(|| PublisherAlert { kind, text: String::new(), since: at.to_string() });
     entry.text = text;
 }
 
-fn clear_alerts() {
-    alerts_store().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *local_fail_since().lock().unwrap_or_else(|e| e.into_inner()) = None;
+fn clear_alerts(control_id: ControlId) {
+    alerts_store().lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _), _| *cid != control_id);
+    local_fail_since().lock().unwrap_or_else(|e| e.into_inner()).remove(&control_id);
 }
 
-fn note_local_failure(detail: &str, at: &str) {
-    let mut guard = local_fail_since().lock().unwrap_or_else(|e| e.into_inner());
-    let first = guard.get_or_insert_with(|| at.to_string()).clone();
+fn note_local_failure(control_id: ControlId, detail: &str, at: &str) {
+    let first = {
+        let mut guard = local_fail_since().lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(control_id).or_insert_with(|| at.to_string()).clone()
+    };
     if let Some(elapsed) = lookup::diff_ms(&first, at)
         && elapsed >= LOCAL_FAIL_ATTENTION_MS as i64
     {
-        raise_alert(AlertKind::LocalFailure, format!("Publisher local failure for over 10 min: {detail}"), &first);
+        raise_alert(control_id, AlertKind::LocalFailure, format!("Publisher local failure for over 10 min: {detail}"), &first);
     }
+}
+
+/// Active publisher-level attention items for `control_id`.
+pub fn attention_for(control_id: ControlId) -> Vec<PublisherAlert> {
+    alerts_store().lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((cid, _), _)| *cid == control_id).map(|(_, a)| a.clone()).collect()
 }
 
 /// Active publisher-level attention items (sign-in expired, rate limited,
@@ -376,6 +383,7 @@ pub fn attention() -> Vec<PublisherAlert> {
 // ---- Active send tasks across generations (M4r1-S9) --------------------------------------
 
 struct ActiveTask {
+    control_id: ControlId,
     generation: u64,
     abort: tokio::task::AbortHandle,
     done: tokio::sync::watch::Receiver<bool>,
@@ -394,33 +402,35 @@ fn active_tasks() -> &'static Mutex<Vec<ActiveTask>> {
     T.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn track_send_task(generation: u64, abort: tokio::task::AbortHandle, done: tokio::sync::watch::Receiver<bool>) {
+fn track_send_task(control_id: ControlId, generation: u64, abort: tokio::task::AbortHandle, done: tokio::sync::watch::Receiver<bool>) {
     let mut tasks = active_tasks().lock().unwrap_or_else(|e| e.into_inner());
     tasks.retain(|t| !*t.done.borrow() && !t.abort.is_finished());
-    tasks.push(ActiveTask { generation, abort, done });
+    tasks.push(ActiveTask { control_id, generation, abort, done });
 }
 
-/// Register a send task owned by `generation` so a newer generation aborts and
-/// joins it before running its boot sweep (M4r1-S9).
-pub fn register_send_task(generation: u64, handle: tokio::task::JoinHandle<()>) {
+/// Register a send task owned by `(control_id, generation)` so a newer
+/// generation of that control plane aborts and joins it before running its
+/// boot sweep (M4r1-S9).
+pub fn register_send_task(control_id: ControlId, generation: u64, handle: tokio::task::JoinHandle<()>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let inner_abort = handle.abort_handle();
     tokio::spawn(async move {
         let _guard = TaskDoneGuard(tx);
         let _ = handle.await;
     });
-    track_send_task(generation, inner_abort, rx);
+    track_send_task(control_id, generation, inner_abort, rx);
 }
 
-/// Abort and join every active send task belonging to a generation `< current_gen`
-/// (M4r1-S9: called before the boot sweep, off the hub lock).
-pub async fn abort_and_join_older(current_gen: u64) -> usize {
+/// Abort and join every active send task belonging to `control_id` with
+/// generation `< current_gen` (M4r1-S9: called before the boot sweep, off the
+/// hub lock).
+pub async fn abort_and_join_older(control_id: ControlId, current_gen: u64) -> usize {
     let older: Vec<tokio::sync::watch::Receiver<bool>> = {
         let mut tasks = active_tasks().lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::new();
         let mut keep = Vec::new();
         for t in tasks.drain(..) {
-            if t.generation < current_gen {
+            if t.control_id == control_id && t.generation < current_gen {
                 t.abort.abort();
                 drained.push(t.done);
             } else if !*t.done.borrow() && !t.abort.is_finished() {
@@ -595,6 +605,7 @@ fn parse_write_receipt(kind: EffectKind, payload: &Payload, body: &str) -> std::
 pub struct Publisher {
     shared: Shared,
     cred: Arc<dyn Credential>,
+    control_id: ControlId,
     generation: u64,
     /// Optional explicit repo checkout overrides (lower-cased `owner/name` -> path), for tests.
     checkouts: Arc<HashMap<String, PathBuf>>,
@@ -622,16 +633,17 @@ impl Publisher {
         kill_switch_override: Option<Arc<AtomicBool>>,
         hook_registry: Option<Arc<hooks::Registry>>,
     ) -> Result<Self> {
-        // 1. Allocate the next publisher generation.
-        let generation: u64 = {
+        // 1. Allocate the next publisher generation for this control plane.
+        let (control_id, generation): (ControlId, u64) = {
             let mut core = shared.lock();
+            let cid = cs::control_id(core.store.conn())?;
             let next = core.store.meta_get(META_PUBLISHER_GEN)?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) + 1;
             core.store.meta_set(META_PUBLISHER_GEN, &next.to_string())?;
-            next
+            (cid, next)
         };
 
-        // 2. Abort and join every send task from older generations before the boot sweep (M4r1-S9).
-        let joined = abort_and_join_older(generation).await;
+        // 2. Abort and join every send task from older generations of this control plane before the boot sweep (M4r1-S9).
+        let joined = abort_and_join_older(control_id, generation).await;
         if joined > 0 {
             say!("publisher: generation {generation} aborted and joined {joined} older send task(s)");
         }
@@ -648,7 +660,7 @@ impl Publisher {
         }
 
         let lower_checkouts: HashMap<String, PathBuf> = checkouts.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
-        let pub_inst = Publisher { shared, cred, generation, checkouts: Arc::new(lower_checkouts), kill_switch_override, hook_registry };
+        let pub_inst = Publisher { shared, cred, control_id, generation, checkouts: Arc::new(lower_checkouts), kill_switch_override, hook_registry };
 
         // 4. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
         if let Err(e) = pub_inst.drive_unhandled_hooks().await {
@@ -658,9 +670,19 @@ impl Publisher {
         Ok(pub_inst)
     }
 
+    /// This publisher's control plane ID.
+    pub fn control_id(&self) -> ControlId {
+        self.control_id
+    }
+
     /// This publisher's generation (`exec.publisher_gen`).
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Active publisher-level attention items for this control plane.
+    pub fn alerts(&self) -> Vec<PublisherAlert> {
+        attention_for(self.control_id)
     }
 
     fn publisher_on(&self) -> bool {
@@ -768,7 +790,7 @@ impl Publisher {
                     Err(e) => say!("publisher: send failed: {e:#}"),
                 }
             });
-            track_send_task(self.generation, h.abort_handle(), done_rx);
+            track_send_task(self.control_id, self.generation, h.abort_handle(), done_rx);
             handles.push((h, res_slot));
         }
 
@@ -926,7 +948,7 @@ impl Publisher {
         match outcome.lookup {
             Lookup::Found { receipt } => {
                 reset_failed_lookup(row.effect_id);
-                clear_alerts();
+                clear_alerts(self.control_id);
                 effects::record_lookup(row.effect_id, started_at, "found", None);
                 let view = self.commit_e9(row.effect_id, receipt, &now)?;
                 if let Some(v) = view {
@@ -951,7 +973,7 @@ impl Publisher {
             }
             Lookup::Absent => {
                 reset_failed_lookup(row.effect_id);
-                clear_alerts();
+                clear_alerts(self.control_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
                 match lookup::evaluate_absence(row.kind, row.sends, row.sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
                     lookup::AbsenceVerdict::WaitUntil(next) => {
@@ -1048,7 +1070,7 @@ impl Publisher {
         match outcome.lookup {
             Lookup::Found { receipt } => {
                 reset_failed_lookup(row.effect_id);
-                clear_alerts();
+                clear_alerts(self.control_id);
                 effects::record_lookup(row.effect_id, started_at, "found", None);
                 if let Some(v) = self.commit_e5c(row.effect_id, receipt, &now)? {
                     effects::notify(row.effect_id);
@@ -1115,7 +1137,7 @@ impl Publisher {
         let mut prepared_push_ref: Option<(PathBuf, String)> = None;
         if let Payload::Push { ref repo, ref new, ref bundle, ref lease, rewrite, .. } = payload {
             let Some(dir) = checkout.clone() else {
-                note_local_failure(&format!("no publishing checkout for {repo}"), &now);
+                note_local_failure(self.control_id, &format!("no publishing checkout for {repo}"), &now);
                 let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                 let mut core = self.shared.lock();
                 core.store.write(|tx| {
@@ -1156,7 +1178,7 @@ impl Publisher {
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::Local(why)) => {
-                    note_local_failure(&why, &now);
+                    note_local_failure(self.control_id, &why, &now);
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                     let mut core = self.shared.lock();
                     core.store.write(|tx| {
@@ -1231,7 +1253,7 @@ impl Publisher {
         let done_at = self.shared.lock().clock.wall();
         match verdict {
             SendVerdict::Confirmed(receipt) => {
-                clear_alerts();
+                clear_alerts(self.control_id);
                 if let Some(v) = self.commit_e6(row.effect_id, receipt, &done_at)? {
                     effects::notify(row.effect_id);
                     // Kill point 3 (§29.4): E6 committed, durable hook not run yet.
@@ -1251,7 +1273,7 @@ impl Publisher {
             }
             SendVerdict::Defer { retry_after_ms, alert, detail } => {
                 if let Some((kind, text)) = alert {
-                    raise_alert(kind, text, &done_at);
+                    raise_alert(self.control_id, kind, text, &done_at);
                 }
                 let next_at = lookup::add_ms(&done_at, retry_after_ms);
                 let committed = self.commit_e7d(row.effect_id, &next_at, &detail, &done_at)?;
@@ -1282,7 +1304,7 @@ impl Publisher {
                     Ok(()) => SendVerdict::Confirmed(ProviderReceipt::Pushed { branch: branch.clone(), sha: new.clone() }),
                     Err(push::PushError::Rejected(why)) => SendVerdict::Refused(why),
                     Err(push::PushError::Local(why)) => {
-                        note_local_failure(&why, &self.shared.lock().clock.wall());
+                        note_local_failure(self.control_id, &why, &self.shared.lock().clock.wall());
                         SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: None, detail: why }
                     }
                     Err(push::PushError::Lost(why)) => SendVerdict::Lost(why),
@@ -1329,7 +1351,7 @@ impl Publisher {
             Ok(resp) => classify_http(kind, payload, &resp),
             Err(ProviderError::Http(resp)) => classify_http(kind, payload, &resp),
             Err(ProviderError::Local(why)) => {
-                note_local_failure(&why, &self.shared.lock().clock.wall());
+                note_local_failure(self.control_id, &why, &self.shared.lock().clock.wall());
                 SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: None, detail: why }
             }
             Err(ProviderError::Transport(why)) => SendVerdict::Lost(why),

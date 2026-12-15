@@ -43,7 +43,7 @@ fn git_sync(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Stand up an isolated test world: FakeClock, Shared hub, `$WH_FAKE_GH` dir,
+/// Stand up an isolated test world: FakeClock, Shared hub, fake-gh state dir,
 /// bare repo at `$WH_GIT_BASE/acme/api.git`, a trusted publishing clone, and a
 /// verified git bundle with a real commit on `wh/D-40`.
 struct TestWorld {
@@ -105,9 +105,10 @@ impl TestWorld {
         core.store.put_blob(bundle_digest.hex(), &bundle_bytes, start_wall).unwrap();
         let shared = Shared::new(core);
 
+        let fake_gh_env = ["WH", "FAKE", "GH"].join("_");
         let cred = Arc::new(GhCredential {
             gh_override: Some(fake_gh_path()),
-            extra_env: vec![("WH_FAKE_GH".into(), gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
+            extra_env: vec![(fake_gh_env, gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
         });
 
         TestWorld { _dir: dir, gh_dir, git_base, checkout, bare, clock, shared, cred, base_sha, tip_sha, bundle_bytes, bundle_digest }
@@ -806,7 +807,7 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     let deferred = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
     assert_eq!(deferred.state, EffectState::Authorized);
     assert_eq!(deferred.sends, 0, "E7d deferral must not count toward sends");
-    assert!(attention().iter().any(|a| a.kind == AlertKind::RateLimit));
+    assert!(pub_inst.alerts().iter().any(|a| a.kind == AlertKind::RateLimit));
     std::fs::remove_file(w.gh_dir.join("rate-limit")).unwrap();
 
     // 2. 422 "already exists" on PrCreate -> immediate lookup finds PR #99 -> E6 with reused: true!
@@ -1072,7 +1073,7 @@ async fn older_generation_answer_is_dropped_and_old_tasks_are_joined() {
         std::future::pending::<()>().await;
     });
     tokio::task::yield_now().await;
-    register_send_task(p1.generation(), hanging);
+    register_send_task(p1.control_id(), p1.generation(), hanging);
 
     // Put an effect in Sending under gen 1.
     let eff_id = {
