@@ -360,6 +360,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: store_cli::StoreCmd,
     },
+    /// Outward GitHub effects (docs/fleet-v2.md §25, §28.4): ls, show,
+    /// authorize, deny, retry, resolve, lookup.
+    Effect {
+        #[command(subcommand)]
+        cmd: runs_cli::EffectCmd,
+    },
+    /// Writable workspace lineages (docs/fleet-v2.md §26.5, §28.4): show,
+    /// preview, move, restore.
+    Lineage {
+        #[command(subcommand)]
+        cmd: runs_cli::LineageCmd,
+    },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
     Share {
@@ -806,6 +818,8 @@ fn main() {
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
+        Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),
+        Some(Cmd::Lineage { cmd }) => runs_cli::lineage(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
