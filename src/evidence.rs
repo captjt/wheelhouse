@@ -57,6 +57,7 @@ pub fn of(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value> {
             out.push(json!({ "how": how, "what": what, "seq": seq, "at": e.at }));
         }
     }
+    out.extend(crate::control::checks::evidence_reports(st, entries));
     out
 }
 
@@ -576,5 +577,42 @@ mod tests {
         let whats: Vec<&str> = ev.iter().filter_map(|x| x["what"].as_str()).collect();
         assert_eq!(whats, vec!["ENG-7 is Done in Linear", "Its PR #45 merged"]);
         assert_eq!(ev[0]["how"], "checkable");
+    }
+
+    /// §26.7 (M4-G, M4-F line 1): `evidence::of` includes reported check
+    /// `said` lines with the three repeat states and never promotes them to
+    /// `witnessed` or `checkable`.
+    #[test]
+    fn reported_checks_appear_as_said_with_repeat_state() {
+        let head = "4a5b6c7890123456789012345678901234567890";
+        let report = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "test",
+                "head": head,
+                "ok": true,
+                "dirty": false,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+        let mut st = DocketState::default();
+        // Not repeated yet.
+        let ev = of(&st, &[(10, report.clone())]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7, not repeated here yet")));
+
+        // Repeated here and failed.
+        st.checks.insert("test".into(), CheckBrief { ok: false, head: head.into(), at: "t2".into(), required: true });
+        let ev = of(&st, &[(10, report.clone())]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7, failed here")));
+
+        // Repeated here and passed: witnessed line plus the said report line.
+        st.checks.insert("test".into(), CheckBrief { ok: true, head: head.into(), at: "t3".into(), required: true });
+        let ev = of(&st, &[(10, report)]);
+        assert_eq!(ev.len(), 2);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("witnessed"), Some("`test` passed at 4a5b6c7")));
+        assert_eq!((ev[1]["how"].as_str(), ev[1]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7")));
     }
 }
