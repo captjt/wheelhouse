@@ -439,13 +439,16 @@ fn reset_failed_lookup(id: EffectId) {
 
 // ---- In-process monotonic timestamps for absence waits (r4-nits) -------------------------
 
-fn mono_send_times() -> &'static Mutex<HashMap<(ControlId, EffectId, String), u64>> {
-    static M: OnceLock<Mutex<HashMap<(ControlId, EffectId, String), u64>>> = OnceLock::new();
+type MonoSendMap = Mutex<HashMap<(ControlId, EffectId, String), u64>>;
+type MonoRestoreMap = Mutex<HashMap<(ControlId, String), u64>>;
+
+fn mono_send_times() -> &'static MonoSendMap {
+    static M: OnceLock<MonoSendMap> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn mono_restore_times() -> &'static Mutex<HashMap<(ControlId, String), u64>> {
-    static R: OnceLock<Mutex<HashMap<(ControlId, String), u64>>> = OnceLock::new();
+fn mono_restore_times() -> &'static MonoRestoreMap {
+    static R: OnceLock<MonoRestoreMap> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
