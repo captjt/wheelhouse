@@ -636,7 +636,7 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     };
 
     // Simulate the push & PR landing on GitHub AFTER the backup was taken.
-    let lref = push::prepare_bundle_ref(&w.checkout, push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false).await.unwrap();
+    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
     w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
     std::fs::write(
         w.gh_dir.join("prs.json"),
@@ -763,7 +763,8 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     w.shared.lock().store.put_blob(body_digest.hex(), b"Body", &w.clock.wall()).unwrap();
 
     // Push branch to bare repo so PrCreate precondition holds.
-    let lref = push::prepare_bundle_ref(&w.checkout, EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false).await.unwrap();
+    let lref =
+        push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
     w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
 
     let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
@@ -1566,4 +1567,184 @@ async fn r1_b1_stale_absent_at_cleared_on_e5_and_e8() {
     let r3 = g(&w);
     assert_eq!(r3.state, EffectState::Confirmed);
     assert_eq!(w.writes_of("reply"), 1, "reply confirmed without duplication");
+}
+
+// ---- Regression test (r1-B2 & r1-S9): SAFE_GIT prevents checkout hooks from running
+// on both push::prepare_bundle_ref / push::git_push_with and GhCredential::git_push.
+#[tokio::test]
+async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = TestWorld::new("r1-b2-hook", "2026-12-13T12:00:00.000Z");
+    let marker = w.gh_dir.join("HOOK_RAN");
+    let hook = w.checkout.join(".git/hooks/pre-push");
+    std::fs::write(&hook, format!("#!/bin/sh\necho env > '{}'\nexit 1\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = w.cred.git_env();
+    let id = EffectId(cs::new_id());
+    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &env).await.unwrap();
+    w.cred.git_push(&w.checkout, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    assert!(!marker.exists(), "publisher git push must never run checkout hooks (SAFE_GIT)");
+    // Verify the push actually landed via ls_remote (also through production push::ls_remote_with).
+    let remote_tip = w.cred.ls_remote(&w.checkout, "acme/api", "wh/D-40").await.unwrap();
+    assert_eq!(remote_tip, Some(w.tip_sha.clone()));
+    push::cleanup_publish_ref(&w.checkout, &lref).await;
+}
+
+// ---- Regression test (r1-S5): origin fetch precedes bundle fetch; failed bundle fetch
+// or missing commit (merge-base exit 128) defers E7d (Local), while real non-ff is
+// NotFastForward (`branch_moved`) and bad digest/tip is BundleBad (`bundle_bad`).
+#[tokio::test]
+async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle_invalidate() {
+    let w = TestWorld::new("r1-s5-bundle", "2026-12-13T12:00:00.000Z");
+    let env = w.cred.git_env();
+
+    // 1. Missing lease commit (not in origin or checkout) -> merge-base exits 128 -> Local (defer E7d), NOT NotFastForward!
+    let ghost_lease = oid("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&ghost_lease), false, &env)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, push::BundleCheckError::Local(_)), "missing commit (exit 128) must defer as Local, got: {err:?}");
+
+    // 2. Origin has a new commit on `wh/D-40` that the publishing clone does NOT yet have locally,
+    //    and our bundle builds on top of it: origin fetch pulls it first so bundle fetch + ancestry check succeed!
+    let work2 = w._dir.0.join("work2");
+    git_sync(&w._dir.0, &["clone", w.bare.to_str().unwrap(), work2.to_str().unwrap()]);
+    git_sync(&work2, &["checkout", "-b", "wh/D-40"]);
+    std::fs::write(work2.join("origin-step.txt"), "step1\n").unwrap();
+    git_sync(&work2, &["add", "origin-step.txt"]);
+    git_sync(&work2, &["commit", "-m", "origin step 1"]);
+    let step1_sha = oid(&git_sync(&work2, &["rev-parse", "HEAD"]));
+    git_sync(&work2, &["push", "origin", "wh/D-40"]);
+
+    // Create an incremental bundle containing ONLY step2 on top of step1 (not in w.checkout yet!).
+    std::fs::write(work2.join("origin-step2.txt"), "step2\n").unwrap();
+    git_sync(&work2, &["add", "origin-step2.txt"]);
+    git_sync(&work2, &["commit", "-m", "step 2"]);
+    let step2_sha = oid(&git_sync(&work2, &["rev-parse", "HEAD"]));
+    let inc_path = w._dir.0.join("inc.bundle");
+    git_sync(&work2, &["bundle", "create", inc_path.to_str().unwrap(), "HEAD~1..HEAD"]);
+    let inc_bytes = std::fs::read(&inc_path).unwrap();
+    let inc_digest = Digest::of(&inc_bytes);
+
+    let lref = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &inc_bytes, &inc_digest, &step2_sha, Some(&step1_sha), false, &env)
+        .await
+        .expect("origin fetch before bundle fetch must supply prerequisite commit step1");
+    push::cleanup_publish_ref(&w.checkout, &lref).await;
+
+    // 3. Incremental bundle whose prerequisite does NOT exist on origin or checkout -> bundle fetch fails -> Local (defer E7d), NOT BundleBad!
+    std::fs::write(work2.join("unpushed-base.txt"), "base\n").unwrap();
+    git_sync(&work2, &["add", "unpushed-base.txt"]);
+    git_sync(&work2, &["commit", "-m", "unpushed base"]);
+    std::fs::write(work2.join("unpushed-tip.txt"), "tip\n").unwrap();
+    git_sync(&work2, &["add", "unpushed-tip.txt"]);
+    git_sync(&work2, &["commit", "-m", "unpushed tip"]);
+    let unpushed_tip = oid(&git_sync(&work2, &["rev-parse", "HEAD"]));
+    let orphan_path = w._dir.0.join("orphan.bundle");
+    git_sync(&work2, &["bundle", "create", orphan_path.to_str().unwrap(), "HEAD~1..HEAD"]);
+    let orphan_bytes = std::fs::read(&orphan_path).unwrap();
+    let orphan_digest = Digest::of(&orphan_bytes);
+
+    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &orphan_bytes, &orphan_digest, &unpushed_tip, None, false, &env).await.unwrap_err();
+    assert!(matches!(err, push::BundleCheckError::Local(_)), "failed bundle fetch must defer as Local (E7d), got: {err:?}");
+
+    // 4. Genuine non-fast-forward (step1_sha is NOT an ancestor of w.tip_sha) -> NotFastForward (`branch_moved`).
+    let err =
+        push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, Some(&step1_sha), false, &env).await.unwrap_err();
+    assert!(matches!(err, push::BundleCheckError::NotFastForward(_)), "true non-ff must return NotFastForward, got: {err:?}");
+
+    // 5. Digest mismatch -> BundleBad.
+    let bad_digest = Digest::of(b"wrong");
+    let err = push::prepare_bundle_ref(&w.checkout, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &bad_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
+    assert!(matches!(err, push::BundleCheckError::BundleBad(_)), "digest mismatch must return BundleBad, got: {err:?}");
+}
+
+// ---- Regression test (push nits): auth-expired push defers E7d with AlertKind::AuthExpired,
+// and Publisher::boot_with cleans up leftover refs/wh/publish/* refs.
+#[tokio::test]
+async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
+    let w = TestWorld::new("r1-push-nits", "2026-12-13T12:00:00.000Z");
+
+    // 1. Seed a leftover publish ref in checkout and confirm boot removes it.
+    let leftover = "refs/wh/publish/00000000000000000000000000000001";
+    git_sync(&w.checkout, &["update-ref", leftover, "HEAD"]);
+    assert!(!git_sync(&w.checkout, &["for-each-ref", "refs/wh/publish/"]).is_empty());
+
+    // Custom Credential returning PushError::AuthExpired to verify E7d + AuthExpired alert.
+    struct AuthExpiredPushCred {
+        inner: Arc<GhCredential>,
+    }
+    impl Credential for AuthExpiredPushCred {
+        fn api<'a>(&'a self, method: &'a str, path: &'a str, body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+            self.inner.api(method, path, body)
+        }
+        fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+            self.inner.login()
+        }
+        fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            self.inner.ls_remote(checkout, repo, branch)
+        }
+        fn git_push<'a>(
+            &'a self,
+            _checkout: &'a Path,
+            _repo: &'a str,
+            _branch: &'a str,
+            _local_ref: &'a str,
+            _lease: Option<GitOid>,
+        ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+            Box::pin(async { Err(push::PushError::AuthExpired("fatal: Authentication failed for 'https://github.com/acme/api.git/'".into())) })
+        }
+        fn git_env(&self) -> push::GitEnv {
+            self.inner.git_env()
+        }
+    }
+
+    let mut checkouts = HashMap::new();
+    checkouts.insert("acme/api".into(), w.checkout.clone());
+    let cred: Arc<dyn Credential> = Arc::new(AuthExpiredPushCred { inner: w.cred.clone() });
+    let pub_inst = Publisher::boot_with(w.shared.clone(), cred, checkouts, Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+
+    // Leftover ref was cleaned up at boot.
+    assert!(git_sync(&w.checkout, &["for-each-ref", "refs/wh/publish/"]).is_empty(), "boot must clean leftover refs/wh/publish/*");
+
+    // Propose and authorize a push; auth failure must E7d (sends = 0, Authorized) + AlertKind::AuthExpired.
+    let push_id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-99:push:wh/D-99:v1".into(),
+                    controller: "build",
+                    docket: "D-99".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-99".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-99".into(),
+                        lease: None,
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    pub_inst.tick().await.unwrap();
+    let row = effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap();
+    assert_eq!(row.state, EffectState::Authorized, "auth-expired push must E7d back to Authorized");
+    assert_eq!(row.sends, 0, "E7d must decrement sends back to 0");
+    assert!(row.next_at.is_some());
+    assert!(pub_inst.alerts().iter().any(|a| a.kind == AlertKind::AuthExpired), "auth-expired push must raise AuthExpired alert");
 }

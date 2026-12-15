@@ -108,6 +108,11 @@ pub trait Credential: Send + Sync {
         local_ref: &'a str,
         lease: Option<GitOid>,
     ) -> BoxFuture<'a, std::result::Result<(), push::PushError>>;
+
+    /// Environment for git subprocesses (injectable in tests, r1-S9).
+    fn git_env(&self) -> push::GitEnv {
+        push::GitEnv::default()
+    }
 }
 
 /// Parse `gh api --include` stdout (status line, headers, blank line, body).
@@ -227,45 +232,7 @@ impl Credential for GhCredential {
     }
 
     fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
-        Box::pin(async move {
-            if !self.extra_env.is_empty() {
-                // Run with explicit env overrides for isolated tests.
-                let base = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_BASE").map(|(_, v)| v.clone()).unwrap_or_else(|| push::remote_url(repo));
-                let url = if base.ends_with(".git") { base } else { format!("{}/{repo}.git", base.trim_end_matches('/')) };
-                let helper = format!("credential.helper=!'{}' auth git-credential", self.bin().display());
-                let full_ref = format!("refs/heads/{branch}");
-                let mut cmd = Command::new("git");
-                cmd.current_dir(checkout)
-                    .args(["-c", "credential.helper=", "-c", &helper, "ls-remote", &url, &full_ref])
-                    .env("PATH", github::command_path())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true);
-                for (k, v) in &self.extra_env {
-                    cmd.env(k, v);
-                }
-                let child = cmd.spawn().map_err(|e| ProviderError::Local(format!("running git: {e}")))?;
-                let out = tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
-                    .await
-                    .map_err(|_| ProviderError::Transport("git ls-remote timed out".into()))?
-                    .map_err(|e| ProviderError::Transport(format!("waiting for git: {e}")))?;
-                if !out.status.success() {
-                    return Err(ProviderError::Transport(compact_detail(&String::from_utf8_lossy(&out.stderr))));
-                }
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                for line in stdout.lines() {
-                    let mut parts = line.split_whitespace();
-                    let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
-                    if r == full_ref {
-                        return GitOid::parse(sha).map(Some).map_err(|e| ProviderError::Transport(format!("invalid sha {sha:?}: {e}")));
-                    }
-                }
-                return Ok(None);
-            }
-            push::ls_remote(checkout, repo, branch).await.map_err(ProviderError::Transport)
-        })
+        Box::pin(async move { push::ls_remote_with(checkout, repo, branch, &self.git_env()).await })
     }
 
     fn git_push<'a>(
@@ -276,46 +243,11 @@ impl Credential for GhCredential {
         local_ref: &'a str,
         lease: Option<GitOid>,
     ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
-        Box::pin(async move {
-            if !self.extra_env.is_empty() {
-                if !checkout.exists() {
-                    return Err(push::PushError::Local(format!("publishing checkout {} does not exist", checkout.display())));
-                }
-                let base = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_BASE").map(|(_, v)| v.clone()).unwrap_or_else(|| push::remote_url(repo));
-                let url = if base.ends_with(".git") { base } else { format!("{}/{repo}.git", base.trim_end_matches('/')) };
-                let helper = format!("credential.helper=!'{}' auth git-credential", self.bin().display());
-                let lease_val = lease.as_ref().map(|o| o.as_str()).unwrap_or("");
-                let lease_arg = format!("--force-with-lease=refs/heads/{branch}:{lease_val}");
-                let refspec = format!("{local_ref}:refs/heads/{branch}");
-                let mut cmd = Command::new("git");
-                cmd.current_dir(checkout)
-                    .args(["-c", "credential.helper=", "-c", &helper, "push", &lease_arg, &url, &refspec])
-                    .env("PATH", github::command_path())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true);
-                for (k, v) in &self.extra_env {
-                    cmd.env(k, v);
-                }
-                let child = cmd.spawn().map_err(|e| push::PushError::Local(format!("running git: {e}")))?;
-                let out = tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
-                    .await
-                    .map_err(|_| push::PushError::Lost("git push timed out".into()))?
-                    .map_err(|e| push::PushError::Lost(format!("waiting for git: {e}")))?;
-                if out.status.success() {
-                    return Ok(());
-                }
-                let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stderr).trim(), String::from_utf8_lossy(&out.stdout).trim());
-                let low = combined.to_ascii_lowercase();
-                if low.contains("[rejected]") || low.contains("stale info") || low.contains("non-fast-forward") || low.contains("fetch first") || low.contains("remote rejected") {
-                    return Err(push::PushError::Rejected(combined.trim().to_string()));
-                }
-                return Err(push::PushError::Lost(combined.trim().to_string()));
-            }
-            push::git_push(checkout, repo, branch, local_ref, lease).await
-        })
+        Box::pin(async move { push::git_push_with(checkout, repo, branch, local_ref, lease, &self.git_env()).await })
+    }
+
+    fn git_env(&self) -> push::GitEnv {
+        push::GitEnv { gh_bin: self.gh_override.clone(), extra_env: self.extra_env.clone() }
     }
 }
 
@@ -662,7 +594,12 @@ impl Publisher {
         let lower_checkouts: HashMap<String, PathBuf> = checkouts.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
         let pub_inst = Publisher { shared, cred, control_id, generation, checkouts: Arc::new(lower_checkouts), kill_switch_override, hook_registry };
 
-        // 4. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
+        // 4. Clean up any leftover `refs/wh/publish/*` refs in configured publishing checkouts.
+        for dir in pub_inst.all_checkouts() {
+            let _ = push::cleanup_all_publish_refs(&dir).await;
+        }
+
+        // 5. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
         if let Err(e) = pub_inst.drive_unhandled_hooks().await {
             say!("publisher: boot hook redrive failed: {e:#}");
         }
@@ -727,6 +664,32 @@ impl Publisher {
             }
         }
         None
+    }
+
+    fn all_checkouts(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut dirs = Vec::new();
+        for p in self.checkouts.values() {
+            if seen.insert(p.clone()) {
+                dirs.push(p.clone());
+            }
+        }
+        let core = self.shared.lock();
+        if let Some((cfg, ..)) = &core.build.config {
+            for v in cfg.repos.values() {
+                if seen.insert(v.checkout.clone()) {
+                    dirs.push(v.checkout.clone());
+                }
+            }
+        }
+        if let Some((cfg, ..)) = &core.review.config {
+            for v in cfg.repos.values() {
+                if seen.insert(v.checkout.clone()) {
+                    dirs.push(v.checkout.clone());
+                }
+            }
+        }
+        dirs
     }
 
     /// Run one full publisher pass:
@@ -1159,7 +1122,8 @@ impl Publisher {
                 }
                 return Ok(false);
             };
-            match push::prepare_bundle_ref(&dir, row.effect_id, &bytes, bundle, new, lease.as_ref(), rewrite).await {
+            let git_env = self.cred.git_env();
+            match push::prepare_bundle_ref(&dir, repo, row.effect_id, &bytes, bundle, new, lease.as_ref(), rewrite, &git_env).await {
                 Ok(local_ref) => prepared_push_ref = Some((dir, local_ref)),
                 Err(push::BundleCheckError::BundleBad(_)) => {
                     if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::BundleBad, &now)? {
@@ -1177,6 +1141,19 @@ impl Publisher {
                     }
                     return Ok(false);
                 }
+                Err(push::BundleCheckError::AuthExpired(why)) => {
+                    raise_alert(self.control_id, AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into(), &now);
+                    let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
+                    let mut core = self.shared.lock();
+                    core.store.write(|tx| {
+                        tx.conn().execute(
+                            "UPDATE exec_effects SET next_at = ?2, detail = ?3, updated_at = ?4 WHERE effect_id = ?1 AND state = 'authorized'",
+                            params![row.effect_id.hex(), next, compact_detail(&why), now],
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(false);
+                }
                 Err(push::BundleCheckError::Local(why)) => {
                     note_local_failure(self.control_id, &why, &now);
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
@@ -1184,7 +1161,7 @@ impl Publisher {
                     core.store.write(|tx| {
                         tx.conn().execute(
                             "UPDATE exec_effects SET next_at = ?2, detail = ?3, updated_at = ?4 WHERE effect_id = ?1 AND state = 'authorized'",
-                            params![row.effect_id.hex(), next, why, now],
+                            params![row.effect_id.hex(), next, compact_detail(&why), now],
                         )?;
                         Ok(())
                     })?;
@@ -1303,6 +1280,11 @@ impl Publisher {
                 match self.cred.git_push(dir, repo, branch, local_ref, lease.clone()).await {
                     Ok(()) => SendVerdict::Confirmed(ProviderReceipt::Pushed { branch: branch.clone(), sha: new.clone() }),
                     Err(push::PushError::Rejected(why)) => SendVerdict::Refused(why),
+                    Err(push::PushError::AuthExpired(why)) => SendVerdict::Defer {
+                        retry_after_ms: DEFAULT_DEFER_MS,
+                        alert: Some((AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into())),
+                        detail: why,
+                    },
                     Err(push::PushError::Local(why)) => {
                         note_local_failure(self.control_id, &why, &self.shared.lock().clock.wall());
                         SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: None, detail: why }
