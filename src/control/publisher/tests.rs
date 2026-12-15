@@ -2706,14 +2706,14 @@ async fn r1_lookup_and_tick_nits() {
     assert!(paths[0].contains("head=acme%3Awh%2FD-40"), "head query value must be URL-encoded, got: {}", paths[0]);
     assert!(paths[0].contains("per_page=100"), "list query must send per_page=100, got: {}", paths[0]);
 
-    // 4. check_comment_reply with empty comments list returns CommentMissing (not PrClosed!).
+    // 4. check_comment_reply with empty comments list returns InvalidInput (not PrClosed!).
     let cred_empty = MockLookupCred { seen_paths: Mutex::new(Vec::new()), infinite_pages: false };
     let op = "review:acme/api#61:r1:reply:9001:v1";
     let reply_out =
         lookup::check(&cred_empty, &Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("x\n\n{}", effect_marker(op)) }, op, true, None, None)
             .await;
     assert_eq!(reply_out.lookup, Lookup::Absent);
-    assert_eq!(reply_out.precondition, Err(ReasonCode::CommentMissing), "missing reply_to comment must return CommentMissing even on empty list");
+    assert_eq!(reply_out.precondition, Err(ReasonCode::InvalidInput), "missing reply_to comment must not return PrClosed, even on empty list");
 
     // 5. Production panic inside a send task moves the Sending row to Unknown (E8) instead of propagating.
     struct PanickingWriteCred;

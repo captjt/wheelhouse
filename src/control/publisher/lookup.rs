@@ -271,7 +271,7 @@ async fn check_comment_reply(cred: &dyn Credential, repo: &str, pr: u64, reply_t
             if !state.eq_ignore_ascii_case("open") {
                 CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::PrClosed) }
             } else if !parent_exists {
-                CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::CommentMissing) }
+                CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::InvalidInput) }
             } else {
                 CheckOutcome { lookup: Lookup::Absent, precondition: Ok(()) }
             }
