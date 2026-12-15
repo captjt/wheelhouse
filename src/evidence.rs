@@ -220,11 +220,20 @@ fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Va
         let alias = run.alias();
         let answerable_prompt = view.prompt.filter(|_| crate::approve::answers(&agent.app));
         if let Some(p) = answerable_prompt {
-            let base = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-                Some(words) => format!("{alias} on {} asks: {words}", agent.worker_label),
-                None => format!("{alias} on {} asks for permission", agent.worker_label),
+            let (text, actions) = if unreachable {
+                let heard = last_heard(heard_at);
+                let t = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(words) => format!("{alias} on {} ({heard}) asks: {words}", agent.worker_label),
+                    None => format!("{alias} on {} ({heard}) asks for permission", agent.worker_label),
+                };
+                (t, json!([]))
+            } else {
+                let t = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(words) => format!("{alias} on {} asks: {words}", agent.worker_label),
+                    None => format!("{alias} on {} asks for permission", agent.worker_label),
+                };
+                (t, json!(["approve", "deny"]))
             };
-            let (text, actions) = if unreachable { (format!("{base} · {}", last_heard(heard_at)), json!([])) } else { (base, json!(["approve", "deny"])) };
             out.push(json!({
                 "kind": "prompt",
                 "docket": agent.docket,
@@ -246,8 +255,11 @@ fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Va
                 "actions": actions,
             }));
         } else if blocked {
-            let base = format!("{alias} on {} is waiting: answer it in its pane", agent.worker_label);
-            let text = if unreachable { format!("{base} · {}", last_heard(heard_at)) } else { base };
+            let text = if unreachable {
+                format!("{alias} on {} ({}) is waiting: answer it in its pane", agent.worker_label, last_heard(heard_at))
+            } else {
+                format!("{alias} on {} is waiting: answer it in its pane", agent.worker_label)
+            };
             out.push(json!({
                 "kind": "prompt",
                 "docket": agent.docket,
