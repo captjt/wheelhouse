@@ -589,6 +589,9 @@ impl Publisher {
         kill_switch_override: Option<Arc<AtomicBool>>,
         hook_registry: Option<Arc<hooks::Registry>>,
     ) -> Result<Self> {
+        // 0. Resolve fixed absolute `git` and `gh` paths once at boot (V21, never via PATH).
+        push::init_fixed_bins();
+
         // 1. Allocate the next publisher generation for this control plane.
         let (control_id, generation): (ControlId, u64) = {
             let mut core = shared.lock();
@@ -1208,6 +1211,7 @@ impl Publisher {
 
         if let Some((dir, lref)) = prepared_push_ref {
             push::cleanup_publish_ref(&dir, &lref).await;
+            push::prune_unreferenced(&dir).await;
         }
 
         // Kill point 2 (§29.4): provider answered, E6/E7/E7d/E8 not committed yet.

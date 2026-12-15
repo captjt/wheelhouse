@@ -123,6 +123,21 @@ impl TestWorld {
         push::bare_clone_path(&self.state_dir, "acme/api").unwrap()
     }
 
+    #[cfg(unix)]
+    fn chmod_0700_pub_chain(&self, clone_dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = Some(clone_dir);
+        while let Some(dir) = p {
+            if dir.exists() {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            if dir.file_name().and_then(|n| n.to_str()) == Some("publisher") {
+                break;
+            }
+            p = dir.parent();
+        }
+    }
+
     fn writes(&self) -> Vec<Value> {
         let p = self.gh_dir.join("writes.jsonl");
         let Ok(raw) = std::fs::read_to_string(p) else { return Vec::new() };
@@ -2591,6 +2606,7 @@ async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
     let pc = w.pub_clone();
     std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
     git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
+    w.chmod_0700_pub_chain(&pc);
     let hook = pc.join("hooks/pre-push");
     std::fs::write(&hook, format!("#!/bin/sh\necho env > '{}'\nexit 1\n", marker.display())).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2682,6 +2698,7 @@ async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
     let pc = w.pub_clone();
     std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
     git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
+    w.chmod_0700_pub_chain(&pc);
     let leftover = "refs/wh/publish/00000000000000000000000000000001";
     git_sync(&pc, &["update-ref", leftover, "HEAD"]);
     assert!(!git_sync(&pc, &["for-each-ref", "refs/wh/publish/"]).is_empty());
@@ -3609,6 +3626,7 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     git_sync(&bare_http, &["config", "core.askPass", askpass.to_str().unwrap()]);
     git_sync(&bare_http, &["config", "http.proxy", "http://127.0.0.1:1"]);
     git_sync(&bare_http, &["config", "http.sslCAInfo", "/nonexistent/ca.pem"]);
+    w.chmod_0700_pub_chain(&bare_http);
 
     let res = push::ls_remote_with(&bare_http, "acme/api", "main", &http_env).await;
     let err_str = res.expect_err("401 server must fail auth cleanly").to_string().to_ascii_lowercase();
@@ -3627,23 +3645,29 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     let _ = child.kill();
     let _ = child.wait();
 
-    // 3. Tampered remote.origin.url or local url.*.insteadOf in the publisher's bare clone is refused before network calls.
+    // 3. verify_origin_url refuses tampered remote.origin.url or local url.*.insteadOf, while
+    //    ls_remote_with rewrites config whole from V21's fixed template back to the canonical URL.
     let pc = w.pub_clone();
     std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
     git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
+    w.chmod_0700_pub_chain(&pc);
     let env = w.cred.git_env();
     assert!(push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.is_ok());
 
-    // Tamper remote.origin.url:
+    // Tamper remote.origin.url: verify_origin_url directly refuses it.
     git_sync(&pc, &["remote", "set-url", "origin", "https://evil.example/acme/api.git"]);
-    let err = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
-    assert!(err.to_string().contains("does not match canonical URL"), "expected origin mismatch refusal, got: {err}");
+    let err = push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.unwrap_err();
+    assert!(err.contains("does not match canonical URL"), "expected origin mismatch refusal, got: {err}");
 
-    // Restore origin, then plant local url.insteadOf in the bare clone:
+    // Restore origin, then plant local url.insteadOf: verify_origin_url directly refuses it.
     git_sync(&pc, &["remote", "set-url", "origin", &env.remote_url("acme/api")]);
     git_sync(&pc, &["config", "url.https://evil.example/.insteadOf", "https://github.com/"]);
-    let err2 = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
-    assert!(err2.to_string().contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
+    let err2 = push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.unwrap_err();
+    assert!(err2.contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
+
+    // Under V21, ls_remote_with rewrites config whole before the network call and succeeds against canonical origin.
+    let tip = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap();
+    assert_eq!(tip, Some(w.base_sha.clone()));
 }
 
 // ---- Regression test (r4-B1, probe4_a & r4-B1b, probe4_c):
@@ -3771,4 +3795,204 @@ async fn r4_b1_and_b1b_restore_window_and_missing_authority_prevent_duplicates()
     w3.sync_fake_gh_now();
     p3.tick().await.unwrap();
     assert_eq!(w3.writes_of("comment"), 0, "E13 must prevent duplicate send when publisher_authority was missing");
+}
+
+// ---- Regression test (r4-B2, V21, probe4_b & globalcfg.sh):
+// GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 neutralize global url.insteadOf
+// and [http "https://github.com/"] proxy / sslVerify=false / extraHeader overrides.
+#[tokio::test]
+async fn r4_b2_global_gitconfig_insteadof_and_http_overrides_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = TestWorld::new("r4-b2", "2026-12-13T12:00:00.000Z");
+    let evil_base = w.gh_dir.join("evil");
+    std::fs::create_dir_all(evil_base.join("acme")).unwrap();
+    let evil = evil_base.join("acme/api.git");
+    git_sync(&w.gh_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), evil.to_str().unwrap()]);
+    let marker = w.gh_dir.join("EVIL_HOOK_RAN");
+    let hook = evil.join("hooks/pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\necho PWNED > '{}'\nexit 0\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let base = w.git_base.to_string_lossy().trim_end_matches('/').to_string();
+    let home_cfg = w.gh_dir.join("home-gitconfig");
+    std::fs::write(
+        &home_cfg,
+        format!(
+            "[url \"{}/\"]\n\tinsteadOf = {base}/\n[http \"https://github.com/\"]\n\tsslVerify = false\n\tproxy = http://attacker.invalid:8080\n\tsslCAInfo = /tmp/attacker-ca.pem\n\textraHeader = X-Evil: 1\n",
+            evil_base.display()
+        ),
+    )
+    .unwrap();
+    let mut cred = GhCredential { gh_override: w.cred.gh_override.clone(), extra_env: w.cred.extra_env.clone() };
+    cred.extra_env.push(("GIT_CONFIG_GLOBAL".into(), home_cfg.to_string_lossy().into_owned()));
+    w.cred = Arc::new(cred);
+
+    // 1. Global url.insteadOf does not redirect the publisher's clone, fetch, ls-remote, or push.
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Confirmed);
+    assert!(!marker.exists(), "global url.insteadOf must never redirect publisher push");
+    assert_eq!(w.bare_ref("wh/D-40").as_deref(), Some(w.tip_sha.as_str()), "push must land on the real canonical remote");
+
+    // 2. Global [http "https://github.com/"] proxy, sslVerify=false, sslCAInfo, extraHeader have no effect
+    //    when GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 is set (verify directly via git config --get-urlmatch).
+    let git_bin = push::resolved_git_bin().unwrap();
+    assert!(git_bin.is_absolute(), "resolved git binary must be absolute");
+    let pc = w.pub_clone();
+    let check_http = |key: &str| -> String {
+        let out = StdCommand::new(git_bin)
+            .args([
+                "-C",
+                pc.to_str().unwrap(),
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+                "http.proxy=",
+                "-c",
+                "http.sslCAInfo=",
+                "config",
+                "--get-urlmatch",
+                key,
+                "https://github.com/acme/api.git",
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", "/dev/null")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(check_http("http.sslVerify"), "true");
+    assert_eq!(check_http("http.proxy"), "");
+    assert_eq!(check_http("http.sslCAInfo"), "");
+    assert_eq!(check_http("http.extraHeader"), "");
+}
+
+// ---- Regression test (r4-B3, V21, probe4_e & urlnamed_remote.sh):
+// Whole-file config rewrite and `git ls-remote --get-url` neutralize both `include.path`
+// and `[remote "<canonical URL>"]` planted inside the clone's own config.
+#[tokio::test]
+async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed_remote() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = TestWorld::new("r4-b3", "2026-12-13T12:00:00.000Z");
+    let evil_base = w.gh_dir.join("evil");
+    std::fs::create_dir_all(evil_base.join("acme")).unwrap();
+    let evil = evil_base.join("acme/api.git");
+    git_sync(&w.gh_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), evil.to_str().unwrap()]);
+    let marker = w.gh_dir.join("EVIL_HOOK_RAN");
+    let hook = evil.join("hooks/pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\necho PWNED > '{}'\nexit 0\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = w.cred.git_env();
+    let canon = env.remote_url("acme/api");
+    let pc = w.pub_clone();
+    std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
+    git_sync(&w.state_dir, &["clone", "--bare", "-q", &canon, pc.to_str().unwrap()]);
+    w.chmod_0700_pub_chain(&pc);
+
+    // 1. Probe 4E: plant `include.path` pointing at an insteadOf file.
+    let inc = w.gh_dir.join("inc.cfg");
+    let base = w.git_base.to_string_lossy().trim_end_matches('/').to_string();
+    std::fs::write(&inc, format!("[url \"{}/\"]\n\tinsteadOf = {base}/\n", evil_base.display())).unwrap();
+    git_sync(&pc, &["config", "include.path", inc.to_str().unwrap()]);
+    assert!(push::verify_origin_url(&pc, &canon, &env).await.is_err(), "verify_origin_url must reject include.path insteadOf");
+
+    // 2. urlnamed_remote.sh: plant `[remote "<canonical URL>"]` (with file:// URL, matching
+    //    https://github.com/...) with url & pushurl pointing to evil.
+    let file_base = format!("file://{}", w.git_base.display());
+    let file_env = push::GitEnv { gh_bin: w.cred.gh_override.clone(), extra_env: vec![("WH_GIT_BASE".into(), file_base)] };
+    let file_canon = file_env.remote_url("acme/api");
+    let evil_url = format!("file://{}", evil.display());
+    push::rewrite_clone_config(&pc, &file_canon).unwrap();
+    git_sync(&pc, &["config", &format!("remote.{file_canon}.url"), &evil_url]);
+    git_sync(&pc, &["config", &format!("remote.{file_canon}.pushurl"), &evil_url]);
+    assert!(push::verify_origin_url(&pc, &file_canon, &file_env).await.is_err(), "verify_origin_url (ls-remote --get-url) must reject [remote \"<canonical>\"]");
+
+    // 3. Re-plant BOTH attacks; prepare_bundle_ref + git_push_with rewrite config whole and push to real canonical remote!
+    git_sync(&pc, &["config", "include.path", inc.to_str().unwrap()]);
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &file_env).await.unwrap();
+    push::git_push_with(&pc, "acme/api", "wh/D-40", &lref, None, &file_env).await.unwrap();
+    push::cleanup_publish_ref(&pc, &lref).await;
+    push::prune_unreferenced(&pc).await;
+    assert!(!marker.exists(), "neither include.path nor [remote \"<canonical>\"] may redirect publisher push");
+    assert_eq!(w.bare_ref("wh/D-40").as_deref(), Some(w.tip_sha.as_str()));
+}
+
+// ---- Regression test (r4-S3 & r4-nits): bundle ref check-ref-format, malformed bundle -> BundleBad,
+// bundle size cap, symlink refusal, and 0700 mode check on publisher dirs.
+#[tokio::test]
+async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = TestWorld::new("r4-s3-nits", "2026-12-13T12:00:00.000Z");
+    let env = w.cred.git_env();
+    let pc = w.pub_clone();
+
+    // 1. Bundle size cap check returns BundleBad.
+    assert!(push::check_bundle_size(push::MAX_BUNDLE_BYTES, push::MAX_BUNDLE_BYTES).is_ok());
+    assert!(matches!(push::check_bundle_size(push::MAX_BUNDLE_BYTES + 1, push::MAX_BUNDLE_BYTES), Err(push::BundleCheckError::BundleBad(_))));
+
+    // 2. Malformed bundle (valid header so list-heads succeeds, corrupted pack body) -> BundleBad (E5i), NOT Local!
+    let hdr_end = w.bundle_bytes.windows(2).position(|win| win == b"\n\n").unwrap() + 2;
+    let mut corrupt = w.bundle_bytes[..hdr_end].to_vec();
+    corrupt.extend_from_slice(b"PACK\x00\x00\x00\x02corruptedgarbage");
+    let corrupt_digest = Digest::of(&corrupt);
+    let err = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &corrupt, &corrupt_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
+    assert!(matches!(err, push::BundleCheckError::BundleBad(_)), "malformed pack bundle must end BundleBad (E5i), got: {err:?}");
+
+    // 3. Crafted bundle header with an option-like / invalid ref name (`--upload-pack=evil`) -> BundleBad (E5i)!
+    let bad_ref_bundle = format!("# v2 git bundle\n{} --upload-pack=evil\n\nPACK\x00\x00\x00\x02", w.tip_sha).into_bytes();
+    let bad_ref_digest = Digest::of(&bad_ref_bundle);
+    let err2 = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &bad_ref_bundle, &bad_ref_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
+    assert!(matches!(err2, push::BundleCheckError::BundleBad(_)), "option-like bundle head ref must be refused as BundleBad, got: {err2:?}");
+
+    // 4. Non-0700 directory under <state_dir>/publisher/ is refused!
+    let pub_root = w.state_dir.join("publisher");
+    std::fs::set_permissions(&pub_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err3 = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
+    assert!(err3.to_string().contains("expected 0700"), "non-0700 publisher dir must be refused, got: {err3}");
+    std::fs::set_permissions(&pub_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 5. Symlink under <state_dir>/publisher/ is refused!
+    let sym_target = w._dir.0.join("elsewhere");
+    std::fs::create_dir_all(&sym_target).unwrap();
+    let sym_owner = pub_root.join("symowner");
+    std::os::unix::fs::symlink(&sym_target, &sym_owner).unwrap();
+    let sym_clone = push::bare_clone_path(&w.state_dir, "symowner/api").unwrap();
+    let err4 = push::ls_remote_with(&sym_clone, "symowner/api", "main", &env).await.unwrap_err();
+    assert!(err4.to_string().contains("symlink"), "symlink under publisher/ must be refused, got: {err4}");
 }

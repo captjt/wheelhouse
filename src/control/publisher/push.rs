@@ -1,4 +1,4 @@
-//! Trusted push mechanics from a verified bundle (docs/fleet-v2.md §25.2, §25.5, §31 V20):
+//! Trusted push mechanics from a verified bundle (docs/fleet-v2.md §25.2, §25.5, §31 V20, V21):
 //!
 //! The publisher never uses a worker workspace or any checkout an agent can reach.
 //! It keeps its own bare clone per repo under `<WH_STATE>/publisher/<owner>/<name>.git`,
@@ -7,17 +7,26 @@
 //! for tip and fast-forward ancestry, and pushed with
 //! `--force-with-lease=refs/heads/<branch>:<lease_or_empty>`.
 //!
-//! Every git subprocess runs with `SAFE_GIT`, `ssh_command()`, reset `core.askPass`,
-//! `http.proxy`, `http.sslCAInfo`, and `credential.helper`, an environment stripped of
-//! inherited `GIT_*` and `*ASKPASS` variables, and a `remote.origin.url` check before
-//! any network call.
+//! Under V21, every publisher git subprocess:
+//! - invokes `git` and `gh` by fixed absolute path resolved once at boot (never via `PATH`);
+//! - runs with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `XDG_CONFIG_HOME=/dev/null`,
+//!   `GIT_TERMINAL_PROMPT=0`, and inherited `GIT_*` / `*ASKPASS*` variables stripped;
+//! - passes `SAFE_GIT`, `ssh_command()`, `-c core.askPass=`, `-c http.proxy=`,
+//!   `-c http.sslCAInfo=`, `-c gc.auto=0`, `-c maintenance.auto=false`, and
+//!   `-c credential.helper=` + the fixed absolute `gh` helper;
+//! - passes `--end-of-options` before positional arguments;
+//! - checks that every folder under `<WH_STATE>/publisher/` is not a symlink, is owned by
+//!   the hub's uid, and has mode `0700`;
+//! - rewrites `<clone_dir>/config` whole from a fixed template before each network call and
+//!   verifies both `git config --get remote.origin.url` and `git ls-remote --get-url <url>`.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -26,19 +35,74 @@ use super::ProviderError;
 use crate::control::store as cs;
 use crate::execution::ids::{Digest, EffectId, GitOid};
 use crate::fleet::controllers::repo_ok;
-use crate::review::{github, rounds};
+use crate::review::rounds;
 
 /// Deadline for every git subprocess the publisher runs (§25.5: 60 s).
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Extra config resets applied on every publisher git call alongside `SAFE_GIT` (r2-N-B2, V20).
-const HARDENED_GIT_RESETS: [&str; 6] = ["-c", "core.askPass=", "-c", "http.proxy=", "-c", "http.sslCAInfo="];
+/// Maximum bundle blob size the publisher accepts (§26.5 blob cap: 1 GiB, r4-nits).
+pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Fixed absolute candidate paths for `git` (V21: resolved once at boot, never via `PATH`).
+const GIT_CANDIDATES: [&str; 3] = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"];
+
+/// Fixed absolute candidate paths for `gh` (V21: resolved once at boot, never via `PATH`).
+const GH_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+
+/// Extra config resets applied on every publisher git call alongside `SAFE_GIT` (V20, V21, r4-nits).
+const HARDENED_GIT_RESETS: [&str; 10] = ["-c", "core.askPass=", "-c", "http.proxy=", "-c", "http.sslCAInfo=", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_from_fixed_list(candidates: &[&str]) -> Option<PathBuf> {
+    candidates.iter().map(PathBuf::from).find(|p| is_executable_file(p))
+}
+
+/// Resolved absolute path to `git` from V21's fixed list (cached once per process, never via `PATH`).
+pub fn resolved_git_bin() -> std::result::Result<&'static Path, String> {
+    static GIT_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GIT_BIN.get_or_init(|| resolve_from_fixed_list(&GIT_CANDIDATES)).as_deref().ok_or_else(|| format!("git binary not found in fixed paths: {}", GIT_CANDIDATES.join(", ")))
+}
+
+/// Resolved absolute path to `gh` from V21's fixed list (cached once per process, never via `PATH`).
+pub fn resolved_gh_bin() -> std::result::Result<&'static Path, String> {
+    static GH_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GH_BIN.get_or_init(|| resolve_from_fixed_list(&GH_CANDIDATES)).as_deref().ok_or_else(|| format!("gh binary not found in fixed paths: {}", GH_CANDIDATES.join(", ")))
+}
+
+/// Resolve both `git` and `gh` at publisher boot (V21).
+pub fn init_fixed_bins() {
+    let _ = resolved_git_bin();
+    let _ = resolved_gh_bin();
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` is an infallible POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
 
 /// Environment overrides for git subprocesses (injectable in tests so tests run
 /// the exact production push and ls-remote code, r1-S9).
 #[derive(Clone, Debug, Default)]
 pub struct GitEnv {
-    /// Optional `gh` binary path for `credential.helper` (defaults to `github::gh_bin()`).
+    /// Optional absolute `gh` binary path for `credential.helper` in tests (defaults to `resolved_gh_bin()`).
     pub gh_bin: Option<PathBuf>,
     /// Optional extra environment variables passed to `git` (and its credential helper).
     pub extra_env: Vec<(String, String)>,
@@ -60,10 +124,14 @@ impl GitEnv {
         format!("https://github.com/{lower}.git")
     }
 
-    /// The credential helper argument matching `build::steps::open_pr` (§25.2).
-    pub fn credential_helper_arg(&self) -> String {
-        let bin = self.gh_bin.clone().unwrap_or_else(github::gh_bin);
-        format!("credential.helper=!'{}' auth git-credential", bin.display())
+    /// The credential helper argument using V21's fixed absolute `gh` binary (never `PATH`).
+    pub fn credential_helper_arg(&self) -> std::result::Result<String, String> {
+        let bin: PathBuf = match &self.gh_bin {
+            Some(p) if p.is_absolute() => p.clone(),
+            Some(p) => return Err(format!("gh override path {} must be absolute", p.display())),
+            None => resolved_gh_bin()?.to_path_buf(),
+        };
+        Ok(format!("credential.helper=!'{}' auth git-credential", bin.display()))
     }
 }
 
@@ -80,13 +148,13 @@ pub fn bare_clone_path(state_dir: &Path, repo: &str) -> std::result::Result<Path
 /// Why bundle verification or preparation failed before pushing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BundleCheckError {
-    /// Bundle missing, digest mismatch, corrupt bundle, or tip mismatch (`bundle_bad`, E5i).
+    /// Bundle missing, over size cap, digest mismatch, corrupt/malformed bundle, invalid ref, or tip mismatch (`bundle_bad`, E5i).
     BundleBad(String),
     /// Fast-forward push (`!rewrite`) where `lease` is not an ancestor of `new` (`branch_moved`, E5i).
     NotFastForward(String),
     /// GitHub sign-in expired during origin clone/fetch (E7d + expired-sign-in alert).
     AuthExpired(String),
-    /// Local or transient failure before pushing (clone/fetch error, tampered origin, missing commit -> E7d).
+    /// Local or transient failure before pushing (clone/fetch error, tampered path, missing prerequisite -> E7d).
     Local(String),
 }
 
@@ -124,8 +192,8 @@ pub fn remote_url(repo: &str) -> String {
     GitEnv::default().remote_url(repo)
 }
 
-/// The credential helper argument matching `build::steps::open_pr` (§25.2).
-pub fn credential_helper_arg() -> String {
+/// The credential helper argument using V21's fixed absolute `gh` path (§25.2, V21).
+pub fn credential_helper_arg() -> std::result::Result<String, String> {
     GitEnv::default().credential_helper_arg()
 }
 
@@ -148,20 +216,31 @@ impl std::fmt::Display for GitRunError {
     }
 }
 
-/// Run `git` (optionally with `-C <dir>`) under `rounds::SAFE_GIT`,
+/// Run fixed-absolute `git` (optionally with `-C <dir>`) under `rounds::SAFE_GIT`,
 /// `rounds::ssh_command()`, reset `core.askPass` / `http.proxy` / `http.sslCAInfo`
-/// / `credential.helper`, and an environment stripped of inherited `GIT_*` and
-/// `*ASKPASS` variables (r1-B2, r2-N-B2, V20).
-async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv) -> std::result::Result<GitOutput, GitRunError> {
-    let helper = env.credential_helper_arg();
-    let mut cmd = Command::new("git");
+/// / `gc.auto` / `maintenance.auto` / `credential.helper`, with inherited `GIT_*`
+/// and `*ASKPASS*` stripped and `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+/// `XDG_CONFIG_HOME=/dev/null`, `GIT_TERMINAL_PROMPT=0` unconditionally enforced (V20, V21).
+async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv, require_cred_helper: bool) -> std::result::Result<GitOutput, GitRunError> {
+    let git_path = resolved_git_bin().map_err(GitRunError::Spawn)?;
+    let helper = match env.credential_helper_arg() {
+        Ok(h) => Some(h),
+        Err(why) if require_cred_helper => return Err(GitRunError::Spawn(why)),
+        Err(_) => None,
+    };
+
+    let mut cmd = Command::new(git_path);
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
-    cmd.args(rounds::SAFE_GIT).args(rounds::ssh_command()).args(HARDENED_GIT_RESETS).args(["-c", "credential.helper=", "-c", &helper]).args(args);
+    cmd.args(rounds::SAFE_GIT).args(rounds::ssh_command()).args(HARDENED_GIT_RESETS).args(["-c", "credential.helper="]);
+    if let Some(ref h) = helper {
+        cmd.args(["-c", h]);
+    }
+    cmd.args(args);
 
     // Strip all inherited GIT_*, *ASKPASS*, GIT_SSH_COMMAND, and GIT_CONFIG_* variables
-    // before setting the publisher's own environment (r2-N-B2, V20).
+    // before setting the publisher's own environment (V20, V21).
     for (k, _) in std::env::vars_os() {
         let up = k.to_string_lossy().to_ascii_uppercase();
         if up.starts_with("GIT_") || up.contains("ASKPASS") {
@@ -169,19 +248,23 @@ async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv) -> std::res
         }
     }
 
-    cmd.env("PATH", github::command_path())
+    // Apply test/caller extra env first, then unconditionally enforce V21's config isolation
+    // so neither ~/.gitconfig, /etc/gitconfig, nor any injected GIT_CONFIG_* can take effect.
+    for (k, v) in &env.extra_env {
+        cmd.env(k, v);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(crate::paths::test_git_env())
         .env_remove("CDPATH")
         .current_dir(std::env::temp_dir())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    for (k, v) in &env.extra_env {
-        cmd.env(k, v);
-    }
-    let child = cmd.spawn().map_err(|e| GitRunError::Spawn(format!("running git: {e}")))?;
+
+    let child = cmd.spawn().map_err(|e| GitRunError::Spawn(format!("running {}: {e}", git_path.display())))?;
     let sub = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).copied().unwrap_or("");
     let out = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
         .await
@@ -191,7 +274,11 @@ async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv) -> std::res
 }
 
 async fn run_git(dir: &Path, args: &[&str], env: &GitEnv) -> std::result::Result<GitOutput, GitRunError> {
-    run_git_in(Some(dir), args, env).await
+    run_git_in(Some(dir), args, env, false).await
+}
+
+async fn run_git_net(dir: Option<&Path>, args: &[&str], env: &GitEnv) -> std::result::Result<GitOutput, GitRunError> {
+    run_git_in(dir, args, env, true).await
 }
 
 /// Detect expired or missing GitHub credentials in git stderr/stdout.
@@ -207,16 +294,143 @@ fn is_git_auth_error(combined: &str) -> bool {
         || low.contains("gh auth login")
 }
 
-/// Verify before any network call that `clone_dir`'s effective `remote.origin.url`
-/// matches the stored canonical URL and no local `url.*.insteadOf` / `pushInsteadOf`
-/// rewrite is present (r2-N-B2, V20).
+/// Return the path components under `<WH_STATE>/publisher/` up to `clone_dir` inclusive
+/// (from the `publisher` directory itself down through `<owner>` and `<name>.git`).
+fn publisher_chain(clone_dir: &Path) -> Vec<PathBuf> {
+    let mut chain = Vec::new();
+    let mut cur = Some(clone_dir);
+    while let Some(p) = cur {
+        chain.push(p.to_path_buf());
+        if p.file_name().and_then(|n| n.to_str()) == Some("publisher") {
+            break;
+        }
+        cur = p.parent();
+    }
+    chain.reverse();
+    // If `publisher` wasn't an ancestor (e.g. a non-standard test path), check just `clone_dir`.
+    if chain.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) != Some("publisher") {
+        return vec![clone_dir.to_path_buf()];
+    }
+    chain
+}
+
+/// Check one existing folder under `<WH_STATE>/publisher/`: must not be a symlink,
+/// must be a directory, owned by the hub's uid, and mode `0700` (r4-nits).
+fn check_publisher_dir(path: &Path) -> std::result::Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("lstat {} failed: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("publisher path {} is a symlink", path.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("publisher path {} is not a directory", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        let uid = current_uid();
+        if meta.uid() != uid {
+            return Err(format!("publisher dir {} is owned by uid {}, expected {uid}", path.display(), meta.uid()));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!("publisher dir {} has mode {:04o}, expected 0700", path.display(), mode));
+        }
+    }
+    Ok(())
+}
+
+/// Validate every existing component in the `<WH_STATE>/publisher/...` chain (lstat, uid, 0700).
+fn check_publisher_chain_existing(clone_dir: &Path) -> std::result::Result<(), String> {
+    for comp in publisher_chain(clone_dir) {
+        if comp.symlink_metadata().is_ok() {
+            check_publisher_dir(&comp)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensure every ancestor directory under `<WH_STATE>/publisher/` up to `clone_dir`'s parent
+/// exists as a real `0700` directory owned by this uid (never a symlink).
+fn ensure_publisher_parents(clone_dir: &Path) -> std::result::Result<(), String> {
+    let chain = publisher_chain(clone_dir);
+    let Some(first) = chain.first() else {
+        return Err(format!("invalid publisher clone path {}", clone_dir.display()));
+    };
+    if let Some(state_root) = first.parent()
+        && !state_root.exists()
+    {
+        std::fs::create_dir_all(state_root).map_err(|e| format!("creating state root {}: {e}", state_root.display()))?;
+    }
+    // Create and verify every component before the final `<name>.git` directory.
+    let parent_count = chain.len().saturating_sub(1);
+    for comp in &chain[..parent_count] {
+        match std::fs::symlink_metadata(comp) {
+            Ok(_) => check_publisher_dir(comp)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder.create(comp).map_err(|e| format!("creating publisher dir {}: {e}", comp.display()))?;
+                #[cfg(unix)]
+                std::fs::set_permissions(comp, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod 0700 {}: {e}", comp.display()))?;
+                check_publisher_dir(comp)?;
+            }
+            Err(e) => return Err(format!("lstat {} failed: {e}", comp.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite `<clone_dir>/config` whole from V21's fixed template (canonical `remote.origin.url`
+/// and nothing else) before every network call (V21, r4-B3).
+pub fn rewrite_clone_config(clone_dir: &Path, expected_url: &str) -> std::result::Result<(), String> {
+    if expected_url.is_empty() || expected_url.contains(['\n', '\r', '\0', '"']) {
+        return Err(format!("invalid canonical remote URL {expected_url:?}"));
+    }
+    check_publisher_chain_existing(clone_dir)?;
+    check_publisher_dir(clone_dir)?;
+
+    let cfg_path = clone_dir.join("config");
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("publisher clone config {} is a symlink", cfg_path.display()));
+    }
+
+    let body = format!("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n[remote \"origin\"]\n\turl = {expected_url}\n");
+    let tmp_path = clone_dir.join(format!("config.tmp.{}", cs::new_id().hex()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&tmp_path).map_err(|e| format!("creating temp config {}: {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("writing temp config {}: {e}", tmp_path.display()));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, &cfg_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("installing publisher clone config {}: {e}", cfg_path.display()));
+    }
+    Ok(())
+}
+
+/// Verify that `clone_dir`'s effective `remote.origin.url` AND `git ls-remote --get-url <url>`
+/// both resolve to `expected_url`, and no local `url.*.insteadOf` / `pushInsteadOf` / `include.path`
+/// rewrite is present (V20, V21, r4-B3).
 pub async fn verify_origin_url(clone_dir: &Path, expected_url: &str, env: &GitEnv) -> std::result::Result<(), String> {
-    let out = run_git(clone_dir, &["config", "--get", "remote.origin.url"], env).await.map_err(|e| e.to_string())?;
+    let out = run_git(clone_dir, &["config", "--get", "--", "remote.origin.url"], env).await.map_err(|e| e.to_string())?;
     let actual = out.stdout.trim();
     if out.code != Some(0) || actual != expected_url {
         return Err(format!("publisher clone {} remote.origin.url {:?} does not match canonical URL {:?}", clone_dir.display(), actual, expected_url));
     }
-    let rewrite = run_git(clone_dir, &["config", "--local", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"], env).await.map_err(|e| e.to_string())?;
+    // Check `git ls-remote --get-url <url>`: resolves [remote "<url>"], include.path, and url.*.insteadOf.
+    let resolved = run_git(clone_dir, &["ls-remote", "--get-url", "--end-of-options", expected_url], env).await.map_err(|e| e.to_string())?;
+    let resolved_url = resolved.stdout.trim();
+    if resolved.code != Some(0) || resolved_url != expected_url {
+        return Err(format!("publisher clone {} ls-remote --get-url {:?} resolved to {:?}, expected {:?}", clone_dir.display(), expected_url, resolved_url, expected_url));
+    }
+    let rewrite = run_git(clone_dir, &["config", "--includes", "--local", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"], env).await.map_err(|e| e.to_string())?;
     if rewrite.code == Some(0) && !rewrite.stdout.trim().is_empty() {
         return Err(format!("publisher clone {} has unexpected local url.insteadOf config", clone_dir.display()));
     }
@@ -228,29 +442,29 @@ enum CloneError {
     Local(String),
 }
 
-/// Ensure the publisher's own bare clone exists at `clone_dir`, cloning with
-/// `git clone --bare` from `env.remote_url(repo)` if needed, and verify its
-/// `remote.origin.url` matches the canonical URL (V20).
+/// Ensure the publisher's own bare clone exists at `clone_dir` (checking symlinks, uid, and
+/// `0700` permissions on every component under `<WH_STATE>/publisher/`), rewrite its config
+/// whole from V21's fixed template, and verify its resolved remote URL (V20, V21, r4-B3).
 async fn ensure_bare_clone(clone_dir: &Path, repo: &str, env: &GitEnv) -> std::result::Result<(), CloneError> {
     let canonical = env.remote_url(repo);
+    check_publisher_chain_existing(clone_dir).map_err(CloneError::Local)?;
+
     if clone_dir.join("HEAD").exists() {
+        check_publisher_dir(clone_dir).map_err(CloneError::Local)?;
+        rewrite_clone_config(clone_dir, &canonical).map_err(CloneError::Local)?;
         return verify_origin_url(clone_dir, &canonical, env).await.map_err(CloneError::Local);
     }
-    if clone_dir.exists() {
+    if clone_dir.symlink_metadata().is_ok() {
         return Err(CloneError::Local(format!("publisher clone path {} exists and is not a bare repository", clone_dir.display())));
     }
-    if let Some(parent) = clone_dir.parent() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(parent).map_err(|e| CloneError::Local(format!("creating publisher clone dir {}: {e}", parent.display())))?;
-    }
-    // Clone atomically into a sibling temp dir, then rename into `clone_dir`.
+
+    ensure_publisher_parents(clone_dir).map_err(CloneError::Local)?;
+
+    // Clone atomically into a sibling temp dir, lock down to 0700, then rename into `clone_dir`.
     let tmp_name = format!("{}.tmp.{}", clone_dir.file_name().and_then(|s| s.to_str()).unwrap_or("repo.git"), cs::new_id().hex());
     let tmp_dir = clone_dir.with_file_name(tmp_name);
     let tmp_str = tmp_dir.to_string_lossy().into_owned();
-    let out = run_git_in(None, &["clone", "--bare", "--quiet", &canonical, &tmp_str], env).await.map_err(|e| CloneError::Local(e.to_string()))?;
+    let out = run_git_net(None, &["clone", "--bare", "--quiet", "--end-of-options", &canonical, &tmp_str], env).await.map_err(|e| CloneError::Local(e.to_string()))?;
     if out.code != Some(0) {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
@@ -259,12 +473,20 @@ async fn ensure_bare_clone(clone_dir: &Path, repo: &str, env: &GitEnv) -> std::r
         }
         return Err(CloneError::Local(format!("git clone --bare failed for {repo}: {}", out.stderr.trim())));
     }
+    #[cfg(unix)]
+    if let Err(e) = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(CloneError::Local(format!("chmod 0700 {}: {e}", tmp_dir.display())));
+    }
     if let Err(e) = std::fs::rename(&tmp_dir, clone_dir) {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if !clone_dir.join("HEAD").exists() {
             return Err(CloneError::Local(format!("installing publisher bare clone {}: {e}", clone_dir.display())));
         }
     }
+    check_publisher_chain_existing(clone_dir).map_err(CloneError::Local)?;
+    check_publisher_dir(clone_dir).map_err(CloneError::Local)?;
+    rewrite_clone_config(clone_dir, &canonical).map_err(CloneError::Local)?;
     verify_origin_url(clone_dir, &canonical, env).await.map_err(CloneError::Local)
 }
 
@@ -307,13 +529,58 @@ impl Drop for PrivateTempFile {
     }
 }
 
-/// `git ls-remote <url> refs/heads/<branch>` using the full ref (§25.5, V20).
+/// Check bundle blob size against the contract cap (r4-nits).
+pub fn check_bundle_size(len: usize, cap: usize) -> std::result::Result<(), BundleCheckError> {
+    if len > cap {
+        return Err(BundleCheckError::BundleBad(format!("bundle size {len} bytes exceeds contract limit of {cap} bytes")));
+    }
+    Ok(())
+}
+
+/// Validate a bundle head ref name with `git check-ref-format` before using it in a refspec (r4-S3).
+async fn validate_bundle_src_ref(src_ref: &str, env: &GitEnv) -> std::result::Result<(), BundleCheckError> {
+    if src_ref.is_empty() || src_ref.starts_with('-') || src_ref.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(BundleCheckError::BundleBad(format!("invalid bundle head ref {src_ref:?}")));
+    }
+    if src_ref == "HEAD" {
+        return Ok(());
+    }
+    if !src_ref.starts_with("refs/") {
+        return Err(BundleCheckError::BundleBad(format!("bundle head ref {src_ref:?} must be HEAD or start with refs/")));
+    }
+    let out = run_git_in(None, &["check-ref-format", src_ref], env, false).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    if out.code != Some(0) {
+        return Err(BundleCheckError::BundleBad(format!("bundle head ref {src_ref:?} failed git check-ref-format")));
+    }
+    Ok(())
+}
+
+/// Classify a failed `git fetch` from a local bundle: malformed/corrupt pack -> `BundleBad` (E5i),
+/// missing prerequisite commits -> `Local` (E7d defer, r1-S5, r4-S3).
+fn is_malformed_bundle_stderr(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("index-pack")
+        || low.contains("early eof")
+        || low.contains("premature end")
+        || low.contains("corrupt")
+        || low.contains("not a git bundle")
+        || low.contains("bad pack")
+        || low.contains("packfile")
+        || low.contains("inflate")
+        || low.contains("checksum")
+        || low.contains("malformed")
+        || low.contains("invalid bundle")
+        || low.contains("bad object")
+        || low.contains("fatal: pack")
+}
+
+/// `git ls-remote <url> refs/heads/<branch>` using the full ref (§25.5, V20, V21).
 /// Returns `Ok(Some(oid))` if the branch exists, `Ok(None)` if absent.
 pub async fn ls_remote(clone_dir: &Path, repo: &str, branch: &str) -> std::result::Result<Option<GitOid>, ProviderError> {
     ls_remote_with(clone_dir, repo, branch, &GitEnv::default()).await
 }
 
-/// Production `ls-remote` with injectable [`GitEnv`] (r1-S9, r2-N-B2 V20).
+/// Production `ls-remote` with injectable [`GitEnv`] (r1-S9, V20, V21).
 pub async fn ls_remote_with(clone_dir: &Path, repo: &str, branch: &str, env: &GitEnv) -> std::result::Result<Option<GitOid>, ProviderError> {
     if let Err(e) = ensure_bare_clone(clone_dir, repo, env).await {
         return Err(match e {
@@ -322,7 +589,7 @@ pub async fn ls_remote_with(clone_dir: &Path, repo: &str, branch: &str, env: &Gi
     }
     let url = env.remote_url(repo);
     let full_ref = format!("refs/heads/{branch}");
-    let out = run_git(clone_dir, &["ls-remote", &url, &full_ref], env).await.map_err(|e| match e {
+    let out = run_git_net(Some(clone_dir), &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
         GitRunError::Spawn(s) => ProviderError::Local(s),
         GitRunError::Timeout(s) => ProviderError::Transport(s),
     })?;
@@ -343,11 +610,11 @@ pub async fn ls_remote_with(clone_dir: &Path, repo: &str, branch: &str, env: &Gi
     Ok(None)
 }
 
-/// Verify `bundle_bytes` against `expected_digest`, ensure the publisher's bare
-/// clone exists with the canonical origin URL, fetch from origin and then fetch
-/// the bundle into `clone_dir` at `refs/wh/publish/<effect>`, verify tip ==
-/// `new_tip`, and for fast-forward pushes (`!rewrite`) verify `lease` is an
-/// ancestor of `new_tip` (r1-S5, r2-N-B2 V20).
+/// Verify `bundle_bytes` against size cap and `expected_digest`, validate `src_ref` with
+/// `git check-ref-format`, ensure the publisher's bare clone exists with rewritten canonical
+/// config, fetch from origin and then fetch the bundle into `clone_dir` at
+/// `refs/wh/publish/<effect>`, verify tip == `new_tip`, and for fast-forward pushes (`!rewrite`)
+/// verify `lease` is an ancestor of `new_tip` (r1-S5, V20, V21, r4-S3).
 /// Returns the local ref `refs/wh/publish/<effect>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_bundle_ref(
@@ -361,6 +628,8 @@ pub async fn prepare_bundle_ref(
     rewrite: bool,
     env: &GitEnv,
 ) -> std::result::Result<String, BundleCheckError> {
+    check_bundle_size(bundle_bytes.len(), MAX_BUNDLE_BYTES)?;
+
     let actual_digest = Digest::of(bundle_bytes);
     if &actual_digest != expected_digest {
         return Err(BundleCheckError::BundleBad(format!("bundle digest mismatch: got {actual_digest}, expected {expected_digest}")));
@@ -369,8 +638,8 @@ pub async fn prepare_bundle_ref(
     let tmp = PrivateTempFile::write_new(bundle_bytes).map_err(|e| BundleCheckError::Local(format!("writing temp bundle: {e}")))?;
     let tmp_str = tmp.path().to_string_lossy().into_owned();
 
-    // 1. Discover the bundle ref pointing at `new_tip` (local check, before any network call).
-    let out = run_git_in(None, &["bundle", "list-heads", &tmp_str], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    // 1. Discover and validate the bundle ref pointing at `new_tip` (local check, before any network call).
+    let out = run_git_in(None, &["bundle", "list-heads", "--end-of-options", &tmp_str], env, false).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
     if out.code != Some(0) {
         return Err(BundleCheckError::BundleBad(format!("git bundle list-heads failed: {}", out.stderr.trim())));
     }
@@ -386,8 +655,9 @@ pub async fn prepare_bundle_ref(
     let Some(src_ref) = bundle_ref else {
         return Err(BundleCheckError::BundleBad(format!("bundle has no head matching tip {new_tip}")));
     };
+    validate_bundle_src_ref(&src_ref, env).await?;
 
-    // 2. Ensure the publisher's own bare clone exists and its origin URL matches canonical (V20).
+    // 2. Ensure the publisher's own bare clone exists, passes symlink/uid/0700 checks, and has rewritten canonical config (V20, V21).
     if let Err(e) = ensure_bare_clone(clone_dir, repo, env).await {
         return Err(match e {
             CloneError::AuthExpired(s) => BundleCheckError::AuthExpired(s),
@@ -397,8 +667,9 @@ pub async fn prepare_bundle_ref(
 
     // 3. First fetch from origin so the publisher's bare clone has current remote commits (r1-S5).
     let url = env.remote_url(repo);
-    let origin_out =
-        run_git(clone_dir, &["fetch", "--no-tags", "--quiet", &url, "+refs/heads/*:refs/remotes/origin/*"], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    let origin_out = run_git_net(Some(clone_dir), &["fetch", "--no-tags", "--quiet", "--end-of-options", &url, "+refs/heads/*:refs/remotes/origin/*"], env)
+        .await
+        .map_err(|e| BundleCheckError::Local(e.to_string()))?;
     if origin_out.code != Some(0) {
         let combined = format!("{}\n{}", origin_out.stderr.trim(), origin_out.stdout.trim());
         if is_git_auth_error(&combined) {
@@ -407,16 +678,22 @@ pub async fn prepare_bundle_ref(
         return Err(BundleCheckError::Local(format!("git fetch from origin failed: {}", origin_out.stderr.trim())));
     }
 
-    // 4. Fetch the bundle into `refs/wh/publish/<effect>`. A fetch failure defers (E7d, r1-S5).
+    // 4. Fetch the bundle into `refs/wh/publish/<effect>`.
+    //    Malformed/corrupt bundle -> BundleBad (E5i, r4-S3); missing prerequisites -> Local (E7d defer, r1-S5).
     let local_ref = format!("refs/wh/publish/{}", effect.hex());
     let refspec = format!("{src_ref}:{local_ref}");
-    let fetch_out = run_git(clone_dir, &["fetch", "--no-tags", "--force", &tmp_str, &refspec], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    let fetch_out =
+        run_git(clone_dir, &["fetch", "--no-tags", "--force", "--end-of-options", &tmp_str, &refspec], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
     if fetch_out.code != Some(0) {
-        return Err(BundleCheckError::Local(format!("git fetch from bundle failed: {}", fetch_out.stderr.trim())));
+        let err_msg = fetch_out.stderr.trim();
+        if is_malformed_bundle_stderr(err_msg) {
+            return Err(BundleCheckError::BundleBad(format!("malformed bundle: {err_msg}")));
+        }
+        return Err(BundleCheckError::Local(format!("git fetch from bundle failed: {err_msg}")));
     }
 
     // 5. Verify the fetched ref's tip matches `new_tip`.
-    let rev_out = run_git(clone_dir, &["rev-parse", &local_ref], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+    let rev_out = run_git(clone_dir, &["rev-parse", "--verify", "--end-of-options", &local_ref], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
     if rev_out.code != Some(0) || rev_out.stdout.trim() != new_tip.as_str() {
         cleanup_publish_ref(clone_dir, &local_ref).await;
         return Err(BundleCheckError::BundleBad(format!("fetched ref tip {:?} != expected {new_tip} ({})", rev_out.stdout.trim(), rev_out.stderr.trim())));
@@ -425,7 +702,9 @@ pub async fn prepare_bundle_ref(
     // 6. Fast-forward ancestry check: exit 0 = ancestor, exit 1 = not ancestor (`branch_moved`),
     //    exit 128 or other = missing commit / local failure (defer E7d, r1-S5).
     if !rewrite && let Some(lease_oid) = lease {
-        let mb = run_git(clone_dir, &["merge-base", "--is-ancestor", lease_oid.as_str(), &local_ref], env).await.map_err(|e| BundleCheckError::Local(e.to_string()))?;
+        let mb = run_git(clone_dir, &["merge-base", "--is-ancestor", "--end-of-options", lease_oid.as_str(), &local_ref], env)
+            .await
+            .map_err(|e| BundleCheckError::Local(e.to_string()))?;
         match mb.code {
             Some(0) => {}
             Some(1) => {
@@ -444,7 +723,12 @@ pub async fn prepare_bundle_ref(
 
 /// Remove the temporary `refs/wh/publish/<effect>` ref after a push completes.
 pub async fn cleanup_publish_ref(clone_dir: &Path, local_ref: &str) {
-    let _ = run_git(clone_dir, &["update-ref", "-d", local_ref], &GitEnv::default()).await;
+    let _ = run_git(clone_dir, &["update-ref", "-d", "--end-of-options", local_ref], &GitEnv::default()).await;
+}
+
+/// Prune unreferenced loose objects in the publisher's bare clone after a push (r4-nits).
+pub async fn prune_unreferenced(clone_dir: &Path) {
+    let _ = run_git(clone_dir, &["prune", "--expire=now"], &GitEnv::default()).await;
 }
 
 /// Remove any leftover `refs/wh/publish/*` refs in `clone_dir`.
@@ -453,7 +737,7 @@ pub async fn cleanup_all_publish_refs(clone_dir: &Path) -> usize {
         return 0;
     }
     let env = GitEnv::default();
-    let Ok(out) = run_git(clone_dir, &["for-each-ref", "--format=%(refname)", "refs/wh/publish/"], &env).await else {
+    let Ok(out) = run_git(clone_dir, &["for-each-ref", "--format=%(refname)", "--end-of-options", "refs/wh/publish/"], &env).await else {
         return 0;
     };
     if out.code != Some(0) {
@@ -496,17 +780,20 @@ pub async fn cleanup_all_publisher_refs(state_dir: &Path) -> usize {
 }
 
 /// Push `local_ref` to `refs/heads/<branch>` with a compare-and-swap lease
-/// (`--force-with-lease=refs/heads/<branch>:<lease_or_empty>`, §25.5, V20).
+/// (`--force-with-lease=refs/heads/<branch>:<lease_or_empty>`, §25.5, V20, V21).
 pub async fn git_push(clone_dir: &Path, repo: &str, branch: &str, local_ref: &str, lease: Option<GitOid>) -> std::result::Result<(), PushError> {
     git_push_with(clone_dir, repo, branch, local_ref, lease, &GitEnv::default()).await
 }
 
-/// Production `git push` with injectable [`GitEnv`] (r1-S9, r2-N-B2 V20).
+/// Production `git push` with injectable [`GitEnv`] (r1-S9, V20, V21).
 pub async fn git_push_with(clone_dir: &Path, repo: &str, branch: &str, local_ref: &str, lease: Option<GitOid>, env: &GitEnv) -> std::result::Result<(), PushError> {
     if !clone_dir.join("HEAD").exists() {
         return Err(PushError::Local(format!("publisher bare clone {} does not exist", clone_dir.display())));
     }
     let url = env.remote_url(repo);
+    if let Err(why) = rewrite_clone_config(clone_dir, &url) {
+        return Err(PushError::Local(why));
+    }
     if let Err(why) = verify_origin_url(clone_dir, &url, env).await {
         return Err(PushError::Local(why));
     }
@@ -517,7 +804,7 @@ pub async fn git_push_with(clone_dir: &Path, repo: &str, branch: &str, local_ref
     let lease_arg = format!("--force-with-lease=refs/heads/{branch}:{lease_val}");
     let refspec = format!("{local_ref}:refs/heads/{branch}");
 
-    let out = run_git(clone_dir, &["push", &lease_arg, &url, &refspec], env).await.map_err(|e| match e {
+    let out = run_git_net(Some(clone_dir), &["push", &lease_arg, "--end-of-options", &url, &refspec], env).await.map_err(|e| match e {
         GitRunError::Spawn(s) => PushError::Local(s),
         GitRunError::Timeout(s) => PushError::Lost(s),
     })?;
