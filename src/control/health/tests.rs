@@ -27,6 +27,7 @@ fn facts(core: &Core) -> Facts {
         skew: BTreeMap::new(),
         unreadable: Vec::new(),
         below_floor: 0,
+        publisher_alerts: Vec::new(),
     }
 }
 
@@ -414,4 +415,79 @@ async fn the_route_answers_the_checks() {
     assert!(names.contains(&"control_plane") && names.contains(&"change_feed"), "{names:?}");
     assert_eq!(v["checks"][0]["level"], "bad", "no control plane ID in this store");
     let _ = worker();
+}
+
+/// §23.3, §25.6 (M4-G): `wh doctor`'s effect and lineage lines cover publisher
+/// alerts, kill switch hold, stuck sending rows, unknown effects over 10 min
+/// (measuring from `sent_at` even when lookups bump `updated_at`), parked
+/// lineages, and moving lineages stuck over 10 min.
+#[test]
+fn effects_and_lineages_doctor_checks() {
+    use crate::control::publisher::{AlertKind, PublisherAlert};
+    let c = core();
+    let payload = "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986";
+    // Unknown 15 min ago (updated_at bumped 1 min ago by failed lookup): must still fire Bad.
+    sql(
+        &c,
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+         VALUES ('5ff69b3ad5bb7e468bc7b922752f60d2', 'build:D-40:open:pr:wh/D-40:v1', 'build', 'pr_create', 'D-40', 'acme/api', 'acme/api (wh/D-40)', ?1, 'unknown', 1, 3, '2026-12-13T11:44:00.000Z', '2026-12-13T11:59:00.000Z', '2026-12-13T11:45:00.000Z')",
+        [payload],
+    );
+    // Unknown 5 min ago: under 10 min, not bad yet.
+    sql(
+        &c,
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+         VALUES ('6ff69b3ad5bb7e468bc7b922752f60d2', 'build:D-41:open:pr:wh/D-41:v1', 'build', 'pr_create', 'D-41', 'acme/api', 'acme/api (wh/D-41)', ?1, 'unknown', 1, 2, '2026-12-13T11:55:00.000Z', '2026-12-13T11:55:00.000Z', '2026-12-13T11:55:00.000Z')",
+        [payload],
+    );
+    // Sending stuck for 4 min (past 60 s deadline).
+    sql(
+        &c,
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+         VALUES ('7ff69b3ad5bb7e468bc7b922752f60d2', 'build:D-42:open:push:wh/D-42:v1', 'build', 'push', 'D-42', 'acme/api', 'acme/api refs/heads/wh/D-42', ?1, 'sending', 1, 2, '2026-12-13T11:56:00.000Z', '2026-12-13T11:56:00.000Z', '2026-12-13T11:56:00.000Z')",
+        [payload],
+    );
+    // Parked lineage + stuck moving lineage (15 min) + fresh moving lineage (2 min).
+    sql(
+        &c,
+        "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, reason, revision, created_at, updated_at)
+         VALUES ('build:D-40', 'acme/api', 'D-40', 2, 'parked', 'checkpoint_mismatch', 3, '2026-12-13T11:00:00.000Z', '2026-12-13T11:50:00.000Z')",
+        [],
+    );
+    sql(
+        &c,
+        "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at)
+         VALUES ('build:D-41', 'acme/api', 'D-41', 2, 'moving', 2, '2026-12-13T11:00:00.000Z', '2026-12-13T11:45:00.000Z')",
+        [],
+    );
+    sql(
+        &c,
+        "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at)
+         VALUES ('build:D-42', 'acme/api', 'D-42', 2, 'moving', 2, '2026-12-13T11:00:00.000Z', '2026-12-13T11:58:00.000Z')",
+        [],
+    );
+
+    let mut f = facts(&c);
+    f.settings.publisher_on = false;
+    f.publisher_alerts = vec![
+        PublisherAlert { kind: AlertKind::AuthExpired, text: "GitHub's sign-in on studio expired: run `gh auth login` there".into(), since: NOW.into() },
+        PublisherAlert { kind: AlertKind::RateLimit, text: "GitHub rate-limited publishing until 12:10".into(), since: NOW.into() },
+        PublisherAlert { kind: AlertKind::LocalFailure, text: "gh is set to route requests through a socket".into(), since: NOW.into() },
+    ];
+    let found = run(&c, &f);
+    let fx = of(&found, "effects");
+    assert_eq!(fx.len(), 6, "3 alerts + kill switch + 1 unknown >10m + 1 stuck sending: {fx:?}");
+    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("sign-in") && x.fix.as_deref() == Some("gh auth login")));
+    assert!(fx.iter().any(|x| x.level == Level::Warn && x.text.contains("rate-limited")));
+    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("socket") && x.fix.as_deref().unwrap().contains("http_unix_socket")));
+    assert!(fx.iter().any(|x| x.level == Level::Note && x.text.contains("execution.publisher = hold")));
+    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("5ff69b3a") && x.text.contains("unknown for 15 min") && x.fix.as_deref().unwrap().contains("wh effect resolve")));
+    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("7ff69b3a") && x.text.contains("sending for 4 min")));
+    assert!(!fx.iter().any(|x| x.text.contains("6ff69b3a")), "5 min unknown must not fire");
+
+    let lin = of(&found, "lineages");
+    assert_eq!(lin.len(), 2, "parked + moving >10m only: {lin:?}");
+    assert!(lin.iter().any(|x| x.level == Level::Warn && x.text.contains("build:D-40") && x.text.contains("parked")));
+    assert!(lin.iter().any(|x| x.level == Level::Warn && x.text.contains("build:D-41") && x.text.contains("moving for 15 min")));
+    assert!(!lin.iter().any(|x| x.text.contains("build:D-42")), "2 min moving must not fire");
 }
