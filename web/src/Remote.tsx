@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Docket } from "./api";
 import {
   promptWords,
@@ -14,9 +14,9 @@ import {
 } from "./bindings";
 import type { Change } from "./follow";
 import { docketFrom } from "./hubs";
-import { useData, useHub } from "./live";
+import { useChanges, useData, useHub } from "./live";
 import { fetchV1, since, useDocketRuns } from "./book";
-import { currentAttempt, type WorkerView } from "./runs";
+import { currentAttempt, type RunState, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
 // A run's agent on another Mac (docs/fleet-v2.md §9.2's binding rows, M2-D):
@@ -27,15 +27,74 @@ const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 
 /**
  * A docket's agents that another Mac's worker drives: its live runs bound
- * on a worker that isn't this hub's own. The workers are read only when a
- * live run has a binding; another Mac's docket (fleet phase 8) has none here.
+ * on a worker that isn't this hub's own, enriched with each run's
+ * `control::live` state/prompt and any T11 `blocked_by` from `GET /api/v1/runs/{run}`.
  */
-export function useRemoteAgents(d: Docket): RemoteAgent[] {
+export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: RemoteAgent[]; reload: () => void } {
   const own = !docketFrom(d.id);
   const { runs } = useDocketRuns(own ? d.id : null);
   const bound = !!runs?.some((r) => r.status !== "ended" && !!currentAttempt(r)?.binding?.binding);
   const { data } = useData<{ workers: WorkerView[] }>(bound ? "/api/v1/workers" : null, followRuns, { every: 30_000 });
-  return useMemo(() => remoteAgents(runs, data?.workers), [runs, data]);
+  const base = useMemo(() => remoteAgents(runs, data?.workers), [runs, data]);
+  const idsKey = base
+    .map((r) => r.run)
+    .sort()
+    .join(",");
+  const [details, setDetails] = useState<Record<string, RunState>>({});
+  const [bump, setBump] = useState(0);
+  const reload = useCallback(() => setBump((n) => n + 1), []);
+  useChanges((c) => {
+    if (!idsKey) return;
+    if (c.all || c.refresh || c.live || c.dockets.has(d.id) || c.runs.size > 0 || c.changesSeq !== null) {
+      setBump((n) => n + 1);
+    }
+  });
+  useEffect(() => {
+    if (!idsKey) {
+      setDetails((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+    let alive = true;
+    const ids = idsKey.split(",");
+    void Promise.all(
+      ids.map(async (id) => {
+        try {
+          const g = await fetchV1(`/api/v1/runs/${encodeURIComponent(id)}`);
+          if (g.status === 200 && g.body && typeof g.body === "object") return [id, g.body as RunState] as const;
+        } catch {
+          /* transient read failure */
+        }
+        return null;
+      }),
+    ).then((rows) => {
+      if (!alive) return;
+      const next: Record<string, RunState> = {};
+      for (const row of rows) if (row) next[row[0]] = row[1];
+      setDetails(next);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [idsKey, bump]);
+  const merged = useMemo(() => {
+    if (!runs) return runs;
+    return runs.map((r) => {
+      const det = details[r.run];
+      if (!det) return r;
+      return { ...r, live: det.live ?? r.live, attempts: det.attempts ?? r.attempts };
+    });
+  }, [runs, details]);
+  const remote = useMemo(() => remoteAgents(merged, data?.workers), [merged, data]);
+  return { remote, reload };
+}
+
+/**
+ * A docket's agents that another Mac's worker drives: its live runs bound
+ * on a worker that isn't this hub's own. The workers are read only when a
+ * live run has a binding; another Mac's docket (fleet phase 8) has none here.
+ */
+export function useRemoteAgents(d: Pick<Docket, "id">): RemoteAgent[] {
+  return useRemoteAgentsWithReload(d).remote;
 }
 
 // ---- a remote prompt, answered ------------------------------------------------

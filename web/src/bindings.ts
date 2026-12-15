@@ -18,6 +18,12 @@ export type RemoteAgent = {
   ready: boolean;
   /** Why not, when it doesn't: `S-61/r1 on mbp is uncertain: it takes no messages now`. */
   why: string | null;
+  /** What `control::live` says the agent is doing now (`working`, `idle`, `blocked`, …). */
+  liveState?: string | null;
+  /** The permission prompt waiting in this binding now, if any (`control::live`). */
+  prompt?: PromptSeen | null;
+  /** Structured T11 block from the binding's `blocked_by` field, if an unclear delivery blocks typing. */
+  blockedBy?: { delivery: string; state: string } | null;
 };
 
 /**
@@ -38,9 +44,105 @@ export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerV
     const ready = a.phase === "running" && b.state === "live";
     const worker = w.label || a.worker_label;
     const why = ready ? null : a.phase !== "running" ? `${r.alias} on ${worker} is ${statusWord(r)}: it takes no messages now` : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
-    out.push({ run: r.run, alias: r.alias, binding: b.binding, generation: b.generation ?? 1, worker, ready, why });
+    const item: RemoteAgent = { run: r.run, alias: r.alias, binding: b.binding, generation: b.generation ?? 1, worker, ready, why };
+    if (r.live) {
+      item.liveState = r.live.state ?? null;
+      item.prompt = r.live.prompt
+        ? {
+            record: r.live.prompt.record ?? "",
+            updated_at: r.live.prompt.updated_at,
+            kind: r.live.prompt.kind ?? "permission",
+            words: r.live.prompt.words ?? null,
+            digest: r.live.prompt.digest,
+          }
+        : null;
+    }
+    if (b.blocked_by?.delivery) {
+      item.blockedBy = { delivery: b.blocked_by.delivery, state: b.blocked_by.state };
+    }
+    out.push(item);
   }
   return out;
+}
+
+/** Pick which remote agent a Chat message goes to: the chosen binding if still present, else the first ready one. */
+export function pickRemoteAgent(remote: RemoteAgent[], chosen: string | null): RemoteAgent | undefined {
+  if (chosen) {
+    const hit = remote.find((r) => r.binding === chosen);
+    if (hit) return hit;
+  }
+  return remote.find((r) => r.ready) ?? remote[0];
+}
+
+/** The LiveIcon state key for a remote agent, from `control::live`. */
+export function remoteLiveIcon(r: Pick<RemoteAgent, "liveState" | "prompt" | "ready">): string {
+  if (r.prompt || r.liveState === "blocked") return "blocked";
+  if (r.liveState === "working" || r.liveState === "starting") return "working";
+  if (r.liveState === "error") return "error";
+  if (r.liveState === "done") return "done";
+  return "idle";
+}
+
+/** Short live state for the docket inspector and header pill (e.g. "Working on mbp", "Idle on mbp"). */
+export function remoteInspectorWords(r: Pick<RemoteAgent, "liveState" | "prompt" | "ready" | "worker">): string {
+  if (r.prompt || r.liveState === "blocked") return `Waiting on ${r.worker}`;
+  if (r.liveState === "working" || r.liveState === "starting") return `Working on ${r.worker}`;
+  if (r.liveState === "error") return `Error on ${r.worker}`;
+  if (r.liveState === "idle" || r.liveState === "done") return `Idle on ${r.worker}`;
+  if (r.ready) return `Running on ${r.worker}`;
+  return `Starting on ${r.worker}`;
+}
+
+/** Status line at the bottom of the Chat for a remote agent, using `control::live`. */
+export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "prompt" | "ready" | "why">): string {
+  if (!r.ready) return r.why ?? `${r.alias} on ${r.worker} takes no messages now`;
+  if (r.prompt || r.liveState === "blocked") return `${r.alias} on ${r.worker} is waiting on a permission prompt`;
+  if (r.liveState === "working" || r.liveState === "starting") return `${r.alias} on ${r.worker} is working · messages go in between its turns, never queued`;
+  if (r.liveState === "idle" || r.liveState === "done") return `${r.alias} on ${r.worker} is idle · messages go in between its turns, never queued`;
+  if (r.liveState === "error") return `${r.alias} on ${r.worker} stopped with an error`;
+  return `${r.alias} runs on ${r.worker}: messages go in between its turns, never queued`;
+}
+
+/** Label for a remote agent in the Chat's target picker. */
+export function remoteOptionLabel(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "prompt" | "ready">): string {
+  const suffix =
+    r.prompt || r.liveState === "blocked"
+      ? "waiting"
+      : r.liveState === "working" || r.liveState === "starting"
+        ? "working"
+        : r.liveState === "idle" || r.liveState === "done"
+          ? "idle"
+          : !r.ready
+            ? "not ready"
+            : null;
+  return suffix ? `${r.alias} · ${r.worker} · ${suffix}` : `${r.alias} · ${r.worker}`;
+}
+
+/** Build a `PromptAsk` from a remote agent's `control::live` prompt, if one is waiting. */
+export function remotePromptAsk(docket: string, r: RemoteAgent): PromptAsk | null {
+  if (!r.prompt?.digest) return null;
+  return {
+    docket,
+    run: r.run,
+    alias: r.alias,
+    binding: r.binding,
+    generation: r.generation,
+    worker: r.worker,
+    prompt: r.prompt,
+    at: r.prompt.updated_at ?? null,
+  };
+}
+
+/** Build a Chat T11 block callout from `binding.blocked_by`, if present. */
+export function remoteBlockOf(r: RemoteAgent): { binding: string; delivery: string; alias: string; worker: string; words: string } | null {
+  if (!r.blockedBy?.delivery) return null;
+  return {
+    binding: r.binding,
+    delivery: r.blockedBy.delivery,
+    alias: r.alias,
+    worker: r.worker,
+    words: deliveryState(r.blockedBy.state).words,
+  };
 }
 
 // ---- a remote prompt (Lines for others: the attention item that carries it) ----
@@ -207,14 +309,26 @@ export function blockedBy(words: string): string | null {
 /** The send route's body for a remote agent: by its binding, never queued for later (§10.6). */
 export const remoteSendBody = (a: Pick<RemoteAgent, "binding">, text: string, nonce: string) => ({ text, block: a.binding, nonce, queue: false });
 
+/** Read structured `delivery` and `binding` from a 409/502 error body (top-level on `send`, or inside `error` on `deliver_in`). */
+function structuredBlock(body: unknown): { delivery: string | null; binding: string | null } {
+  if (!body || typeof body !== "object") return { delivery: null, binding: null };
+  const b = body as { delivery?: unknown; binding?: unknown; error?: { delivery?: unknown; binding?: unknown } };
+  const err = b.error && typeof b.error === "object" ? b.error : null;
+  const delivery = typeof b.delivery === "string" && b.delivery ? b.delivery : typeof err?.delivery === "string" && err.delivery ? err.delivery : null;
+  const binding = typeof b.binding === "string" && b.binding ? b.binding : typeof err?.binding === "string" && err.binding ? err.binding : null;
+  return { delivery, binding };
+}
+
 /** `POST /api/dockets/{id}/send`'s answer for a remote agent (M2-D): 200, 409 (nothing typed, or blocked), 502 (may have gone in). */
 export function deliveredFrom(g: Got, a: Pick<RemoteAgent, "binding">, nonce: string): Delivered {
   const b = (g.body && typeof g.body === "object" ? g.body : {}) as { ok?: boolean; delivery?: string };
   if (g.status >= 200 && g.status < 300) return { kind: "delivered", delivery: typeof b.delivery === "string" ? b.delivery : nonce };
   const words = errorOf(g).message;
-  if (g.status === 502) return { kind: "unclear", words, binding: a.binding, delivery: nonce };
-  const by = blockedBy(words);
-  if (g.status === 409 && by) return { kind: "blocked", words, binding: a.binding, delivery: by };
+  const s = structuredBlock(g.body);
+  if (g.status === 502) return { kind: "unclear", words, binding: s.binding ?? a.binding, delivery: s.delivery ?? nonce };
+  // Structured `delivery` and `binding` first; word parsing kept only as a fallback for old hubs.
+  const by = s.delivery ?? blockedBy(words);
+  if (g.status === 409 && by) return { kind: "blocked", words, binding: s.binding ?? a.binding, delivery: by };
   return { kind: "refused", words };
 }
 

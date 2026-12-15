@@ -93,6 +93,8 @@ import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { runAliases, runLine } from "./runs";
+import { pickRemoteAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
+import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
 import { SubagentsSection } from "./Subagents";
@@ -261,6 +263,8 @@ export function DocketScreen({
     { docket: id, live: false },
     { paged: true },
   );
+  const remote = useRemoteAgents({ id });
+  const primaryRemote = pickRemoteAgent(remote, null);
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
   useEffect(() => {
@@ -648,7 +652,7 @@ export function DocketScreen({
         </Prop>
       )}
       {agentsOn(d).length > 1 && d.protocol !== "review" && !building && (
-        <AgentsProp d={d} />
+        <AgentsProp d={d} remote={remote} />
       )}
       {d.agent &&
         agentsOn(d).length <= 1 &&
@@ -662,7 +666,12 @@ export function DocketScreen({
               </span>
             </Prop>
             <Prop label="Now">
-              {!d.live && canStartAgent(d) ? (
+              {!d.live && primaryRemote ? (
+                <span className={`prop-val live-${remoteLiveIcon(primaryRemote)}`}>
+                  <LiveIcon state={remoteLiveIcon(primaryRemote)} />
+                  {remoteInspectorWords(primaryRemote)}
+                </span>
+              ) : !d.live && canStartAgent(d) ? (
                 <button
                   className="prop-btn muted"
                   onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
@@ -967,12 +976,19 @@ export function DocketScreen({
                     <StatusIcon status={d.status} size={12} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
                   </button>
-                  {d.live && (
+                  {d.live ? (
                     <span className={`docket-status-pill live-${d.live.state}`}>
                       <LiveIcon state={d.live.state} size={12} />
                       {liveWord(d.live.state)}
                       {d.live.since ? ` · ${ago(d.live.since)}` : ""}
                     </span>
+                  ) : (
+                    primaryRemote && (
+                      <span className={`docket-status-pill live-${remoteLiveIcon(primaryRemote)}`}>
+                        <LiveIcon state={remoteLiveIcon(primaryRemote)} size={12} />
+                        {remoteInspectorWords(primaryRemote)}
+                      </span>
+                    )
                   )}
                   {d.hold && (
                     <button
@@ -1007,11 +1023,18 @@ export function DocketScreen({
                     <StatusIcon status={d.status} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
                   </button>
-                  {d.live && (
+                  {d.live ? (
                     <span className={`m-chip live-${d.live.state}`}>
                       <LiveIcon state={d.live.state} />
                       {liveWord(d.live.state)}
                     </span>
+                  ) : (
+                    primaryRemote && (
+                      <span className={`m-chip live-${remoteLiveIcon(primaryRemote)}`}>
+                        <LiveIcon state={remoteLiveIcon(primaryRemote)} />
+                        {remoteInspectorWords(primaryRemote)}
+                      </span>
+                    )
                   )}
                   <StaleChip live={d.live} />
                   {d.hand_to && (
@@ -1541,7 +1564,7 @@ export function DocketScreen({
 }
 
 /** A docket's agents, when it has several: each on its own line, to open, with the ones that left folded away. */
-function AgentsProp({ d }: { d: Docket }) {
+function AgentsProp({ d, remote = [] }: { d: Docket; remote?: RemoteAgent[] }) {
   const hub = useHub();
   const pane = usePane();
   // A shared docket's teammates' agents are on their Macs: the Team section lists them.
@@ -1552,8 +1575,17 @@ function AgentsProp({ d }: { d: Docket }) {
     .filter(mine);
   const left = (d.agents ?? []).filter((a) => !a.on && mine(a));
   const [earlier, setEarlier] = useState(false);
+  const usedRemote = new Set<string>();
+  const remoteFor = (a: DocketAgent): RemoteAgent | undefined => {
+    if (a.live || !a.host?.startsWith("worker:")) return undefined;
+    const label = a.host.slice("worker:".length);
+    const hit = remote.find((r) => r.worker === label && !usedRemote.has(r.binding));
+    if (hit) usedRemote.add(hit.binding);
+    return hit;
+  };
   const row = (a: DocketAgent) => {
-    const state = a.live?.state;
+    const ra = remoteFor(a);
+    const state = a.live?.state ?? (ra ? remoteLiveIcon(ra) : undefined);
     const rt = runtimeTitle(runtimeOf(a.block));
     const reason = staleReason(hub.state, a.live);
     return (
@@ -1566,7 +1598,9 @@ function AgentsProp({ d }: { d: Docket }) {
           reason ??
           (a.live
             ? `${focusHere(d) ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
-            : `Not running${a.left ? `: ${a.left}` : ""}`)
+            : ra
+              ? remoteInspectorWords(ra)
+              : `Not running${a.left ? `: ${a.left}` : ""}`)
         }
       >
         <AppAvatar app={a.app} size={16} />
@@ -1574,15 +1608,17 @@ function AgentsProp({ d }: { d: Docket }) {
           {agentLabel(a)}
           <span className="muted">
             {" "}
-            · {appName(a.app)} · {rt}
+            · {appName(a.app)} · {ra ? ra.worker : rt}
           </span>
           <span className={`da-state live-${state || "gone"}`}>
             <LiveIcon state={state ?? "idle"} size={11} />{" "}
-            {state
-              ? `${liveWord(state)}${a.live?.since ? ` · ${ago(a.live.since)}` : ""}`
-              : a.left
-                ? `Left · ${a.left}`
-                : "Not running"}
+            {a.live
+              ? `${liveWord(a.live.state)}${a.live.since ? ` · ${ago(a.live.since)}` : ""}`
+              : ra
+                ? remoteInspectorWords(ra)
+                : a.left
+                  ? `Left · ${a.left}`
+                  : "Not running"}
             <StaleChip live={a.live} />
           </span>
         </span>

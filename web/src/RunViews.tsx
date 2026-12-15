@@ -139,7 +139,7 @@ export function RunsPanel({ d }: { d: Docket }) {
 }
 
 /** One attempt, as `wh run show` lists it. */
-function AttemptRow({ a, current }: { a: AttemptState; current: boolean }) {
+function AttemptRow({ a, current, liveState }: { a: AttemptState; current: boolean; liveState?: string | null }) {
   const why = whyWords(a);
   const seen = seenWords(a);
   const end = endWords(a);
@@ -155,6 +155,12 @@ function AttemptRow({ a, current }: { a: AttemptState; current: boolean }) {
           <>
             <dt>pane</dt>
             <dd className="mono-s">{a.binding.block}</dd>
+          </>
+        )}
+        {current && liveState && (
+          <>
+            <dt>live</dt>
+            <dd>{liveState}</dd>
           </>
         )}
         {why && (
@@ -203,7 +209,25 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
   // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
-  const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
+  const attentionPrompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
+  const prompts = (() => {
+    const out = [...attentionPrompts];
+    const lp = r?.live?.prompt;
+    const cur = r ? currentAttempt(r) : undefined;
+    if (r && lp?.digest && cur?.binding?.binding && !out.some((p) => p.binding === cur.binding?.binding)) {
+      out.push({
+        docket: r.docket,
+        run: r.run,
+        alias: r.alias,
+        binding: cur.binding.binding,
+        generation: cur.binding.generation ?? 1,
+        worker: cur.worker_label || "another Mac",
+        prompt: { record: lp.record ?? "", updated_at: lp.updated_at, kind: lp.kind ?? "permission", words: lp.words ?? null, digest: lp.digest },
+        at: lp.updated_at ?? null,
+      });
+    }
+    return out;
+  })();
 
   // Reset explanation when switching runs so a previous run's explanation never lingers.
   useEffect(() => {
@@ -258,9 +282,10 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
               <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
             ))}
             <ul className="run-attempts">
-              {(r.attempts ?? []).map((a) => (
-                <AttemptRow key={a.alias} a={a} current={a.attempt.n === r.current && r.status !== "ended"} />
-              ))}
+              {(r.attempts ?? []).map((a) => {
+                const isCur = a.attempt.n === r.current && r.status !== "ended";
+                return <AttemptRow key={a.alias} a={a} current={isCur} liveState={isCur ? r.live?.state : null} />;
+              })}
               {(r.attempts ?? []).length === 0 && <li className="muted small">No attempt yet.</li>}
             </ul>
             {asking ? (
