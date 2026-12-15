@@ -233,7 +233,10 @@ impl Worker {
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "lineages.v1", "finish.v1"].into_iter().map(String::from).collect(),
+            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", super::checks::FEATURE, "lineages.v1", "finish.v1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
             arch: std::env::consts::ARCH.into(),
             runtimes: vec![self.rex.capability()],

@@ -21,6 +21,7 @@
 //! taken; the partition's lock is a leaf; the receipt signer has none.
 
 pub mod checkpoint;
+pub mod checks;
 pub mod commands;
 pub mod deliver;
 pub mod journal;
@@ -272,6 +273,7 @@ impl Worker {
             }
             let held: Vec<(String, ControlId, AttemptRef)> = open_launches(t)?.into_iter().filter_map(|l| Some((l.block()?.to_string(), l.control, l.attempt))).collect();
             deliver::settle_at_boot(t)?;
+            checks::recover_at_boot(dir, t)?;
             Ok(held)
         })?;
         // Each with whom it's held for (B6): a remote control plane's is

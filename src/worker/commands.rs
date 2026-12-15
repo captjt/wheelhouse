@@ -111,10 +111,9 @@ impl Worker {
             }
             // M4 minor-1 commands (§28.1).
             Command::Refresh(r) => self.refresh(control, cmd, r)?,
+            Command::RunChecks(rc) => super::checks::run(self, control, cmd, rc)?,
             Command::ReleaseLineage(rl) => self.release_lineage_cmd(control, cmd, rl)?,
             Command::Finish(f) => self.finish_cmd(control, cmd, f).await?,
-            // M4-F's call site: `worker::checks::run` plugs in here.
-            Command::RunChecks(rc) => self.run_checks(control, cmd, rc)?,
         }
         Ok(())
     }
@@ -823,21 +822,6 @@ impl Worker {
                 say!("worker: Finish ending {attempt}: {e:#}");
             }
         });
-        Ok(())
-    }
-
-    /// M4-F call site (§15.4, §26.7): `worker::checks::run` plugs in here.
-    fn run_checks(&self, control: ControlId, cmd: &WireCommand, _rc: &crate::execution::wire::RunChecks) -> Result<()> {
-        self.tx(|t| {
-            t.put_command(control, cmd, "rejected")?;
-            t.event(
-                control,
-                &Stream::Principal,
-                Lane::Control,
-                &EventBody::CommandRejected { command: cmd.command, reason: ReasonCode::MissingFeature, detail: "this worker doesn't handle checks.v1 yet".into() },
-            )
-        })?;
-        self.events.notify_waiters();
         Ok(())
     }
 

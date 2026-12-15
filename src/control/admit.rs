@@ -858,6 +858,9 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 }
                 return Ok((Disposition::Admitted, None, None));
             }
+            if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
+                return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
+            }
             return Ok((Disposition::Admitted, None, None));
         }
     };

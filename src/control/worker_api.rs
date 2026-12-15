@@ -2223,6 +2223,23 @@ async fn blob_get(
     }
 }
 
+/// Look up the latest `RunChecks` head queued for `(worker, lineage, generation)`
+/// when a `check_output` PUT uses the `m4/checks.json` URL form without `head`.
+fn pending_run_checks_head(c: &rusqlite::Connection, worker: WorkerId, lineage: &str, generation: u32) -> Option<String> {
+    let mut st = c.prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND body LIKE '%\"type\":\"run_checks\"%' ORDER BY cmd_seq DESC LIMIT 16").ok()?;
+    let rows: Vec<String> = st.query_map([cs::worker_principal(worker)], |r| r.get(0)).ok()?.flatten().collect();
+    for raw in rows {
+        if let Ok(wc) = serde_json::from_str::<WireCommand>(&raw)
+            && let Command::RunChecks(rc) = wc.body
+            && rc.lineage == lineage
+            && rc.generation == generation
+        {
+            return Some(rc.head.as_str().to_string());
+        }
+    }
+    None
+}
+
 /// Target authorized for a blob PUT (§26.5).
 enum PutTarget {
     Attempt(AttemptRef),
@@ -2246,11 +2263,12 @@ fn authorize_blob_put(
         let Some(generation) = q.generation else {
             return Err(error(api_error(ErrorCode::Malformed, "check_output requires generation.")));
         };
-        let Some(head_raw) = q.head.as_deref() else {
-            return Err(error(api_error(ErrorCode::Malformed, "check_output requires a valid git head.")));
-        };
-        let Ok(head) = crate::execution::ids::GitOid::parse(head_raw) else {
-            return Err(error(api_error(ErrorCode::Malformed, "check_output head must be a git object ID.")));
+        let head = match q.head.as_deref() {
+            Some(head_raw) => match crate::execution::ids::GitOid::parse(head_raw) {
+                Ok(oid) => oid.as_str().to_string(),
+                Err(_) => return Err(error(api_error(ErrorCode::Malformed, "check_output head must be a git object ID."))),
+            },
+            None => pending_run_checks_head(c, worker, lineage, generation).unwrap_or_default(),
         };
         let is_home: bool = c
             .query_row("SELECT EXISTS (SELECT 1 FROM exec_lineages WHERE lineage = ?1 AND generation = ?2 AND worker_id = ?3)", params![lineage, generation, worker.hex()], |r| {
@@ -2260,7 +2278,7 @@ fn authorize_blob_put(
         if !is_home {
             return Err(error(api_error(ErrorCode::NotFound, "This worker isn't that lineage generation's home.")));
         }
-        return Ok(PutTarget::Lineage { lineage: lineage.to_string(), generation, head: head.as_str().to_string() });
+        return Ok(PutTarget::Lineage { lineage: lineage.to_string(), generation, head });
     }
     let Some(attempt_str) = q.attempt.as_deref() else {
         return Err(error(api_error(ErrorCode::Malformed, "attempt is <run>.<n>.")));
@@ -2396,7 +2414,14 @@ async fn blob_put(
     }
     let at = core.clock.wall();
     match core.store.put_blob(d.hex(), &body, &at) {
-        Ok(()) => (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response(),
+        Ok(()) => {
+            if let PutTarget::Lineage { lineage, generation, head } = &target
+                && let Ok(oid) = crate::execution::ids::GitOid::parse(head)
+            {
+                let _ = super::checks::record_check_output(core.store.conn(), lineage, *generation, &oid, &d, &at);
+            }
+            (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response()
+        }
         Err(e) => error(unavailable("keeping a blob", &e)),
     }
 }
@@ -2429,7 +2454,7 @@ async fn blob_put_chunk(
     let Some(purpose) = q.purpose.as_deref().filter(|p| BLOB_PURPOSES.contains(p)) else {
         return error(api_error(ErrorCode::Malformed, "A blob's purpose must be receipt, artifact, result, return_bundle, checkpoint, checkpoint_files or check_output."));
     };
-    let done_upload = {
+    let (done_upload, target) = {
         let core = shared.lock();
         let target = match authorize_blob_put(&core, who.worker, &q, purpose, &d, None) {
             Ok(t) => t,
@@ -2481,7 +2506,7 @@ async fn blob_put_chunk(
             let received = entry.parts.len();
             return (StatusCode::ACCEPTED, axum::Json(json!({ "digest": d, "received": received, "total": total }))).into_response();
         }
-        chunks.remove(&key).expect("present")
+        (chunks.remove(&key).expect("present"), target)
     };
 
     // Assemble and verify SHA-256 off the hub lock (r1-SF4).
@@ -2504,7 +2529,14 @@ async fn blob_put_chunk(
     let mut core = shared.lock();
     let at = core.clock.wall();
     match core.store.put_blob(d.hex(), &assembled, &at) {
-        Ok(()) => (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response(),
+        Ok(()) => {
+            if let PutTarget::Lineage { lineage, generation, head } = &target
+                && let Ok(oid) = crate::execution::ids::GitOid::parse(head)
+            {
+                let _ = super::checks::record_check_output(core.store.conn(), lineage, *generation, &oid, &d, &at);
+            }
+            (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response()
+        }
         Err(e) => error(unavailable("keeping a blob", &e)),
     }
 }

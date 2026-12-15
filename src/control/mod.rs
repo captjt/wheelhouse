@@ -53,6 +53,7 @@ pub mod bindings;
 pub mod bundles;
 pub mod changes;
 pub mod checkpoints;
+pub mod checks;
 pub mod compact;
 pub mod dispatch;
 pub mod embedded;
