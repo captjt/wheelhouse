@@ -690,8 +690,20 @@ pub fn pen_work(core: &Core, docket: &str, seq: i64) -> Option<Meta> {
 }
 
 /// Whether this Mac took `docket`'s work at `tip` in already.
+/// Whether this Mac took this work in already, since it last gave the
+/// docket away. A tip taken before a later give doesn't count: the same
+/// commit can come back with the pen (nothing changed, or recommitted in the
+/// same second, so the same SHA), and that's a new hand-over to take in.
 fn took(core: &Core, docket: &str, tip: &str) -> bool {
-    core.store.conn().query_row("SELECT 1 FROM fleet_work WHERE docket = ?1 AND way = 'took' AND tip = ?2", [docket, tip], |_| Ok(())).is_ok()
+    core.store
+        .conn()
+        .query_row(
+            "SELECT 1 FROM fleet_work t WHERE t.docket = ?1 AND t.way = 'took' AND t.tip = ?2
+               AND t.rowid > COALESCE((SELECT MAX(g.rowid) FROM fleet_work g WHERE g.docket = ?1 AND g.way = 'gave'), 0)",
+            [docket, tip],
+            |_| Ok(()),
+        )
+        .is_ok()
 }
 
 /// A take-in that didn't come off yet, kept on the hub (`Core::work_tries`):
@@ -873,6 +885,24 @@ pub async fn retry_now(shared: &Shared, docket: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_given_away_again_is_taken_again_even_at_the_same_tip() {
+        // A docket's work can come back with the very commit it left with:
+        // nothing changed, or a commit made in the same second as before.
+        // What was taken before doesn't count once the docket was given
+        // away again since: that's a new hand-over.
+        let core = crate::hub::test_core();
+        let d = "D-9020";
+        let m = Meta { sha256: None, bytes: 0, head: "a".repeat(40), tip: "b".repeat(40), snapshot: false, repo: "acme/api".into(), branch: None };
+        let at = Path::new("/tmp/wh-work-took");
+        note(&core, d, "took", at, "wh/D-9020", "studio", &m).unwrap();
+        assert!(took(&core, d, &m.tip), "taken, and not given away since");
+        note(&core, d, "gave", at, "wh/D-9020", "studio", &m).unwrap();
+        assert!(!took(&core, d, &m.tip), "given away again since: the same tip coming back is a new take-in");
+        note(&core, d, "took", at, "wh/D-9020", "studio", &m).unwrap();
+        assert!(took(&core, d, &m.tip), "taken again");
+    }
 
     #[test]
     fn the_note_names_the_worktree_from_home_never_the_account() {

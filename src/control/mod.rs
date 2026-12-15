@@ -55,6 +55,7 @@ pub mod agent_tx;
 pub mod api;
 pub mod bindings;
 pub mod changes;
+pub mod checks;
 pub mod compact;
 pub mod dispatch;
 pub mod effects;
