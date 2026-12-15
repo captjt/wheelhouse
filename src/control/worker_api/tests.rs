@@ -806,3 +806,135 @@ async fn the_tailnet_listener_takes_a_worker_without_a_login_but_checks_its_host
     let owner = axum::http::Request::builder().uri("/api/v1/workers").header("host", "studio.tail1.ts.net:7500").body(Body::empty()).unwrap();
     assert_eq!(tailnet.oneshot(owner).await.unwrap().status(), StatusCode::FORBIDDEN, "the owner's routes still need the owner");
 }
+
+/// r2-SF1 (probes Q3, Q4): when Register supersedes a pending `Prepare`
+/// (with `checkpoint`) because `checkpoints.v1` was lost, the rewritten
+/// `ReleaseOffer` names `p.offer` (not nil) so the worker releases its
+/// reservation and sends `Declined`, ending the attempt (A3) and requeuing the
+/// run; a superseded command with no offer (`ReleaseLineage`) still uses nil.
+#[tokio::test]
+async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_requeues() {
+    use crate::execution::journal::ReservationState;
+    use crate::worker::journal::Reservation;
+
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let principal = cs::worker_principal(c.worker);
+    let boot = BootId(cs::new_id());
+
+    // Register at minor 1 with all minor-1 features.
+    let mut r = c.register_body(boot, "host-mbp");
+    r.minor_max = 1;
+    let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    for f in wire::MINOR_1_FEATURES {
+        caps.features.insert(f.into());
+    }
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
+
+    // Place a pinned run and advance it to Reserved via Reserved event.
+    let me = pinned(&shared, c.worker);
+    let offer = cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+    let offer_seq = cs::outbox_pending(shared.lock().store.conn(), &principal).unwrap()[0].cmd_seq;
+    let reserved_bytes = serde_json::to_string(&EventBody::Reserved { offer, workspace: None }).unwrap();
+    let reserved_ev = WireEvent {
+        stream: Stream::Attempt { attempt: me },
+        seq: 1,
+        event: EventId(cs::new_id()),
+        lane: Lane::Run,
+        digest: Digest::of(reserved_bytes.as_bytes()),
+        bytes: reserved_bytes,
+    };
+    let ex_res = ExchangeRequest { header: w1.header.clone(), ack_commands: offer_seq, events: vec![reserved_ev], inventory: None, wait_ms: 0 };
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_res).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Reserved);
+
+    // Real worker holds the reservation for `offer`.
+    let wdir = crate::worker::journal::temp_dir("r2-sf1");
+    let settings = crate::worker::Settings::new("/bin/wh".into(), wdir.0.join("w.sock"));
+    let worker = crate::worker::Worker::open(
+        &wdir.0.join("worker"),
+        settings,
+        std::sync::Arc::new(crate::worker::observe::Later::default()),
+        crate::worker::rex::RexAdapter::open(Default::default()),
+    )
+    .unwrap();
+    worker
+        .tx(|t| {
+            t.reserve(&Reservation { offer, control: c.control, attempt: me, slots: 1, workspace: None, boot, lease_until_mono_ms: u64::MAX / 2, state: ReservationState::Held })?
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Queue a Prepare { checkpoint: Some(..) } (needs checkpoints.v1) and a ReleaseLineage (needs lineages.v1).
+    let at = crate::time::now_ms();
+    let (prep_seq, rel_seq) = {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let p = cs::outbox_push(
+            conn,
+            &principal,
+            Lane::Run,
+            Some(me),
+            Some(2),
+            Command::Prepare(wire::Prepare { offer, attempt: me, source: None, inputs: vec![], lease_ms: 1000, checkpoint: Some(Digest::of(b"cp")) }),
+            &at,
+        )
+        .unwrap();
+        let rl = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap();
+        (p.cmd_seq, rl.cmd_seq)
+    };
+
+    // Rollback to minor 0 and re-register with the worker's live reservation in inventory.
+    r.minor_max = 0;
+    caps.features = ["activation.exec_gate".to_string()].into();
+    r.capabilities = Some(caps);
+    r.cursors.commands_acked = prep_seq - 1;
+    r.inventory.reservations = worker.inventory(c.control).unwrap().reservations;
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
+
+    // Fetch the rewritten commands via exchange.
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: prep_seq - 1, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    let prep_cmd = resp.commands.iter().find(|cmd| cmd.cmd_seq == prep_seq).expect("rewritten Prepare");
+    let rel_cmd = resp.commands.iter().find(|cmd| cmd.cmd_seq == rel_seq).expect("rewritten ReleaseLineage");
+
+    // Superseded Prepare carries the REAL offer; superseded ReleaseLineage carries nil.
+    let Command::ReleaseOffer(ro_prep) = &prep_cmd.body else { panic!("expected ReleaseOffer for Prepare, got {:?}", prep_cmd.body) };
+    assert_eq!(ro_prep.offer, offer, "r2-SF1: superseded Prepare must name its real offer");
+    assert_eq!(ro_prep.attempt, me);
+    let Command::ReleaseOffer(ro_rel) = &rel_cmd.body else { panic!("expected ReleaseOffer for ReleaseLineage, got {:?}", rel_cmd.body) };
+    assert_eq!(ro_rel.offer, crate::execution::ids::OfferId(crate::execution::ids::Id128::from_bytes([0; 16])), "command with no offer still uses nil");
+
+    // Apply both rewritten commands on the worker: reservation is released and Declined is journaled.
+    worker.apply(c.control, prep_cmd).await.unwrap();
+    worker.apply(c.control, rel_cmd).await.unwrap();
+    let res_after = worker.read(|t| t.reservation(offer)).unwrap().unwrap();
+    assert_eq!(res_after.state, ReservationState::Released, "worker must release the reservation");
+    let mut declined = worker.journal(|j| j.unacked(c.control)).unwrap();
+    assert_eq!(declined.len(), 1, "worker must emit Declined for the released reservation");
+    // Bump stream seq to 2 (seq 1 was Reserved above).
+    declined[0].seq = 2;
+
+    // Send Declined to the control plane: A3 ends the attempt NotStarted and R4 requeues the run.
+    let ex_dec = ExchangeRequest { header: w0.header.clone(), ack_commands: rel_seq, events: declined, inventory: None, wait_ms: 0 };
+    let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dec).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let core = shared.lock();
+    let conn = core.store.conn();
+    let att = cs::attempt(conn, me).unwrap().unwrap();
+    let run = cs::run(conn, me.run).unwrap().unwrap();
+    assert_eq!(att.phase, AttemptPhase::Ended);
+    assert_eq!(att.outcome, Some(crate::execution::codes::Outcome::NotStarted));
+    assert_eq!(run.status, crate::execution::state::RunStatus::Queued, "attempt ended via A3 and run requeued");
+    assert_eq!(run.requeues, 1);
+}

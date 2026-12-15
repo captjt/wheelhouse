@@ -2164,12 +2164,13 @@ pub struct SupersededCommand {
     pub created_at: String,
 }
 
-/// V19: rewrite every pending command for `principal` whose required feature is
-/// not in `features` in place as the minor-0 no-op `ReleaseOffer {offer: nil,
-/// attempt}` (V16), preserving `cmd_seq`, `command_id`, and `state = 'pending'`
-/// so `ack_commands` advances without a hole. Records `superseded = 'feature'`
-/// and the original `WireCommand` JSON so producers can re-queue once the
-/// feature returns.
+/// V19 (r2-SF1): rewrite every pending command for `principal` whose required
+/// feature is not in `features` in place as `ReleaseOffer {offer, attempt}`
+/// (V16), naming the real offer (`p.offer`) when the command is a `Prepare`
+/// and nil only when the command names no offer, preserving `cmd_seq`,
+/// `command_id`, and `state = 'pending'` so `ack_commands` advances without a
+/// hole. Records `superseded = 'feature'` and the original `WireCommand` JSON
+/// so producers can re-queue once the feature returns.
 pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &std::collections::BTreeSet<String>) -> Result<Vec<SupersededCommand>> {
     let mut st = c.prepare("SELECT cmd_seq, body, created_at FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
     let rows: Vec<(i64, String, String)> = st.query_map([principal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -2180,6 +2181,10 @@ pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &
         if features.contains(feat) {
             continue;
         }
+        let offer = match &orig.body {
+            crate::execution::wire::Command::Prepare(p) => p.offer,
+            _ => OfferId(Id128::from_bytes([0; 16])),
+        };
         let attempt = orig
             .attempt
             .or(match &orig.body {
@@ -2195,7 +2200,7 @@ pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &
             lane: orig.lane,
             attempt: orig.attempt,
             expected_revision: orig.expected_revision,
-            body: crate::execution::wire::Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer: OfferId(Id128::from_bytes([0; 16])), attempt }),
+            body: crate::execution::wire::Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer, attempt }),
         };
         c.execute(
             "UPDATE exec_outbox SET body = ?3, superseded = ?4, superseded_body = ?5 WHERE principal = ?1 AND cmd_seq = ?2",
