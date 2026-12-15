@@ -652,18 +652,36 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     // Simulate store restore: exec.authority rises 1 -> 2.
     w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
 
-    // Boot publisher: E13 moves push & PR to Unknown (`restored`); Proposed review stays Proposed!
+    // Boot publisher: E13 moves push & PR to Unknown (`restored`) with `sent_at` = boot time (r1-S10);
+    // Proposed review stays Proposed!
+    let boot_wall = w.clock.wall();
     let p_restored = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
-    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Unknown);
-    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().reason, Some(ReasonCode::Restored));
-    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Unknown);
-    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().reason, Some(ReasonCode::Restored));
+    let push_u = effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap();
+    let pr_u = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(push_u.state, EffectState::Unknown);
+    assert_eq!(push_u.reason, Some(ReasonCode::Restored));
+    assert_eq!(push_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time (r1-S10)");
+    assert_eq!(pr_u.state, EffectState::Unknown);
+    assert_eq!(pr_u.reason, Some(ReasonCode::Restored));
+    assert_eq!(pr_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time (r1-S10)");
     assert_eq!(effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap().state, EffectState::Proposed);
 
-    // Tick: lookups find both Push and PR on GitHub (E9 Confirmed), zero writes made!
+    // Before 2 min after boot: lookups defer until boot_time + 2 min (r1-S10).
+    assert_eq!(p_restored.tick().await.unwrap(), 0);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Unknown);
+
+    // At boot_time + 2 min: lookups find both Push and PR on GitHub (E9 Confirmed, reused: false), zero writes made!
+    w.clock.advance(120_000);
+    w.sync_fake_gh_now();
     assert_eq!(p_restored.tick().await.unwrap(), 2);
     assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Confirmed);
-    assert_eq!(effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Confirmed);
+    let pr_confirmed = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
+    assert_eq!(pr_confirmed.state, EffectState::Confirmed);
+    assert_eq!(
+        pr_confirmed.receipt,
+        Some(ProviderReceipt::Pr { number: 88, url: "https://github.com/acme/api/pull/88".into(), reused: false }),
+        "E13 restored PR found via E9 must have reused: false"
+    );
     assert_eq!(effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap().state, EffectState::Proposed);
     assert!(w.writes().is_empty(), "restore reconciliation must make zero duplicate writes");
 }
@@ -1020,6 +1038,9 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     .unwrap();
     std::fs::write(w.gh_dir.join("refuse"), "422 Invalid comment").unwrap();
 
+    // Boot a fresh current-generation publisher after `race_pub` (gen 2) so E5 is fenced to current gen (r1-S4).
+    let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
     // Tick 1: handles Unknowns (E10p, E11) + oldest Authorized (`stale_push` -> E5i branch_moved).
     assert!(pub_inst.tick().await.unwrap() >= 3);
     assert_eq!(effects::get(w.shared.lock().store.conn(), e10p_id).unwrap().unwrap().state, EffectState::Proposed);
@@ -1044,12 +1065,12 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     assert_eq!(resp.status, 201);
     let payload = Payload::IssueComment { repo: "acme/api".into(), number: 100, body: format!("Lag test\n\n{}", effect_marker(lag_op)) };
     // Immediately: hidden by list-lag-s (Absent).
-    let chk1 = lookup::check(&*w.cred, &payload, lag_op, 1, None, None).await;
+    let chk1 = lookup::check(&*w.cred, &payload, lag_op, false, None, None).await;
     assert_eq!(chk1.lookup, Lookup::Absent);
     // Advance 61 s: visible (Found).
     w.clock.advance(61_000);
     w.sync_fake_gh_now();
-    let chk2 = lookup::check(&*w.cred, &payload, lag_op, 1, None, None).await;
+    let chk2 = lookup::check(&*w.cred, &payload, lag_op, false, None, None).await;
     assert!(matches!(chk2.lookup, Lookup::Found { receipt: ProviderReceipt::Comment { .. } }));
 }
 
@@ -2287,4 +2308,393 @@ async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
     assert_eq!(row.sends, 0, "E7d must decrement sends back to 0");
     assert!(row.next_at.is_some());
     assert!(pub_inst.alerts().iter().any(|a| a.kind == AlertKind::AuthExpired), "auth-expired push must raise AuthExpired alert");
+}
+
+// ---- Regression test (r1-S4): older generation instance cannot send after newer gen boots.
+#[tokio::test]
+async fn r1_s4_older_generation_instance_cannot_send() {
+    let w = TestWorld::new("r1-s4-gen", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"},
+            "base": {"ref": "main"}, "url": "u"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    assert!(p2.generation() > p1.generation());
+
+    let op = "build:D-40:a1:answers:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    w.sync_fake_gh_now();
+    p1.tick().await.unwrap();
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Authorized, "stale gen 1 must not move row out of Authorized");
+    assert_eq!(w.writes_of("comment"), 0, "older gen {} must not send after gen {} booted", p1.generation(), p2.generation());
+}
+
+// ---- Regression test (r1-S7): owner `lookup` command clears absence_proved_at so an
+// Unknown effect at MAX_SENDS really runs another lookup and confirms a lagging write.
+#[tokio::test]
+async fn r1_s7_owner_lookup_runs_at_max_sends_and_confirms_lagging_write() {
+    let w = TestWorld::new("r1-s7-lookup", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"},
+            "base": {"ref": "main"}, "url": "u"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+
+    let op = "build:D-40:a1:answers:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = ?2, sent_at = ?3, absent_at = ?3, absence_proved_at = ?3, reason = 'lookup_needed', revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), MAX_SENDS, at],
+            )?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // Lagging write now appears on GitHub.
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{
+            "repo": "acme/api", "number": 61, "id": 777,
+            "body": format!("Answers.\n\n{}", effect_marker(op)),
+            "user": {"login": "you"},
+            "html_url": "https://github.com/acme/api/pull/61#issuecomment-777"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    // Without owner lookup, MAX_SENDS + absence_proved_at does not poll.
+    w.clock.advance(300_000);
+    w.sync_fake_gh_now();
+    assert_eq!(pub_inst.tick().await.unwrap(), 0);
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Unknown);
+
+    // Owner clicks "look again" (`lookup` command): clears `absence_proved_at`, raises revision.
+    let cmd = effects::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "lookup".into(),
+        expected_revision: r.revision,
+        resolve_as: None,
+        receipt: None,
+        reason: None,
+        block: None,
+    };
+    effects::apply_owner_command(&w.shared, id, &cmd).unwrap();
+    let after_cmd = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert!(after_cmd.absence_proved_at.is_none(), "lookup command must clear absence_proved_at");
+    assert!(after_cmd.next_at.is_none());
+
+    // Next tick runs the lookup and confirms the lagging write (E9) without E14 duplication!
+    assert_eq!(pub_inst.tick().await.unwrap(), 1);
+    let confirmed = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(confirmed.state, EffectState::Confirmed);
+    assert_eq!(confirmed.receipt, Some(ProviderReceipt::Comment { id: 777, url: "https://github.com/acme/api/pull/61#issuecomment-777".into() }));
+    assert_eq!(w.writes_of("comment"), 0);
+}
+
+// ---- Regression test (r1-S10): E13 restore sets sent_at to boot time even for sends = 0,
+// so a lagging list waits 2 min + 2 reads 60 s apart and confirms without duplicating.
+#[tokio::test]
+async fn r1_s10_restore_with_lagging_list_never_duplicates() {
+    let w = TestWorld::new("r1-s10-restore", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"},
+            "base": {"ref": "main"}, "url": "u"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+
+    let op = "build:D-40:a1:answers:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // Simulate the comment going out right after the backup (sends = 0 in restored DB),
+    // with GitHub's list lagging by 150 s from restore boot time.
+    w.sync_fake_gh_now();
+    let now_s = std::fs::read_to_string(w.gh_dir.join("now")).unwrap().trim().parse::<f64>().unwrap();
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{
+            "repo": "acme/api", "number": 61, "id": 505,
+            "body": format!("Answers.\n\n{}", effect_marker(op)),
+            "user": {"login": "you"},
+            "html_url": "https://github.com/acme/api/pull/61#issuecomment-505",
+            "created_ts": now_s
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+
+    // Restore: authority rises 1 -> 2.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p_restored = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Unknown);
+    assert_eq!(r.sends, 0);
+    assert!(r.sent_at.is_some(), "E13 must set sent_at even on sends = 0 rows");
+
+    // At +0 s: defers to +2 min.
+    p_restored.tick().await.unwrap();
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Unknown);
+    assert_eq!(w.writes_of("comment"), 0);
+
+    // At +120 s (< 150 s lag): first Absent read records absent_at (does NOT prove absence!).
+    w.clock.advance(120_000);
+    w.sync_fake_gh_now();
+    p_restored.tick().await.unwrap();
+    let r2 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r2.state, EffectState::Unknown, "first Absent on restored two-read row must not prove absence");
+    assert!(r2.absent_at.is_some());
+    assert_eq!(w.writes_of("comment"), 0);
+
+    // At +180 s (> 150 s lag): second lookup sees the comment and confirms via E9 without duplicating!
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p_restored.tick().await.unwrap();
+    let r3 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r3.state, EffectState::Confirmed);
+    assert_eq!(w.writes_of("comment"), 0, "restore with lagging list must never duplicate");
+}
+
+// ---- Regression tests (lookup & tick nits):
+// 1. fetch_paginated_list sends per_page=100 and treats >100 pages as Failed (never Absent).
+// 2. evaluate_absence fails closed on unparseable timestamps.
+// 3. check_pr_create URL-encodes head={owner}:{branch}.
+// 4. check_comment_reply returns CommentMissing (not PrClosed) even when comments list is empty.
+// 5. Production panic in tick() moves Sending row to Unknown (E8) instead of propagating/wedging repo.
+#[tokio::test]
+async fn r1_lookup_and_tick_nits() {
+    // 1 & 2. evaluate_absence fails closed on unparseable timestamps.
+    assert!(matches!(lookup::evaluate_absence(EffectKind::IssueComment, Some("not-a-timestamp"), None, "2026-12-13T12:05:00.000Z"), lookup::AbsenceVerdict::InvalidTimestamp(_)));
+    assert!(matches!(
+        lookup::evaluate_absence(EffectKind::IssueComment, Some("2026-12-13T12:00:00.000Z"), Some("bogus"), "2026-12-13T12:05:00.000Z"),
+        lookup::AbsenceVerdict::InvalidTimestamp(_)
+    ));
+    assert!(matches!(lookup::evaluate_absence(EffectKind::IssueComment, Some("2026-12-13T12:00:00.000Z"), None, "bogus"), lookup::AbsenceVerdict::InvalidTimestamp(_)));
+
+    // 3. Truncated pagination (>100 pages) + per_page=100 + URL-encoded head query + CommentMissing on empty list.
+    struct MockLookupCred {
+        seen_paths: Mutex<Vec<String>>,
+        infinite_pages: bool,
+    }
+    impl Credential for MockLookupCred {
+        fn api<'a>(&'a self, _method: &'a str, path: &'a str, _body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+            let path_s = path.to_string();
+            self.seen_paths.lock().unwrap().push(path_s.clone());
+            let infinite = self.infinite_pages;
+            Box::pin(async move {
+                if path_s == "user" {
+                    return Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: r#"{"login":"you"}"#.into() });
+                }
+                if path_s.starts_with("repos/acme/api/pulls/61/comments") {
+                    return Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: "[]".into() });
+                }
+                if path_s == "repos/acme/api/pulls/61" {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: r#"{"state":"open","head":{"sha":"2222222222222222222222222222222222222222"}}"#.into(),
+                    });
+                }
+                if infinite {
+                    let mut headers = BTreeMap::new();
+                    headers.insert("link".into(), r#"<https://api.github.com/repos/acme/api/pulls?head=acme%3Awh%2FD-40&state=all&per_page=100&page=2>; rel="next""#.into());
+                    return Ok(HttpResponse { status: 200, headers, body: "[]".into() });
+                }
+                Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: "[]".into() })
+            })
+        }
+        fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+            Box::pin(async { Ok("you".into()) })
+        }
+        fn ls_remote<'a>(&'a self, _checkout: &'a Path, _repo: &'a str, _branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn git_push<'a>(
+            &'a self,
+            _checkout: &'a Path,
+            _repo: &'a str,
+            _branch: &'a str,
+            _local_ref: &'a str,
+            _lease: Option<GitOid>,
+        ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let head = oid("2222222222222222222222222222222222222222");
+    let cred_trunc = MockLookupCred { seen_paths: Mutex::new(Vec::new()), infinite_pages: true };
+    let trunc_out = lookup::check_pr_create(&cred_trunc, "acme/api", "wh/D-40", &head, true, None).await;
+    assert!(matches!(trunc_out.lookup, Lookup::Failed { .. }), "100-page truncated list must be Failed, never Absent: {trunc_out:?}");
+    let paths = cred_trunc.seen_paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 100);
+    assert!(paths[0].contains("head=acme%3Awh%2FD-40"), "head query value must be URL-encoded, got: {}", paths[0]);
+    assert!(paths[0].contains("per_page=100"), "list query must send per_page=100, got: {}", paths[0]);
+
+    // 4. check_comment_reply with empty comments list returns CommentMissing (not PrClosed!).
+    let cred_empty = MockLookupCred { seen_paths: Mutex::new(Vec::new()), infinite_pages: false };
+    let op = "review:acme/api#61:r1:reply:9001:v1";
+    let reply_out =
+        lookup::check(&cred_empty, &Payload::CommentReply { repo: "acme/api".into(), pr: 61, reply_to: 9001, body: format!("x\n\n{}", effect_marker(op)) }, op, true, None, None)
+            .await;
+    assert_eq!(reply_out.lookup, Lookup::Absent);
+    assert_eq!(reply_out.precondition, Err(ReasonCode::CommentMissing), "missing reply_to comment must return CommentMissing even on empty list");
+
+    // 5. Production panic inside a send task moves the Sending row to Unknown (E8) instead of propagating.
+    struct PanickingWriteCred;
+    impl Credential for PanickingWriteCred {
+        fn api<'a>(&'a self, method: &'a str, path: &'a str, _body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+            let m = method.to_string();
+            let p = path.to_string();
+            Box::pin(async move {
+                if m == "POST" {
+                    panic!("unexpected bug in credential driver");
+                }
+                if p.starts_with("repos/acme/api/issues/61/comments") {
+                    return Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: "[]".into() });
+                }
+                Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: r#"{"state":"open"}"#.into() })
+            })
+        }
+        fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+            Box::pin(async { Ok("you".into()) })
+        }
+        fn ls_remote<'a>(&'a self, _checkout: &'a Path, _repo: &'a str, _branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn git_push<'a>(
+            &'a self,
+            _checkout: &'a Path,
+            _repo: &'a str,
+            _branch: &'a str,
+            _local_ref: &'a str,
+            _lease: Option<GitOid>,
+        ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let w = TestWorld::new("r1-panic-e8", "2026-12-13T12:00:00.000Z");
+    let pub_inst =
+        Publisher::boot_with(w.shared.clone(), Arc::new(PanickingWriteCred), HashMap::new(), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+    let op2 = "build:D-40:a1:panic:v1";
+    let eid = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op2.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Hi.\n\n{}", effect_marker(op2)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    // tick() must NOT panic on a production send panic, and must move the row out of Sending -> Unknown (E8).
+    pub_inst.tick().await.unwrap();
+    let row = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row.state, EffectState::Unknown, "panicked send task must transition Sending -> Unknown (E8)");
+    assert_eq!(row.reason, Some(ReasonCode::LookupNeeded));
 }

@@ -1,11 +1,12 @@
 //! Publisher-owned GitHub lookups and absence rules (docs/fleet-v2.md §25.5,
-//! M4r1-B2, r1-S4).
+//! M4r1-B2, r1-S4, r1-S10).
 //!
 //! Every lookup returns a typed [`Lookup`] (`Found`, `Absent`, `Failed`). A
-//! failed lookup is never absence. For `sends > 0`, absence requires at least
-//! `ABSENCE_AFTER_MS` (2 min) after `sent_at`, and two `Absent` reads at least
-//! `ABSENCE_GAP_MS` (60 s) apart for `review_post`, `comment_reply`, and
-//! `issue_comment`. `reviewers_request` is absent by rule at once.
+//! failed lookup is never absence. Whenever `sent_at` is set (after E5 or after
+//! an E13 restore, r1-S10), absence requires at least `ABSENCE_AFTER_MS` (2 min)
+//! after `sent_at`, and two `Absent` reads at least `ABSENCE_GAP_MS` (60 s)
+//! apart for `review_post`, `comment_reply`, and `issue_comment`.
+//! `reviewers_request` is absent by rule at once.
 
 use std::path::Path;
 
@@ -19,6 +20,9 @@ use crate::execution::ids::GitOid;
 /// Lookup retry backoff schedule on failed lookups (§25.4):
 /// 1 min, 2 min, 5 min, 10 min, then every 30 min.
 pub const FAILED_LOOKUP_BACKOFF_MS: [u64; 5] = [60_000, 120_000, 300_000, 600_000, 1_800_000];
+
+/// Maximum pages fetched before treating a paginated list as truncated (Failed, never Absent).
+const MAX_LIST_PAGES: usize = 100;
 
 /// Backoff duration (ms) for the `failures`-th consecutive failed lookup (1-based).
 pub fn failed_lookup_backoff_ms(failures: u32) -> u64 {
@@ -42,6 +46,8 @@ pub enum AbsenceVerdict {
     /// First `Absent` read after 2 min for a two-read kind: persist `absent_at`
     /// (raising `revision`) and wait until `next_at` (+60 s).
     RecordFirstAbsent { absent_at: String, next_at: String },
+    /// An unparseable timestamp was encountered; fail closed (never treat as proved).
+    InvalidTimestamp(String),
 }
 
 /// Add `ms` milliseconds to an RFC 3339 timestamp string.
@@ -59,34 +65,49 @@ pub fn diff_ms(a: &str, b: &str) -> Option<i64> {
     Some((tb - ta).whole_milliseconds() as i64)
 }
 
+/// RFC 3986 percent-encoding for a query parameter value.
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Evaluate §25.5's absence rule for a lookup that returned `Lookup::Absent`
 /// starting at `started_at`.
-pub fn evaluate_absence(kind: EffectKind, sends: u32, sent_at: Option<&str>, absent_at: Option<&str>, started_at: &str) -> AbsenceVerdict {
+///
+/// Whenever `sent_at` is set (after E5 or after an E13 restore, r1-S10),
+/// absence requires at least 2 min after `sent_at` and two reads 60 s apart for
+/// two-read kinds. Unparseable timestamps always fail closed.
+pub fn evaluate_absence(kind: EffectKind, sent_at: Option<&str>, absent_at: Option<&str>, started_at: &str) -> AbsenceVerdict {
     // ReviewersRequest is absent by rule at once: no 2 min wait, no second read.
     if kind == EffectKind::ReviewersRequest {
         return AbsenceVerdict::Proved;
     }
-    // Never sent (or prior send already proved absent and cleared): one Absent counts at once.
-    if sends == 0 || sent_at.is_none() {
+    // Never sent and not restored (or E10 cleared sent_at after proved absence):
+    // one Absent counts at once.
+    let Some(sent) = sent_at else {
         return AbsenceVerdict::Proved;
-    }
-    let sent = sent_at.expect("checked Some above");
-    if let Some(elapsed) = diff_ms(sent, started_at)
-        && elapsed < ABSENCE_AFTER_MS as i64
-    {
+    };
+    let Some(elapsed) = diff_ms(sent, started_at) else {
+        return AbsenceVerdict::InvalidTimestamp(format!("cannot parse sent_at {sent:?} or started_at {started_at:?}"));
+    };
+    if elapsed < ABSENCE_AFTER_MS as i64 {
         return AbsenceVerdict::WaitUntil(add_ms(sent, ABSENCE_AFTER_MS));
     }
     if needs_two_reads(kind) {
         match absent_at {
             None => AbsenceVerdict::RecordFirstAbsent { absent_at: started_at.to_string(), next_at: add_ms(started_at, ABSENCE_GAP_MS) },
             Some(first) => {
-                if let Some(gap) = diff_ms(first, started_at)
-                    && gap < ABSENCE_GAP_MS as i64
-                {
-                    AbsenceVerdict::WaitUntil(add_ms(first, ABSENCE_GAP_MS))
-                } else {
-                    AbsenceVerdict::Proved
-                }
+                let Some(gap) = diff_ms(first, started_at) else {
+                    return AbsenceVerdict::InvalidTimestamp(format!("cannot parse absent_at {first:?} or started_at {started_at:?}"));
+                };
+                if gap < ABSENCE_GAP_MS as i64 { AbsenceVerdict::WaitUntil(add_ms(first, ABSENCE_GAP_MS)) } else { AbsenceVerdict::Proved }
             }
         }
     } else {
@@ -105,10 +126,12 @@ pub struct CheckOutcome {
 }
 
 /// Perform the §25.5 lookup and precondition check for an effect.
-pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, sends: u32, resolved_pr: Option<u64>, checkout: Option<&Path>) -> CheckOutcome {
+/// `found_before_first_send` is true only for preflight lookups before the
+/// effect's first send (never for E9 or E13 restored rows).
+pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found_before_first_send: bool, resolved_pr: Option<u64>, checkout: Option<&Path>) -> CheckOutcome {
     match payload {
         Payload::Push { repo, branch, new, lease, .. } => check_push(cred, repo, branch, new, lease.as_ref(), checkout).await,
-        Payload::PrCreate { repo, branch, head, .. } => check_pr_create(cred, repo, branch, head, sends == 0, checkout).await,
+        Payload::PrCreate { repo, branch, head, .. } => check_pr_create(cred, repo, branch, head, found_before_first_send, checkout).await,
         Payload::ReviewPost { repo, pr, head, marker, .. } => check_review_post(cred, repo, *pr, head, marker).await,
         Payload::CommentReply { repo, pr, reply_to, .. } => check_comment_reply(cred, repo, *pr, *reply_to, op_key).await,
         Payload::IssueComment { repo, number, .. } => check_issue_comment(cred, repo, *number, op_key).await,
@@ -144,7 +167,8 @@ async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOi
 /// Found: any PR in any state whose `head.sha == head`. `reused` is `found_before_first_send`.
 pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, head: &GitOid, found_before_first_send: bool, checkout: Option<&Path>) -> CheckOutcome {
     let owner = repo.split('/').next().unwrap_or("");
-    let path = format!("repos/{repo}/pulls?head={owner}:{branch}&state=all");
+    let head_q = url_encode(&format!("{owner}:{branch}"));
+    let path = format!("repos/{repo}/pulls?head={head_q}&state=all");
     let items = match fetch_paginated_list(cred, &path).await {
         Ok(v) => v,
         Err(why) => return CheckOutcome { lookup: Lookup::Failed { why }, precondition: Ok(()) },
@@ -240,20 +264,14 @@ async fn check_comment_reply(cred: &dyn Credential, repo: &str, pr: u64, reply_t
             return CheckOutcome { lookup: Lookup::Found { receipt: ProviderReceipt::Comment { id: cid, url } }, precondition: Ok(()) };
         }
     }
-    // Absent: precondition is PR open and reply_to comment exists.
+    // Absent: precondition is PR open and the comment being replied to exists (§25.5).
     match fetch_pr_state_and_head(cred, repo, pr).await {
         Err(why) => CheckOutcome { lookup: Lookup::Failed { why }, precondition: Ok(()) },
         Ok((state, _)) => {
             if !state.eq_ignore_ascii_case("open") {
                 CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::PrClosed) }
-            } else if !parent_exists && !comments.is_empty() {
-                // If comments list was populated and reply_to isn't present, the thread comment is gone.
-                // Note: if comments list is empty in minimal tests that didn't seed the parent comment,
-                // keep precondition OK unless PR is closed; wait: check §25.5:
-                // "the PR is open; the comment it answers exists".
-                // Let's check strictly when PR has comments or always? Wait: in m4/effects.json's
-                // `lookup_fails` test we'll seed comment 9001 in comments.json!
-                CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::PrClosed) }
+            } else if !parent_exists {
+                CheckOutcome { lookup: Lookup::Absent, precondition: Err(ReasonCode::CommentMissing) }
             } else {
                 CheckOutcome { lookup: Lookup::Absent, precondition: Ok(()) }
             }
@@ -300,20 +318,28 @@ async fn check_reviewers_request(cred: &dyn Credential, repo: &str, pr: u64) -> 
     }
 }
 
-/// Fetch a paginated JSON array endpoint following `Link: <...>; rel="next"`.
+/// Fetch a paginated JSON array endpoint with `per_page=100`, following
+/// `Link: <...>; rel="next"`. A list truncated at `MAX_LIST_PAGES` fails closed
+/// (`Err`, producing `Lookup::Failed`, never `Lookup::Absent`).
 async fn fetch_paginated_list(cred: &dyn Credential, initial_path: &str) -> std::result::Result<Vec<Value>, String> {
-    let mut path = initial_path.to_string();
+    let mut path = if initial_path.contains("per_page=") {
+        initial_path.to_string()
+    } else if initial_path.contains('?') {
+        format!("{initial_path}&per_page=100")
+    } else {
+        format!("{initial_path}?per_page=100")
+    };
     let mut out = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..MAX_LIST_PAGES {
         let resp = api_ok(cred.api("GET", &path, None).await)?;
         let items: Vec<Value> = serde_json::from_str(&resp.body).map_err(|e| format!("invalid JSON list from {path}: {e}"))?;
         out.extend(items);
         match next_link(&resp) {
             Some(next) => path = next,
-            None => break,
+            None => return Ok(out),
         }
     }
-    Ok(out)
+    Err(format!("paginated list exceeded {MAX_LIST_PAGES} pages (truncated)"))
 }
 
 async fn fetch_pr_state_and_head(cred: &dyn Credential, repo: &str, pr: u64) -> std::result::Result<(String, String), String> {

@@ -1415,7 +1415,12 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
                 if row.state != Unknown {
                     return Err(refused(ErrorCode::InvalidState, format!("Effect {} is {:?}; lookup is only allowed on unknown effects.", id.short(), row.state)));
                 }
-                tx.conn().execute("UPDATE exec_effects SET next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1", params![id.hex(), at])?;
+                // Clear both `next_at` and `absence_proved_at` so an explicit lookup runs
+                // even at `MAX_SENDS` with absence previously proved (r1-S7).
+                tx.conn().execute(
+                    "UPDATE exec_effects SET next_at = NULL, absence_proved_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+                    params![id.hex(), at],
+                )?;
                 wake_publisher = true;
             }
             "retry" => {

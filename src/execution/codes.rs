@@ -137,6 +137,7 @@ pub enum ReasonCode {
     StoodDown,
     BranchMoved,
     PrClosed,
+    CommentMissing,
     BundleBad,
     ParentFailed,
     ProviderRefused,
