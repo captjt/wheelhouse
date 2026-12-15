@@ -53,12 +53,67 @@ pub fn linked_refusal_from(core: &Core, settings: &Value) -> Option<String> {
 }
 
 /// The refusal message when this hub has `execution.control` set and cannot
-/// turn Review or Build on here (§25.1). None when this hub is its own control
-/// plane.
+/// turn Review or Build on here (§25.1). Fails closed on unreadable settings,
+/// like [`intake`] (r2-nits). None when settings load cleanly and this hub is
+/// its own control plane.
 pub fn linked_refusal(core: &Core) -> Option<String> {
-    let url = control_url()?;
-    let name = studio_name(core, &url);
-    Some(format!("Review and Build take new work on the Studio ({name}): turn them on there"))
+    match crate::settings::load() {
+        Ok(s) => linked_refusal_from(core, &s),
+        Err(_) => Some("Settings can't be read, so Review and Build can't be turned on here".into()),
+    }
+}
+
+/// Refusal check for a `POST /api/settings` patch evaluated against the
+/// settings **as patched** (r2-nits): a single patch setting both
+/// `execution.control` and `review.enabled=true` (or `build.paused=false`) is
+/// refused, and unreadable settings fail closed.
+pub fn linked_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
+    let mut effective = match crate::settings::load() {
+        Ok(s) => s,
+        Err(_) => return Some("Settings can't be read, so Review and Build can't be turned on here".into()),
+    };
+    if let Some(obj) = patch.as_object() {
+        let mut m = obj.clone();
+        m.remove("expect");
+        if let Ok(validated) = registry::validate_patch(&m)
+            && let Some(val) = validated.settings_patch.get("execution").and_then(|e| e.get("control"))
+        {
+            if !effective.is_object() {
+                effective = serde_json::json!({});
+            }
+            let root = effective.as_object_mut().unwrap();
+            let exec = root.entry("execution").or_insert_with(|| serde_json::json!({}));
+            if !exec.is_object() {
+                *exec = serde_json::json!({});
+            }
+            exec.as_object_mut().unwrap().insert("control".into(), val.clone());
+        }
+    }
+    linked_refusal_from(core, &effective)
+}
+
+/// Refuse restoring a `settings.json` history entry when the restored settings
+/// have `execution.control` set while Review or Build is turned on (in the
+/// restored document or already on in this hub's meta, r2-nits).
+pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
+    if !crate::settings::history::is_settings(id) {
+        return Ok(());
+    }
+    let Ok(text) = crate::settings::history::read(id) else {
+        return Ok(());
+    };
+    let Ok(restored) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let Some(msg) = linked_refusal_from(core, &restored) else {
+        return Ok(());
+    };
+    let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
+    let on_in_meta = controllers::on(core, Ctl::Review) || (controllers::build_configured(core) && controllers::on(core, Ctl::Build));
+    if turns_on_in_doc || on_in_meta {
+        anyhow::bail!("{msg}");
+    }
+    Ok(())
 }
 
 /// The full §25.1 intake gate: `role::intake && controllers::on && controllers::may_run`.
@@ -111,8 +166,20 @@ mod tests {
         assert!(!intake(&core), "set execution.control disables intake");
         assert_eq!(linked_refusal(&core).as_deref(), Some("Review and Build take new work on the Studio (studio): turn them on there"));
 
-        // r1-S8: unreadable/corrupt settings file fails closed (no intake).
+        // r1-S8 & r2-nits: unreadable/corrupt settings file fails closed for BOTH intake() and linked_refusal().
         std::fs::write(&settings_path, "{not valid json").unwrap();
         assert!(!intake(&core), "corrupt settings must fail closed with intake() == false");
+        assert!(linked_refusal(&core).is_some(), "corrupt settings must fail closed with linked_refusal().is_some()");
+        assert!(linked_refusal_for_patch(&core, &json!({ "review": { "enabled": true } })).is_some(), "corrupt settings must fail closed for linked_refusal_for_patch");
+
+        // r2-nits: linked_refusal_for_patch checks settings as patched (both adding and clearing execution.control).
+        std::fs::write(&settings_path, "{}").unwrap();
+        assert!(linked_refusal_for_patch(&core, &json!({ "review": { "enabled": true } })).is_none());
+        assert_eq!(
+            linked_refusal_for_patch(&core, &json!({ "execution": { "control": "https://studio.ts.net" }, "review": { "enabled": true } })).as_deref(),
+            Some("Review and Build take new work on the Studio (studio): turn them on there"),
+        );
+        std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        assert!(linked_refusal_for_patch(&core, &json!({ "execution": { "control": "" }, "review": { "enabled": true } })).is_none());
     }
 }

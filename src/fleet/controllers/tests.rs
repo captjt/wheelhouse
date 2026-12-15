@@ -564,4 +564,41 @@ async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
         .unwrap();
     let res_off = app.clone().oneshot(req_off).await.unwrap();
     assert_eq!(res_off.status(), StatusCode::OK, "turning review off on a linked hub must still succeed");
+
+    // r2-nits: a single POST /api/settings patch setting BOTH execution.control AND review.enabled=true
+    // (or build.paused=false) on an unlinked hub is refused with 409 Conflict, leaving both unwritten.
+    std::fs::write(&settings_path, "{}").unwrap();
+    for combo in [
+        json!({ "execution": { "control": "https://studio.ts.net" }, "review": { "enabled": true } }),
+        json!({ "execution": { "control": "https://studio.ts.net" }, "build": { "paused": false } }),
+    ] {
+        let req = Request::post("/api/settings")
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(combo.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "combined patch {combo} must answer 409 Conflict");
+    }
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}", "refused combined patch must not write settings.json");
+    assert!(!on(&shared.lock(), Ctl::Review), "refused combined patch must not enable Review");
+
+    // r2-nits: restoring a settings.json from .history/ that has execution.control set while Review is
+    // currently enabled is refused with 409 Conflict.
+    shared.lock().store.meta_set("review.enabled", "1").unwrap();
+    let hist_dir = dir.0.join("cfg/.history");
+    std::fs::create_dir_all(&hist_dir).unwrap();
+    let hist_id = "settings.json.20261213T120000Z";
+    std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+    let cur_hash = crate::settings::history::list(Some("settings.json")).unwrap().into_iter().find(|e| e.id == hist_id).unwrap().target_hash;
+    let req_restore = Request::post("/api/settings/history/restore")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "id": hist_id, "base": cur_hash }).to_string()))
+        .unwrap();
+    let res_restore = app.clone().oneshot(req_restore).await.unwrap();
+    assert_eq!(res_restore.status(), StatusCode::CONFLICT, "restoring linked settings.json while Review is on must answer 409 Conflict");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}", "refused history restore must not overwrite settings.json");
 }

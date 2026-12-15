@@ -40,7 +40,7 @@ use super::store as cs;
 use super::views;
 use crate::execution::codes::{ApiError, ErrorCode, ReasonCode};
 use crate::execution::effect::{Basis, BasisKind, EffectKind, EffectState, EffectView, MAX_SENDS, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
-use crate::execution::ids::{CommandId, Digest, EffectId, Id128, RunId};
+use crate::execution::ids::{CommandId, Digest, EffectId, GitOid, Id128, RunId};
 use crate::hub::{Shared, Signer, Unwritable, Who};
 use crate::store::Tx;
 
@@ -607,22 +607,54 @@ pub fn next_op_key(op_key: &str) -> Option<String> {
     Some(format!("{base}:v{}", n.checked_add(1)?))
 }
 
-/// Extract the `v=<n>` token from a `review_post` marker string (whitespace-delimited, `n >= 1`).
-fn parse_marker_version(marker: &str) -> Option<u32> {
-    let mut found: Option<u32> = None;
+/// Validate a `review_post` marker string against §25.3 (`round=R head=SHA v=N`, r1-S6, r2-nits):
+/// requires exactly one valid `round=<n>` (`n >= 1`), one `head=<sha>` matching `head`, and one
+/// `v=<v>` matching `expected_v`.
+fn validate_review_marker(marker: &str, head: &GitOid, expected_v: u32) -> Result<()> {
+    let mut round: Option<u32> = None;
+    let mut marker_head: Option<&str> = None;
+    let mut version: Option<u32> = None;
     for tok in marker.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix("v=") {
-            let n: u32 = rest.parse().ok()?;
-            if n == 0 || n.to_string() != rest {
-                return None;
+        if let Some(rest) = tok.strip_prefix("round=") {
+            let n: u32 = rest
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1 && n.to_string() == rest)
+                .ok_or_else(|| refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has invalid round token {tok:?}.")))?;
+            if round.replace(n).is_some() {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has duplicate round= tokens.")));
             }
-            if found.is_some() {
-                return None;
+        } else if let Some(rest) = tok.strip_prefix("head=") {
+            if marker_head.replace(rest).is_some() {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has duplicate head= tokens.")));
             }
-            found = Some(n);
+        } else if let Some(rest) = tok.strip_prefix("v=") {
+            let n: u32 = rest
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1 && n.to_string() == rest)
+                .ok_or_else(|| refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has invalid v token {tok:?}.")))?;
+            if version.replace(n).is_some() {
+                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has duplicate v= tokens.")));
+            }
         }
     }
-    found
+    if round.is_none() {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} is missing a round=<n> token.")));
+    }
+    let Some(h) = marker_head else {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} is missing a head=<sha> token.")));
+    };
+    if !h.eq_ignore_ascii_case(head.as_str()) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has head={h}, expected head={head}.")));
+    }
+    let Some(v) = version else {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} is missing a v={expected_v} token.")));
+    };
+    if v != expected_v {
+        return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has v={v}, expected v={expected_v}.")));
+    }
+    Ok(())
 }
 
 /// Validate a Git branch name against `git check-ref-format --branch` rules.
@@ -665,12 +697,7 @@ pub fn bump_payload_version(old_op_key: &str, new_op_key: &str, payload: &Payloa
             let Some((_, new_v)) = parse_op_key(new_op_key) else {
                 return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {new_op_key:?} has no valid :v<n> suffix.")));
             };
-            let Some(marker_v) = parse_marker_version(marker) else {
-                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} is missing a v=<n> token.")));
-            };
-            if marker_v != old_v {
-                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has v={marker_v}, expected v={old_v}.")));
-            }
+            validate_review_marker(marker, head, old_v)?;
             let new_marker_s = marker.split_whitespace().map(|tok| if tok.starts_with("v=") { format!("v={new_v}") } else { tok.to_string() }).collect::<Vec<_>>().join(" ");
             let mut new_review = review.clone();
             if let Some(body) = new_review.get("body").and_then(Value::as_str) {
@@ -760,13 +787,8 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
                 return Err(refused(ErrorCode::InvalidSpec, format!("Comment body must end with {expected}.")));
             }
         }
-        Payload::ReviewPost { marker, review, .. } => {
-            let Some(marker_v) = parse_marker_version(marker) else {
-                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} must contain v={ver}.")));
-            };
-            if marker_v != ver {
-                return Err(refused(ErrorCode::InvalidSpec, format!("Review marker {marker:?} has v={marker_v}, which does not match op_key version v{ver}.")));
-            }
+        Payload::ReviewPost { head, marker, review, .. } => {
+            validate_review_marker(marker, head, ver)?;
             let expected_tag = format!("<!-- pr-review {marker} -->");
             let has_tag = review.get("body").and_then(Value::as_str).is_some_and(|b| b.contains(&expected_tag));
             if !has_tag {
@@ -2031,6 +2053,34 @@ mod tests {
                 parent: None,
             };
             assert_eq!(propose_at(tx, s, &bad_rev_ver, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
+
+            // 4b. ReviewPost with missing/bad round= or missing/mismatched head= -> InvalidSpec (r2-nits).
+            let other_sha = "5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c";
+            for bad_marker in [
+                format!("head={SHA1} v=1"),
+                format!("round=0 head={SHA1} v=1"),
+                "round=1 v=1".to_string(),
+                format!("round=1 head={other_sha} v=1"),
+                format!("round=1 round=2 head={SHA1} v=1"),
+            ] {
+                let p = Proposal {
+                    op_key: op_rev.into(),
+                    controller: "review",
+                    docket: "D-60".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::ReviewPost {
+                        repo: "acme/api".into(),
+                        pr: 61,
+                        head: oid(SHA1),
+                        marker: bad_marker.clone(),
+                        review: json!({"event": "COMMENT", "commit_id": SHA1, "body": format!("Hi\n<!-- pr-review {bad_marker} -->"), "comments": []}),
+                    },
+                    parent: None,
+                };
+                assert_eq!(propose_at(tx, s, &p, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec, "marker {bad_marker:?} must be refused");
+            }
 
             // 5. bump_payload_version refuses a ReviewPost marker missing `v=`.
             let no_v_payload = Payload::ReviewPost {
