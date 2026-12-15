@@ -2858,3 +2858,135 @@ async fn r1_fake_gh_nits_pagination_503_secondary_list_rate_limit_and_auto_422()
     };
     assert_eq!(classify_http(EffectKind::PrCreate, &pr_payload, &resp_422), SendVerdict::AlreadyExists);
 }
+
+// ---- Regression test (r2-N-B1): E13 resets sent_at and clears absent_at / absence_proved_at
+// on EVERY non-terminal row (Proposed and Unknown included), and evaluate_absence rejects any
+// absent_at earlier than sent_at + ABSENCE_AFTER_MS.
+#[tokio::test]
+async fn r2_nb1_restore_resets_unknown_and_proposed_and_rejects_early_absent_at() {
+    // 1. Defense in depth: evaluate_absence refuses an absent_at earlier than sent_at + 2 min.
+    let sent = "2026-12-13T12:10:00.000Z";
+    let stale_absent = "2026-12-13T12:02:00.000Z"; // earlier than sent_at!
+    let now = "2026-12-13T12:12:00.000Z";
+    assert_eq!(
+        lookup::evaluate_absence(EffectKind::IssueComment, Some(sent), Some(stale_absent), now),
+        lookup::AbsenceVerdict::RecordFirstAbsent { absent_at: now.to_string(), next_at: lookup::add_ms(now, 60_000) },
+        "absent_at earlier than sent_at + 2 min must never prove absence"
+    );
+
+    // 2. Probe 2B: an Unknown row in the backup with pre-restore sent_at & absent_at (plus a
+    //    Proposed row) both get reset to boot_time with proofs cleared, so a lagging list waits
+    //    2 min + 2 reads and confirms via E9 without duplicating.
+    let w = TestWorld::new("r2-nb1", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"},
+            "base": {"ref": "main"}, "url": "u"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    let t0 = w.clock.wall();
+    let a1 = lookup::add_ms(&t0, 120_000);
+    let op = "build:D-40:a1:answers:v1";
+    let op_prop = "build:D-40:a2:answers:v1";
+    let (id, prop_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = 1, sent_at = ?2, absent_at = ?3, absence_proved_at = ?3, reason = 'lookup_needed', next_at = NULL, revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), t0, a1],
+            )?;
+            let pid = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op_prop.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Proposed.\n\n{}", effect_marker(op_prop)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            Ok((id, pid))
+        })
+        .unwrap()
+        .0
+    };
+
+    // After the backup, the comment posted at +10 min with 150 s list lag, then the store restored.
+    w.clock.advance(600_000);
+    w.sync_fake_gh_now();
+    let now_s = std::fs::read_to_string(w.gh_dir.join("now")).unwrap().trim().parse::<f64>().unwrap();
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{
+            "repo": "acme/api", "number": 61, "id": 606,
+            "body": format!("Answers.\n\n{}", effect_marker(op)),
+            "user": {"login": "you"}, "html_url": "x", "created_ts": now_s
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let boot_wall = w.clock.wall();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+
+    // Both Unknown and Proposed rows were reset to boot_wall with proofs cleared, keeping their state.
+    let r = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r.state, EffectState::Unknown);
+    assert_eq!(r.sent_at.as_deref(), Some(boot_wall.as_str()));
+    assert!(r.absent_at.is_none());
+    assert!(r.absence_proved_at.is_none());
+    let pr = effects::get(w.shared.lock().store.conn(), prop_id).unwrap().unwrap();
+    assert_eq!(pr.state, EffectState::Proposed);
+    assert_eq!(pr.sent_at.as_deref(), Some(boot_wall.as_str()));
+
+    // +5 s: deferred until boot + 2 min, zero writes.
+    w.clock.advance(5_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "restored Unknown row must not duplicate");
+
+    // +2 min (120 s < 150 s lag): first post-restore Absent records fresh absent_at, zero writes.
+    w.clock.advance(115_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    let r2 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r2.state, EffectState::Unknown);
+    assert!(r2.absent_at.is_some());
+    assert_eq!(w.writes_of("comment"), 0);
+
+    // +3 min (180 s > 150 s lag): second lookup sees the comment and confirms via E9!
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    let r3 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(r3.state, EffectState::Confirmed);
+    assert_eq!(w.writes_of("comment"), 0);
+}

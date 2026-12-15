@@ -1703,9 +1703,11 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     if let Some(prev) = prev_authority
         && prev != authority
     {
-        // E13 (M4r1-B1, r1-S10): only Authorized and Sending rows move to Unknown;
-        // Proposed stays Proposed. Set `sent_at` to boot time on every restored row
-        // (`sends = 0` included) so each needs the full 2-minute, two-read proof.
+        // E13 (M4r1-B1, r1-S10, r2-N-B1):
+        // - Authorized and Sending rows move to Unknown (`restored`) with sent_at = boot time
+        //   and absent_at / absence_proved_at cleared.
+        // - Proposed and Unknown rows keep their state, but ALSO reset sent_at = boot time and
+        //   clear absent_at and absence_proved_at so no restored row carries an old absence proof.
         let rows = effects::list_where(tx.conn(), "WHERE state IN ('authorized', 'sending') ORDER BY created_at, effect_id", &[])?;
         for row in rows {
             effects::step(Some(row.state), EffectOn::Restored, EffectActor::Control, &EffectFacts::default()).map_err(|e| anyhow!("E13 refused: {e}"))?;
@@ -1719,6 +1721,18 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
                 &row.docket,
                 row.run_id,
                 json!({ "what": "effect", "v": 1, "event": "unknown", "effect": row.effect_id.hex(), "op_key": row.op_key, "kind": cs::word(&row.kind), "reason": "restored" }),
+            )?;
+            moved.push(row.effect_id);
+        }
+        let reset_rows = effects::list_where(
+            tx.conn(),
+            "WHERE state IN ('proposed', 'unknown') AND (sent_at IS NOT ?1 OR absent_at IS NOT NULL OR absence_proved_at IS NOT NULL OR next_at IS NOT NULL) ORDER BY created_at, effect_id",
+            &[&at],
+        )?;
+        for row in reset_rows {
+            tx.conn().execute(
+                "UPDATE exec_effects SET sent_at = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
+                params![row.effect_id.hex(), at],
             )?;
             moved.push(row.effect_id);
         }

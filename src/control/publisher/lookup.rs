@@ -104,6 +104,13 @@ pub fn evaluate_absence(kind: EffectKind, sent_at: Option<&str>, absent_at: Opti
         match absent_at {
             None => AbsenceVerdict::RecordFirstAbsent { absent_at: started_at.to_string(), next_at: add_ms(started_at, ABSENCE_GAP_MS) },
             Some(first) => {
+                // Defense in depth (r2-N-B1): refuse any `absent_at` earlier than `sent_at + ABSENCE_AFTER_MS`.
+                let Some(first_after_sent) = diff_ms(sent, first) else {
+                    return AbsenceVerdict::InvalidTimestamp(format!("cannot parse sent_at {sent:?} or absent_at {first:?}"));
+                };
+                if first_after_sent < ABSENCE_AFTER_MS as i64 {
+                    return AbsenceVerdict::RecordFirstAbsent { absent_at: started_at.to_string(), next_at: add_ms(started_at, ABSENCE_GAP_MS) };
+                }
                 let Some(gap) = diff_ms(first, started_at) else {
                     return AbsenceVerdict::InvalidTimestamp(format!("cannot parse absent_at {first:?} or started_at {started_at:?}"));
                 };
