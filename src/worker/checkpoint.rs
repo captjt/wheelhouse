@@ -17,7 +17,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -225,9 +224,17 @@ pub struct Scanned {
     pub tree: Digest,
 }
 
-/// Scan `worktree` against `tip`: compute `dirty`, `excluded`, tar inputs, and
-/// §26.5's `tree_digest` over every file a restore produces.
+/// Scan `worktree` against `tip` via `safe_fs`: compute `dirty`, `excluded`,
+/// tar inputs, and §26.5's `tree_digest` over every file a restore produces.
+///
+/// Every file read goes through [`safe_fs::Root::read_scan_entry`] (no symlink
+/// parents, `O_NOFOLLOW | O_NONBLOCK`, regular files only, `nlink <= 1`).
+/// Symlinked parents (including under `.tmp/inputs/**`) are recorded as
+/// `ExcludeWhy::SymlinkOutside` and never read (r4-B-cut). Hard links and
+/// non-regular files (FIFOs, devices, sockets) are refused immediately (r4-SF2, r4-SF3).
 pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip: &GitOid) -> Result<Scanned> {
+    let root = safe_fs::Root::open(worktree).map_err(|e| anyhow!("opening worktree {}: {e}", worktree.display()))?;
+
     // 1. Tracked entries at tip: `git ls-tree -r -z <tip>` -> "<mode> <type> <oid>\t<path>\0"
     let raw_tree = run_git(git, env, worktree, &["ls-tree", "-r", "-z", tip.as_str()])?;
     let mut tracked: BTreeMap<String, (u32, String)> = BTreeMap::new();
@@ -258,7 +265,7 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
             continue;
         }
         let path = std::str::from_utf8(rec).context("non-UTF-8 ignored path")?;
-        if path.starts_with(".tmp/inputs/") {
+        if is_tmp_inputs_path(path) {
             continue;
         }
         excluded_map.entry(path.to_string()).or_insert(ExcludeWhy::Ignored);
@@ -272,7 +279,7 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
             continue;
         }
         let path = std::str::from_utf8(rec).context("non-UTF-8 untracked path")?;
-        if path.starts_with(".tmp/inputs/") {
+        if is_tmp_inputs_path(path) {
             continue;
         }
         untracked.insert(path.to_string());
@@ -289,27 +296,29 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
     let mut write_bytes: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
     let mut tree_entries: Vec<(u32, Digest, String)> = Vec::new();
 
-    // 5. Walk tracked files.
+    // 5. Walk tracked files via `safe_fs`.
     for (path, (tip_mode, tip_oid)) in &tracked {
         if excluded_map.contains_key(path) {
             continue;
         }
-        let full = worktree.join(path);
-        let meta = match std::fs::symlink_metadata(&full) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                dirty.push(FileChange::Delete { path: path.clone() });
+        let (mode, bytes) = match read_worktree_entry(&root, path)? {
+            EntryRead::Ok(m, b) => (m, b),
+            EntryRead::Missing => {
+                if !is_tmp_inputs_path(path) {
+                    dirty.push(FileChange::Delete { path: path.clone() });
+                }
                 continue;
             }
-            Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
-        };
-        let (mode, bytes) = match read_worktree_entry(worktree, Path::new(path), &full, &meta)? {
-            EntryRead::Ok(m, b) => (m, b),
             EntryRead::Excluded(why) => {
                 excluded_map.insert(path.clone(), why);
                 continue;
             }
         };
+        // Scan and restore agree on leaving `.tmp/inputs` out of the tree (r4-SF4);
+        // symlinked parents under `.tmp/inputs/**` were already recorded excluded above.
+        if is_tmp_inputs_path(path) {
+            continue;
+        }
         let tip_bytes = run_git(git, env, worktree, &["cat-file", "blob", tip_oid])?;
         let changed = mode != *tip_mode || bytes != tip_bytes;
         if changed {
@@ -327,18 +336,14 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
         }
     }
 
-    // 6. Walk untracked non-ignored files.
+    // 6. Walk untracked non-ignored files via `safe_fs`.
     for path in &untracked {
-        if excluded_map.contains_key(path) || tracked.contains_key(path) {
+        if excluded_map.contains_key(path) || tracked.contains_key(path) || is_tmp_inputs_path(path) {
             continue;
         }
-        let full = worktree.join(path);
-        let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
-        if meta.is_dir() {
-            continue;
-        }
-        let (mode, bytes) = match read_worktree_entry(worktree, Path::new(path), &full, &meta)? {
+        let (mode, bytes) = match read_worktree_entry(&root, path)? {
             EntryRead::Ok(m, b) => (m, b),
+            EntryRead::Missing => continue,
             EntryRead::Excluded(why) => {
                 excluded_map.insert(path.clone(), why);
                 continue;
@@ -369,30 +374,31 @@ fn change_path(c: &FileChange) -> &str {
 
 enum EntryRead {
     Ok(u32, Vec<u8>),
+    Missing,
     Excluded(ExcludeWhy),
 }
 
-fn read_worktree_entry(worktree: &Path, rel: &Path, full: &Path, meta: &std::fs::Metadata) -> Result<EntryRead> {
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(full).with_context(|| format!("readlink {}", full.display()))?;
-        if !symlink_stays_inside(worktree, rel, &target) {
-            return Ok(EntryRead::Excluded(ExcludeWhy::SymlinkOutside));
+fn read_worktree_entry(root: &safe_fs::Root, rel: &str) -> Result<EntryRead> {
+    match root.read_scan_entry(rel, MAX_FILE_BYTES) {
+        Ok(safe_fs::ScannedEntry::Missing) => Ok(EntryRead::Missing),
+        Ok(safe_fs::ScannedEntry::Symlink { target }) => {
+            if !root.symlink_resolves_inside(Path::new(rel), &target) {
+                return Ok(EntryRead::Excluded(ExcludeWhy::SymlinkOutside));
+            }
+            let bytes = target.to_string_lossy().as_bytes().to_vec();
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Ok(EntryRead::Excluded(ExcludeWhy::Oversized));
+            }
+            Ok(EntryRead::Ok(0o120000, bytes))
         }
-        let bytes = target.to_string_lossy().as_bytes().to_vec();
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Ok(EntryRead::Excluded(ExcludeWhy::Oversized));
-        }
-        return Ok(EntryRead::Ok(0o120000, bytes));
+        Ok(safe_fs::ScannedEntry::Regular { mode, bytes }) => Ok(EntryRead::Ok(mode, bytes)),
+        Err(SafeFsError::SymlinkParent(_)) => Ok(EntryRead::Excluded(ExcludeWhy::SymlinkOutside)),
+        Err(SafeFsError::Oversized { .. }) => Ok(EntryRead::Excluded(ExcludeWhy::Oversized)),
+        Err(SafeFsError::IsDirectory(_)) => Ok(EntryRead::Missing),
+        Err(SafeFsError::HardLink(msg)) => bail!("refusing hard-linked file in worktree: {msg}"),
+        Err(SafeFsError::NotRegularFile(msg)) => bail!("refusing non-regular file in worktree: {msg}"),
+        Err(e) => Err(anyhow!("scanning {rel}: {e}")),
     }
-    if meta.len() > MAX_FILE_BYTES {
-        return Ok(EntryRead::Excluded(ExcludeWhy::Oversized));
-    }
-    let bytes = std::fs::read(full).with_context(|| format!("reading {}", full.display()))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Ok(EntryRead::Excluded(ExcludeWhy::Oversized));
-    }
-    let mode = if meta.mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
-    Ok(EntryRead::Ok(mode, bytes))
 }
 
 fn detect_lfs_paths(worktree: &Path, git: &Path, env: &[(String, String)], paths: &[String]) -> Result<BTreeSet<String>> {

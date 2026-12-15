@@ -4049,3 +4049,64 @@ async fn probe_r4_r3_hub_and_restore_refuse_retargeted_tracked_symlink() {
     let res = wcp::apply_and_verify(&rwt, &cp, Some(&tar));
     assert!(res.is_err(), "R3 restoring worker must refuse retargeted symlink");
 }
+
+/// R4 (r4-B-cut): `scan_worktree` reads via `safe_fs`, never reads through symlinked parents
+/// (including `.tmp/inputs/**`), and records symlinked parents as `SymlinkOutside`.
+#[test]
+fn probe_r4_r4_scan_never_reads_through_symlink_parent() {
+    let git = GitFixture::new("r4r4");
+    let secret_dir = git.root.join("secret-dir");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("id_ed25519"), b"TOP-SECRET-KEY\n").unwrap();
+    for (dir, file) in [("k", "k/id_ed25519"), (".tmp/inputs/k", ".tmp/inputs/k/id_ed25519")] {
+        std::fs::create_dir_all(git.clone.join(dir)).unwrap();
+        std::fs::write(git.clone.join(file), b"dummy\n").unwrap();
+    }
+    git_in(&git.clone, &git.env, &["add", "-f", "."]);
+    git_in(&git.clone, &git.env, &["commit", "-m", "decoys"]);
+    let tip = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
+    std::fs::remove_dir_all(git.clone.join("k")).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, git.clone.join("k")).unwrap();
+    std::fs::remove_dir_all(git.clone.join(".tmp/inputs/k")).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, git.clone.join(".tmp/inputs/k")).unwrap();
+    let s = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &tip).unwrap();
+    assert!(s.write_bytes.is_empty(), "R4 must never upload secret bytes through symlinked parents: {:?}", s.write_bytes.keys().collect::<Vec<_>>());
+    assert!(s.excluded.iter().any(|e| e.path == "k/id_ed25519" && e.why == ExcludeWhy::SymlinkOutside));
+    assert!(s.excluded.iter().any(|e| e.path == ".tmp/inputs/k/id_ed25519" && e.why == ExcludeWhy::SymlinkOutside));
+}
+
+/// R6-scan & SF4 (r4-B-cut, r4-SF2, r4-SF3, r4-SF4): `scan_worktree` refuses FIFOs immediately
+/// without blocking, refuses hard links (`nlink > 1`), and agrees with `compute_worktree_tree`
+/// on leaving `.tmp/inputs` out of the tree.
+#[test]
+fn probe_r4_r6_scan_refuses_fifo_without_blocking_and_refuses_hardlink() {
+    let git = GitFixture::new("r4r6scan");
+    std::fs::write(git.root.join("outside.txt"), b"OUTSIDE-BYTES\n").unwrap();
+
+    // 1. Tracked file replaced by a FIFO: must refuse promptly without stalling.
+    std::fs::remove_file(git.clone.join("README.md")).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(git.clone.join("README.md")).status().unwrap().success());
+    let t0 = std::time::Instant::now();
+    let fifo_res = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2);
+    assert!(fifo_res.is_err(), "scan_worktree must refuse FIFO");
+    assert!(t0.elapsed() < Duration::from_secs(2), "scan_worktree must not stall on FIFO, took {:?}", t0.elapsed());
+
+    // 2. Hard link (`nlink > 1`) in worktree: must be refused.
+    std::fs::remove_file(git.clone.join("README.md")).unwrap();
+    std::fs::write(git.clone.join("README.md"), "# api\n").unwrap();
+    std::fs::hard_link(git.root.join("outside.txt"), git.clone.join("notes.txt")).unwrap();
+    let hl_res = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &git.c2);
+    assert!(hl_res.is_err(), "scan_worktree must refuse hard links (nlink > 1)");
+    std::fs::remove_file(git.clone.join("notes.txt")).unwrap();
+
+    // 3. SF4: tracked `.tmp/inputs/f` is excluded from scan tree (matching `compute_worktree_tree`),
+    //    and refused on restore.
+    std::fs::create_dir_all(git.clone.join(".tmp/inputs")).unwrap();
+    std::fs::write(git.clone.join(".tmp/inputs/f"), b"tracked").unwrap();
+    git_in(&git.clone, &git.env, &["add", "-f", ".tmp/inputs/f"]);
+    git_in(&git.clone, &git.env, &["commit", "-m", "tracked tmp inputs"]);
+    let tip = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
+    let scanned = wcp::scan_worktree(&git.clone, Path::new("git"), &git.env, &tip).unwrap();
+    let walked = wcp::compute_worktree_tree(&git.clone).unwrap();
+    assert_eq!(scanned.tree, walked, "scan and tree digest must agree on .tmp/inputs");
+}
