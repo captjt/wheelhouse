@@ -119,6 +119,12 @@ pub trait Credential: Send + Sync {
     fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Refresh publisher-owned `<WH_STATE>/publisher/gh` (`config.yml` + `hosts.yml`) at boot
+    /// and after an auth-expired result (V21, r5-B2).
+    fn refresh_gh_config(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Parse `gh api --include` stdout (status line, headers, blank line, body).
@@ -154,19 +160,24 @@ pub fn parse_http_include(raw: &str) -> std::result::Result<HttpResponse, String
     }
 }
 
-/// Production [`Credential`] backed by Jordan's `gh` login (V21: fixed absolute path,
-/// cleared `GH_*` and proxy env, and pre-send `http_unix_socket` check).
+/// Production [`Credential`] backed by Jordan's `gh` login (V21, r5-B2: fixed absolute path,
+/// publisher-owned `GH_CONFIG_DIR`, cleared `GH_*` and proxy env, and fail-closed
+/// `http_unix_socket` check before every `gh` call).
 #[derive(Default)]
 pub struct GhCredential {
     /// Optional absolute binary override for tests (defaults to `push::resolved_gh_bin()`).
     pub gh_override: Option<PathBuf>,
+    /// Publisher-owned `GH_CONFIG_DIR` (`<WH_STATE>/publisher/gh`, r5-B2).
+    pub gh_config_dir: Option<PathBuf>,
+    /// Optional owner `gh` config dir override for tests (defaults to `$XDG_CONFIG_HOME/gh` or `$HOME/.config/gh`).
+    pub owner_gh_dir: Option<PathBuf>,
     /// Optional extra env vars (for isolated tests without mutating process env).
     pub extra_env: Vec<(String, String)>,
 }
 
 impl GhCredential {
     pub fn new() -> Self {
-        Self::default()
+        Self { gh_override: None, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
     }
 
     fn bin(&self) -> std::result::Result<PathBuf, ProviderError> {
@@ -177,8 +188,12 @@ impl GhCredential {
         }
     }
 
-    async fn run_gh(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
+    /// Spawn `gh` directly with V21's cleared env and publisher-owned `GH_CONFIG_DIR`.
+    async fn run_gh_raw(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
         let bin = self.bin()?;
+        if let Some(ref gh_cfg) = self.gh_config_dir {
+            push::ensure_gh_config_dir(gh_cfg, self.owner_gh_dir.as_deref(), false).map_err(ProviderError::Local)?;
+        }
         let mut cmd = Command::new(&bin);
         cmd.args(args);
 
@@ -203,6 +218,9 @@ impl GhCredential {
             .stderr(Stdio::piped())
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .kill_on_drop(true);
+        if let Some(ref gh_cfg) = self.gh_config_dir {
+            cmd.env("GH_CONFIG_DIR", gh_cfg);
+        }
         let mut child = cmd.spawn().map_err(|e| ProviderError::Local(format!("cannot run {}: {e}", bin.display())))?;
         if let Some(input) = stdin {
             let mut si = child.stdin.take().ok_or_else(|| ProviderError::Local("gh stdin unavailable".into()))?;
@@ -214,6 +232,26 @@ impl GhCredential {
             .map_err(|_| ProviderError::Transport(format!("gh timed out after {}s", CALL_TIMEOUT.as_secs())))?
             .map_err(|e| ProviderError::Transport(format!("waiting for gh: {e}")))?;
         Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    }
+
+    /// Defense-in-depth V21 check (r5-B2, r5-N2): verify both top-level and `github.com`
+    /// `http_unix_socket` are empty before EVERY `gh` call, failing closed on any non-zero exit.
+    async fn check_gh_socket_inner(&self) -> std::result::Result<(), ProviderError> {
+        for args in [&["config", "get", "http_unix_socket"][..], &["config", "get", "-h", "github.com", "http_unix_socket"][..]] {
+            let (ok, stdout, stderr) = self.run_gh_raw(args, None).await?;
+            if !ok {
+                return Err(ProviderError::Local(format!("checking gh http_unix_socket failed: {}", compact_detail(&stderr))));
+            }
+            if !stdout.trim().is_empty() {
+                return Err(ProviderError::Local("gh is set to route requests through a socket".into()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_gh(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
+        self.check_gh_socket_inner().await?;
+        self.run_gh_raw(args, stdin).await
     }
 }
 
@@ -270,24 +308,18 @@ impl Credential for GhCredential {
     }
 
     fn git_env(&self) -> push::GitEnv {
-        push::GitEnv { gh_bin: self.gh_override.clone(), extra_env: self.extra_env.clone() }
+        push::GitEnv { gh_bin: self.gh_override.clone(), gh_config_dir: self.gh_config_dir.clone(), extra_env: self.extra_env.clone() }
     }
 
     fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
-        Box::pin(async move {
-            let (ok, stdout, stderr) = self.run_gh(&["config", "get", "http_unix_socket"], None).await.map_err(|e| e.to_string())?;
-            if ok {
-                if !stdout.trim().is_empty() {
-                    return Err("gh is set to route requests through a socket".into());
-                }
-                return Ok(());
-            }
-            let low = stderr.to_ascii_lowercase();
-            if low.contains("not found") || low.contains("no value") || low.contains("key not found") {
-                return Ok(());
-            }
-            Err(format!("checking gh http_unix_socket failed: {}", compact_detail(&stderr)))
-        })
+        Box::pin(async move { self.check_gh_socket_inner().await.map_err(|e| e.to_string()) })
+    }
+
+    fn refresh_gh_config(&self) -> std::result::Result<(), String> {
+        if let Some(ref gh_cfg) = self.gh_config_dir {
+            push::ensure_gh_config_dir(gh_cfg, self.owner_gh_dir.as_deref(), true)?;
+        }
+        Ok(())
     }
 }
 
@@ -697,6 +729,11 @@ impl Publisher {
         let state_dir = state_dir.unwrap_or_else(crate::paths::state_dir);
         let pub_inst = Publisher { shared, cred, control_id, generation, state_dir, kill_switch_override, hook_registry };
 
+        // 3b. Refresh publisher-owned `<state_dir>/publisher/gh` config & hosts.yml at boot (V21, r5-B2).
+        if let Err(why) = pub_inst.cred.refresh_gh_config() {
+            say!("publisher: failed to prepare gh config dir at boot: {why}");
+        }
+
         // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones (V20).
         let _ = push::cleanup_all_publisher_refs(&pub_inst.state_dir).await;
 
@@ -1058,6 +1095,9 @@ impl Publisher {
                 Ok(false)
             }
             Lookup::Failed { why } => {
+                if why.contains("gh is set to route requests through a socket") && self.is_current_gen_now()? {
+                    raise_alert(self.control_id, AlertKind::LocalFailure, "gh is set to route requests through a socket".into(), &now);
+                }
                 let n = bump_failed_lookup(row.effect_id);
                 let backoff = lookup::failed_lookup_backoff_ms(n);
                 let next = lookup::add_ms(&now, backoff);
@@ -1174,6 +1214,9 @@ impl Publisher {
                 return Ok(false);
             }
             Lookup::Failed { why } => {
+                if why.contains("gh is set to route requests through a socket") && self.is_current_gen_now()? {
+                    raise_alert(self.control_id, AlertKind::LocalFailure, "gh is set to route requests through a socket".into(), &now);
+                }
                 let n = bump_failed_lookup(row.effect_id);
                 let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
                 effects::record_lookup(row.effect_id, started_at, "failed", Some(why));
@@ -1263,6 +1306,7 @@ impl Publisher {
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::AuthExpired(why)) => {
+                    let _ = self.cred.refresh_gh_config();
                     if self.is_current_gen_now()? {
                         raise_alert(self.control_id, AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into(), &now);
                     }
@@ -1383,6 +1427,9 @@ impl Publisher {
             }
             SendVerdict::Defer { retry_after_ms, alert, detail } => {
                 if let Some((kind, text)) = alert {
+                    if kind == AlertKind::AuthExpired {
+                        let _ = self.cred.refresh_gh_config();
+                    }
                     raise_alert(self.control_id, kind, text, &done_at);
                 }
                 let next_at = lookup::add_ms(&done_at, retry_after_ms);

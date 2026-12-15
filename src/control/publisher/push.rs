@@ -49,8 +49,10 @@ const GIT_CANDIDATES: [&str; 3] = ["/usr/bin/git", "/opt/homebrew/bin/git", "/us
 /// Fixed absolute candidate paths for `gh` (V21: resolved once at boot, never via `PATH`).
 const GH_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 
-/// Extra config resets applied on every publisher git call alongside `SAFE_GIT` (V20, V21, r4-nits).
-const HARDENED_GIT_RESETS: [&str; 10] = ["-c", "core.askPass=", "-c", "http.proxy=", "-c", "http.sslCAInfo=", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+/// Extra config resets applied on every publisher git call alongside `SAFE_GIT` (V20, V21, r4-nits, r5-S4).
+/// Never invokes `rounds::ssh_command()` (which calls PATH git against global config).
+const HARDENED_GIT_RESETS: [&str; 12] =
+    ["-c", "core.sshCommand=ssh", "-c", "core.askPass=", "-c", "http.proxy=", "-c", "http.sslCAInfo=", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
 fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else { return false };
@@ -99,11 +101,13 @@ fn current_uid() -> u32 {
 }
 
 /// Environment overrides for git subprocesses (injectable in tests so tests run
-/// the exact production push and ls-remote code, r1-S9).
+/// the exact production push and ls-remote code, r1-S9, r5-B1, r5-B2).
 #[derive(Clone, Debug, Default)]
 pub struct GitEnv {
     /// Optional absolute `gh` binary path for `credential.helper` in tests (defaults to `resolved_gh_bin()`).
     pub gh_bin: Option<PathBuf>,
+    /// Publisher-owned `GH_CONFIG_DIR` (`<WH_STATE>/publisher/gh`, r5-B2).
+    pub gh_config_dir: Option<PathBuf>,
     /// Optional extra environment variables passed to `git` (and its credential helper).
     pub extra_env: Vec<(String, String)>,
 }
@@ -133,6 +137,123 @@ impl GitEnv {
         };
         Ok(format!("credential.helper=!'{}' auth git-credential", bin.display()))
     }
+}
+
+/// Path to the publisher's own `gh` config directory: `<state_dir>/publisher/gh` (V21, r5-B2).
+pub fn gh_config_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("publisher").join("gh")
+}
+
+/// Owner's usual `gh` config directory (`$XDG_CONFIG_HOME/gh` or `$HOME/.config/gh`, ignoring `GH_CONFIG_DIR`).
+pub fn owner_gh_config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("gh");
+    }
+    crate::paths::home().join(".config").join("gh")
+}
+
+/// Extract ONLY `github.com`'s `user` and `git_protocol` from an owner `hosts.yml`
+/// (stripping `http_unix_socket`, tokens, and any other host or key, V21, r5-B2).
+pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
+    let mut in_github = false;
+    let mut user: Option<String> = None;
+    let mut git_protocol: Option<String> = None;
+
+    for raw_line in hosts_yml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            let key = trimmed.trim_end_matches(':').trim().trim_matches(['"', '\'']);
+            in_github = key == "github.com";
+            continue;
+        }
+        if !in_github {
+            continue;
+        }
+        // Only read direct children of `github.com:` (first indented level, before nested `users:`).
+        if indent <= 4
+            && let Some((k, v)) = trimmed.split_once(':')
+        {
+            let k = k.trim();
+            let v = v.trim().trim_matches(['"', '\'']).trim();
+            if k == "user" && !v.is_empty() && !v.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '"' | '\'')) {
+                user = Some(v.to_string());
+            } else if k == "git_protocol" && matches!(v, "https" | "ssh") {
+                git_protocol = Some(v.to_string());
+            }
+        }
+    }
+    let u = user?;
+    Some((u, git_protocol.unwrap_or_else(|| "https".to_string())))
+}
+
+/// Ensure `<state_dir>/publisher/gh` exists as a `0700` owned non-symlink directory,
+/// rewrite its `config.yml` from a fixed clean template (no `http_unix_socket`, no aliases,
+/// no host overrides), and optionally refresh `hosts.yml` with ONLY `github.com`'s `user`
+/// and `git_protocol` copied from the owner's `gh` config dir (V21, r5-B2).
+pub fn ensure_gh_config_dir(gh_dir: &Path, owner_gh_dir: Option<&Path>, refresh_hosts: bool) -> std::result::Result<(), String> {
+    ensure_publisher_parents(gh_dir)?;
+    match std::fs::symlink_metadata(gh_dir) {
+        Ok(_) => check_publisher_dir(gh_dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(gh_dir).map_err(|e| format!("creating publisher gh dir {}: {e}", gh_dir.display()))?;
+            #[cfg(unix)]
+            std::fs::set_permissions(gh_dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod 0700 {}: {e}", gh_dir.display()))?;
+            check_publisher_dir(gh_dir)?;
+        }
+        Err(e) => return Err(format!("lstat {} failed: {e}", gh_dir.display())),
+    }
+
+    let write_clean_file = |name: &str, body: &str| -> std::result::Result<(), String> {
+        let target = gh_dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("publisher gh config {} is a symlink", target.display()));
+        }
+        let tmp = gh_dir.join(format!("{name}.tmp.{}", cs::new_id().hex()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp).map_err(|e| format!("creating temp {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("writing temp {}: {e}", tmp.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("installing {}: {e}", target.display()));
+        }
+        Ok(())
+    };
+
+    // Always rewrite config.yml whole from the fixed template (no http_unix_socket, no aliases, no host overrides).
+    write_clean_file("config.yml", "version: \"1\"\ngit_protocol: https\nprompt: disabled\n")?;
+
+    let hosts_target = gh_dir.join("hosts.yml");
+    if refresh_hosts || !hosts_target.exists() {
+        let owner_dir = owner_gh_dir.map(Path::to_path_buf).unwrap_or_else(owner_gh_config_dir);
+        let owner_hosts = owner_dir.join("hosts.yml");
+        let hosts_body = if let Ok(raw) = std::fs::read_to_string(&owner_hosts)
+            && let Some((user, proto)) = parse_owner_github_host(&raw)
+        {
+            format!("github.com:\n    git_protocol: {proto}\n    users:\n        {user}:\n    user: {user}\n")
+        } else {
+            "{}\n".to_string()
+        };
+        write_clean_file("hosts.yml", &hosts_body)?;
+    }
+    Ok(())
 }
 
 /// Path to the publisher's own bare clone for `repo`: `<state_dir>/publisher/<owner>/<name>.git` (V20).
@@ -216,11 +337,42 @@ impl std::fmt::Display for GitRunError {
     }
 }
 
+/// Configure V21's exact environment on a publisher `git` `Command` (r5-B1, r5-B2):
+/// - strips inherited `GIT_*`, `*ASKPASS*`, `GH_*`, and `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`;
+/// - does NOT set `XDG_CONFIG_HOME=/dev/null` (so `gh auth git-credential` never aborts, r5-B1);
+/// - enforces `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
+///   `GH_PROMPT_DISABLED=1`, `NO_COLOR=1`, and `GH_CONFIG_DIR=<publisher gh dir>`.
+pub(crate) fn configure_publisher_git_env(cmd: &mut Command, env: &GitEnv) {
+    for (k, _) in std::env::vars_os() {
+        let up = k.to_string_lossy().to_ascii_uppercase();
+        if up.starts_with("GIT_") || up.contains("ASKPASS") || up.starts_with("GH_") || matches!(up.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY") {
+            cmd.env_remove(&k);
+        }
+    }
+
+    for (k, v) in &env.extra_env {
+        let up = k.to_ascii_uppercase();
+        if !up.starts_with("GIT_CONFIG_") && !up.starts_with("GH_") && !matches!(up.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY") {
+            cmd.env(k, v);
+        }
+    }
+
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .env_remove("CDPATH")
+        .current_dir(std::env::temp_dir());
+    if let Some(ref gh_cfg) = env.gh_config_dir {
+        cmd.env("GH_CONFIG_DIR", gh_cfg);
+    }
+}
+
 /// Run fixed-absolute `git` (optionally with `-C <dir>`) under `rounds::SAFE_GIT`,
-/// `rounds::ssh_command()`, reset `core.askPass` / `http.proxy` / `http.sslCAInfo`
-/// / `gc.auto` / `maintenance.auto` / `credential.helper`, with inherited `GIT_*`
-/// and `*ASKPASS*` stripped and `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
-/// `XDG_CONFIG_HOME=/dev/null`, `GIT_TERMINAL_PROMPT=0` unconditionally enforced (V20, V21).
+/// `-c core.sshCommand=ssh`, reset `core.askPass` / `http.proxy` / `http.sslCAInfo`
+/// / `gc.auto` / `maintenance.auto` / `credential.helper`, with V21's cleared git + gh
+/// environment and `GH_CONFIG_DIR` (V20, V21, r5-B1, r5-B2, r5-S4).
 async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv, require_cred_helper: bool) -> std::result::Result<GitOutput, GitRunError> {
     let git_path = resolved_git_bin().map_err(GitRunError::Spawn)?;
     let helper = match env.credential_helper_arg() {
@@ -228,41 +380,22 @@ async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv, require_cre
         Err(why) if require_cred_helper => return Err(GitRunError::Spawn(why)),
         Err(_) => None,
     };
+    if require_cred_helper && let Some(ref gh_cfg) = env.gh_config_dir {
+        ensure_gh_config_dir(gh_cfg, None, false).map_err(GitRunError::Spawn)?;
+    }
 
     let mut cmd = Command::new(git_path);
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
-    cmd.args(rounds::SAFE_GIT).args(rounds::ssh_command()).args(HARDENED_GIT_RESETS).args(["-c", "credential.helper="]);
+    cmd.args(rounds::SAFE_GIT).args(HARDENED_GIT_RESETS).args(["-c", "credential.helper="]);
     if let Some(ref h) = helper {
         cmd.args(["-c", h]);
     }
     cmd.args(args);
 
-    // Strip all inherited GIT_*, *ASKPASS*, GIT_SSH_COMMAND, and GIT_CONFIG_* variables
-    // before setting the publisher's own environment (V20, V21).
-    for (k, _) in std::env::vars_os() {
-        let up = k.to_string_lossy().to_ascii_uppercase();
-        if up.starts_with("GIT_") || up.contains("ASKPASS") {
-            cmd.env_remove(&k);
-        }
-    }
-
-    // Apply test/caller extra env first, then unconditionally enforce V21's config isolation
-    // so neither ~/.gitconfig, /etc/gitconfig, nor any injected GIT_CONFIG_* can take effect.
-    for (k, v) in &env.extra_env {
-        cmd.env(k, v);
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("XDG_CONFIG_HOME", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("CDPATH")
-        .current_dir(std::env::temp_dir())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    configure_publisher_git_env(&mut cmd, env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).kill_on_drop(true);
 
     let child = cmd.spawn().map_err(|e| GitRunError::Spawn(format!("running {}: {e}", git_path.display())))?;
     let sub = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).copied().unwrap_or("");

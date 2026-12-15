@@ -812,10 +812,22 @@ def main():
         sys.stdin.read()
         sys.exit(0)
     if len(args) >= 3 and args[0] == "config" and args[1] == "get":
-        key = args[2]
-        val = (read_text(os.path.join(gh_dir, key), "") or "").strip()
-        if val:
-            sys.stdout.write(val + "\n")
+        # Support both `config get <key>` and `config get -h <host> <key>`.
+        rest = args[2:]
+        key = None
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("-h", "--host") and i + 1 < len(rest):
+                i += 2
+            elif rest[i].startswith("--host="):
+                i += 1
+            else:
+                key = rest[i]
+                break
+        if key:
+            val = (read_text(os.path.join(gh_dir, key), "") or "").strip()
+            if val:
+                sys.stdout.write(val + "\n")
         sys.exit(0)
     if args and args[0] == "api":
         handle_api(gh_dir, login, args[1:])

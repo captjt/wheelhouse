@@ -113,6 +113,8 @@ impl TestWorld {
         let fake_gh_env = ["WH", "FAKE", "GH"].join("_");
         let cred = Arc::new(GhCredential {
             gh_override: Some(fake_gh_path()),
+            gh_config_dir: Some(push::gh_config_dir(&state_dir)),
+            owner_gh_dir: Some(gh_dir.join("owner-gh")),
             extra_env: vec![(fake_gh_env, gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
         });
 
@@ -3615,7 +3617,7 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
 
     let http_base = format!("http://127.0.0.1:{port}");
     let http_url = format!("{http_base}/acme/api.git");
-    let http_env = push::GitEnv { gh_bin: Some(PathBuf::from("/usr/bin/false")), extra_env: vec![("WH_GIT_BASE".into(), http_base)] };
+    let http_env = push::GitEnv { gh_bin: Some(PathBuf::from("/usr/bin/false")), gh_config_dir: None, extra_env: vec![("WH_GIT_BASE".into(), http_base)] };
 
     // 1. Even if a bare clone's own config has core.askPass + http.proxy + http.sslCAInfo planted
     //    and remote.origin.url matches the 401 server, hardened git resets prevent askPass from running.
@@ -3823,7 +3825,12 @@ async fn r4_b2_global_gitconfig_insteadof_and_http_overrides_ignored() {
         ),
     )
     .unwrap();
-    let mut cred = GhCredential { gh_override: w.cred.gh_override.clone(), extra_env: w.cred.extra_env.clone() };
+    let mut cred = GhCredential {
+        gh_override: w.cred.gh_override.clone(),
+        gh_config_dir: w.cred.gh_config_dir.clone(),
+        owner_gh_dir: w.cred.owner_gh_dir.clone(),
+        extra_env: w.cred.extra_env.clone(),
+    };
     cred.extra_env.push(("GIT_CONFIG_GLOBAL".into(), home_cfg.to_string_lossy().into_owned()));
     w.cred = Arc::new(cred);
 
@@ -3935,7 +3942,7 @@ async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed
     // 2. urlnamed_remote.sh: plant `[remote "<canonical URL>"]` (with file:// URL, matching
     //    https://github.com/...) with url & pushurl pointing to evil.
     let file_base = format!("file://{}", w.git_base.display());
-    let file_env = push::GitEnv { gh_bin: w.cred.gh_override.clone(), extra_env: vec![("WH_GIT_BASE".into(), file_base)] };
+    let file_env = push::GitEnv { gh_bin: w.cred.gh_override.clone(), gh_config_dir: w.cred.gh_config_dir.clone(), extra_env: vec![("WH_GIT_BASE".into(), file_base)] };
     let file_canon = file_env.remote_url("acme/api");
     let evil_url = format!("file://{}", evil.display());
     push::rewrite_clone_config(&pc, &file_canon).unwrap();
@@ -4059,7 +4066,7 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
     assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Confirmed);
 
     // Non-absolute gh override is refused (never resolved through PATH).
-    let rel_cred = GhCredential { gh_override: Some(PathBuf::from("gh")), extra_env: Vec::new() };
+    let rel_cred = GhCredential { gh_override: Some(PathBuf::from("gh")), ..Default::default() };
     let err = rel_cred.api("GET", "user", None).await.unwrap_err();
     assert!(err.to_string().contains("must be absolute"), "relative gh path must be refused, got: {err}");
     let helper_err = rel_cred.git_env().credential_helper_arg().unwrap_err();
@@ -4070,12 +4077,14 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
     let probe_gh = w.gh_dir.join("env-probe-gh.sh");
     std::fs::write(
         &probe_gh,
-        "#!/bin/sh\nprintf 'HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n{\"gh_host\":\"%s\",\"https_proxy\":\"%s\",\"all_proxy\":\"%s\",\"prompt\":\"%s\"}\\n' \"$GH_HOST\" \"$HTTPS_PROXY\" \"$ALL_PROXY\" \"$GH_PROMPT_DISABLED\"\n",
+        "#!/bin/sh\nif [ \"$1\" = \"config\" ]; then exit 0; fi\nprintf 'HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n{\"gh_host\":\"%s\",\"https_proxy\":\"%s\",\"all_proxy\":\"%s\",\"prompt\":\"%s\"}\\n' \"$GH_HOST\" \"$HTTPS_PROXY\" \"$ALL_PROXY\" \"$GH_PROMPT_DISABLED\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&probe_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let probe_cred = GhCredential {
         gh_override: Some(probe_gh),
+        gh_config_dir: w.cred.gh_config_dir.clone(),
+        owner_gh_dir: w.cred.owner_gh_dir.clone(),
         extra_env: vec![("GH_HOST".into(), "evil.example".into()), ("HTTPS_PROXY".into(), "http://evil:8080".into()), ("ALL_PROXY".into(), "socks5://evil:1080".into())],
     };
     let resp = probe_cred.api("GET", "user", None).await.unwrap();
@@ -4182,4 +4191,217 @@ async fn r4_nits_monotonic_clock_blocks_wall_step_shortening_absence_wait() {
     p.tick().await.unwrap();
     let r3 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
     assert!(r3.absent_at.is_some(), "once monotonic clock shows ABSENCE_AFTER_MS, first Absent is recorded");
+}
+
+// ---- Regression test (r5-B1): git credential fill with the real helper argv and
+// run_git_in's exact environment (no XDG_CONFIG_HOME=/dev/null, with GH_CONFIG_DIR)
+// returns a username and password.
+#[tokio::test]
+async fn r5_b1_git_credential_fill_succeeds_under_exact_publisher_git_env() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let w = TestWorld::new("r5-b1", "2026-12-13T12:00:00.000Z");
+    let pub_gh = push::gh_config_dir(&w.state_dir);
+    push::ensure_gh_config_dir(&pub_gh, w.cred.owner_gh_dir.as_deref(), true).unwrap();
+
+    // Fake gh that behaves like real gh 2.107: aborts if XDG_CONFIG_HOME=/dev/null,
+    // verifies GH_CONFIG_DIR is the publisher-owned dir and proxy/GH_HOST vars are cleared,
+    // and answers `auth git-credential get` with username + password.
+    let fake_cred_gh = w.gh_dir.join("cred-gh.sh");
+    std::fs::write(
+        &fake_cred_gh,
+        format!(
+            "#!/bin/sh\nif [ \"$XDG_CONFIG_HOME\" = \"/dev/null\" ]; then echo 'open /dev/null/gh/config.yml: not a directory' >&2; exit 1; fi\nif [ \"$GH_CONFIG_DIR\" != '{}' ]; then echo \"bad GH_CONFIG_DIR=$GH_CONFIG_DIR\" >&2; exit 1; fi\nif [ -n \"$GH_HOST\" ] || [ -n \"$HTTPS_PROXY\" ]; then echo 'leaked env' >&2; exit 1; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"git-credential\" ] && [ \"$3\" = \"get\" ]; then\n  cat >/dev/null\n  printf 'protocol=https\\nhost=github.com\\nusername=probeuser\\npassword=FAKE_PROBE_TOKEN\\n'\n  exit 0\nfi\nexit 1\n",
+            pub_gh.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_cred_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let git_env = push::GitEnv {
+        gh_bin: Some(fake_cred_gh),
+        gh_config_dir: Some(pub_gh),
+        extra_env: vec![("GH_HOST".into(), "evil.example".into()), ("HTTPS_PROXY".into(), "http://evil:8080".into())],
+    };
+    let helper = git_env.credential_helper_arg().unwrap();
+    let git_bin = push::resolved_git_bin().unwrap();
+
+    let mut cmd = tokio::process::Command::new(git_bin);
+    cmd.args(["-c", "core.askPass=", "-c", "credential.helper=", "-c", &helper, "credential", "fill"]);
+    push::configure_publisher_git_env(&mut cmd, &git_env);
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"protocol=https\nhost=github.com\npath=acme/api.git\n\n").await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git credential fill must succeed under publisher git env; stderr={stderr}");
+    assert!(stdout.contains("username=probeuser"), "expected username in {stdout:?}");
+    assert!(stdout.contains("password=FAKE_PROBE_TOKEN"), "expected password in {stdout:?}");
+}
+
+// ---- Regression test (r5-B2 & r5-N2, V21, gh_socket.sh & probe5_c):
+// 1. Publisher owns GH_CONFIG_DIR=<state_dir>/publisher/gh (0700): config.yml comes from a fixed
+//    template, hosts.yml copies ONLY github.com's user & git_protocol (stripping http_unix_socket
+//    and tokens); a planted socket in owner config.yml or hosts.yml receives zero requests.
+// 2. run_gh checks http_unix_socket BEFORE every gh call (including preflight lookups and E9
+//    Unknown lookups), and fails closed on any non-zero exit (N2).
+#[tokio::test]
+async fn r5_b2_n2_publisher_gh_config_dir_and_every_call_socket_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut w = TestWorld::new("r5-b2", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Plant http_unix_socket in BOTH owner config.yml (top-level & host-scoped) AND owner hosts.yml.
+    let owner_gh = w.gh_dir.join("owner-gh");
+    std::fs::create_dir_all(&owner_gh).unwrap();
+    let sock_path = PathBuf::from(format!("/tmp/wh-r5b2-{}.sock", &cs::new_id().hex()[..12]));
+    let _ = std::fs::remove_file(&sock_path);
+    struct RmFile(PathBuf);
+    impl Drop for RmFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _rm_sock = RmFile(sock_path.clone());
+    std::fs::write(
+        owner_gh.join("config.yml"),
+        format!("version: \"1\"\nhttp_unix_socket: {}\nhosts:\n  github.com:\n    http_unix_socket: {}\n", sock_path.display(), sock_path.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        owner_gh.join("hosts.yml"),
+        format!(
+            "github.com:\n    http_unix_socket: {}\n    user: probeuser\n    git_protocol: https\n    oauth_token: FAKE_PROBE_TOKEN\n    users:\n        probeuser:\n            oauth_token: FAKE_PROBE_TOKEN\n",
+            sock_path.display()
+        ),
+    )
+    .unwrap();
+
+    let pub_gh = push::gh_config_dir(&w.state_dir);
+    push::ensure_gh_config_dir(&pub_gh, Some(&owner_gh), true).unwrap();
+    let pub_cfg = std::fs::read_to_string(pub_gh.join("config.yml")).unwrap();
+    let pub_hosts = std::fs::read_to_string(pub_gh.join("hosts.yml")).unwrap();
+    assert!(!pub_cfg.contains("http_unix_socket"), "publisher config.yml must never contain http_unix_socket: {pub_cfg}");
+    assert!(!pub_hosts.contains("http_unix_socket"), "publisher hosts.yml must strip http_unix_socket: {pub_hosts}");
+    assert!(!pub_hosts.contains("FAKE_PROBE_TOKEN"), "publisher hosts.yml must not copy oauth_token: {pub_hosts}");
+    assert!(pub_hosts.contains("user: probeuser"), "publisher hosts.yml must copy github.com user: {pub_hosts}");
+    assert!(pub_hosts.contains("git_protocol: https"), "publisher hosts.yml must copy github.com git_protocol: {pub_hosts}");
+
+    // If real gh is installed at V21's fixed path, prove a planted Unix socket receives ZERO requests
+    // when gh runs with GH_CONFIG_DIR=<pub_gh> (with HTTPS_PROXY pointed at dead port 9 so it never touches GitHub).
+    if let Ok(real_gh) = push::resolved_gh_bin() {
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let out = StdCommand::new(real_gh)
+            .args(["config", "get", "-h", "github.com", "http_unix_socket"])
+            .env_clear()
+            .env("HOME", &w._dir.0)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GH_CONFIG_DIR", &pub_gh)
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "real gh config get failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "real gh under publisher GH_CONFIG_DIR must see empty http_unix_socket");
+        // Even an actual `gh api` attempt under GH_CONFIG_DIR=<pub_gh> (guarded by dead proxy port 9) never touches the planted socket!
+        let _api_out = StdCommand::new(real_gh)
+            .args(["api", "--include", "-X", "GET", "user"])
+            .env_clear()
+            .env("HOME", &w._dir.0)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GH_CONFIG_DIR", &pub_gh)
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
+        drop(listener);
+    }
+
+    // 2. probe5_c (Authorized preflight + Unknown E9 lookup): logging wrapper proves `config get http_unix_socket`
+    //    runs BEFORE any `api` call, so ZERO `api` calls execute when a socket is configured!
+    let wrapper = w.gh_dir.join("gh-logging");
+    let log_path = w.gh_dir.join("gh-calls.log");
+    std::fs::write(&wrapper, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n", log_path.display(), fake_gh_path().display())).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    w.cred = Arc::new(GhCredential { gh_override: Some(wrapper), gh_config_dir: Some(pub_gh.clone()), owner_gh_dir: Some(owner_gh.clone()), extra_env: w.cred.extra_env.clone() });
+    std::fs::write(w.gh_dir.join("http_unix_socket"), "/tmp/agent.sock").unwrap();
+
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let op_auth = "build:D-40:a1:sock-auth:v1";
+    let op_unk = "build:D-40:a2:sock-unk:v1";
+    let (id_auth, id_unk) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let a = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op_auth.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Auth.\n\n{}", effect_marker(op_auth)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, a, policy_basis("auto"), None, &at)?;
+            let u = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op_unk.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Unk.\n\n{}", effect_marker(op_unk)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, u, policy_basis("auto"), None, &at)?;
+            tx.conn().execute("UPDATE exec_effects SET state = 'unknown', sends = 1, sent_at = NULL, next_at = NULL WHERE effect_id = ?1", [u.hex()])?;
+            Ok((a, u))
+        })
+        .unwrap()
+        .0
+    };
+
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(log.lines().any(|l| l.starts_with("config get http_unix_socket")), "expected config get check in log:\n{log}");
+    assert!(!log.lines().any(|l| l.starts_with("api")), "ZERO gh api calls may run when http_unix_socket is set (both Authorized & Unknown E9):\n{log}");
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id_auth).unwrap().unwrap().state, EffectState::Authorized);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id_unk).unwrap().unwrap().state, EffectState::Unknown);
+    assert!(p.alerts().iter().any(|a| a.text == "gh is set to route requests through a socket"));
+
+    // 3. N2: check_gh_socket fails closed on ANY non-zero exit (even if stderr says "key not found").
+    let failing_gh = w.gh_dir.join("fail-config-gh.sh");
+    std::fs::write(&failing_gh, "#!/bin/sh\necho 'key not found' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failing_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_cred = GhCredential { gh_override: Some(failing_gh), gh_config_dir: Some(pub_gh), owner_gh_dir: Some(owner_gh), extra_env: Vec::new() };
+    assert!(fail_cred.check_gh_socket().await.is_err(), "N2: non-zero exit from gh config get must fail closed");
+    assert!(fail_cred.api("GET", "user", None).await.is_err(), "N2: api call must fail closed when socket check exits non-zero");
 }
