@@ -94,6 +94,7 @@ recovered_running() { # dir request-id cwd [attempts]
       "1:ended:not_started:activation_expired 2:running::")
         expect_creates=2
         expect_acts=2
+        check "requeues is 1 after activation_expired" eq "$(db "$d" "SELECT requeues FROM exec_runs WHERE run_id = '$run'")" 1 || return 1
         ;;
       *)
         echo "FAIL: launch.created expected attempt 1 running or activation_expired -> attempt 2 running; found $summary" >&2
@@ -113,6 +114,7 @@ recovered_running() { # dir request-id cwd [attempts]
   check "expected activations issued ($expect_acts)" eq "$(db "$d" "SELECT count(*) FROM exec_activations WHERE run_id = '$run'")" "$expect_acts" || return 1
   check "one activation consumed in the worker's journal" eq "$(jdb "$d" "SELECT count(*) FROM wj_activations WHERE consumed_at IS NOT NULL")" 1 || return 1
   check "the stand-in agent runs in its pane: $(panes "$d")" until_s "claude" 30 sh -c "jq -e '[.sessions[].windows[].blocks[] | select(.process == \"claude\")] | length == 1' '$d/rex.json'" || return 1
+  check "one pane total in Rex (no stray pane): $(panes "$d")" eq "$(jq '[.sessions[].windows[].blocks[]] | length' "$d/rex.json")" 1 || return 1
   local replay
   replay=$(start_req "$d" "$2" "$3" "T05")
   check "the request replays to the same run ($(cat "$d/status") $replay)" eq "$(cat "$d/status") $(jq -r .run <<<"$replay")" "200 $run" || return 1

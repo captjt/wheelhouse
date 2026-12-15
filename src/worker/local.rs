@@ -694,6 +694,32 @@ async fn ancestry() -> Ancestry {
         .collect()
 }
 
+/// Normalize a process name the same way `ancestry` normalizes `ps comm`:
+/// strip any leading path and login-shell `-` prefix.
+fn norm_proc_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name).trim_start_matches('-')
+}
+
+/// Whether the mirror's foreground process name (`mirror_proc`, when Rex
+/// omitted `pid`) matches `ps comm` for a live launch (r5-N4, r6-nits).
+/// Handles brief post-exec wrapper lag, `mirror.rs`'s `pi` rewrite for
+/// `node`/`bun`, and macOS `/bin/sh` reporting `ucomm=bash`.
+pub fn pane_process_matches(mirror_proc: &str, ps_comm: &str, wrapper: &str) -> bool {
+    let m = norm_proc_name(mirror_proc);
+    let c = norm_proc_name(ps_comm);
+    let w = norm_proc_name(wrapper);
+    if m == w || m == c {
+        return true;
+    }
+    if m == "pi" && matches!(c, "node" | "bun") {
+        return true;
+    }
+    if matches!(m, "sh" | "bash") && matches!(c, "sh" | "bash") {
+        return true;
+    }
+    false
+}
+
 /// `/register`'s rule (M2-C r2, r5-N5): the pid a wrapper registers is the
 /// caller's own, or its direct parent's (fake-rex's played wrapper is a
 /// shell whose direct `curl` child calls). Live or not, nothing else.
@@ -1047,19 +1073,17 @@ impl Agents {
                 // The registered pid must be live in `ps`. When the mirror
                 // reports the pane's foreground pid, it must match `p`. When
                 // the mirror omits the pid (`pid: None`) but reports a
-                // foreground process name other than the wrapper (which may
-                // briefly lag right after exec), require `ps comm` to match
-                // that name (r5-N4). Under `Seen::Unknown` (transient Rex
-                // disconnect or partial coverage), post-exec `argv[0]` is
-                // not compared against `ps comm` because agents and scripts
-                // exec interpreters (`node`, `sh`) or versioned binaries;
-                // the live pid check plus the 256-bit bearer token still
-                // hold.
+                // foreground process name, normalize both sides and allow
+                // brief wrapper lag, `mirror.rs`'s `pi` rewrite for
+                // `node`/`bun`, and macOS `/bin/sh` reporting `ucomm=bash`
+                // (r5-N4, r6-nits). Under `Seen::Unknown` (transient Rex
+                // disconnect or partial coverage), the live pid check plus
+                // the 256-bit bearer token still hold.
                 let (_, comm) = anc.get(&p)?;
                 let block = l.block()?;
                 return match self.w.observe.pane(block) {
                     super::observe::Seen::Here(v) if v.pid.is_some() => (v.pid == Some(p as u32)).then(|| (*l).clone()),
-                    super::observe::Seen::Here(v) => v.process.as_deref().is_none_or(|n| n == wrapper || n == comm).then(|| (*l).clone()),
+                    super::observe::Seen::Here(v) => v.process.as_deref().is_none_or(|n| pane_process_matches(n, comm, &wrapper)).then(|| (*l).clone()),
                     super::observe::Seen::Gone if !self.w.fresh(block) => None,
                     _ => Some((*l).clone()),
                 };
