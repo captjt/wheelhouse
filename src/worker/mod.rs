@@ -37,6 +37,7 @@ pub mod remote;
 pub mod results;
 pub mod rex;
 pub mod rotate;
+pub mod safe_fs;
 pub mod signer;
 pub mod status;
 #[cfg(test)]
