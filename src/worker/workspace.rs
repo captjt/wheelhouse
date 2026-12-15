@@ -736,15 +736,28 @@ impl Worker {
         }
         let v1 = self.control_supports(control, "inputs.v1");
         let run_dir = self.journal(|j| Ok(j.path().parent().map(|d| d.join("runs").join(a.run.hex())))).ok().flatten().unwrap_or_else(|| cwd.to_path_buf());
+        if !v1 {
+            std::fs::create_dir_all(&run_dir).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("creating {}: {e}", run_dir.display())))?;
+        }
         for inp in inputs {
             let (bytes, _) =
                 self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
             if bytes.len() as u64 != inp.bytes || crate::execution::ids::Digest::of(&bytes) != inp.digest {
                 return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
             }
-            let dest = if v1 { cwd.join(".tmp").join("inputs").join(&inp.purpose).join(&inp.name) } else { run_dir.join(&inp.name) };
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("creating {}: {e}", parent.display())))?;
+            let (root, rel) = if v1 {
+                let rel_s = format!(".tmp/inputs/{}/{}", inp.purpose, inp.name);
+                let rel = super::checkpoint::safe_rel_path(&rel_s).map_err(|e| Refusal::new(ReasonCode::InvalidInput, true, e.to_string()))?;
+                (cwd, rel)
+            } else {
+                let rel = super::checkpoint::safe_rel_path(&inp.name).map_err(|e| Refusal::new(ReasonCode::InvalidInput, true, e.to_string()))?;
+                (run_dir.as_path(), rel)
+            };
+            let dest = super::checkpoint::ensure_no_symlink_ancestors(root, &rel, true).map_err(|r| Refusal::new(ReasonCode::InvalidInput, true, r.detail))?;
+            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(Refusal::new(ReasonCode::InvalidInput, true, format!("input target {} is a symlink or directory", rel.display())));
+                }
             }
             std::fs::write(&dest, &bytes).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("writing {}: {e}", dest.display())))?;
         }
