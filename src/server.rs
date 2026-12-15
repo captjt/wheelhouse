@@ -2445,6 +2445,9 @@ async fn apply_turning_on(
         let sh = shared.clone();
         let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
     }
+    if change.review_enabled == Some(true) || change.build_paused == Some(false) {
+        ctl::refuse_if_linked(&shared.lock()).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+    }
     let turns = {
         let core = shared.lock();
         if core.link.in_fleet() { crate::settings::turns_on(&core, change) } else { Vec::new() }
@@ -2643,6 +2646,11 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
+    if (change.review_enabled == Some(true) || change.build_paused == Some(false))
+        && let Some(msg) = crate::control::role::linked_refusal_for_patch(&shared.lock(), &patch)
+    {
+        return Err(fail(StatusCode::CONFLICT, msg));
+    }
     if change.build_paused == Some(false) {
         let sh = shared.clone();
         let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
@@ -2787,6 +2795,7 @@ async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<
     let Some(base) = req.base else {
         return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
     };
+    crate::control::role::refuse_history_restore(&shared.lock(), &req.id).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, &base))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?

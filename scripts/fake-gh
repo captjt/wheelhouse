@@ -1,95 +1,853 @@
-#!/bin/bash
-# A made-up GitHub CLI, for tests: it answers the `gh` calls Build makes from
-# files in $WH_FAKE_GH, and writes down every write instead of making it.
-# Point the hub at it with WH_GH. scripts/build-e2e.sh uses it.
-#
-# $WH_FAKE_GH holds:
-#   login               the signed-in user (default: you)
-#   pr-N.json           what `gh api graphql` answers for PR N (the address
-#                       query), written by the test as the PR changes
-#   job-J.log           a failing job's log, for `gh run view --job J`
-#   prs.json            open PRs Build made: [{number, url, head, repo}]
-#   writes.jsonl        every write: a PR made, a reply, a comment, a request
-set -euo pipefail
-dir=${WH_FAKE_GH:?set WH_FAKE_GH to a directory}
-login=$(cat "$dir/login" 2>/dev/null || echo you)
-[ -f "$dir/prs.json" ] || echo '[]' >"$dir/prs.json"
+#!/usr/bin/env python3
+"""A made-up GitHub CLI, for tests (docs/fleet-v2.md §15.4): answers the `gh`
+calls Build, Review and the publisher make from files in $WH_FAKE_GH, and
+records every write in writes.jsonl instead of touching GitHub.
 
-log() { # kind json
-  jq -c --arg k "$1" '. + {kind: $k}' <<<"$2" >>"$dir/writes.jsonl"
-}
+Point the hub at it with WH_GH. scripts/build-e2e.sh and M4 tests use it.
 
-arg() { # name args...: the value after --name
-  local want=$1
-  shift
-  while [ $# -gt 0 ]; do
-    if [ "$1" = "$want" ]; then
-      echo "$2"
-      return
-    fi
-    shift
-  done
-}
+$WH_FAKE_GH holds:
+  login               the signed-in user (default: you)
+  now                 optional Unix epoch seconds for deterministic list-lag-s
+  pr-N.json           `gh api graphql` answer for PR N
+  job-J.log           failing job log for `gh run view --job J`
+  prs.json            PRs: [{number, url, html_url, head, head_sha, base, state, title, body, draft, repo, created_ts}]
+  reviews.json        PR reviews
+  comments.json       PR review comments (replies)
+  issue_comments.json issue/PR comments
+  branches.json       optional {"owner/repo:branch": "sha"} for head.sha fallback
+  page-size           optional max items per page for Link rel="next" pagination
+  writes.jsonl        every write: pr, review, reply, comment, rerequest
 
-case "${1:-} ${2:-}" in
-  "auth git-credential")
-    # A local origin needs no credentials.
-    cat >/dev/null || true
-    ;;
-  "api user")
-    echo "$login"
-    ;;
-  "api graphql")
-    pr=""
-    for a in "$@"; do case $a in pr=*) pr=${a#pr=} ;; esac; done
-    if [ -f "$dir/pr-$pr.json" ]; then cat "$dir/pr-$pr.json"; else echo "gh: no PR $pr" >&2; exit 1; fi
-    ;;
-  "api -X")
-    path=$4
-    body=$(cat)
-    case $path in
-      */comments/*/replies)
-        id=${path%/replies}
-        id=${id##*/}
-        log reply "$(jq -c --arg id "$id" '{comment_id: $id, body}' <<<"$body")"
-        echo '{}'
-        ;;
-      */issues/*/comments)
-        n=$(echo "$path" | sed 's|.*/issues/\([0-9]*\)/comments|\1|')
-        log comment "$(jq -c --arg n "$n" '{pr: $n, body}' <<<"$body")"
-        echo "https://github.com/acme/api/pull/$n#issuecomment-$RANDOM"
-        ;;
-      */requested_reviewers)
-        log rerequest "$(jq -c '{reviewers}' <<<"$body")"
-        echo '{}'
-        ;;
-      *) echo "gh: not in the stand-in: api -X POST $path" >&2; exit 1 ;;
-    esac
-    ;;
-  "pr list")
-    head=$(arg --head "$@")
-    jq -c --arg h "$head" '[.[] | select(.head == $h) | {number, url}]' "$dir/prs.json"
-    ;;
-  "pr create")
-    repo=$(arg --repo "$@")
-    head=$(arg --head "$@")
-    title=$(arg --title "$@")
-    body=$(cat)
-    n=45
-    url="https://github.com/$repo/pull/$n"
-    jq --arg h "$head" --arg u "$url" --arg r "$repo" --argjson n "$n" '. += [{number: $n, url: $u, head: $h, repo: $r}]' "$dir/prs.json" >"$dir/prs.tmp" && mv "$dir/prs.tmp" "$dir/prs.json"
-    log pr "$(jq -nc --arg r "$repo" --arg h "$head" --arg t "$title" --arg b "$body" --argjson draft "$(printf '%s\n' "$@" | grep -qx -- --draft && echo true || echo false)" '{repo: $r, head: $h, title: $t, body: $b, draft: $draft}')"
-    echo "$url"
-    ;;
-  "run view")
-    job=$(arg --job "$@")
-    cat "$dir/job-$job.log" 2>/dev/null || { echo "gh: no log for job $job" >&2; exit 1; }
-    ;;
-  "search issues")
-    echo '[]'
-    ;;
-  *)
-    echo "gh: not in the stand-in: $*" >&2
-    exit 1
-    ;;
-esac
+Fault files in $WH_FAKE_GH:
+  drop-after-write    make the write and log it, then exit as a dropped connection
+                      (content "once" removes the file after firing once)
+  list-lag-s          hide objects newer than N seconds from list responses
+  list-5xx            list endpoints answer HTTP 502
+  list-rate-limit     list endpoints answer HTTP 429 / 403 primary or secondary rate limit
+  rate-limit          writes answer HTTP 429, or 403 with x-ratelimit-remaining: 0
+                      ("403 [sec]"), or 403 secondary rate limit ("secondary [sec]")
+  503-retry-after     writes answer HTTP 503 with Retry-After header (seconds, default 30)
+  already-exists      POST repos/{r}/pulls answers HTTP 422 "A pull request already exists"
+                      (also automatic when an open PR already exists for the same repo+head)
+  unauthorized        API calls answer HTTP 401
+  refuse              writes answer HTTP 422 (or the status code in the file)
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+
+def read_text(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return default
+
+
+def read_json(path, default):
+    raw = read_text(path)
+    if raw is None or not raw.strip():
+        return default
+    return json.loads(raw)
+
+
+def write_json(path, data):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def now_ts(gh_dir):
+    raw = read_text(os.path.join(gh_dir, "now"))
+    if raw is not None and raw.strip():
+        return float(raw.strip())
+    return time.time()
+
+
+def log_write(gh_dir, kind, obj):
+    rec = dict(obj)
+    rec["kind"] = kind
+    with open(os.path.join(gh_dir, "writes.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
+def fault_path(gh_dir, name):
+    return os.path.join(gh_dir, name)
+
+
+def has_fault(gh_dir, name):
+    return os.path.exists(fault_path(gh_dir, name))
+
+
+def list_visible(gh_dir, obj):
+    lag_raw = read_text(fault_path(gh_dir, "list-lag-s"))
+    if lag_raw is None or not lag_raw.strip():
+        return True
+    try:
+        lag = float(lag_raw.strip())
+    except ValueError:
+        return True
+    created = obj.get("created_ts")
+    if created is None:
+        return True
+    return (now_ts(gh_dir) - float(created)) >= lag
+
+
+def emit_http(include, status, body_obj, headers=None, jq_expr=None):
+    hdrs = {"content-type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    if isinstance(body_obj, str):
+        body_text = body_obj
+    else:
+        body_text = json.dumps(body_obj, separators=(",", ":"))
+    if include:
+        out = [f"HTTP/2 {status}"]
+        for k, v in hdrs.items():
+            out.append(f"{k}: {v}")
+        out.append("")
+        out.append(body_text)
+        sys.stdout.write("\r\n".join(out) + "\n")
+    else:
+        if jq_expr and isinstance(body_obj, dict) and jq_expr.startswith("."):
+            key = jq_expr[1:]
+            val = body_obj.get(key)
+            if val is not None:
+                sys.stdout.write(f"{val}\n")
+            else:
+                sys.stdout.write("null\n")
+        else:
+            sys.stdout.write(body_text + "\n")
+    if status >= 400:
+        sys.exit(1)
+    sys.exit(0)
+
+
+def maybe_drop_after_write(gh_dir):
+    p = fault_path(gh_dir, "drop-after-write")
+    if not os.path.exists(p):
+        return
+    txt = (read_text(p, "") or "").strip()
+    if txt == "once":
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    sys.stderr.write("Post https://api.github.com: read tcp: connection reset by peer\n")
+    sys.exit(1)
+
+
+def emit_rate_limit(include, raw_text):
+    raw = (raw_text or "").strip().split()
+    retry_after = raw[1] if len(raw) > 1 else "60"
+    if raw and raw[0].lower() == "secondary":
+        emit_http(
+            include,
+            403,
+            {
+                "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+                "documentation_url": "https://docs.github.com/free-pro-team@latest/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits",
+            },
+            headers={"retry-after": retry_after},
+        )
+    code = 403 if (raw and raw[0] == "403") else 429
+    hdrs = {"retry-after": retry_after}
+    if code == 403:
+        hdrs["x-ratelimit-remaining"] = "0"
+    emit_http(include, code, {"message": "API rate limit exceeded"}, headers=hdrs)
+
+
+def check_list_faults(gh_dir, include):
+    if has_fault(gh_dir, "list-5xx"):
+        emit_http(include, 502, {"message": "Bad Gateway"})
+    if has_fault(gh_dir, "list-rate-limit"):
+        emit_rate_limit(include, read_text(fault_path(gh_dir, "list-rate-limit"), ""))
+
+
+def emit_paginated_list(gh_dir, include, path, query, items):
+    try:
+        page = max(1, int(query.get("page", ["1"])[0]))
+    except ValueError:
+        page = 1
+    try:
+        per_page = max(1, int(query.get("per_page", ["100"])[0]))
+    except ValueError:
+        per_page = 100
+    cfg_ps = read_text(os.path.join(gh_dir, "page-size"))
+    if cfg_ps is not None and cfg_ps.strip().isdigit():
+        ps = int(cfg_ps.strip())
+        if ps > 0:
+            per_page = min(per_page, ps)
+    start = (page - 1) * per_page
+    end = start + per_page
+    chunk = items[start:end]
+    hdrs = {}
+    if end < len(items):
+        params = []
+        for k, vals in query.items():
+            if k in ("page", "per_page"):
+                continue
+            for v in vals:
+                params.append((k, v))
+        params.append(("per_page", str(per_page)))
+        params.append(("page", str(page + 1)))
+        qs = urllib.parse.urlencode(params)
+        hdrs["link"] = f'<https://api.github.com/{path}?{qs}>; rel="next"'
+    emit_http(include, 200, chunk, headers=hdrs or None)
+
+
+def check_write_faults(gh_dir, include):
+    if has_fault(gh_dir, "unauthorized"):
+        emit_http(include, 401, {"message": "Bad credentials"})
+    if has_fault(gh_dir, "rate-limit"):
+        emit_rate_limit(include, read_text(fault_path(gh_dir, "rate-limit"), ""))
+    if has_fault(gh_dir, "503-retry-after"):
+        raw = (read_text(fault_path(gh_dir, "503-retry-after"), "") or "").strip()
+        retry_after = raw if raw.isdigit() else "30"
+        emit_http(
+            include,
+            503,
+            {"message": "Service Unavailable"},
+            headers={"retry-after": retry_after},
+        )
+    if has_fault(gh_dir, "refuse"):
+        raw = (read_text(fault_path(gh_dir, "refuse"), "") or "").strip()
+        code = 422
+        msg = "Validation Failed"
+        if raw:
+            parts = raw.split(None, 1)
+            if parts[0].isdigit():
+                code = int(parts[0])
+                if len(parts) > 1:
+                    msg = parts[1]
+            else:
+                msg = raw
+        emit_http(include, code, {"message": msg})
+
+
+def resolve_branch_sha(gh_dir, repo, branch):
+    branches = read_json(os.path.join(gh_dir, "branches.json"), {})
+    key = f"{repo}:{branch}"
+    if key in branches:
+        return branches[key]
+    git_base = os.environ.get("WH_GIT_BASE")
+    if git_base:
+        bare = os.path.join(git_base, f"{repo}.git")
+        if os.path.exists(bare):
+            res = subprocess.run(
+                ["git", "--git-dir", bare, "rev-parse", f"refs/heads/{branch}"],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                sha = res.stdout.strip()
+                if sha:
+                    return sha
+    return ""
+
+
+def normalize_pr(pr):
+    repo = pr.get("repo", "")
+    number = int(pr.get("number", 0))
+    url = pr.get("html_url") or pr.get("url") or f"https://github.com/{repo}/pull/{number}"
+    head = pr.get("head")
+    if isinstance(head, dict):
+        head_ref = head.get("ref", "")
+        head_sha = head.get("sha", pr.get("head_sha", ""))
+    else:
+        head_ref = head or ""
+        head_sha = pr.get("head_sha", "")
+    base = pr.get("base")
+    if isinstance(base, dict):
+        base_ref = base.get("ref", "main")
+    else:
+        base_ref = base or "main"
+    state = (pr.get("state") or "open").lower()
+    user = pr.get("user")
+    if isinstance(user, str):
+        user = {"login": user}
+    elif not isinstance(user, dict):
+        user = {"login": "you"}
+    out = {
+        "number": number,
+        "url": url,
+        "html_url": url,
+        "state": state,
+        "title": pr.get("title", ""),
+        "body": pr.get("body", ""),
+        "draft": bool(pr.get("draft", False)),
+        "head": {"ref": head_ref, "sha": head_sha},
+        "base": {"ref": base_ref},
+        "user": user,
+        "repo": repo,
+    }
+    if "created_ts" in pr:
+        out["created_ts"] = pr["created_ts"]
+    return out
+
+
+def pr_matches_repo(pr, repo):
+    r = pr.get("repo", "")
+    return not r or r.lower() == repo.lower()
+
+
+def handle_api(gh_dir, login, args):
+    include = False
+    method = None
+    jq_expr = None
+    input_file = None
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-i", "--include"):
+            include = True
+        elif a in ("-X", "--method"):
+            i += 1
+            method = args[i].upper()
+        elif a.startswith("--method="):
+            method = a.split("=", 1)[1].upper()
+        elif a == "--jq":
+            i += 1
+            jq_expr = args[i]
+        elif a.startswith("--jq="):
+            jq_expr = a.split("=", 1)[1]
+        elif a == "--input":
+            i += 1
+            input_file = args[i]
+        elif a == "--paginate":
+            pass
+        elif a in ("-H", "--header", "-f", "-F", "--raw-field", "--field"):
+            i += 1
+            pos.append(args[i])
+        elif a.startswith("-"):
+            pass
+        else:
+            pos.append(a)
+        i += 1
+
+    if not pos:
+        sys.stderr.write("gh: api requires a path\n")
+        sys.exit(1)
+
+    target = pos[0].lstrip("/")
+    if target == "graphql":
+        pr_num = ""
+        for a in args:
+            if a.startswith("pr="):
+                pr_num = a.split("=", 1)[1]
+        p = os.path.join(gh_dir, f"pr-{pr_num}.json")
+        raw = read_text(p)
+        if raw is None:
+            sys.stderr.write(f"gh: no PR {pr_num}\n")
+            sys.exit(1)
+        sys.stdout.write(raw)
+        sys.exit(0)
+
+    if target == "user":
+        if has_fault(gh_dir, "unauthorized"):
+            emit_http(include, 401, {"message": "Bad credentials"})
+        if include:
+            emit_http(True, 200, {"login": login})
+        if jq_expr == ".login" or jq_expr is None:
+            sys.stdout.write(login + "\n")
+            sys.exit(0)
+        emit_http(False, 200, {"login": login}, jq_expr=jq_expr)
+
+    if has_fault(gh_dir, "unauthorized"):
+        emit_http(include, 401, {"message": "Bad credentials"})
+
+    parsed = urllib.parse.urlsplit(target)
+    path = parsed.path.strip("/")
+    query = urllib.parse.parse_qs(parsed.query)
+    if method is None:
+        method = "POST" if input_file is not None else "GET"
+
+    body_data = {}
+    if input_file == "-":
+        raw_in = sys.stdin.read()
+        if raw_in.strip():
+            body_data = json.loads(raw_in)
+    elif input_file:
+        body_data = read_json(input_file, {})
+
+    # ---- GET endpoints ----
+    if method == "GET":
+        # GET repos/{owner}/{name}/pulls?head=...&state=...
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls", path)
+        if m:
+            repo = m.group(1)
+            check_list_faults(gh_dir, include)
+            head_q = query.get("head", [None])[0]
+            if head_q and ":" in head_q:
+                head_q = head_q.split(":", 1)[1]
+            state_q = query.get("state", ["open"])[0].lower()
+            prs = [normalize_pr(p) for p in read_json(os.path.join(gh_dir, "prs.json"), [])]
+            out = []
+            for p in prs:
+                if not pr_matches_repo(p, repo):
+                    continue
+                if head_q is not None and p["head"]["ref"] != head_q:
+                    continue
+                if state_q != "all" and p["state"] != state_q:
+                    continue
+                if not list_visible(gh_dir, p):
+                    continue
+                out.append(p)
+            emit_paginated_list(gh_dir, include, path, query, out)
+
+        # GET repos/{owner}/{name}/pulls/{n} or repos/{owner}/{name}/issues/{n}
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/(?:pulls|issues)/(\d+)", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            prs = [normalize_pr(p) for p in read_json(os.path.join(gh_dir, "prs.json"), [])]
+            for p in prs:
+                if pr_matches_repo(p, repo) and p["number"] == num:
+                    emit_http(include, 200, p)
+            emit_http(include, 404, {"message": "Not Found"})
+
+        # GET repos/{owner}/{name}/pulls/{n}/reviews
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/reviews", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            check_list_faults(gh_dir, include)
+            reviews = read_json(os.path.join(gh_dir, "reviews.json"), [])
+            out = [
+                r
+                for r in reviews
+                if (not r.get("repo") or r["repo"].lower() == repo.lower())
+                and int(r.get("pr", 0)) == num
+                and list_visible(gh_dir, r)
+            ]
+            emit_paginated_list(gh_dir, include, path, query, out)
+
+        # GET repos/{owner}/{name}/pulls/{n}/comments
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/comments", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            check_list_faults(gh_dir, include)
+            comments = read_json(os.path.join(gh_dir, "comments.json"), [])
+            out = [
+                c
+                for c in comments
+                if (not c.get("repo") or c["repo"].lower() == repo.lower())
+                and int(c.get("pr", 0)) == num
+                and list_visible(gh_dir, c)
+            ]
+            emit_paginated_list(gh_dir, include, path, query, out)
+
+        # GET repos/{owner}/{name}/issues/{n}/comments
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/issues/(\d+)/comments", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            check_list_faults(gh_dir, include)
+            comments = read_json(os.path.join(gh_dir, "issue_comments.json"), [])
+            out = [
+                c
+                for c in comments
+                if (not c.get("repo") or c["repo"].lower() == repo.lower())
+                and int(c.get("number", c.get("pr", 0))) == num
+                and list_visible(gh_dir, c)
+            ]
+            emit_paginated_list(gh_dir, include, path, query, out)
+
+        sys.stderr.write(f"gh: not in the stand-in: api GET {path}\n")
+        sys.exit(1)
+
+    # ---- POST endpoints ----
+    if method == "POST":
+        check_write_faults(gh_dir, include)
+
+        # POST repos/{owner}/{name}/pulls
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls", path)
+        if m:
+            repo = m.group(1)
+            head_branch = body_data.get("head", "")
+            base_branch = body_data.get("base", "main")
+            title = body_data.get("title", "")
+            body_text = body_data.get("body", "")
+            draft = bool(body_data.get("draft", False))
+            prs = read_json(os.path.join(gh_dir, "prs.json"), [])
+            duplicate_open = any(
+                pr_matches_repo(norm, repo)
+                and norm["state"] == "open"
+                and norm["head"]["ref"] == head_branch
+                for norm in (normalize_pr(p) for p in prs)
+            )
+            if has_fault(gh_dir, "already-exists") or (head_branch and duplicate_open):
+                owner = repo.split("/", 1)[0]
+                emit_http(
+                    include,
+                    422,
+                    {
+                        "message": "Validation Failed",
+                        "errors": [
+                            {
+                                "resource": "PullRequest",
+                                "code": "custom",
+                                "message": f"A pull request already exists for {owner}:{head_branch}.",
+                            }
+                        ],
+                    },
+                )
+            next_num_raw = read_text(os.path.join(gh_dir, "next_pr_number"))
+            if next_num_raw and next_num_raw.strip().isdigit():
+                num = int(next_num_raw.strip())
+                with open(os.path.join(gh_dir, "next_pr_number"), "w", encoding="utf-8") as f:
+                    f.write(str(num + 1))
+            else:
+                existing_nums = [int(p.get("number", 0)) for p in prs]
+                num = max(existing_nums) + 1 if existing_nums else 45
+            head_sha = body_data.get("head_sha") or resolve_branch_sha(gh_dir, repo, head_branch)
+            url = f"https://github.com/{repo}/pull/{num}"
+            rec = {
+                "number": num,
+                "url": url,
+                "html_url": url,
+                "state": "open",
+                "title": title,
+                "body": body_text,
+                "draft": draft,
+                "head": {"ref": head_branch, "sha": head_sha},
+                "head_sha": head_sha,
+                "base": {"ref": base_branch},
+                "user": {"login": login},
+                "repo": repo,
+                "created_ts": now_ts(gh_dir),
+            }
+            prs.append(rec)
+            write_json(os.path.join(gh_dir, "prs.json"), prs)
+            log_write(
+                gh_dir,
+                "pr",
+                {
+                    "repo": repo,
+                    "number": num,
+                    "head": head_branch,
+                    "head_sha": head_sha,
+                    "base": base_branch,
+                    "title": title,
+                    "body": body_text,
+                    "draft": draft,
+                },
+            )
+            maybe_drop_after_write(gh_dir)
+            emit_http(include, 201, normalize_pr(rec), jq_expr=jq_expr)
+
+        # POST repos/{owner}/{name}/pulls/{n}/reviews
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/reviews", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            reviews = read_json(os.path.join(gh_dir, "reviews.json"), [])
+            ids = [int(r.get("id", 0)) for r in reviews]
+            rid = max(ids) + 1 if ids else 5001
+            event = (body_data.get("event") or "COMMENT").upper()
+            state_map = {
+                "COMMENT": "COMMENTED",
+                "APPROVE": "APPROVED",
+                "REQUEST_CHANGES": "CHANGES_REQUESTED",
+            }
+            state = state_map.get(event, event)
+            url = f"https://github.com/{repo}/pull/{num}#pullrequestreview-{rid}"
+            rec = {
+                "repo": repo,
+                "pr": num,
+                "id": rid,
+                "state": state,
+                "html_url": url,
+                "body": body_data.get("body", ""),
+                "user": {"login": login},
+                "created_ts": now_ts(gh_dir),
+            }
+            reviews.append(rec)
+            write_json(os.path.join(gh_dir, "reviews.json"), reviews)
+            log_write(
+                gh_dir,
+                "review",
+                {
+                    "repo": repo,
+                    "pr": num,
+                    "id": rid,
+                    "state": state,
+                    "body": body_data.get("body", ""),
+                },
+            )
+            maybe_drop_after_write(gh_dir)
+            emit_http(include, 200, rec, jq_expr=jq_expr)
+
+        # POST repos/{owner}/{name}/pulls/{n}/comments/{id}/replies
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/comments/(\d+)/replies", path)
+        if m:
+            repo, num, reply_to = m.group(1), int(m.group(2)), int(m.group(3))
+            comments = read_json(os.path.join(gh_dir, "comments.json"), [])
+            ids = [int(c.get("id", 0)) for c in comments]
+            cid = max(ids) + 1 if ids else 9002
+            url = f"https://github.com/{repo}/pull/{num}#discussion_r{cid}"
+            rec = {
+                "repo": repo,
+                "pr": num,
+                "id": cid,
+                "in_reply_to_id": reply_to,
+                "html_url": url,
+                "body": body_data.get("body", ""),
+                "user": {"login": login},
+                "created_ts": now_ts(gh_dir),
+            }
+            comments.append(rec)
+            write_json(os.path.join(gh_dir, "comments.json"), comments)
+            log_write(
+                gh_dir,
+                "reply",
+                {
+                    "repo": repo,
+                    "pr": num,
+                    "comment_id": str(reply_to),
+                    "id": cid,
+                    "body": body_data.get("body", ""),
+                },
+            )
+            maybe_drop_after_write(gh_dir)
+            emit_http(include, 201, rec, jq_expr=jq_expr)
+
+        # POST repos/{owner}/{name}/issues/{n}/comments
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/issues/(\d+)/comments", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            comments = read_json(os.path.join(gh_dir, "issue_comments.json"), [])
+            ids = [int(c.get("id", 0)) for c in comments]
+            cid = max(ids) + 1 if ids else 7001
+            url = f"https://github.com/{repo}/pull/{num}#issuecomment-{cid}"
+            rec = {
+                "repo": repo,
+                "number": num,
+                "id": cid,
+                "html_url": url,
+                "body": body_data.get("body", ""),
+                "user": {"login": login},
+                "created_ts": now_ts(gh_dir),
+            }
+            comments.append(rec)
+            write_json(os.path.join(gh_dir, "issue_comments.json"), comments)
+            log_write(
+                gh_dir,
+                "comment",
+                {
+                    "repo": repo,
+                    "pr": str(num),
+                    "id": cid,
+                    "body": body_data.get("body", ""),
+                },
+            )
+            maybe_drop_after_write(gh_dir)
+            emit_http(include, 201, rec, jq_expr=jq_expr)
+
+        # POST repos/{owner}/{name}/pulls/{n}/requested_reviewers
+        m = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)/requested_reviewers", path)
+        if m:
+            repo, num = m.group(1), int(m.group(2))
+            reviewers = body_data.get("reviewers", [])
+            log_write(
+                gh_dir,
+                "rerequest",
+                {"repo": repo, "pr": num, "reviewers": reviewers},
+            )
+            maybe_drop_after_write(gh_dir)
+            emit_http(
+                include,
+                201,
+                {"requested_reviewers": [{"login": r} for r in reviewers]},
+                jq_expr=jq_expr,
+            )
+
+        sys.stderr.write(f"gh: not in the stand-in: api -X POST {path}\n")
+        sys.exit(1)
+
+    sys.stderr.write(f"gh: not in the stand-in: api -X {method} {path}\n")
+    sys.exit(1)
+
+
+def get_flag(args, names, default=None):
+    for i, a in enumerate(args):
+        if a in names and i + 1 < len(args):
+            return args[i + 1]
+    return default
+
+
+def handle_pr(gh_dir, login, args):
+    if not args:
+        sys.stderr.write("gh: pr requires a subcommand\n")
+        sys.exit(1)
+    sub = args[0]
+    rest = args[1:]
+
+    if sub == "list":
+        if has_fault(gh_dir, "list-5xx"):
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            sys.exit(1)
+        head = get_flag(rest, ["--head", "-H"])
+        repo = get_flag(rest, ["--repo", "-R"])
+        state = (get_flag(rest, ["--state", "-s"], "open") or "open").lower()
+        prs = [normalize_pr(p) for p in read_json(os.path.join(gh_dir, "prs.json"), [])]
+        out = []
+        for p in prs:
+            if repo and not pr_matches_repo(p, repo):
+                continue
+            if head is not None and p["head"]["ref"] != head:
+                continue
+            if state != "all" and p["state"] != state:
+                continue
+            if not list_visible(gh_dir, p):
+                continue
+            out.append(
+                {
+                    "number": p["number"],
+                    "url": p["url"],
+                    "state": p["state"].upper(),
+                    "headRefName": p["head"]["ref"],
+                    "headRefOid": p["head"]["sha"],
+                    "title": p["title"],
+                }
+            )
+        sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+        sys.exit(0)
+
+    if sub == "view":
+        num = None
+        for a in rest:
+            if a.isdigit():
+                num = int(a)
+                break
+        repo = get_flag(rest, ["--repo", "-R"])
+        prs = [normalize_pr(p) for p in read_json(os.path.join(gh_dir, "prs.json"), [])]
+        for p in prs:
+            if num is not None and p["number"] != num:
+                continue
+            if repo and not pr_matches_repo(p, repo):
+                continue
+            out = {
+                "number": p["number"],
+                "url": p["url"],
+                "state": p["state"].upper(),
+                "headRefName": p["head"]["ref"],
+                "headRefOid": p["head"]["sha"],
+                "baseRefName": p["base"]["ref"],
+                "title": p["title"],
+                "isDraft": p["draft"],
+                "author": p["user"],
+            }
+            sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+            sys.exit(0)
+        sys.stderr.write(f"gh: no PR {num}\n")
+        sys.exit(1)
+
+    if sub == "create":
+        check_write_faults(gh_dir, False)
+        repo = get_flag(rest, ["--repo", "-R"], "")
+        head = get_flag(rest, ["--head", "-H"], "")
+        base = get_flag(rest, ["--base", "-B"], "main")
+        title = get_flag(rest, ["--title", "-t"], "")
+        draft = "--draft" in rest or "-d" in rest
+        body = sys.stdin.read() if ("--body-file" in rest) else get_flag(rest, ["--body", "-b"], "")
+        if has_fault(gh_dir, "already-exists"):
+            sys.stderr.write(f"a pull request for branch {head!r} already exists\n")
+            sys.exit(1)
+        prs = read_json(os.path.join(gh_dir, "prs.json"), [])
+        num = 45 if not prs else max(int(p.get("number", 0)) for p in prs) + 1
+        url = f"https://github.com/{repo}/pull/{num}"
+        head_sha = resolve_branch_sha(gh_dir, repo, head)
+        rec = {
+            "number": num,
+            "url": url,
+            "html_url": url,
+            "state": "open",
+            "head": head,
+            "head_sha": head_sha,
+            "base": base,
+            "title": title,
+            "body": body,
+            "draft": draft,
+            "repo": repo,
+            "user": {"login": login},
+            "created_ts": now_ts(gh_dir),
+        }
+        prs.append(rec)
+        write_json(os.path.join(gh_dir, "prs.json"), prs)
+        log_write(
+            gh_dir,
+            "pr",
+            {"repo": repo, "head": head, "title": title, "body": body, "draft": draft},
+        )
+        maybe_drop_after_write(gh_dir)
+        sys.stdout.write(url + "\n")
+        sys.exit(0)
+
+    sys.stderr.write(f"gh: not in the stand-in: pr {' '.join(args)}\n")
+    sys.exit(1)
+
+
+def main():
+    gh_dir = os.environ.get("WH_FAKE_GH")
+    if not gh_dir:
+        sys.stderr.write("set WH_FAKE_GH to a directory\n")
+        sys.exit(1)
+    os.makedirs(gh_dir, exist_ok=True)
+    lock_file = open(os.path.join(gh_dir, ".lock"), "w", encoding="utf-8")
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+
+    login = (read_text(os.path.join(gh_dir, "login"), "you") or "you").strip()
+    prs_path = os.path.join(gh_dir, "prs.json")
+    if not os.path.exists(prs_path):
+        write_json(prs_path, [])
+
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == "auth" and args[1] == "git-credential":
+        sys.stdin.read()
+        sys.exit(0)
+    if len(args) >= 3 and args[0] == "config" and args[1] == "get":
+        # Support both `config get <key>` and `config get -h <host> <key>`.
+        rest = args[2:]
+        key = None
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("-h", "--host") and i + 1 < len(rest):
+                i += 2
+            elif rest[i].startswith("--host="):
+                i += 1
+            else:
+                key = rest[i]
+                break
+        if key:
+            val = (read_text(os.path.join(gh_dir, key), "") or "").strip()
+            if val:
+                sys.stdout.write(val + "\n")
+        sys.exit(0)
+    if args and args[0] == "api":
+        handle_api(gh_dir, login, args[1:])
+    if args and args[0] == "pr":
+        handle_pr(gh_dir, login, args[1:])
+    if len(args) >= 2 and args[0] == "run" and args[1] == "view":
+        job = get_flag(args[2:], ["--job"], "")
+        raw = read_text(os.path.join(gh_dir, f"job-{job}.log"))
+        if raw is None:
+            sys.stderr.write(f"gh: no log for job {job}\n")
+            sys.exit(1)
+        sys.stdout.write(raw)
+        sys.exit(0)
+    if len(args) >= 2 and args[0] == "search" and args[1] == "issues":
+        sys.stdout.write("[]\n")
+        sys.exit(0)
+
+    sys.stderr.write(f"gh: not in the stand-in: {' '.join(args)}\n")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
