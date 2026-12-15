@@ -34,7 +34,7 @@ use crate::control::role;
 use crate::control::store as cs;
 use crate::control::views;
 use crate::execution::codes::ReasonCode;
-use crate::execution::effect::{ABSENCE_AFTER_MS, EffectKind, EffectState, Lookup, MAX_SENDS, Payload, PrRef, ProviderReceipt};
+use crate::execution::effect::{ABSENCE_AFTER_MS, ABSENCE_GAP_MS, EffectKind, EffectState, Lookup, MAX_SENDS, Payload, PrRef, ProviderReceipt};
 use crate::execution::ids::{ControlId, EffectId, GitOid};
 use crate::hub::{Shared, Who};
 use crate::review::github;
@@ -45,6 +45,9 @@ pub const META_PUBLISHER_GEN: &str = "exec.publisher_gen";
 
 /// Meta key storing `exec.authority` as last seen by the publisher (§25.6, E13).
 pub const META_PUBLISHER_AUTHORITY: &str = "exec.publisher_authority";
+
+/// Meta key storing the boot time of the most recent E13 restore sweep (§25.5, r4-B1).
+pub const META_PUBLISHER_RESTORED_AT: &str = "exec.publisher_restored_at";
 
 /// Every provider call has a 60 s deadline (§25.5).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -865,6 +868,35 @@ impl Publisher {
         }
     }
 
+    /// Compute the effective `sent_at` for absence proof (§25.5, r4-B1):
+    /// `max(row.sent_at, exec.publisher_restored_at)` whenever `restored_at` is
+    /// within `ABSENCE_AFTER_MS + ABSENCE_GAP_MS` of `started_at` (or of a
+    /// recorded `absent_at` taken inside that restore window).
+    fn effective_sent_at(&self, row: &EffectRow, started_at: &str) -> Result<Option<String>> {
+        let restored_at = {
+            let core = self.shared.lock();
+            core.store.meta_get(META_PUBLISHER_RESTORED_AT)?
+        };
+        let window_ms = (ABSENCE_AFTER_MS + ABSENCE_GAP_MS) as i64;
+        let active_restored = restored_at.filter(|r| {
+            let within_now = lookup::diff_ms(r, started_at).is_none_or(|d| d <= window_ms);
+            let within_absent = row.absent_at.as_deref().is_some_and(|a| lookup::diff_ms(r, a).is_none_or(|d| d <= window_ms));
+            within_now || within_absent
+        });
+        Ok(match (row.sent_at.as_deref(), active_restored.as_deref()) {
+            (None, None) => None,
+            (Some(s), None) => Some(s.to_string()),
+            (None, Some(r)) => Some(r.to_string()),
+            (Some(s), Some(r)) => {
+                if lookup::diff_ms(s, r).is_some_and(|d| d > 0) {
+                    Some(r.to_string())
+                } else {
+                    Some(s.to_string())
+                }
+            }
+        })
+    }
+
     /// Process one `Unknown` effect's lookup (E9 / E10 / E10p / E11 / `absent_at` / `absence_proved_at`).
     async fn process_unknown(&self, row: EffectRow) -> Result<bool> {
         if !self.is_current_gen_now()? {
@@ -872,10 +904,12 @@ impl Publisher {
         }
         let stamp = RowStamp::of(&row);
         let started_at = self.shared.lock().clock.wall();
-        // Whenever `sent_at` is set (after E5 or after an E13 restore, r1-S10, r2-N-B1) and
-        // kind != ReviewersRequest, defer the lookup until `sent_at + 2 min`.
+        let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
+        // Whenever `effective_sent_at` is set (after E5, after E13 restore, or inside the
+        // post-restore window, r1-S10, r2-N-B1, r4-B1) and kind != ReviewersRequest, defer
+        // the lookup until `effective_sent_at + 2 min`.
         if row.kind != EffectKind::ReviewersRequest
-            && let Some(ref sent) = row.sent_at
+            && let Some(ref sent) = eff_sent_at
         {
             match lookup::diff_ms(sent, &started_at) {
                 None => {
@@ -934,7 +968,7 @@ impl Publisher {
                 reset_failed_lookup(row.effect_id);
                 clear_alerts(self.control_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
-                match lookup::evaluate_absence(row.kind, row.sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
+                match lookup::evaluate_absence(row.kind, eff_sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
                     lookup::AbsenceVerdict::InvalidTimestamp(why) => {
                         let n = bump_failed_lookup(row.effect_id);
                         let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
@@ -997,6 +1031,7 @@ impl Publisher {
         }
         let stamp = RowStamp::of(&row);
         let started_at = self.shared.lock().clock.wall();
+        let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
         let payload = {
             let core = self.shared.lock();
             effects::payload_of(core.store.conn(), &row.payload)?
@@ -1044,7 +1079,7 @@ impl Publisher {
             Lookup::Absent => {
                 reset_failed_lookup(row.effect_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
-                match lookup::evaluate_absence(row.kind, row.sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
+                match lookup::evaluate_absence(row.kind, eff_sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
                     lookup::AbsenceVerdict::InvalidTimestamp(why) => {
                         let n = bump_failed_lookup(row.effect_id);
                         let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
@@ -1709,11 +1744,22 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     let prev_authority: Option<u64> =
         tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_AUTHORITY], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok());
 
+    let has_non_terminal: bool =
+        tx.conn().query_row("SELECT EXISTS(SELECT 1 FROM exec_effects WHERE state IN ('proposed', 'authorized', 'sending', 'unknown'))", [], |r| r.get(0))?;
+    // E13 triggers when `exec.authority` differs from `exec.publisher_authority`, OR when
+    // `exec.publisher_authority` is missing while any non-terminal row exists (r4-B1b).
+    let is_restore = match prev_authority {
+        Some(prev) => prev != authority,
+        None => has_non_terminal,
+    };
+
     let mut moved = Vec::new();
 
-    if let Some(prev) = prev_authority
-        && prev != authority
-    {
+    if is_restore {
+        // Persist the restore timestamp so rows re-proposed after a restore (missing from
+        // the restored ledger) also require the full 2 min + two-read proof (r4-B1).
+        tx.conn().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![META_PUBLISHER_RESTORED_AT, at])?;
+
         // E13 (M4r1-B1, r1-S10, r2-N-B1):
         // - Authorized and Sending rows move to Unknown (`restored`) with sent_at = boot time
         //   and absent_at / absence_proved_at cleared.

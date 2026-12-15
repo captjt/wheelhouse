@@ -3645,3 +3645,130 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     let err2 = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap_err();
     assert!(err2.to_string().contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
 }
+
+// ---- Regression test (r4-B1, probe4_a & r4-B1b, probe4_c):
+// 1. E13 persists `exec.publisher_restored_at`; a row missing from the restored ledger and
+//    re-proposed after restore still requires 2 min + two reads, so a lagging list never duplicates.
+// 2. A missing `exec.publisher_authority` with any non-terminal row present triggers E13 (fail closed).
+#[tokio::test]
+async fn r4_b1_and_b1b_restore_window_and_missing_authority_prevent_duplicates() {
+    let setup_pr_and_lagging_comment = |w: &TestWorld, op: &str, ago_s: f64| {
+        std::fs::write(
+            w.gh_dir.join("prs.json"),
+            json!([{ "number": 61, "repo": "acme/api", "state": "open",
+                "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+            .to_string(),
+        )
+        .unwrap();
+        w.sync_fake_gh_now();
+        let now_s = std::fs::read_to_string(w.gh_dir.join("now")).unwrap().trim().parse::<f64>().unwrap();
+        std::fs::write(
+            w.gh_dir.join("issue_comments.json"),
+            json!([{ "repo": "acme/api", "number": 61, "id": 606, "body": format!("Answers.\n\n{}", effect_marker(op)),
+                "user": {"login": "you"}, "html_url": "x", "created_ts": now_s - ago_s }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+    };
+    let propose_comment = |w: &TestWorld, op: &str| -> EffectId {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // 1. B1 (probe4_a): row missing from backup, re-proposed 10 s after E13 restore boot.
+    let w = TestWorld::new("r4-b1", "2026-12-13T12:00:00.000Z");
+    let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    w.clock.advance(600_000);
+    let op = "build:D-40:a1:answers:v1";
+    setup_pr_and_lagging_comment(&w, op, 30.0);
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let restore_wall = w.clock.wall();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    assert_eq!(w.shared.lock().store.meta_get(META_PUBLISHER_RESTORED_AT).unwrap().as_deref(), Some(restore_wall.as_str()));
+
+    // +10 s: re-proposed row has sent_at = None, but effective_sent_at = restored_at -> defers until +2 min!
+    w.clock.advance(10_000);
+    let id = propose_comment(&w, op);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "re-proposed row after restore must not send on one lagging read");
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Authorized);
+
+    // +2 min after restore (comment now 150 s old, past 150 s lag): preflight finds it -> E5c Confirmed with zero writes!
+    w.clock.advance(110_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(w.writes_of("comment"), 0);
+
+    // Also verify a genuinely absent row re-proposed 10 s after restore still needs 2 min + 2 reads 60 s apart.
+    let op_new = "build:D-40:a2:answers:v1";
+    let w2 = TestWorld::new("r4-b1-tworead", "2026-12-13T12:00:00.000Z");
+    let _p1b = w2.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    w2.clock.advance(600_000);
+    std::fs::write(
+        w2.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+    w2.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p2 = w2.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    w2.clock.advance(10_000);
+    let id2 = propose_comment(&w2, op_new);
+    w2.sync_fake_gh_now();
+    p2.tick().await.unwrap();
+    assert_eq!(w2.writes_of("comment"), 0);
+    w2.clock.advance(110_000); // +2 min: first Absent recorded, still 0 writes!
+    w2.sync_fake_gh_now();
+    p2.tick().await.unwrap();
+    assert!(effects::get(w2.shared.lock().store.conn(), id2).unwrap().unwrap().absent_at.is_some());
+    assert_eq!(w2.writes_of("comment"), 0);
+    w2.clock.advance(60_000); // +3 min: second Absent proves absence -> sends once!
+    w2.sync_fake_gh_now();
+    p2.tick().await.unwrap();
+    assert_eq!(effects::get(w2.shared.lock().store.conn(), id2).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(w2.writes_of("comment"), 1);
+
+    // 2. B1b (probe4_c): backup taken before publisher's first boot (no exec.publisher_authority)
+    //    with a non-terminal Authorized row present MUST trigger E13 on boot!
+    let w3 = TestWorld::new("r4-b1b", "2026-12-13T12:00:00.000Z");
+    let id3 = propose_comment(&w3, op);
+    assert!(w3.shared.lock().store.meta_get(META_PUBLISHER_AUTHORITY).unwrap().is_none());
+    w3.clock.advance(600_000);
+    setup_pr_and_lagging_comment(&w3, op, 30.0);
+    w3.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p3 = w3.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let r3 = effects::get(w3.shared.lock().store.conn(), id3).unwrap().unwrap();
+    assert_eq!(r3.state, EffectState::Unknown, "missing exec.publisher_authority with non-terminal row must trigger E13");
+    assert_eq!(r3.reason, Some(ReasonCode::Restored));
+    assert!(r3.sent_at.is_some());
+
+    w3.clock.advance(5_000);
+    w3.sync_fake_gh_now();
+    p3.tick().await.unwrap();
+    assert_eq!(w3.writes_of("comment"), 0, "E13 must prevent duplicate send when publisher_authority was missing");
+}

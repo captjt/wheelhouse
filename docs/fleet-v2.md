@@ -5503,7 +5503,7 @@ A lookup that **fails** (GitHub unreachable, a 5xx, a read error, a login failur
 
 **Lookups are the publisher's (M4r1-B2).** `control::publisher::lookup(kind, payload, op_key) -> Lookup` (M4-B), never `review::post::find_posted`, which reads any `gh` error as "not posted". Every GitHub read goes through `gh api --include` (or direct HTTP), so the publisher reads the **status line and headers**, not just stderr (M4r1-S8).
 
-**Preflight is a lookup.** Before E5 the publisher does exactly what a lookup does (off the hub lock), so a restore, a crash after success, or an effect missing from a restored ledger is found, not sent twice:
+**Preflight is a lookup (r4).** Before E5 the publisher does exactly what a lookup does (off the hub lock), so a restore, a crash after success, or an effect missing from a restored ledger is found, not sent twice. In E13's transaction (triggered when `exec.authority` differs from `exec.publisher_authority`, or when `exec.publisher_authority` is absent while any non-terminal row exists), the publisher persists meta `exec.publisher_restored_at` = boot time; for every row, the absence rule uses `max(sent_at, restored_at)` whenever `restored_at` is within `ABSENCE_AFTER_MS + ABSENCE_GAP_MS` of the preflight, so a row re-proposed after a restore still requires the full 2 min wait and two reads:
 
 | Kind | Endpoint (the publisher's own login) | Found | Absent | Precondition |
 | --- | --- | --- | --- | --- |
@@ -5519,7 +5519,7 @@ A lookup that **fails** (GitHub unreachable, a 5xx, a read error, a login failur
 - for `review_post`, `comment_reply` and `issue_comment`, which GitHub doesn't dedupe, it needs **two `Absent` reads at least `ABSENCE_GAP_MS` (60 s) apart**, both after that 2 min (`exec_effects.absent_at` keeps the first; an `absent_at` earlier than `sent_at + ABSENCE_AFTER_MS` never counts, r2);
 - `push` (a resend of the same `new` is "up to date") and `pr_create` (GitHub refuses a second open PR for one head, below) need one; `reviewers_request` needs none, since it's absent by rule (r2 notes).
 - **Recording proof (r1-S4):** the publisher sets `exec_effects.absence_proved_at` when proof completes (two reads 60 s apart and 2 min after `sent_at` where the kind needs two; one read after 2 min for `push` and `pr_create`; at once for `reviewers_request`). E10 clears `absent_at`, `absence_proved_at` and `sent_at` so the next preflight takes one `Absent` at once (r1-S10). Any write of `absent_at` or `absence_proved_at` raises `revision`, so the feed emits a change row and `effect_permitted` offers `retry` (E14) only with `absence_proved_at` set.
-A preflight for an effect with `sent_at` unset (never sent, or cleared by E10) takes one `Absent` at once.
+A preflight for an effect with `sent_at` unset (never sent, or cleared by E10) outside a post-restore window takes one `Absent` at once.
 
 **How a send's answer is read (M4r1-S8):**
 
