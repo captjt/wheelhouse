@@ -25,7 +25,7 @@ import {
   type Sent,
 } from "./runs";
 import { Modal, useToast } from "./ui";
-import { promptOf, type PromptAsk } from "./bindings";
+import { runDetailPrompts } from "./bindings";
 import {
   fetchRunPlacement,
   queueLine,
@@ -139,7 +139,7 @@ export function RunsPanel({ d }: { d: Docket }) {
 }
 
 /** One attempt, as `wh run show` lists it. */
-function AttemptRow({ a, current }: { a: AttemptState; current: boolean }) {
+function AttemptRow({ a, current, liveState }: { a: AttemptState; current: boolean; liveState?: string | null }) {
   const why = whyWords(a);
   const seen = seenWords(a);
   const end = endWords(a);
@@ -155,6 +155,12 @@ function AttemptRow({ a, current }: { a: AttemptState; current: boolean }) {
           <>
             <dt>pane</dt>
             <dd className="mono-s">{a.binding.block}</dd>
+          </>
+        )}
+        {current && liveState && (
+          <>
+            <dt>live</dt>
+            <dd>{liveState}</dd>
           </>
         )}
         {why && (
@@ -202,8 +208,8 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
-  // Its agent on another Mac, waiting on a permission prompt (M2-D): answered here, by its binding.
-  const prompts = (hub.state?.attention ?? []).map(promptOf).filter((p): p is PromptAsk => !!p && p.run === id);
+  // Its agent on another Mac, waiting on a permission prompt or blocked without actions (M2-D, r1-N5).
+  const { asks: prompts, notices: promptNotices } = runDetailPrompts(r, hub.state?.attention ?? []);
 
   // Reset explanation when switching runs so a previous run's explanation never lingers.
   useEffect(() => {
@@ -257,10 +263,16 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
             {prompts.map((p) => (
               <PromptCard key={`${p.binding}:${p.generation}`} p={p} />
             ))}
+            {promptNotices.map((n, i) => (
+              <p key={`pn-${i}`} className="run-note">
+                {n}
+              </p>
+            ))}
             <ul className="run-attempts">
-              {(r.attempts ?? []).map((a) => (
-                <AttemptRow key={a.alias} a={a} current={a.attempt.n === r.current && r.status !== "ended"} />
-              ))}
+              {(r.attempts ?? []).map((a) => {
+                const isCur = a.attempt.n === r.current && r.status !== "ended";
+                return <AttemptRow key={a.alias} a={a} current={isCur} liveState={isCur ? r.live?.state : null} />;
+              })}
               {(r.attempts ?? []).length === 0 && <li className="muted small">No attempt yet.</li>}
             </ul>
             {asking ? (

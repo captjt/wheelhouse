@@ -300,14 +300,14 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
 
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
     let settings = super::dispatch::Settings::now();
-    let (facts, readers) = {
+    let (facts, readers, live) = {
         let core = shared.lock();
-        (super::dispatch::facts(&core), core.store.readers())
+        (super::dispatch::facts(&core), core.store.readers(), core.live.clone())
     };
     let go = |c: &Connection| {
         let id = find_run(c, &run)?;
         cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))?;
-        Ok((id, shown(c, &facts, &settings, id)?))
+        Ok((id, shown(c, &facts, &settings, &live, id)?))
     };
     let res = match readers.read(go) {
         Ok(Some(r)) => Ok(r),
@@ -353,14 +353,56 @@ fn view(c: &Connection, id: RunId) -> Result<crate::control::views::RunObject> {
 }
 
 /// `GET /api/v1/runs/{run}` (§23.1): the run object, plus its `placement`
-/// (`Explanation`, §18.10) and `allocations` (`[{attempt, class, amount, state}]`,
-/// §23.2): what each attempt holds and whether it's still charged.
-fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispatch::Settings, id: RunId) -> Result<Value> {
+/// (`Explanation`, §18.10), `allocations` (`[{attempt, class, amount, state}]`,
+/// §23.2), and for a live remote binding its `live: {state, prompt}`
+/// (`control::live`, B6) and any T11 `blocked_by` on its current binding.
+fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispatch::Settings, live: &super::live::Bindings, id: RunId) -> Result<Value> {
     let mut v = serde_json::to_value(view(c, id)?)?;
     let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
     v["allocations"] = json!(allocations);
     v["placement"] = serde_json::to_value(super::placement::explain_on(c, facts, settings, &id.hex())?)?;
+    enrich_run(c, live, &mut v)?;
     Ok(v)
+}
+
+/// Add a live remote binding's `live: {state, prompt, seen}` (B6, r1-S1) and
+/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
+fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Result<()> {
+    let current = v["current"].as_u64();
+    let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
+    let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
+    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
+    let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
+    if binding.get("state").and_then(Value::as_str) == Some("released") {
+        return Ok(());
+    }
+    let Some(bid) = binding.get("binding").and_then(Value::as_str).and_then(|s| crate::execution::ids::BindingId::parse(s).ok()) else {
+        return Ok(());
+    };
+    let generation = binding.get("generation").and_then(Value::as_u64).unwrap_or(1) as u32;
+    if let Some((delivery, state)) = super::bindings::blocking(c, bid, generation)? {
+        binding.insert("blocked_by".into(), json!({ "delivery": delivery, "state": state }));
+    }
+    if v["status"].as_str() != Some("ended")
+        && let Some(agent) = super::live::agent(c, bid)?
+        && agent.live()
+    {
+        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
+            && let Some((w_obs, last_seen)) = c
+                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            && w_obs == "unreachable"
+        {
+            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
+        }
+        v["live"] = match live.get(bid) {
+            Some(view) => view.live_json(seen),
+            None => json!({ "state": null, "prompt": null, "seen": seen }),
+        };
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -414,12 +456,20 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
     let docket = q.docket.as_deref().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty());
     let project = q.project.as_deref().filter(|p| !p.trim().is_empty()).map(project_key);
     let worker = q.worker.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    let live = shared.lock().live.clone();
     let res = read(&shared, |c| {
         let worker = match &worker {
             Some(w) => Some(crate::control::enroll::worker_named(c, w)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no worker {w}.")))?.hex()),
             None => None,
         };
-        list(c, &Filter { docket: docket.clone(), project: project.clone(), worker }, status, limit, after)
+        let (runs, next) = list(c, &Filter { docket: docket.clone(), project: project.clone(), worker }, status, limit, after)?;
+        let mut out = Vec::with_capacity(runs.len());
+        for r in runs {
+            let mut v = serde_json::to_value(r)?;
+            enrich_run(c, &live, &mut v)?;
+            out.push(v);
+        }
+        Ok((out, next))
     });
     match res {
         Ok((runs, next)) => {

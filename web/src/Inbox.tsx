@@ -1392,6 +1392,7 @@ export function InboxView() {
                       It's on {macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? "")}: answer it there.
                     </span>
                   );
+                if (Array.isArray(a.actions) && a.actions.length === 0) return null;
                 const p = promptOf(a);
                 if (!p) return <span className="inbox-stale-note att-run-there">Wheelhouse can't tell which prompt this is: answer it in Rex.</span>;
                 return <PromptCard key={`${p.binding}:${p.generation}`} p={p} row />;

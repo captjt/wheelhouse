@@ -143,6 +143,7 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
             push(5, "word", format!("Closed on your word: {why}"));
         }
     }
+    out.extend(remote_prompts(core, states).into_iter().map(|v| (0, v)));
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
     out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
     // wh doctor's bad fleet lines that need an owner (§23.3, §24.2): a
@@ -155,6 +156,127 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     }
     out.sort_by_key(|(r, _)| *r);
     out.into_iter().map(|(_, v)| v).collect()
+}
+
+fn last_heard(at: Option<&str>) -> String {
+    let Some(at) = at.filter(|s| !s.is_empty()) else {
+        return "last heard unknown".into();
+    };
+    let secs = crate::time::parse(at).map(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds().max(0));
+    match secs {
+        Some(s) if s < 60 => format!("last heard {s}s ago"),
+        Some(s) if s < 3600 => format!("last heard {}m ago", s / 60),
+        Some(s) if s < 86400 => format!("last heard {}h ago", s / 3600),
+        Some(s) => format!("last heard {}d ago", s / 86400),
+        None => format!("last heard {at}"),
+    }
+}
+
+/// A remote binding waiting on a permission prompt or blocked without an
+/// answerable prompt (`control::live`, M2 Line 1, r1-S1, r1-S4, r1-N6):
+/// one attention item per binding. Unreachable workers and unanswerable
+/// blocked panes show without actions.
+fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
+    use crate::execution::binding::BindingState;
+    use crate::execution::state::AttemptPhase;
+    use rusqlite::OptionalExtension;
+    let c = core.store.conn();
+    let mut views = core.live.all();
+    views.sort_by_key(|(b, _)| *b);
+    let mut out = Vec::new();
+    for (binding, view) in views {
+        let blocked = view.state.as_deref() == Some("blocked");
+        if view.prompt.is_none() && !blocked {
+            continue;
+        }
+        let Some(agent) = crate::control::live::agent(c, binding).ok().flatten() else { continue };
+        if !matches!(agent.phase, AttemptPhase::Running | AttemptPhase::Waiting) {
+            continue;
+        }
+        let Some(run) = crate::control::store::run(c, agent.run).ok().flatten() else { continue };
+        if run.current_n != Some(agent.attempt.n) {
+            continue;
+        }
+        let Some(row) = crate::control::store::binding(c, binding).ok().flatten() else { continue };
+        if row.state == BindingState::Released {
+            continue;
+        }
+        let Some(w) = crate::control::store::worker(c, agent.worker).ok().flatten() else { continue };
+        if !matches!(w.state.as_str(), "active" | "draining") {
+            continue;
+        }
+        let Some(st) = states.iter().find(|s| s.id == agent.docket) else { continue };
+        let w_obs: Option<(String, Option<String>)> =
+            c.query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+        let a_obs: Option<(String, Option<String>)> = c
+            .query_row("SELECT obs_quality, obs_at FROM exec_attempts WHERE run_id = ?1 AND n = ?2", rusqlite::params![agent.run.hex(), agent.attempt.n], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        let unreachable = w_obs.as_ref().is_some_and(|(q, _)| q == "unreachable") || a_obs.as_ref().is_some_and(|(q, _)| q == "unreachable");
+        let heard_at = w_obs.as_ref().and_then(|(_, at)| at.as_deref()).or_else(|| a_obs.as_ref().and_then(|(_, at)| at.as_deref()));
+        let alias = run.alias();
+        let answerable_prompt = view.prompt.filter(|_| crate::approve::answers(&agent.app));
+        if let Some(p) = answerable_prompt {
+            let (text, actions) = if unreachable {
+                let heard = last_heard(heard_at);
+                let t = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(words) => format!("{alias} on {} ({heard}) asks: {words}", agent.worker_label),
+                    None => format!("{alias} on {} ({heard}) asks for permission", agent.worker_label),
+                };
+                (t, json!([]))
+            } else {
+                let t = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(words) => format!("{alias} on {} asks: {words}", agent.worker_label),
+                    None => format!("{alias} on {} asks for permission", agent.worker_label),
+                };
+                (t, json!(["approve", "deny"]))
+            };
+            out.push(json!({
+                "kind": "prompt",
+                "docket": agent.docket,
+                "title": st.title,
+                "run": agent.run.hex(),
+                "alias": alias,
+                "binding": binding.hex(),
+                "generation": agent.generation,
+                "worker": agent.worker_label,
+                "prompt": {
+                    "record": p.record,
+                    "updated_at": p.updated_at,
+                    "kind": p.kind,
+                    "words": p.words,
+                    "digest": p.digest.as_str(),
+                },
+                "text": text,
+                "at": p.updated_at,
+                "actions": actions,
+            }));
+        } else if blocked {
+            let text = if unreachable {
+                format!("{alias} on {} ({}) is waiting: answer it in its pane", agent.worker_label, last_heard(heard_at))
+            } else {
+                format!("{alias} on {} is waiting: answer it in its pane", agent.worker_label)
+            };
+            out.push(json!({
+                "kind": "prompt",
+                "docket": agent.docket,
+                "title": st.title,
+                "run": agent.run.hex(),
+                "alias": alias,
+                "binding": binding.hex(),
+                "generation": agent.generation,
+                "worker": agent.worker_label,
+                "prompt": Value::Null,
+                "text": text,
+                "at": view.hook_at,
+                "actions": [],
+            }));
+        }
+    }
+    out
 }
 
 /// A quarantined attempt waits on its owner (docs/fleet-v2.md §4.6, V8):

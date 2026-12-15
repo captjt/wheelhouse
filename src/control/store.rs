@@ -362,6 +362,9 @@ pub const M3_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "revision INTEGER NOT NULL DEFAULT 1"),
     // Events at or below it were dropped (§21.6).
     ("exec_cursors", "floor INTEGER NOT NULL DEFAULT 0"),
+    // r1-N1/S3: delivery text (or serialized answer metadata) and Line 3 note state, kept transactionally.
+    ("exec_deliveries", "text TEXT"),
+    ("exec_deliveries", "noted TEXT"),
 ];
 
 /// M3's tables and indexes (§18.12, §19.5, §21.7), each made only if it

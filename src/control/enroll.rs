@@ -1045,6 +1045,13 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 // basic host once its attempts have ended (M2-B r1, S2).
                 if cmd.action == WorkerAction::Revoke {
                     core.link.foreign_changed.notify_one();
+                    let cleared = core.live.clear_worker(worker);
+                    if !cleared.is_empty() {
+                        core.live_changed_for(&cleared);
+                        for d in cleared {
+                            let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+                        }
+                    }
                 }
                 drop(core);
                 if cmd.action == WorkerAction::Revoke {

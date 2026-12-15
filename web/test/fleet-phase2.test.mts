@@ -11,10 +11,17 @@ import {
   blockedBy,
   deliveredFrom,
   deliveryState,
+  pickRemoteAgent,
   promptOf,
   promptWords,
   readDelivery,
   remoteAgents,
+  remoteBlockOf,
+  remoteInspectorWords,
+  remoteLiveIcon,
+  remoteNowWords,
+  remoteOptionLabel,
+  remotePromptAsk,
   remoteSendBody,
   resolveDelivery,
   sendAnswer,
@@ -378,7 +385,7 @@ test("a docket's remote agents: only a live run bound on a worker that isn't thi
   const bound = { worker: MBP.worker, binding: { binding: AGENT.binding, generation: 2, state: "live", block: "block:1" } };
   const workers = [{ worker: MBP.worker, kind: "host", label: "mbp" }, { worker: "e".repeat(32), kind: "embedded", label: "this-mac" }];
   assert.deepEqual(remoteAgents([run({}, bound)], workers), [
-    { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", alias: "S-61/r1", binding: AGENT.binding, generation: 2, worker: "mbp", ready: true, why: null },
+    { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", alias: "S-61/r1", binding: AGENT.binding, generation: 2, worker: "mbp", block: "block:1", ready: true, why: null },
   ]);
   assert.deepEqual(remoteAgents([run({}, { ...bound, worker: "e".repeat(32) })], workers), [], "this hub's own worker: the docket's own path");
   assert.deepEqual(remoteAgents([run({}, bound)], null), [], "workers not read yet: never taken for remote");
@@ -418,4 +425,273 @@ test("the block's words add only what its headline doesn't say", async () => {
   assert.equal(blockWords({ kind: "unclear", words: "The hub didn't answer in 30 s. It may have gone in: look at the pane.", binding: AGENT.binding, delivery: NONCE }), "Why: The hub didn't answer in 30 s.");
   assert.equal(blockWords({ kind: "unclear", words: "Something else.", binding: AGENT.binding, delivery: NONCE }), "Something else.");
   assert.equal(blockWords({ kind: "blocked", words: `The last message to S-61/r1 (${BLOCKER}) may have gone in. …`, binding: AGENT.binding, delivery: BLOCKER }), "Nothing was sent just now: that one comes first.");
+});
+
+// ---- M2-finish: structured T11 block, control::live state/prompt, and remote agent picker ----
+
+test("T11's block reads structured delivery and binding first, falling back to word parsing for old hubs", () => {
+  const OTHER_BINDING = "9".repeat(32);
+  // Structured 502 from send (does not depend on nonce or words).
+  assert.deepEqual(
+    deliveredFrom(got(502, { error: "Lost reply. It may have gone in.", delivery: BLOCKER, binding: OTHER_BINDING }), AGENT, NONCE),
+    { kind: "unclear", words: "Lost reply. It may have gone in.", binding: OTHER_BINDING, delivery: BLOCKER },
+  );
+  // Structured 409 from send (even if words carry no 32-hex ID).
+  assert.deepEqual(
+    deliveredFrom(got(409, { error: "Resolve the earlier message first.", delivery: BLOCKER, binding: OTHER_BINDING }), AGENT, NONCE),
+    { kind: "blocked", words: "Resolve the earlier message first.", binding: OTHER_BINDING, delivery: BLOCKER },
+  );
+  // Structured 409 ApiError from deliver_in.
+  assert.deepEqual(
+    deliveredFrom(
+      got(409, { error: { code: "invalid_state", message: "Earlier message pending.", delivery: BLOCKER, binding: OTHER_BINDING } }),
+      AGENT,
+      NONCE,
+    ),
+    { kind: "blocked", words: "Earlier message pending.", binding: OTHER_BINDING, delivery: BLOCKER },
+  );
+  // Old-hub fallback: no structured delivery, ID parsed from words.
+  const legacy = `The last message to S-61/r1 (${BLOCKER}) may have gone in. Look at its pane.`;
+  assert.deepEqual(deliveredFrom(got(409, { error: legacy }), AGENT, NONCE), {
+    kind: "blocked",
+    words: legacy,
+    binding: AGENT.binding,
+    delivery: BLOCKER,
+  });
+});
+
+test("remoteAgents carries control::live state, prompt, and binding.blocked_by for the Chat and inspector", () => {
+  const workers = [{ worker: MBP.worker, kind: "host", label: "mbp" }];
+  const runWithLive: RunState = {
+    run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+    alias: "S-61/r1",
+    docket: "S-61",
+    role: { kind: "agent" },
+    desired: "run",
+    status: "running",
+    revision: 4,
+    current: 1,
+    created_at: "",
+    updated_at: "",
+    live: { state: "working", prompt: null },
+    attempts: [
+      {
+        attempt: { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", n: 1 },
+        alias: "S-61/r1.1",
+        worker: MBP.worker,
+        worker_label: "mbp",
+        phase: "running",
+        observation: { quality: "current", age_ms: 0 },
+        revision: 4,
+        created_at: "",
+        binding: {
+          binding: AGENT.binding,
+          generation: 1,
+          state: "live",
+          block: "block:1",
+          blocked_by: { delivery: BLOCKER, state: "uncertain" },
+        },
+      },
+    ],
+  };
+  const [ra] = remoteAgents([runWithLive], workers);
+  assert.equal(ra.liveState, "working");
+  assert.equal(ra.prompt, null);
+  assert.deepEqual(ra.blockedBy, { delivery: BLOCKER, state: "uncertain" });
+  assert.equal(remoteLiveIcon(ra), "working");
+  assert.equal(remoteInspectorWords(ra), "Working on mbp");
+  assert.match(remoteNowWords(ra), /S-61\/r1 on mbp is working/);
+  assert.deepEqual(remoteBlockOf(ra), {
+    binding: AGENT.binding,
+    delivery: BLOCKER,
+    alias: "S-61/r1",
+    worker: "mbp",
+    words: "It may have gone in.",
+  });
+
+  // Idle state.
+  const [idle] = remoteAgents([{ ...runWithLive, live: { state: "idle", prompt: null } }], workers);
+  assert.equal(remoteLiveIcon(idle), "idle");
+  assert.equal(remoteInspectorWords(idle), "Idle on mbp");
+  assert.match(remoteNowWords(idle), /S-61\/r1 on mbp is idle/);
+
+  // Blocked with a live permission prompt.
+  const [blocked] = remoteAgents([{ ...runWithLive, live: { state: "blocked", prompt: ITEM.prompt } }], workers);
+  assert.equal(remoteLiveIcon(blocked), "blocked");
+  assert.equal(remoteInspectorWords(blocked), "Waiting on mbp");
+  assert.match(remoteNowWords(blocked), /waiting on a permission prompt/);
+  const ask = remotePromptAsk("S-61", blocked);
+  assert.equal(ask?.prompt.digest, ITEM.prompt.digest);
+  assert.equal(ask?.binding, AGENT.binding);
+});
+
+test("several remote agents on one docket: picker chooses the selected binding or falls back to the first ready one", () => {
+  const a1 = { run: "r1", alias: "S-61/r1", binding: "a".repeat(32), generation: 1, worker: "mbp", ready: false, why: "starting", liveState: null };
+  const a2 = { run: "r2", alias: "S-61/r2", binding: "b".repeat(32), generation: 1, worker: "mini", ready: true, why: null, liveState: "idle" };
+  const a3 = { run: "r3", alias: "S-61/r3", binding: "c".repeat(32), generation: 1, worker: "air", ready: true, why: null, liveState: "working" };
+  assert.equal(pickRemoteAgent([a1, a2, a3], null)?.binding, a2.binding, "default is first ready one");
+  assert.equal(pickRemoteAgent([a1, a2, a3], a3.binding)?.binding, a3.binding, "chosen binding wins");
+  assert.equal(pickRemoteAgent([a1, a2, a3], a1.binding)?.binding, a1.binding, "explicitly chosen unready one stays selected");
+  assert.equal(pickRemoteAgent([a1, a2, a3], "d".repeat(32))?.binding, a2.binding, "missing binding falls back to first ready");
+  assert.equal(remoteOptionLabel(a1), "S-61/r1 · mbp · not ready");
+  assert.equal(remoteOptionLabel(a2), "S-61/r2 · mini · idle");
+  assert.equal(remoteOptionLabel(a3), "S-61/r3 · air · working");
+});
+
+// ---- Round 2 (r1-S1, r1-S4, r1-S5, r1-N3, r1-N4, r1-N5) ----
+
+test("r1-S1 & r1-S4: unreachable worker prefers observation and hides actions; blocked wording follows kind", () => {
+  const workers = [{ worker: MBP.worker, kind: "host", label: "mbp" }];
+  const since = "2026-12-14T19:00:00Z";
+  const baseRun: RunState = {
+    run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+    alias: "S-61/r1",
+    docket: "S-61",
+    role: { kind: "agent" },
+    desired: "run",
+    status: "running",
+    revision: 4,
+    current: 1,
+    created_at: "",
+    updated_at: "",
+    live: { state: "blocked", prompt: ITEM.prompt, seen: { quality: "unreachable", since } },
+    attempts: [
+      {
+        attempt: { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", n: 1 },
+        alias: "S-61/r1.1",
+        worker: MBP.worker,
+        worker_label: "mbp",
+        phase: "running",
+        observation: { quality: "unreachable", since },
+        revision: 4,
+        created_at: "",
+        binding: { binding: AGENT.binding, generation: 1, state: "live", block: "block:1" },
+      },
+    ],
+  };
+  const [unreach] = remoteAgents([baseRun], workers);
+  assert.equal(unreach.ready, false, "unreachable remote agent is not ready");
+  assert.match(remoteNowWords(unreach), /^Not heard from mbp/);
+  assert.match(remoteInspectorWords(unreach), /^Not heard from mbp/);
+  assert.equal(remotePromptAsk("S-61", unreach), null, "unreachable remote agent offers no prompt actions");
+  assert.equal(promptOf({ ...ITEM, actions: [] }), null, "attention item with empty actions offers no prompt actions");
+
+  // S4: Chat line worded by kind (question vs blocked without prompt vs permission).
+  const [question] = remoteAgents(
+    [{ ...baseRun, live: { state: "blocked", prompt: { ...ITEM.prompt, kind: "question" } }, attempts: [{ ...baseRun.attempts![0], observation: { quality: "current", age_ms: 0 } }] }],
+    workers,
+  );
+  assert.match(remoteNowWords(question), /has a question: answer it in its pane/);
+
+  const [noPrompt] = remoteAgents(
+    [{ ...baseRun, live: { state: "blocked", prompt: null }, attempts: [{ ...baseRun.attempts![0], observation: { quality: "current", age_ms: 0 } }] }],
+    workers,
+  );
+  assert.equal(remoteNowWords(noPrompt), "S-61/r1 on mbp is waiting: answer it in its pane");
+});
+
+test("r1-S5: shouldReloadRemote ignores unrelated events and reloads on this docket or its runs", async () => {
+  const { shouldReloadRemote } = await import("../src/bindings.ts");
+  const { emptyChange } = await import("../src/follow.ts");
+  const runIds = new Set(["r1", "r2"]);
+
+  assert.equal(shouldReloadRemote({ ...emptyChange(), live: true }, "S-61", runIds), false, "unscoped live event does not fan out");
+  assert.equal(shouldReloadRemote({ ...emptyChange(), dockets: new Set(["S-99"]) }, "S-61", runIds), false, "other docket ignored");
+  assert.equal(
+    shouldReloadRemote({ ...emptyChange(), runs: new Map([["r9", { docket: "S-99", revision: 2 }]]) }, "S-61", runIds),
+    false,
+    "other run ignored",
+  );
+  assert.equal(shouldReloadRemote({ ...emptyChange(), changesSeq: 42 }, "S-61", runIds), false, "global changes seq does not fan out");
+  assert.equal(shouldReloadRemote({ ...emptyChange(), dockets: new Set(["S-61"]) }, "S-61", runIds), true, "docket-scoped live or docket event reloads");
+  assert.equal(shouldReloadRemote({ ...emptyChange(), runs: new Map([["r2", { docket: "S-61", revision: 3 }]]) }, "S-61", runIds), true, "run event for this docket reloads");
+  assert.equal(shouldReloadRemote({ ...emptyChange(), all: true }, "S-61", runIds), true, "reconnect reloads");
+  assert.equal(shouldReloadRemote({ ...emptyChange(), refresh: true }, "S-61", runIds), true, "manual refresh reloads");
+});
+
+test("r1-N3: mostUrgentRemoteAgent ranks blocked over working over idle; remoteForAgent matches by binding or block", async () => {
+  const { mostUrgentRemoteAgent, remoteForAgent } = await import("../src/bindings.ts");
+  const idle = { run: "r1", alias: "S-61/r1", binding: "a".repeat(32), generation: 1, worker: "mbp", block: "block:1", ready: true, why: null, liveState: "idle" };
+  const working = { run: "r2", alias: "S-61/r2", binding: "b".repeat(32), generation: 1, worker: "mbp", block: "block:2", ready: true, why: null, liveState: "working" };
+  const blocked = { run: "r3", alias: "S-61/r3", binding: "c".repeat(32), generation: 1, worker: "mbp", block: "block:3", ready: true, why: null, liveState: "blocked" };
+
+  assert.equal(mostUrgentRemoteAgent([idle, working])?.binding, working.binding, "working beats idle");
+  assert.equal(mostUrgentRemoteAgent([idle, working, blocked])?.binding, blocked.binding, "blocked beats working and idle");
+
+  // Two agents on the same worker ("mbp"): match by exact block or binding, never by worker label alone.
+  assert.equal(remoteForAgent({ host: "worker:mbp", block: "block:2", live: null }, [idle, working])?.binding, working.binding);
+  assert.equal(remoteForAgent({ host: "worker:mbp", block: idle.binding, live: null }, [working, idle])?.binding, idle.binding);
+  assert.equal(remoteForAgent({ host: "worker:mbp", block: "block:999", live: null }, [idle, working]), undefined, "never guesses by worker label");
+});
+
+test("r1-N4: resolveChatTarget tests local: and remote: keys and never silently falls back to local when picked remote disappears", async () => {
+  const { resolveChatTarget } = await import("../src/bindings.ts");
+  const local = [{ block: "block:local-1" }, { block: "block:local-2" }];
+  const r1 = { run: "r1", alias: "S-61/r1", binding: "a".repeat(32), generation: 1, worker: "mbp", ready: true, why: null, liveState: "idle" };
+  const r2 = { run: "r2", alias: "S-61/r2", binding: "b".repeat(32), generation: 1, worker: "mini", ready: true, why: null, liveState: "working" };
+
+  assert.deepEqual(resolveChatTarget(local, [r1], null), { kind: "local", agent: local[0], key: "local:block:local-1" });
+  assert.deepEqual(resolveChatTarget(local, [r1, r2], "local:block:local-2"), { kind: "local", agent: local[1], key: "local:block:local-2" });
+  assert.deepEqual(resolveChatTarget(local, [r1, r2], `remote:${r2.binding}`), { kind: "remote", agent: r2, key: `remote:${r2.binding}` });
+  // Picked remote binding went away while local agents are still live -> must return "gone", never fall back to local[0]!
+  assert.deepEqual(resolveChatTarget(local, [r1], `remote:${r2.binding}`), { kind: "gone", key: `remote:${r2.binding}`, was: "remote" });
+  // Picked local agent went away while remote agents are still live -> "gone", never silently switches.
+  assert.deepEqual(resolveChatTarget([local[0]], [r1], "local:block:local-2"), { kind: "gone", key: "local:block:local-2", was: "local" });
+  assert.deepEqual(resolveChatTarget([], [r1, r2], null), { kind: "remote", agent: r1, key: `remote:${r1.binding}` });
+});
+
+test("r1-N5: runDetailPrompts shows actions only when reachable and answerable (same rule as S1 and S4)", async () => {
+  const { runDetailPrompts } = await import("../src/bindings.ts");
+  const baseRun: RunState = {
+    run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+    alias: "S-61/r1",
+    docket: "S-61",
+    role: { kind: "agent" },
+    desired: "run",
+    status: "running",
+    revision: 4,
+    current: 1,
+    created_at: "",
+    updated_at: "",
+    live: { state: "blocked", prompt: ITEM.prompt, seen: { quality: "current", age_ms: 0 } },
+    attempts: [
+      {
+        attempt: { run: "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c", n: 1 },
+        alias: "S-61/r1.1",
+        worker: MBP.worker,
+        worker_label: "mbp",
+        phase: "running",
+        observation: { quality: "current", age_ms: 0 },
+        revision: 4,
+        created_at: "",
+        binding: { binding: AGENT.binding, generation: 1, state: "live", block: "block:1" },
+      },
+    ],
+  };
+
+  // Reachable + answerable prompt -> answerable PromptAsk.
+  const ok = runDetailPrompts(baseRun, []);
+  assert.equal(ok.asks.length, 1);
+  assert.equal(ok.notices.length, 0);
+
+  // Unreachable worker -> read-only notice, no answerable PromptAsk.
+  const unreach = runDetailPrompts(
+    { ...baseRun, live: { ...baseRun.live!, seen: { quality: "unreachable", since: "2026-12-14T19:00:00Z" } } },
+    [],
+  );
+  assert.equal(unreach.asks.length, 0);
+  assert.equal(unreach.notices.length, 1);
+  assert.match(unreach.notices[0], /Not heard from mbp/);
+
+  // Blocked without answerable prompt (S4) -> read-only notice, no answerable PromptAsk.
+  const noPrompt = runDetailPrompts({ ...baseRun, live: { state: "blocked", prompt: null, seen: { quality: "current", age_ms: 0 } } }, []);
+  assert.equal(noPrompt.asks.length, 0);
+  assert.equal(noPrompt.notices.length, 1);
+  assert.match(noPrompt.notices[0], /answer it in its pane/);
+
+  // Attention item with actions: [] overrides fallback -> read-only notice, no actions.
+  const attNoAct = runDetailPrompts(baseRun, [{ ...ITEM, run: baseRun.run, binding: AGENT.binding, actions: [], text: "S-61/r1 on mbp asks: Bash: ls · last heard 2m ago" }]);
+  assert.equal(attNoAct.asks.length, 0);
+  assert.equal(attNoAct.notices.length, 1);
+  assert.match(attNoAct.notices[0], /last heard 2m ago/);
 });

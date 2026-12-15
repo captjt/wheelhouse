@@ -1322,6 +1322,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     };
     core.runs.outbox.notify_waiters();
     core.runs.wake();
+    apply_inventory_live(&mut core, who.worker, &r.inventory);
     core.live_changed();
     // The host follower looks again: the Rex this worker drives is its
     // worker's, never followed here as a basic host (§11; M2-B r1, S2).
@@ -1685,6 +1686,29 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     Ok((key, who.control, h.session, bytes))
 }
 
+/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`) into
+/// `control::live`, and notify clients: a `docket` event whenever a prompt
+/// appears, changes or clears, and `live_changed` for any state move.
+fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
+    match core.live.apply_inventory(core.store.conn(), worker, inv) {
+        Ok(moved) => {
+            let mut live_dockets = moved.state_dockets;
+            for d in &moved.prompt_dockets {
+                if !live_dockets.contains(d) {
+                    live_dockets.push(d.clone());
+                }
+            }
+            if !live_dockets.is_empty() {
+                core.live_changed_for(&live_dockets);
+            }
+            for d in moved.prompt_dockets {
+                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
+        }
+        Err(e) => say!("workers: applying live pane inventory for {}: {e:#}", worker.short()),
+    }
+}
+
 /// What an exchange brings, under the hub lock in one commit: commands
 /// acknowledged, events admitted with what's held, the inventory. Returns
 /// the acks, the holes to fill, and whether a snapshot is wanted.
@@ -1706,10 +1730,14 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }
-    let inv_rev: i64 = core.store.write(|tx| {
+    let (inv_rev, reconnected_dockets): (i64, Vec<String>) = core.store.write(|tx| {
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1", params![w.hex(), at, req.ack_commands as i64])?;
+        let dockets: Vec<String> = {
+            let mut st = c.prepare("SELECT DISTINCT r.docket FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id WHERE a.worker_id = ?1 AND a.phase <> 'ended' AND a.obs_quality = 'unreachable'")?;
+            st.query_map([w.hex()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
         // Seen again: its attempts are current (§10.8's freshness), and so
         // is the worker, written only on the transition (§18.12).
         c.execute(
@@ -1717,8 +1745,14 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
             params![w.hex(), at],
         )?;
         c.execute("UPDATE exec_workers SET obs_quality = 'current', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'current'", params![w.hex(), at])?;
-        Ok(c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?)
+        Ok((c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?, dockets))
     })?;
+    if !reconnected_dockets.is_empty() {
+        core.live_changed_for(&reconnected_dockets);
+        for d in &reconnected_dockets {
+            let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+        }
+    }
     lock(&links.0.unreachable).remove(&w);
     // The inventory: a snapshot, or a delta on the last revision taken (§10.4 step 4).
     let mut snapshot_wanted = false;
@@ -1731,6 +1765,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                     Ok(())
                 })?;
                 links.took_inventory(w, inv);
+                apply_inventory_live(&mut core, w, inv);
             }
         }
     }
@@ -1958,17 +1993,25 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
             continue;
         }
         let at = crate::time::now_ms();
-        let n = core.store.write(|tx| {
+        let (n, dockets): (usize, Vec<String>) = core.store.write(|tx| {
             let c = tx.conn();
+            let dockets: Vec<String> = {
+                let mut st = c.prepare("SELECT DISTINCT r.docket FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id WHERE a.worker_id = ?1 AND a.phase <> 'ended'")?;
+                st.query_map([w.hex()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
             c.execute("UPDATE exec_workers SET obs_quality = 'unreachable', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'unreachable'", params![w.hex(), at])?;
-            Ok(c.execute(
+            let n = c.execute(
                 "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_reason = 'unreachable', obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality <> 'unreachable'",
                 params![w.hex(), at],
-            )?)
+            )?;
+            Ok((n, dockets))
         })?;
         say!("workers: {} hasn't exchanged for {} s: its {n} live attempt(s) are unreachable", w.short(), stale.as_secs());
-        if n > 0 {
-            core.live_changed();
+        if n > 0 || !dockets.is_empty() {
+            core.live_changed_for(&dockets);
+            for d in dockets {
+                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
         }
     }
     Ok(out)

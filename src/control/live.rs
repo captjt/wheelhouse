@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use super::store as cs;
 use crate::execution::ids::{AttemptRef, BindingId, RunId, WorkerId};
 use crate::execution::state::AttemptPhase;
+use crate::execution::wire::{Coverage, Inventory, PromptSeen};
 use crate::hub::{Signer, Who};
 use crate::store::Tx;
 
@@ -142,10 +143,69 @@ pub struct View {
     pub turn_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_at: Option<String>,
-    /// The run's prompt, until the agent's first prompt shows it: A11
-    /// noted it already, so that prompt isn't noted twice.
+    /// The permission prompt waiting in the pane now, from the worker's inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSeen>,
+    /// The worker that holds this binding (for clearing on revoke or complete inventory).
+    #[serde(skip)]
+    worker_id: Option<WorkerId>,
+    /// The run's prompt, until the agent's first prompt hook reports it:
+    /// already noted on the record by A11, so not noted twice.
     #[serde(skip)]
     pending_prompt: Option<String>,
+}
+
+impl View {
+    /// `GET /api/v1/runs/{run}`'s `live: {state, prompt, seen}` object.
+    pub fn live_json(&self, seen: Value) -> Value {
+        json!({ "state": self.state, "prompt": self.prompt, "seen": seen })
+    }
+}
+
+const PROMPT_RECORD_MAX: usize = 256;
+const PROMPT_TIME_MAX: usize = 64;
+const PROMPT_WORDS_MAX: usize = 4096;
+
+/// Verify a worker-reported permission prompt before the hub ever displays it
+/// (r1-S2): plain characters only, bounded lengths, permission kind, and exact
+/// digest match (`approve::prompt_digest`) over `(record, updated_at, words)`.
+fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
+    if p.kind != "permission" {
+        return None;
+    }
+    if p.record.len() > PROMPT_RECORD_MAX || p.updated_at.is_empty() || p.updated_at.len() > PROMPT_TIME_MAX {
+        return None;
+    }
+    if !crate::approve::plain(Some(&p.record)) || !crate::approve::plain(Some(&p.updated_at)) {
+        return None;
+    }
+    if let Some(w) = &p.words
+        && (w.len() > PROMPT_WORDS_MAX || !crate::approve::plain(Some(w)))
+    {
+        return None;
+    }
+    let wordless = crate::approve::wordless(p.words.as_deref());
+    if wordless {
+        p.words = None;
+    }
+    let words_hash = p.words.as_deref().map(crate::approve::prompt_sha256);
+    if words_hash.is_none() && p.record.is_empty() {
+        return None;
+    }
+    let expected = crate::approve::prompt_digest(&p.record, &p.updated_at, words_hash.as_deref());
+    if p.digest != expected {
+        return None;
+    }
+    Some(p)
+}
+
+/// What changed when a worker's inventory updated [`Bindings`].
+#[derive(Clone, Debug, Default)]
+pub struct InventoryLive {
+    /// Dockets whose waiting permission prompt (or blocked state) appeared, changed or cleared.
+    pub prompt_dockets: Vec<String>,
+    /// Dockets whose live state changed (r1-S5: scoped `live` event).
+    pub state_dockets: Vec<String>,
 }
 
 /// `control::live::Bindings`: one [`View`] per remote binding, for this
@@ -173,17 +233,110 @@ impl Bindings {
         self.with(|m| m.remove(&b));
     }
 
+    /// Clear waiting prompts for every binding held by `worker` (e.g. on revoke),
+    /// returning the dockets whose prompt cleared.
+    pub fn clear_worker(&self, worker: WorkerId) -> Vec<String> {
+        let mut dockets = Vec::new();
+        self.with(|m| {
+            for v in m.values_mut() {
+                if v.worker_id == Some(worker) && v.prompt.take().is_some() {
+                    if v.state.as_deref() == Some("blocked") {
+                        v.state = None;
+                    }
+                    if !dockets.contains(&v.docket) {
+                        dockets.push(v.docket.clone());
+                    }
+                }
+            }
+        });
+        dockets
+    }
+
+    /// Update views from `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`),
+    /// returning the dockets whose prompt appeared, changed or cleared.
+    pub fn apply_inventory(&self, c: &Connection, worker: WorkerId, inv: &Inventory) -> Result<InventoryLive> {
+        use std::collections::HashSet;
+        let mut out = InventoryLive::default();
+        let mut seen = HashSet::new();
+        let mut updates = Vec::new();
+        for rt in &inv.runtimes {
+            for p in &rt.panes {
+                let Some((bid, _gen)) = p.binding else { continue };
+                seen.insert(bid);
+                let Some(a) = agent(c, bid)? else { continue };
+                if a.worker != worker || !a.live() {
+                    continue;
+                }
+                let prompt = if crate::approve::answers(&a.app) { p.prompt.clone().and_then(valid_prompt) } else { None };
+                updates.push((a, p.state.clone(), prompt));
+            }
+        }
+        let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete));
+        self.with(|m| {
+            for (a, state, prompt) in updates {
+                let v = m.entry(a.binding).or_insert_with(|| View {
+                    docket: a.docket.clone(),
+                    block: a.block.clone(),
+                    worker: a.worker_label.clone(),
+                    worker_id: Some(a.worker),
+                    session: a.session.clone(),
+                    pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
+                    ..View::default()
+                });
+                v.worker_id = Some(a.worker);
+                let old_prompt = v.prompt.clone();
+                let old_state = v.state.clone();
+                v.prompt = prompt;
+                if let Some(st) = state {
+                    v.state = Some(st);
+                } else if v.state.as_deref() == Some("blocked") && v.prompt.is_none() {
+                    v.state = None;
+                }
+                let was_blocked = old_state.as_deref() == Some("blocked");
+                let now_blocked = v.state.as_deref() == Some("blocked");
+                if (v.prompt != old_prompt || was_blocked != now_blocked) && !out.prompt_dockets.contains(&a.docket) {
+                    out.prompt_dockets.push(a.docket.clone());
+                }
+                if v.state != old_state && !out.state_dockets.contains(&a.docket) {
+                    out.state_dockets.push(a.docket.clone());
+                }
+            }
+            if complete {
+                for (bid, v) in m.iter_mut() {
+                    if v.worker_id == Some(worker) && !seen.contains(bid) {
+                        let had_prompt = v.prompt.take().is_some();
+                        let was_blocked = v.state.as_deref() == Some("blocked");
+                        if had_prompt || was_blocked {
+                            if was_blocked {
+                                v.state = None;
+                            }
+                            if !out.state_dockets.contains(&v.docket) {
+                                out.state_dockets.push(v.docket.clone());
+                            }
+                            if !out.prompt_dockets.contains(&v.docket) {
+                                out.prompt_dockets.push(v.docket.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(out)
+    }
+
     fn update<R>(&self, a: &Agent, f: impl FnOnce(&mut View) -> R) -> R {
         self.with(|m| {
             let v = m.entry(a.binding).or_insert_with(|| View {
                 docket: a.docket.clone(),
                 block: a.block.clone(),
                 worker: a.worker_label.clone(),
+                worker_id: Some(a.worker),
                 session: a.session.clone(),
                 // A fresh agent's first prompt is the run's.
                 pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
                 ..View::default()
             });
+            v.worker_id = Some(a.worker);
             v.hook_at = Some(crate::time::now_ms());
             f(v)
         })
@@ -266,7 +419,12 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             let entry = if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
                 put(tx, s, &agent, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?
             } else {
-                let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": null }))?;
+                let matched = match_delivery(tx.conn(), agent.binding, agent.generation, prompt)?;
+                if matched == DeliveryMatch::AlreadyNoted {
+                    return Ok(first);
+                }
+                let from = if matched == DeliveryMatch::NoteAsWheelhouse { json!("wheelhouse") } else { Value::Null };
+                let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": from }))?;
                 let untitled = tx.state(&agent.docket)?.is_some_and(|st| st.title_source == "pane");
                 if untitled && let Some(title) = crate::agents::title_from(prompt) {
                     put(tx, s, &agent, "set", &Who::Hub, None, json!({ "title": title, "title_source": "prompt" }))?;
@@ -303,6 +461,50 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
         }
         _ => Ok(None),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryMatch {
+    None,
+    NoteAsWheelhouse,
+    AlreadyNoted,
+}
+
+/// Match `prompt` against a recent Wheelhouse delivery for this binding
+/// (r1-N1, r1-N2): trims both ends, uses one digest, bounds matches to the
+/// delivery's time window, and updates `exec_deliveries.noted` inside the
+/// transaction so both arrival orders note it once and survive rollbacks.
+fn match_delivery(c: &Connection, b: BindingId, generation: u32, prompt: &str) -> Result<DeliveryMatch> {
+    let want = super::bindings::normalized_prompt_digest(prompt);
+    let now = time::OffsetDateTime::now_utc();
+    let window = super::bindings::DELIVERY_MATCH_WINDOW_SECS;
+    let mut st = c.prepare(
+        "SELECT delivery_id, text, noted, state, created_at, updated_at FROM exec_deliveries
+         WHERE binding_id = ?1 AND generation = ?2 AND kind IN ('message', 'instruction')
+           AND state IN ('queued', 'delivered') AND COALESCE(noted, '') NOT IN ('hook', 'both')
+         ORDER BY created_at ASC",
+    )?;
+    type Candidate = (String, Option<String>, Option<String>, String, String, String);
+    let rows: Vec<Candidate> =
+        st.query_map(params![b.hex(), generation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (delivery_id, text, noted, state, created_at, updated_at) in rows {
+        let ref_at = if state == "delivered" { &updated_at } else { &created_at };
+        let within = crate::time::parse(ref_at).is_some_and(|t| (now - t).whole_seconds().abs() <= window);
+        if !within {
+            continue;
+        }
+        let Some(text) = text else { continue };
+        if super::bindings::normalized_prompt_digest(&text) != want {
+            continue;
+        }
+        if noted.as_deref() == Some("delivered") {
+            c.execute("UPDATE exec_deliveries SET noted = 'both' WHERE delivery_id = ?1", [&delivery_id])?;
+            return Ok(DeliveryMatch::AlreadyNoted);
+        }
+        c.execute("UPDATE exec_deliveries SET noted = 'hook' WHERE delivery_id = ?1", [&delivery_id])?;
+        return Ok(DeliveryMatch::NoteAsWheelhouse);
+    }
+    Ok(DeliveryMatch::None)
 }
 
 /// The claim of the agent's first session, as `agent_tx::claim_in` writes

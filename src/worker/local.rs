@@ -56,7 +56,18 @@ pub struct ExecBody {
 /// `{"error": ApiError}`, with its status (§3.5).
 pub fn error(code: ErrorCode, message: &str) -> Response {
     let correlation = super::journal::random_id().short();
-    let e = ApiError { code, message: message.to_string(), retry: code.retry(), correlation, revision: None, run: None, docket: None, retry_after_ms: None };
+    let e = ApiError {
+        code,
+        message: message.to_string(),
+        retry: code.retry(),
+        correlation,
+        revision: None,
+        run: None,
+        docket: None,
+        retry_after_ms: None,
+        delivery: None,
+        binding: None,
+    };
     let status = StatusCode::from_u16(code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(json!({ "error": e }))).into_response()
 }
@@ -809,6 +820,8 @@ fn too_fast(ms: u64) -> Response {
         run: None,
         docket: None,
         retry_after_ms: Some(ms.max(100)),
+        delivery: None,
+        binding: None,
     };
     (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": e }))).into_response()
 }

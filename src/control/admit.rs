@@ -534,7 +534,7 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
         Err(e) => return Err(e),
     };
     crate::agents::adopt(core, &run.docket, &agent, prompt.as_deref());
-    core.live_changed();
+    core.live_changed_for(std::slice::from_ref(&run.docket));
     Ok(Ok(Started { docket: run.docket.clone(), alias: run.alias(), block, edge: (applied.attempt.phase == AttemptPhase::Running).then_some(step.edge) }))
 }
 
@@ -745,6 +745,28 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
         }
         Ok(out)
     })?;
+    if !out.taken.is_empty() {
+        let mut dockets = Vec::new();
+        let mut scoped = true;
+        for t in &out.taken {
+            if let Stream::Attempt { attempt } = t.stream {
+                if let Ok(Some(run)) = cs::run(core.store.conn(), attempt.run) {
+                    if !dockets.contains(&run.docket) {
+                        dockets.push(run.docket);
+                    }
+                } else {
+                    scoped = false;
+                }
+            } else {
+                scoped = false;
+            }
+        }
+        if scoped && !dockets.is_empty() {
+            core.live_changed_for(&dockets);
+        } else {
+            core.live_changed();
+        }
+    }
     Ok(out)
 }
 
@@ -807,7 +829,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 return Ok((Disposition::Admitted, None, entry));
             }
             if let EventBody::Delivered { delivery, disposition } = &body {
-                crate::control::bindings::delivered(tx, s, worker, *delivery, disposition)?;
+                crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
             }
             return Ok((Disposition::Admitted, None, None));
         }
@@ -1017,6 +1039,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         && matches!(step.to, AttemptPhase::Ended)
     {
         fx.release = Some(json!({ "reason": cs::word(&fx.end.as_ref().map_or(ReasonCode::Other, |e| e.reason)).replace('_', " "), "block": b.block }));
+        live.forget(b.binding_id);
     }
     if step.edge == Edge::A20a && matches!(body, EventBody::Started { .. }) {
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));

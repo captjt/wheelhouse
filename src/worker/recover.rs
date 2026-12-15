@@ -374,15 +374,67 @@ impl Worker {
         self.refresh_partition(&launches);
         let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
         if launches.is_empty() {
+            if only.is_none() {
+                let had = self.mem(|m| {
+                    let had = !m.remote_seen.is_empty();
+                    m.remote_seen.clear();
+                    had
+                });
+                if had {
+                    self.events.notify_waiters();
+                }
+            }
             return vec![];
         }
         let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
+        self.notify_remote_panes(&launches, &panes, only);
         let mut out = Vec::new();
         for l in launches {
             let ev = self.settle_launch(&l, &panes, complete, pass).await;
             out.push((l.control, l.attempt, ev));
         }
         out
+    }
+
+    /// Wake the remote link's exchange when any managed remote pane's status
+    /// or waiting permission prompt changed since the last sweep tick.
+    fn notify_remote_panes(&self, launches: &[Launch], panes: &[PaneView], only: Option<ControlId>) {
+        use std::collections::HashMap;
+        let mut by_control: HashMap<ControlId, Vec<super::RemotePaneSeen>> = HashMap::new();
+        for l in launches {
+            if !self.is_remote(l.control) {
+                continue;
+            }
+            let Some(b) = l.block() else { continue };
+            if let Some(p) = panes.iter().find(|p| p.block == b) {
+                let state = super::link::pane_state(&p.records);
+                let prompt = super::link::pane_prompt(&p.records);
+                by_control.entry(l.control).or_default().push((l.binding, state, prompt));
+            }
+        }
+        for v in by_control.values_mut() {
+            v.sort_by_key(|(b, _, _)| *b);
+        }
+        let changed = self.mem(|m| {
+            let mut moved = false;
+            if only.is_none() {
+                let before = m.remote_seen.len();
+                m.remote_seen.retain(|c, _| by_control.contains_key(c));
+                if m.remote_seen.len() != before {
+                    moved = true;
+                }
+            }
+            for (c, now) in by_control {
+                if m.remote_seen.get(&c) != Some(&now) {
+                    m.remote_seen.insert(c, now);
+                    moved = true;
+                }
+            }
+            moved
+        });
+        if changed {
+            self.events.notify_waiters();
+        }
     }
 
     /// V8's stall pass for one attempt, on the embedded worker: §8.6 for

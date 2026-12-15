@@ -138,7 +138,7 @@ async fn r2_a_restart_reports_what_it_left_unsettled() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let (_d, a, mut b, pin, _, bound, _) = running("r2boot").await;
     let id = DeliveryId(cs::new_id());
-    a.shared.lock().store.write(|tx| super::insert(tx.conn(), id, bound.binding_id, 1, "message", Digest::of(b"message\nhi").as_str(), "queued", None)).unwrap();
+    a.shared.lock().store.write(|tx| super::insert(tx.conn(), id, bound.binding_id, 1, "message", Digest::of(b"message\nhi").as_str(), "queued", None, Some("hi"))).unwrap();
     b.w.tx(|t| t.put_delivery(pin.control, id, bound.binding_id, 1).map(|_| ())).unwrap();
     b.restart_worker().await;
     b.until("the restarted worker's word settles the row", || read_one(a.shared.lock().store.conn(), id).unwrap().is_some_and(|v| v["state"] == "uncertain")).await;

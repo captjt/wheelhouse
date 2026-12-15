@@ -166,6 +166,17 @@ fn shown_take(id: DeliveryId) -> Option<Shown> {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&id))
 }
 
+/// Time window in which a remote `UserPromptSubmit` hook can match a
+/// Wheelhouse delivery (r1-N2): covers `MAX_WAIT_MS` (90 s) + `DELIVERY_GRACE`
+/// (20 s) plus hook delivery slack.
+pub(super) const DELIVERY_MATCH_WINDOW_SECS: i64 = 180;
+
+/// One normalized digest for comparing a delivered message against a
+/// `UserPromptSubmit` hook in either order (r1-N2): trims both ends.
+pub(super) fn normalized_prompt_digest(text: &str) -> Digest {
+    Digest::of(format!("wh-prompt-text/v1\n{}", text.trim()).as_bytes())
+}
+
 // ---- the binding, live -------------------------------------------------------------------
 
 /// A binding that takes input now: its row, its run's docket and agent, and
@@ -325,23 +336,26 @@ struct Row {
     text_digest: String,
     state: String,
     disposition: Option<DeliveryDisposition>,
+    text: Option<String>,
+    noted: Option<String>,
 }
 
 fn row(c: &Connection, id: DeliveryId) -> Result<Option<Row>> {
-    let r: Option<(String, u32, String, String, String, Option<String>)> = c
-        .query_row("SELECT binding_id, generation, kind, text_digest, state, disposition FROM exec_deliveries WHERE delivery_id = ?1", [id.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    type RawRow = (String, u32, String, String, String, Option<String>, Option<String>, Option<String>);
+    let r: Option<RawRow> = c
+        .query_row("SELECT binding_id, generation, kind, text_digest, state, disposition, text, noted FROM exec_deliveries WHERE delivery_id = ?1", [id.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
         })
         .optional()?;
-    r.map(|(b, generation, kind, text_digest, state, d)| {
-        Ok(Row { binding: BindingId::parse(&b)?, generation, kind, text_digest, state, disposition: d.map(|d| serde_json::from_str(&d)).transpose()? })
+    r.map(|(b, generation, kind, text_digest, state, d, text, noted)| {
+        Ok(Row { binding: BindingId::parse(&b)?, generation, kind, text_digest, state, disposition: d.map(|d| serde_json::from_str(&d)).transpose()?, text, noted })
     })
     .transpose()
 }
 
 /// The delivery that blocks more typing into `b` at `generation`: one that
 /// may have gone in, or whose word hasn't come (T11).
-fn blocking(c: &Connection, b: BindingId, generation: BindingGen) -> Result<Option<(DeliveryId, String)>> {
+pub fn blocking(c: &Connection, b: BindingId, generation: BindingGen) -> Result<Option<(DeliveryId, String)>> {
     let r: Option<(String, String)> = c
         .query_row(
             "SELECT delivery_id, state FROM exec_deliveries WHERE binding_id = ?1 AND generation = ?2 AND kind NOT IN ('approve', 'deny')
@@ -391,7 +405,7 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         Err(NotLive::Gone(_)) => {
             // Stale at once (§10.6): kept as such, so a replay says the same.
             let d = DeliveryDisposition::Stale;
-            core.store.write(|tx| insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "stale", Some(&d))).map_err(store_err)?;
+            core.store.write(|tx| insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "stale", Some(&d), None)).map_err(store_err)?;
             return Ok(Queued { delivery: req.delivery_id, state: "stale".into(), disposition: Some(d), replayed: false, expire_after: None });
         }
     };
@@ -400,13 +414,16 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         let mut e =
             refuse(ErrorCode::InvalidState, format!("The last message to {} ({d}) {what}. Look at its pane, then resolve that one before typing more. Nothing was sent.", t.alias));
         e.docket = Some(t.docket.clone());
+        e.delivery = Some(d);
+        e.binding = Some(b);
         return Err(e);
     }
     let delivery = Delivery { delivery: req.delivery_id, binding: b, generation: req.generation, kind: req.kind, text: text.to_string(), wait_ms, dismiss_safe_dialogs: false };
+    let stored_text = (req.kind != DeliveryKind::InitialPrompt).then_some(text);
     let at = crate::time::now_ms();
     core.store
         .write(|tx| {
-            insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "queued", None)?;
+            insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "queued", None, stored_text)?;
             cs::outbox_push(tx.conn(), &t.principal, Lane::Input, Some(t.binding.attempt_ref()), None, Command::Deliver(delivery), &at)?;
             Ok(())
         })
@@ -418,11 +435,21 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert(c: &Connection, id: DeliveryId, b: BindingId, generation: BindingGen, kind: &str, digest: &str, state: &str, d: Option<&DeliveryDisposition>) -> Result<()> {
+fn insert(
+    c: &Connection,
+    id: DeliveryId,
+    b: BindingId,
+    generation: BindingGen,
+    kind: &str,
+    digest: &str,
+    state: &str,
+    d: Option<&DeliveryDisposition>,
+    text: Option<&str>,
+) -> Result<()> {
     let at = crate::time::now_ms();
     c.execute(
-        "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, disposition, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-        params![id.hex(), b.hex(), generation, kind, digest, state, d.map(serde_json::to_string).transpose()?, at],
+        "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, disposition, text, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![id.hex(), b.hex(), generation, kind, digest, state, d.map(serde_json::to_string).transpose()?, text, at],
     )?;
     Ok(())
 }
@@ -458,7 +485,18 @@ pub fn deliver(shared: &Shared, b: BindingId, req: &DeliveryRequest) -> std::res
 /// more typing.
 pub fn expire(shared: &Shared, id: DeliveryId) -> Result<bool> {
     let mut core = shared.lock();
-    let done = core.store.write(|tx| expire_in(tx.conn(), id))?;
+    let (done, docket) = core.store.write(|tx| {
+        let docket = row(tx.conn(), id)?.and_then(|r| cs::binding(tx.conn(), r.binding).ok().flatten()).and_then(|b| cs::run(tx.conn(), b.run_id).ok().flatten()).map(|r| r.docket);
+        let done = expire_in(tx.conn(), id)?;
+        Ok((done, docket))
+    })?;
+    if done {
+        if let Some(d) = docket {
+            core.live_changed_for(&[d]);
+        } else {
+            core.live_changed();
+        }
+    }
     Ok(done)
 }
 
@@ -566,6 +604,12 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
             Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
+    let docket = cs::binding(core.store.conn(), b).ok().flatten().and_then(|br| cs::run(core.store.conn(), br.run_id).ok().flatten()).map(|r| r.docket);
+    if let Some(d) = docket {
+        core.live_changed_for(&[d]);
+    } else {
+        core.live_changed();
+    }
     let mut v = json!({ "delivery": id, "state": "resolved" });
     if taken {
         v["note"] = json!("Its Mac has it already and hasn't said how it went, so it may still type it. Look at the pane.");
@@ -624,21 +668,42 @@ fn refused_words(r: &crate::execution::input::InputReadiness, screen: &[String])
 /// second send of it a replay), waited for, and said as the docket's own
 /// send says it. 409: nothing typed. 502: it may have gone in, and it
 /// blocks more typing into that pane until it's resolved (T11).
-pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, String)> {
+pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, Value)> {
     let id = nonce.and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(cs::new_id()));
     let req = DeliveryRequest { delivery_id: id, generation: b.generation, kind: DeliveryKind::Message, text: text.to_string(), wait_ms: SEND_WAIT_MS };
-    let q = deliver(shared, b.binding_id, &req).map_err(|e| (StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT), e.message))?;
+    let q = deliver(shared, b.binding_id, &req).map_err(|e| {
+        let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT);
+        let mut body = json!({ "error": e.message });
+        if let Some(d) = e.delivery {
+            body["delivery"] = json!(d);
+        }
+        if let Some(bind) = e.binding {
+            body["binding"] = json!(bind);
+        }
+        (status, body)
+    })?;
     let (state, d) = if q.state == "queued" {
-        settled(shared, id, Duration::from_millis(SEND_WAIT_MS) + Duration::from_secs(5)).await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))?
+        settled(shared, id, Duration::from_millis(SEND_WAIT_MS) + Duration::from_secs(5))
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": format!("{e:#}") })))?
     } else {
         (q.state, q.disposition)
     };
-    let maybe = |why: &str| (StatusCode::BAD_GATEWAY, format!("{why}. It may have gone in: look at the pane. More messages to it wait until you resolve this one."));
+    let maybe = |why: &str| {
+        (
+            StatusCode::BAD_GATEWAY,
+            json!({
+                "error": format!("{why}. It may have gone in: look at the pane. More messages to it wait until you resolve this one."),
+                "delivery": id,
+                "binding": b.binding_id,
+            }),
+        )
+    };
     match (state.as_str(), d.as_ref().map(first_of)) {
         ("delivered", _) => Ok(json!({ "ok": true, "delivery": id, "binding": b.binding_id })),
-        ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, refused_words(readiness, screen))),
-        ("stale", _) => Err((StatusCode::CONFLICT, "That agent moved on: a new session, or its pane closed. Nothing was typed.".into())),
-        ("resolved", _) => Err((StatusCode::CONFLICT, "That message was resolved already.".into())),
+        ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, json!({ "error": refused_words(readiness, screen) }))),
+        ("stale", _) => Err((StatusCode::CONFLICT, json!({ "error": "That agent moved on: a new session, or its pane closed. Nothing was typed." }))),
+        ("resolved", _) => Err((StatusCode::CONFLICT, json!({ "error": "That message was resolved already." }))),
         (_, Some(DeliveryDisposition::Uncertain { why })) => Err(maybe(why.trim_end_matches('.'))),
         _ => Err(maybe("Its Mac hasn't said whether it went in")),
     }
@@ -734,6 +799,15 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 if !crate::approve::answers(&t.app) {
                     return Ok(Answered::new("unavailable", format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&t.app))));
                 }
+                // r1-S3: fill Shown {record, words} from control::live when req.prompt matches its digest.
+                let mut shown = shown;
+                if shown.record.is_none()
+                    && shown.words.is_none()
+                    && let Some(p) = core.live.get(b).and_then(|v| v.prompt).filter(|p| p.digest == req.prompt)
+                {
+                    shown.record = Some(p.record);
+                    shown.words = p.words;
+                }
                 let a = Answer {
                     nonce: req.nonce,
                     binding: b,
@@ -746,7 +820,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 let at = crate::time::now_ms();
                 core.store
                     .write(|tx| {
-                        insert(tx.conn(), req.nonce, b, req.generation, answer_kind(req.choice), digest.as_str(), "queued", None)?;
+                        insert(tx.conn(), req.nonce, b, req.generation, answer_kind(req.choice), digest.as_str(), "queued", None, Some(req.prompt.as_str()))?;
                         cs::outbox_push(tx.conn(), &t.principal, Lane::Input, Some(t.binding.attempt_ref()), None, Command::Answer(a), &at)?;
                         Ok(())
                     })
@@ -780,9 +854,10 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
 /// A worker's `Delivered` (§4.2's events beside the table), in its batch's
 /// transaction: the row of a delivery or answer to one of that worker's
 /// bindings takes its disposition, unless it's settled already. A
-/// confirmed answer writes its `approval` entry. Any other ID (another
-/// control plane's, an initial prompt's) changes nothing.
-pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
+/// confirmed answer writes its `approval` entry, and a confirmed message
+/// notes its text on the docket's record as "from Wheelhouse" (Line 3).
+/// Any other ID (another control plane's, an initial prompt's) changes nothing.
+pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindings, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
     let c = tx.conn();
     let Some(r) = row(c, id)? else { return Ok(()) };
     let Some(b) = cs::binding(c, r.binding)? else { return Ok(()) };
@@ -794,17 +869,19 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: Deli
         "UPDATE exec_deliveries SET state = ?2, disposition = ?3, updated_at = ?4 WHERE delivery_id = ?1",
         params![id.hex(), state_of(first), serde_json::to_string(first)?, crate::time::now_ms()],
     )?;
-    let shown = shown_take(id);
     if is_answer(&r.kind)
         && let DeliveryDisposition::Delivered { started } = first
         && let Some(run) = cs::run(c, b.run_id)?
     {
         let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0)).unwrap_or_default();
-        let shown = shown.unwrap_or_default();
+        let shown = shown_take(id).unwrap_or_default();
         let mut data = json!({
             "decision": r.kind, "by": shown.by.unwrap_or_else(|| json!("unknown")), "kind": "permission", "block": b.block, "binding": b.binding_id,
             "generation": b.generation, "worker": label, "nonce": id, "cleared": started,
         });
+        if let Some(prompt) = r.text.as_deref().filter(|s| !s.is_empty()) {
+            data["prompt"] = json!(prompt);
+        }
         // The app showed a prompt with no words: the record says so.
         if shown.record.is_some() && shown.words.is_none() {
             data["wordless"] = json!(true);
@@ -813,6 +890,33 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, worker: WorkerId, id: Deli
             data["record"] = json!(rec);
         }
         record_outbox::write(tx, s, RunEntry { docket: &run.docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run.run_id, n: Some(b.n) })?;
+    } else if !is_answer(&r.kind) && r.kind != "initial_prompt" && matches!(first, DeliveryDisposition::Delivered { .. }) {
+        if r.noted.as_deref() == Some("hook") {
+            tx.conn().execute("UPDATE exec_deliveries SET noted = 'both' WHERE delivery_id = ?1", [id.hex()])?;
+        } else if r.noted.is_none()
+            && let Some(raw) = r.text.as_deref()
+            && let text = raw.trim()
+            && !text.is_empty()
+            && let Some(run) = cs::run(tx.conn(), b.run_id)?
+            && s.writable(tx, &run.docket).is_ok()
+        {
+            let data = json!({
+                "via": "prompt",
+                "session": b.agent_session,
+                "block": b.block,
+                "from": "wheelhouse",
+                "binding": b.binding_id,
+                "delivery": id,
+            });
+            let st = s.sign(tx, &run.docket, "note", &crate::hub::Who::Owner, Some(text.to_string()), data, Vec::new())?;
+            tx.append_staged(&st)?;
+            let untitled = tx.state(&run.docket)?.is_some_and(|st| st.title_source == "pane");
+            if untitled && let Some(title) = crate::agents::title_from(text) {
+                let st = s.sign(tx, &run.docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
+                tx.append_staged(&st)?;
+            }
+            tx.conn().execute("UPDATE exec_deliveries SET noted = 'delivered' WHERE delivery_id = ?1", [id.hex()])?;
+        }
     }
     Ok(())
 }

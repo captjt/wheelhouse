@@ -113,7 +113,16 @@ export type AttemptState = {
   revision: number;
   reason?: string | null;
   placement?: { codes: string[]; text: string } | null;
-  binding?: { binding?: string; generation?: number; worker?: string; block?: string; label?: string; state?: string; session?: string } | null;
+  binding?: {
+    binding?: string;
+    generation?: number;
+    worker?: string;
+    block?: string;
+    label?: string;
+    state?: string;
+    session?: string;
+    blocked_by?: { delivery: string; state: string } | null;
+  } | null;
   end?: { outcome: string; reason: string; at: string; exit?: number | null; late?: string[] } | null;
   created_at: string;
 };
@@ -143,6 +152,12 @@ export type RunState = {
   allocations?: RunAllocation[];
   /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
+  /** A live remote binding's status, waiting permission prompt, and observation (`control::live`, B6, r1-S1). */
+  live?: {
+    state?: string | null;
+    prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null;
+    seen?: Observation | null;
+  } | null;
 };
 
 /** `{"error": ApiError}`'s inside (§3.5). */
@@ -155,6 +170,8 @@ export type ApiErrorBody = {
   revision?: number;
   run?: string;
   docket?: string;
+  delivery?: string;
+  binding?: string;
 };
 
 /** One agent capability reported by a worker (§3.6, §23.2). */

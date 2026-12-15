@@ -1219,7 +1219,7 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         if req.steer {
             return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
         }
-        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, m)| fail(s, m));
+        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, v)| (s, Json(v)));
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -1464,7 +1464,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     Some(b) => {
                         let row = crate::control::store::binding(shared.lock().store.conn(), b).ok().flatten();
                         match row {
-                            Some(row) => crate::control::bindings::send(shared, &row, &text, None).await.map(Json).map_err(|(s, m)| fail(s, m)),
+                            Some(row) => crate::control::bindings::send(shared, &row, &text, None).await.map(Json).map_err(|(s, v)| (s, Json(v))),
                             None => Err(fail(StatusCode::CONFLICT, "that agent's pane is gone")),
                         }
                     }

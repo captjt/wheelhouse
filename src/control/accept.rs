@@ -73,7 +73,18 @@ impl std::error::Error for Refused {}
 /// An API error with its status's retry, and a correlation to grep the
 /// log for.
 pub fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
-    ApiError { code, message: message.into(), retry: code.retry(), correlation: cs::new_id().hex()[..8].to_string(), revision: None, run: None, docket: None, retry_after_ms: None }
+    ApiError {
+        code,
+        message: message.into(),
+        retry: code.retry(),
+        correlation: cs::new_id().hex()[..8].to_string(),
+        revision: None,
+        run: None,
+        docket: None,
+        retry_after_ms: None,
+        delivery: None,
+        binding: None,
+    }
 }
 
 /// `submit_in`, taking the hub's lock.

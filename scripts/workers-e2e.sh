@@ -243,6 +243,39 @@ until_ "A's run, canceled from B, ends" 30 run_is "$SRUN" ended
 [ "$(on a "$wh" run show "$SRUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1].end')"
 ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A; wh new on B made A's $SN"
 
+# --- Remote permission prompt -> attention -> owner answer (M2-finish) -------------
+
+step "a remote pane's permission prompt reaches A's attention and is answered from A's owner API"
+set_b_records() { # block records_json
+  until mkdir "$t/rex-b.json.lock" 2>/dev/null; do sleep 0.05; done
+  jq --arg b "$1" --argjson recs "$2" '(.sessions[]?.windows[]?.blocks[]? | select(.block_id == $b) | .records) = $recs' "$t/rex-b.json" >"$t/rex-b.tmp" && mv "$t/rex-b.tmp" "$t/rex-b.json"
+  rmdir "$t/rex-b.json.lock"
+}
+has_prompt() { # run record
+  api a "/api/state" | jq -e --arg r "$1" --arg rec "$2" '.attention | any(.kind == "prompt" and .run == $r and .worker == "mbp" and .prompt.record == $rec and .prompt.words == "Bash: rm -rf build" and (.prompt.digest | startswith("sha256:")))'
+}
+no_prompt() { # run
+  api a "/api/state" | jq -e --arg r "$1" '.attention | all(.kind != "prompt" or .run != $r)'
+}
+run_live_idle() { # run
+  on a "$wh" run show "$1" --json | jq -e '.live.state == "idle" and .live.prompt == null'
+}
+PBLK=$(block_of "$RUN")
+set_b_records "$PBLK" '[{"id":"perm-e2e-1","state":"blocked","kind":"permission","app":"claude-code","msg":"Bash: rm -rf build","updated_at":"2026-01-01T12:00:00Z"}]'
+until_ "remote prompt reaches A's attention" 20 has_prompt "$RUN" "perm-e2e-1"
+ITEM=$(api a "/api/state" | jq -c --arg r "$RUN" '.attention[] | select(.kind == "prompt" and .run == $r)' | head -1)
+BINDING=$(jq -r .binding <<<"$ITEM")
+GEN=$(jq -r .generation <<<"$ITEM")
+DIGEST=$(jq -r .prompt.digest <<<"$ITEM")
+on a "$wh" run show "$RUN" --json | jq -e --arg d "$DIGEST" '.live.state == "blocked" and .live.prompt.digest == $d' >/dev/null || fail "run show live prompt: $(on a "$wh" run show "$RUN" --json | jq -c .live)"
+NONCE=$(printf '%032x' 1024)
+ANS=$(api a "/api/v1/bindings/$BINDING/answer" -X POST -d "$(jq -n --arg n "$NONCE" --argjson g "$GEN" --arg p "$DIGEST" '{nonce: $n, generation: $g, prompt: $p, choice: "approve"}')") || fail "owner answer failed: $ANS"
+jq -e '.result == "confirmed" and .cleared == true' <<<"$ANS" >/dev/null || fail "answer body: $ANS"
+jq -e --arg b "$PBLK" '[.keys[] | select(.block == $b and .keys == ["1"])] | length == 1' "$t/rex-b.json" >/dev/null || fail "B's keys: $(jq -c .keys "$t/rex-b.json")"
+until_ "prompt clears from A's attention" 20 no_prompt "$RUN"
+until_ "run show live state clears to idle" 20 run_live_idle "$RUN"
+ok "remote prompt reached A's attention, confirmed over A's owner API, pressed [\"1\"] in B's pane, and cleared to idle"
+
 # --- Drain, revoke -----------------------------------------------------------------
 
 step "B drained: its running attempt goes on, a new run waits; undrained, it runs"
