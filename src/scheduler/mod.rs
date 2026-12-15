@@ -548,6 +548,9 @@ fn grant_and_caps(
             } else if !c.repos.contains(repo) && !caps.is_some_and(|k| k.workspace.bundles) {
                 out.push((11, ReasonCode::NoSource));
             }
+            if lineage_moving && !c.features.contains("checkpoints.v1") {
+                out.push((11, ReasonCode::MissingFeature));
+            }
             if lineage_home.is_some_and(|h| h != c.worker) || lineage_exclude.is_some_and(|ex| ex == c.worker) {
                 out.push((11, ReasonCode::WorkspaceLocked));
             }

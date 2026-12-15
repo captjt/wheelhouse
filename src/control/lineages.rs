@@ -143,20 +143,24 @@ pub fn is_busy(c: &Connection, repo: &str, lineage: &str) -> Result<bool> {
 /// or sets the initial home `worker_id` on the first A5.
 pub fn on_a5(c: &Connection, lineage: &str, worker: WorkerId, attempt: AttemptRef, restoring: bool, at: &str) -> Result<u64> {
     let Some(row) = get(c, lineage)? else { return Ok(0) };
+    // Never revive or stamp an ended lineage (r1-SF10).
+    if row.state == LineageState::Ended {
+        return Ok(0);
+    }
     let seq = row.writer_seq + 1;
     c.execute("UPDATE exec_attempts SET lineage_seq = ?3 WHERE run_id = ?1 AND n = ?2", params![attempt.run.hex(), attempt.n, seq as i64])?;
-    if restoring || row.state == LineageState::Moving {
+    if restoring && row.state == LineageState::Moving {
         c.execute(
-            "UPDATE exec_lineages SET writer_seq = ?2, worker_id = ?3, prev_worker = NULL, state = 'live', reason = NULL, revision = revision + 1, updated_at = ?4 WHERE lineage = ?1",
+            "UPDATE exec_lineages SET writer_seq = ?2, worker_id = ?3, prev_worker = NULL, state = 'live', reason = NULL, revision = revision + 1, updated_at = ?4 WHERE lineage = ?1 AND state = 'moving'",
             params![lineage, seq as i64, worker.hex(), at],
         )?;
-    } else if row.worker_id.is_none() {
+    } else if row.state == LineageState::Live && row.worker_id.is_none() {
         c.execute(
-            "UPDATE exec_lineages SET writer_seq = ?2, worker_id = ?3, revision = revision + 1, updated_at = ?4 WHERE lineage = ?1",
+            "UPDATE exec_lineages SET writer_seq = ?2, worker_id = ?3, revision = revision + 1, updated_at = ?4 WHERE lineage = ?1 AND state = 'live'",
             params![lineage, seq as i64, worker.hex(), at],
         )?;
     } else {
-        c.execute("UPDATE exec_lineages SET writer_seq = ?2, updated_at = ?3 WHERE lineage = ?1", params![lineage, seq as i64, at])?;
+        c.execute("UPDATE exec_lineages SET writer_seq = ?2, updated_at = ?3 WHERE lineage = ?1 AND state <> 'ended'", params![lineage, seq as i64, at])?;
     }
     Ok(seq)
 }
@@ -164,6 +168,9 @@ pub fn on_a5(c: &Connection, lineage: &str, worker: WorkerId, attempt: AttemptRe
 /// Update `exec_lineages.last_writer` at A11 or A23a (§26.5, M4r1-B5, r2-N4).
 pub fn on_a11(c: &Connection, lineage: &str, attempt: AttemptRef, at: &str) -> Result<()> {
     let Some(row) = get(c, lineage)? else { return Ok(()) };
+    if row.state == LineageState::Ended {
+        return Ok(());
+    }
     let my_seq: Option<i64> =
         c.query_row("SELECT lineage_seq FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![attempt.run.hex(), attempt.n], |r| r.get(0)).optional()?.flatten();
     let lw_seq: Option<i64> = match row.last_writer {
@@ -345,7 +352,10 @@ fn load_checkpoint_manifest(c: &Connection, d: &Digest) -> Result<Option<Checkpo
 }
 
 /// Preview moving `lineage` (§26.5 step 3). Writes nothing.
-pub fn preview_move(core: &Core, lineage: &str, _to: Option<WorkerId>) -> std::result::Result<PreviewMove, ApiError> {
+pub fn preview_move(core: &Core, lineage: &str, to: Option<WorkerId>) -> std::result::Result<PreviewMove, ApiError> {
+    if to.is_some() {
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+    }
     let c = core.store.conn();
     let row = get(c, lineage)
         .map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?
@@ -394,6 +404,9 @@ pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::resul
 }
 
 fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: Option<OwnerCmd<'_>>) -> std::result::Result<CommitOutcome, ApiError> {
+    if req.to.is_some() {
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+    }
     let at = core.clock.wall();
     let (row, cp_d, manifest, lost_attempt) = {
         let c = core.store.conn();
@@ -410,23 +423,21 @@ fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: 
         if !matches!(row.state, LineageState::Live | LineageState::Parked) {
             return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} cannot be moved from state {}.", cs::word(&row.state))));
         }
+        // Step 1: old writer has stopped.
         if is_busy(c, &row.repo, lineage).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))? {
             return Err(api_error(ErrorCode::InvalidState, format!("lineage_busy: an active or held attempt still owns {lineage}.")));
         }
-        if let Some(want_cp) = &req.expected_checkpoint {
-            let latest_known =
-                current_checkpoint_ok(c, &row).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?.or_else(|| newest_verified_checkpoint(c, lineage).ok().flatten());
-            if latest_known.as_ref() != Some(want_cp) {
-                let mut e = api_error(ErrorCode::StaleRevision, format!("Lineage {lineage}'s checkpoint moved since your preview."));
-                e.revision = Some(row.revision);
-                return Err(e);
-            }
-        }
+        // Step 2: last writer's checkpoint is verified, or owner explicitly accepts loss of `last_writer`.
         let ok_cp = current_checkpoint_ok(c, &row).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?;
         let (chosen, lost) = match ok_cp {
             Some(d) => (d, None),
             None => match &req.accept_loss {
                 Some(loss) => {
+                    if let Some(lw) = row.last_writer
+                        && loss.lost_attempt != lw
+                    {
+                        return Err(api_error(ErrorCode::InvalidSpec, format!("accept_loss.lost_attempt must name the lineage's last writer ({lw}).")));
+                    }
                     let chosen = match &loss.checkpoint {
                         Some(d) => {
                             let ok: bool = c
@@ -464,6 +475,18 @@ fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: 
                 }
             },
         };
+        // Step 3: `expected_checkpoint` from `preview_move` is required (§26.5 step 3, r1-SF8).
+        let want_cp = req
+            .expected_checkpoint
+            .as_ref()
+            .ok_or_else(|| api_error(ErrorCode::InvalidSpec, format!("Moving {lineage} requires expected_checkpoint from preview_move.")))?;
+        let latest_known =
+            current_checkpoint_ok(c, &row).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?.or_else(|| newest_verified_checkpoint(c, lineage).ok().flatten());
+        if latest_known.as_ref() != Some(want_cp) && *want_cp != chosen {
+            let mut e = api_error(ErrorCode::StaleRevision, format!("Lineage {lineage}'s checkpoint moved since your preview."));
+            e.revision = Some(row.revision);
+            return Err(e);
+        }
         let manifest = load_checkpoint_manifest(c, &chosen)
             .map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?
             .ok_or_else(|| api_error(ErrorCode::InvalidState, format!("checkpoint_incomplete: checkpoint manifest {chosen} is missing.")))?;
@@ -644,6 +667,11 @@ async fn restore_from_branch_inner(
             return Err(api_error(ErrorCode::InvalidState, format!("lineage_busy: an attempt still holds {lineage}.")));
         }
         let loss = req.accept_loss.as_ref().ok_or_else(|| api_error(ErrorCode::InvalidSpec, "restore_from_branch requires accept_loss naming lost_attempt."))?;
+        if let Some(lw) = row.last_writer
+            && loss.lost_attempt != lw
+        {
+            return Err(api_error(ErrorCode::InvalidSpec, format!("accept_loss.lost_attempt must name the lineage's last writer ({lw}).")));
+        }
         let branch = req.branch.clone().unwrap_or_else(|| format!("wh/{}", row.docket));
         let control_worker = cs::embedded_worker(c).ok().flatten().unwrap_or(WorkerId(Id128::from_bytes([0; 16])));
         (row, branch, loss.lost_attempt, control_worker, core.clock.wall())

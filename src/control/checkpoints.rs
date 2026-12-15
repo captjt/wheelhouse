@@ -226,14 +226,29 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
         Err(reason) => return mark_refused(shared, digest, reason),
     };
 
-    // Step 4: under the lock, mark verified and conditionally move the lineage pointer.
+    // Step 4: under the lock, mark verified and conditionally move the lineage pointer
+    // (lifting a step-2 park if the home worker is online, r1-SF9).
     let mut core = shared.lock();
     let at = core.clock.wall();
+    let workers = core.workers.clone();
+    let stale_ms = u64::from(crate::execution::wire::Tuning::default().stale_after_ms);
     let pointer_moved = core.store.write(|tx| {
         let c = tx.conn();
         c.execute("UPDATE exec_checkpoints SET state = 'verified', reason = NULL WHERE digest = ?1", [digest.as_str()])?;
-        advance_pointer(c, &cp, digest, &at)
+        advance_pointer(c, &cp, digest, &at, |c, w| {
+            let Ok(Some(wr)) = cs::worker(c, w) else { return false };
+            if wr.state != "active" {
+                return false;
+            }
+            if wr.kind == "embedded" {
+                return true;
+            }
+            workers.registered(w) && (workers.since(w).as_millis() as u64) < stale_ms
+        })
     })?;
+    if pointer_moved {
+        core.runs.wake();
+    }
     Ok(VerifyOutcome::Verified { pointer_moved })
 }
 
@@ -361,17 +376,17 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
 /// - `cp.creator` is `last_writer` OR its `exec_attempts.lineage_seq` is
 ///   strictly greater than the current pointer's creator's `lineage_seq` (and
 ///   not older than `last_writer`'s `lineage_seq`).
-fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str) -> Result<bool> {
-    type LinRow = (String, u32, Option<String>, Option<String>, Option<u32>);
-    let Some((lin_repo, gen_now, cur_cp, lw_run, lw_n)): Option<LinRow> = c
-        .query_row("SELECT repo, generation, checkpoint, last_writer_run, last_writer_n FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str, home_online: impl Fn(&Connection, WorkerId) -> bool) -> Result<bool> {
+    type LinRow = (String, u32, String, Option<String>, Option<String>, Option<String>, Option<u32>);
+    let Some((lin_repo, gen_now, lin_state, lin_worker_s, cur_cp, lw_run, lw_n)): Option<LinRow> = c
+        .query_row("SELECT repo, generation, state, worker_id, checkpoint, last_writer_run, last_writer_n FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })
         .optional()?
     else {
         return Ok(false);
     };
-    if cp.repo != lin_repo || cp.generation != gen_now || !attempt_matches_lineage(c, cp.creator, &lin_repo, &cp.lineage)? {
+    if lin_state == "ended" || cp.repo != lin_repo || cp.generation != gen_now || !attempt_matches_lineage(c, cp.creator, &lin_repo, &cp.lineage)? {
         return Ok(false);
     }
     let last_writer = match (lw_run.as_deref(), lw_n) {
@@ -414,7 +429,19 @@ fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str) -
     if !should_move {
         return Ok(false);
     }
-    c.execute("UPDATE exec_lineages SET checkpoint = ?2, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1", params![cp.lineage, digest.as_str(), at])?;
+    // Lift a step-2 park (`state = 'parked'` with `worker_id IS NOT NULL`) when
+    // the pointer moves to a verified checkpoint while its home is online (r1-SF9).
+    let lift_park = lin_state == "parked"
+        && (is_last_writer || last_writer.is_none())
+        && lin_worker_s.as_deref().and_then(|s| WorkerId::parse(s).ok()).is_some_and(|w| home_online(c, w));
+    if lift_park {
+        c.execute(
+            "UPDATE exec_lineages SET checkpoint = ?2, state = 'live', reason = NULL, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1",
+            params![cp.lineage, digest.as_str(), at],
+        )?;
+    } else {
+        c.execute("UPDATE exec_lineages SET checkpoint = ?2, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1", params![cp.lineage, digest.as_str(), at])?;
+    }
     Ok(true)
 }
 

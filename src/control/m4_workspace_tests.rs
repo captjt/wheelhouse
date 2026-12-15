@@ -873,23 +873,39 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
     };
 
     // Preview move & test stale expected_checkpoint refusal.
-    let preview = lineages::preview_move(&shared.lock(), "build:D-40", Some(studio_id)).unwrap();
+    let preview = lineages::preview_move(&shared.lock(), "build:D-40", None).unwrap();
     assert_eq!(preview.checkpoint, cp_digest);
     assert_eq!(preview.tip, tip);
     assert!(preview.excluded.iter().any(|e| e.path == ".env" && e.why == ExcludeWhy::Ignored));
     let stale_err = lineages::move_lineage(
         &mut shared.lock(),
         "build:D-40",
-        &MoveReq { to: Some(studio_id), expected_checkpoint: Some(Digest::of(b"stale")), accept_loss: None, expected_revision: Some(lin_rev), reason: "move".into() },
+        &MoveReq { to: None, expected_checkpoint: Some(Digest::of(b"stale")), accept_loss: None, expected_revision: Some(lin_rev), reason: "move".into() },
     )
     .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::StaleRevision);
+
+    // SF8: `to: Some(..)` and missing `expected_checkpoint` are refused with InvalidSpec.
+    let to_err = lineages::move_lineage(
+        &mut shared.lock(),
+        "build:D-40",
+        &MoveReq { to: Some(studio_id), expected_checkpoint: Some(cp_digest.clone()), accept_loss: None, expected_revision: Some(lin_rev), reason: "to".into() },
+    )
+    .unwrap_err();
+    assert_eq!(to_err.code, ErrorCode::InvalidSpec);
+    let no_cp_err = lineages::move_lineage(
+        &mut shared.lock(),
+        "build:D-40",
+        &MoveReq { to: None, expected_checkpoint: None, accept_loss: None, expected_revision: Some(lin_rev), reason: "no expected_checkpoint".into() },
+    )
+    .unwrap_err();
+    assert_eq!(no_cp_err.code, ErrorCode::InvalidSpec);
 
     // Move lineage -> state=moving, worker_id=NULL, prev_worker=mbp, generation=2, ReleaseLineage(gen 1) queued to mbp.
     let moved = lineages::move_lineage(
         &mut shared.lock(),
         "build:D-40",
-        &MoveReq { to: Some(studio_id), expected_checkpoint: Some(cp_digest.clone()), accept_loss: None, expected_revision: Some(lin_rev), reason: "mbp going away".into() },
+        &MoveReq { to: None, expected_checkpoint: Some(cp_digest.clone()), accept_loss: None, expected_revision: Some(lin_rev), reason: "mbp going away".into() },
     )
     .unwrap();
     assert_eq!((moved.state, moved.generation, moved.worker), (LineageState::Moving, 2, None));
@@ -1099,7 +1115,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
 
     // 1. Blocked handoff: old writer still active -> LineageBusy (409).
     let busy_err =
-        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: Some(studio_id), expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap_err();
+        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap_err();
     assert_eq!(busy_err.code, ErrorCode::InvalidState, "active writer blocks move: {}", busy_err.message);
     assert!(busy_err.message.contains("active") || busy_err.message.contains("writer") || busy_err.message.contains("attempt"), "unexpected busy message: {}", busy_err.message);
 
@@ -1109,7 +1125,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         core.store.conn().execute("UPDATE exec_attempts SET phase = 'ended', outcome = 'exited' WHERE run_id = ?1 AND n = 1", [run1.hex()]).unwrap();
     }
     let moved =
-        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: Some(studio_id), expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap();
+        lineages::move_lineage(&mut shared.lock(), "build:D-41", &MoveReq { to: None, expected_checkpoint: Some(cp_good.clone()), ..Default::default() }).unwrap();
     assert_eq!((moved.state, moved.generation), (LineageState::Moving, 2));
     assert_eq!(lineages::get(shared.lock().store.conn(), "build:D-41").unwrap().unwrap().prev_worker, Some(mbp_id));
 
@@ -1256,7 +1272,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
     }
 
     // 5. Blocked handoff: mismatch on Prepared -> A6 ends attempt `checkpoint_mismatch` and parks lineage (worker_id = NULL, generation = 2).
-    let run_mm = {
+    let _run_mm = {
         let mut core = shared.lock();
         let run_mm = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c2, Some(git.c1.clone()), Some("build:D-41".into()), Policy::default());
         let me_mm = AttemptRef { run: run_mm, n: 1 };
@@ -1339,7 +1355,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         let at = core.clock.wall();
         core.store.conn().execute("UPDATE exec_lineages SET worker_id = ?1 WHERE lineage = 'build:D-41b'", [mbp_id.hex()]).unwrap();
         // Step-2 park refuses the move (checkpoint_incomplete) AND parks the lineage keeping worker_id & generation.
-        let park_err = lineages::move_lineage(&mut core, "build:D-41b", &MoveReq { to: Some(studio_id), ..Default::default() }).unwrap_err();
+        let park_err = lineages::move_lineage(&mut core, "build:D-41b", &MoveReq { to: None, ..Default::default() }).unwrap_err();
         assert_eq!(park_err.code, ErrorCode::InvalidState);
         let parked = lineages::get(core.store.conn(), "build:D-41b").unwrap().unwrap();
         assert_eq!((parked.state, parked.worker_id, parked.generation), (LineageState::Parked, Some(mbp_id), 1));
@@ -1349,11 +1365,30 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         assert_eq!(live.state, LineageState::Live);
     }
 
-    // 9. `accept_loss` leaves `parked` -> `moving`, raising generation to 3.
+    // 9. `accept_loss` leaves `parked` -> `moving`, raising generation to 3; wrong lost_attempt refused (r1-SF8).
+    let wrong_loss = lineages::move_lineage(
+        &mut shared.lock(),
+        "build:D-41",
+        &MoveReq {
+            to: None,
+            expected_checkpoint: Some(cp_good.clone()),
+            accept_loss: Some(AcceptLoss { checkpoint: Some(cp_good.clone()), lost_attempt: AttemptRef { run: RunId(random_id()), n: 9 } }),
+            reason: "wrong lost attempt".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(wrong_loss.code, ErrorCode::InvalidSpec, "accept_loss.lost_attempt must equal last_writer");
     let moved_loss = lineages::move_lineage(
         &mut shared.lock(),
         "build:D-41",
-        &MoveReq { to: Some(studio_id), accept_loss: Some(AcceptLoss { checkpoint: Some(cp_good), lost_attempt: me1 }), reason: "accept loss".into(), ..Default::default() },
+        &MoveReq {
+            to: None,
+            expected_checkpoint: Some(cp_good.clone()),
+            accept_loss: Some(AcceptLoss { checkpoint: Some(cp_good), lost_attempt: me1 }),
+            reason: "accept loss".into(),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!((moved_loss.state, moved_loss.generation), (LineageState::Moving, 3));
@@ -1369,7 +1404,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         "build:D-41",
         &RestoreBranchReq {
             branch: Some("main".into()),
-            accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: AttemptRef { run: run_mm, n: 1 } }),
+            accept_loss: Some(AcceptLoss { checkpoint: None, lost_attempt: me1 }),
             expected_revision: None,
             reason: "restore from main".into(),
         },
@@ -2222,15 +2257,23 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     }
 }
 
-// ---- Test 10: Kill points `checkpoint.cut`, `results.admit`, `lineage.move` ------------
+// ---- Test 10: Kill points `checkpoint.cut`, `results.admit`, `lineage.move` with real restarts (r1-SF11) ----
+
+fn file_hub(db_path: &Path) -> Shared {
+    let store = crate::store::Store::open(db_path).unwrap();
+    let mut core = Core::new(store, crate::record::keys::Keyring::in_memory(), "you").unwrap();
+    core.images_dir = db_path.parent().unwrap().join("images");
+    Shared::new(core)
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
     let git = GitFixture::new("kills");
-    let shared = hub();
+    let db_path = git.root.join("hub.db");
+    let shared = file_hub(&db_path);
     let control = cs::control_id(shared.lock().store.conn()).unwrap();
 
-    // 1. Kill point `checkpoint.cut`: blobs uploaded, CheckpointReady NOT journaled; recover_pending completes cleanly!
+    // 1. Kill point `checkpoint.cut`: panic mid-cut, REBOOT worker from disk, recover_pending completes cleanly!
     {
         let w = standin_worker(&git.root, "kill-cp", Some(git.clone.clone()), git.env.clone(), &shared);
         set_worker_features(&w, control, full_features());
@@ -2248,20 +2291,22 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
             let _guard = crate::fault::arm_test_kill("checkpoint.cut");
             tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(wcp::cut(&w, &pending)))
         }));
-        // Because block_on inside catch_unwind runs poll on THIS thread after spawn_blocking returns, TEST_KILL fires!
         assert!(hit.is_err(), "checkpoint.cut kill point must panic");
-        // PendingCut is still in wj_meta, and NO CheckpointReady event was journaled yet!
         assert!(!w.journal(|j| j.metas(wcp::PENDING_PREFIX)).unwrap().is_empty());
         assert!(!w.journal(|j| j.unacked(control)).unwrap().iter().any(|e| e.bytes.contains("checkpoint_ready")));
-        // Recovery re-cuts and journals CheckpointReady, clearing wj_meta!
-        let recovered = wcp::recover_pending(&w).await.unwrap();
+        drop(w);
+
+        // Reboot a fresh Worker on the exact same journal directory!
+        let w_reboot = standin_worker(&git.root, "kill-cp", Some(git.clone.clone()), git.env.clone(), &shared);
+        set_worker_features(&w_reboot, control, full_features());
+        let recovered = wcp::recover_pending(&w_reboot).await.unwrap();
         assert_eq!(recovered.len(), 1);
-        assert!(w.journal(|j| j.metas(wcp::PENDING_PREFIX)).unwrap().is_empty());
-        assert!(w.journal(|j| j.unacked(control)).unwrap().iter().any(|e| e.bytes.contains("checkpoint_ready")));
+        assert!(w_reboot.journal(|j| j.metas(wcp::PENDING_PREFIX)).unwrap().is_empty());
+        assert!(w_reboot.journal(|j| j.unacked(control)).unwrap().iter().any(|e| e.bytes.contains("checkpoint_ready")));
     }
 
-    // 2. Kill point `results.admit`: batch rolls back cleanly, resend succeeds without conflict!
-    {
+    // 2. Kill point `results.admit`: panic rolls back SQLite tx, REOPEN store from disk, resend succeeds!
+    let (res_run, res_p, res_ev) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
         let key = Key::generate("test");
@@ -2309,24 +2354,35 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
             admit::batch(&mut core, &p, std::slice::from_ref(&ev))
         }));
         assert!(hit.is_err(), "results.admit kill point must panic");
-        let rows: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_results WHERE run_id = ?1", [run.hex()], |r| r.get(0)).unwrap();
-        assert_eq!(rows, 0, "rolled back cleanly on crash at results.admit");
-        // Resend same event after restart succeeds cleanly!
-        let b = admit::batch(&mut core, &p, &[ev]).unwrap();
+        (run, p, ev)
+    };
+    drop(shared);
+
+    // Reopen hub store from disk after `results.admit` crash!
+    let shared = file_hub(&db_path);
+    {
+        let mut core = shared.lock();
+        let rows: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_results WHERE run_id = ?1", [res_run.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "rolled back cleanly on crash at results.admit across reopen");
+        let b = admit::batch(&mut core, &res_p, &[res_ev]).unwrap();
         assert_eq!(b.taken[0].disposition, Disposition::Admitted);
-        let rows: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_results WHERE run_id = ?1", [run.hex()], |r| r.get(0)).unwrap();
+        let rows: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_results WHERE run_id = ?1", [res_run.hex()], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1);
     }
 
-    // 3. Kill point `lineage.move`: commit persisted moving state + ReleaseLineage before crash; store is consistent!
-    {
+    // 3. Kill point `lineage.move`: panic after commit, REOPEN store from disk, verify moving state + ReleaseLineage, and drive to Prepare!
+    let (w1_id, w2_id, cp_d, run_move) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let key = Key::generate("test");
-        let w_id = register_worker_caps(&mut core, "kill-lin", &key, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
-        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-kmove".into()), Policy::default());
-        let me = AttemptRef { run, n: 1 };
+        let k1 = Key::generate("test");
+        let k2 = Key::generate("test");
+        let w1 = register_worker_caps(&mut core, "kill-lin-1", &k1, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
+        let w2 = register_worker_caps(&mut core, "kill-lin-2", &k2, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
+        let run1 = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-kmove".into()), Policy::default());
+        let me1 = AttemptRef { run: run1, n: 1 };
         let at = core.clock.wall();
+        let bundle_bytes = b"dummy bundle bytes";
+        let bd = Digest::of(bundle_bytes);
         let cp = Checkpoint {
             v: 1,
             lineage: "build:D-kmove".into(),
@@ -2334,39 +2390,100 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
             repo: "acme/api".into(),
             base: git.c1.clone(),
             tip: git.c1.clone(),
-            bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(b"b"), bytes: 1, base: git.c1.clone(), refs: BTreeMap::new() },
+            bundle: crate::execution::workspace::ReturnBundle {
+                digest: bd.clone(),
+                bytes: bundle_bytes.len() as u64,
+                base: git.c1.clone(),
+                refs: [("refs/heads/wh/D-kmove".into(), git.c1.clone())].into(),
+            },
             dirty: vec![],
             files: None,
             excluded: vec![],
             tree: Digest::of(b"t"),
-            creator: me,
-            worker: w_id,
+            creator: me1,
+            worker: w1,
             at: at.clone(),
         };
         let raw = serde_json::to_vec(&cp).unwrap();
         let cp_d = Digest::of(&raw);
+        let full_src = CodeSource::Bundle { digest: bd.clone(), bytes: bundle_bytes.len() as u64, refs: cp.bundle.refs.clone(), base: None };
+        let cache_key = bundles::cache_key("acme/api", None, &git.c1, true);
         core.store
             .write(|tx| {
+                tx.put_blob(bd.hex(), bundle_bytes, &at)?;
                 tx.put_blob(cp_d.hex(), &raw, &at)?;
+                tx.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![cache_key, serde_json::to_string(&full_src)?])?;
+                tx.conn().execute("UPDATE exec_runs SET status = 'ended', desired = 'stop' WHERE run_id = ?1", [run1.hex()])?;
                 tx.conn().execute(
                     "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, state, at) VALUES (?1, 'build:D-kmove', 1, ?2, 1, ?3, ?4, ?5, 'verified', ?6)",
-                    params![cp_d.as_str(), run.hex(), w_id.hex(), git.c1.as_str(), cp.tree.as_str(), at],
+                    params![cp_d.as_str(), run1.hex(), w1.hex(), git.c1.as_str(), cp.tree.as_str(), at],
                 )?;
                 tx.conn().execute(
                     "UPDATE exec_lineages SET worker_id = ?1, checkpoint = ?2, last_writer_run = ?3, last_writer_n = 1 WHERE lineage = 'build:D-kmove'",
-                    params![w_id.hex(), cp_d.as_str(), run.hex()],
+                    params![w1.hex(), cp_d.as_str(), run1.hex()],
                 )?;
                 Ok(())
             })
             .unwrap();
+        let run2 = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-kmove".into()), Policy::default());
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = crate::fault::arm_test_kill("lineage.move");
             let _ = lineages::move_lineage(&mut core, "build:D-kmove", &MoveReq { expected_checkpoint: Some(cp_d.clone()), ..Default::default() });
         }));
         assert!(hit.is_err(), "lineage.move kill point must panic");
-        // Transaction committed atomically before kill point: state=moving, gen=2, ReleaseLineage in outbox!
+        (w1, w2, cp_d, run2)
+    };
+    drop(shared);
+
+    // Reopen hub store from disk after `lineage.move` crash and drive all the way to Prepare!
+    let shared = file_hub(&db_path);
+    {
+        let mut core = shared.lock();
         let lin = lineages::get(core.store.conn(), "build:D-kmove").unwrap().unwrap();
-        assert_eq!((lin.state, lin.generation, lin.prev_worker), (LineageState::Moving, 2, Some(w_id)));
+        assert_eq!((lin.state, lin.generation, lin.prev_worker), (LineageState::Moving, 2, Some(w1_id)));
+        let has_rel: bool = core
+            .store
+            .conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND body LIKE '%\"type\":\"release_lineage\"%')",
+                [cs::worker_principal(w1_id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_rel, "ReleaseLineage persisted across restart");
+
+        let at = core.clock.wall();
+        let offer_id = OfferId(cs::new_id());
+        core.store
+            .write(|tx| {
+                cs::insert_attempt(
+                    tx.conn(),
+                    &cs::NewAttempt {
+                        run_id: run_move,
+                        n: 1,
+                        worker_id: w2_id,
+                        kind: AttemptKind::Remote,
+                        phase: AttemptPhase::Reserved,
+                        offer_id: Some(offer_id),
+                        workspace_key: Some("git:acme/api:writable:build:D-kmove"),
+                        placement: None,
+                        at: &at,
+                    },
+                )?;
+                tx.conn().execute("UPDATE exec_runs SET status = 'running', current_n = 1 WHERE run_id = ?1", [run_move.hex()])?;
+                Ok(())
+            })
+            .unwrap();
+        dispatch::drive(&mut core).unwrap();
+        let prep_raw: String = core
+            .store
+            .conn()
+            .query_row("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = 1 AND body LIKE '%\"type\":\"prepare\"%'", [run_move.hex()], |r| r.get(0))
+            .unwrap();
+        let wc: WireCommand = serde_json::from_str(&prep_raw).unwrap();
+        let Command::Prepare(p) = wc.body else { panic!("expected Prepare after restart") };
+        assert_eq!(p.checkpoint, Some(cp_d), "Prepare after lineage.move crash carries restored checkpoint");
+        assert_eq!(p.lineage_generation, Some(2), "Prepare after lineage.move crash carries bumped generation 2");
     }
 }
 

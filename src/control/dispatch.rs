@@ -1497,7 +1497,8 @@ pub(crate) fn lineage_demand_fields(c: &rusqlite::Connection, key: Option<&str>)
             LineageState::Live => (row.worker_id, None, None, false),
             LineageState::Moving => (None, row.prev_worker, None, true),
             LineageState::Parked => (None, None, Some(row.reason.unwrap_or(ReasonCode::CheckpointIncomplete)), false),
-            LineageState::Ended => (None, None, None, false),
+            // An ended lineage is never placed anywhere (r1-SF10).
+            LineageState::Ended => (None, None, Some(ReasonCode::DocketClosed), false),
         });
     }
     Ok((lineage_home(c, key)?, None, None, false))
