@@ -270,7 +270,12 @@ impl Token {
 /// (busy, full, broken) fails the page, to be asked again.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
     let Some(subject) = Subject::from_key(key) else { return Ok(None) };
-    if matches!(&subject, Subject::Provider { .. } | Subject::Other) || matches!(&subject, Subject::Pool { pool } if pool.contains(':')) {
+    // Effects and lineages on the feed are M4-G's (§15.4, r2-N3, r1-S1): skip
+    // them here until M4-G wires their views into `object()`, so they aren't
+    // served as removals.
+    if matches!(&subject, Subject::Provider { .. } | Subject::Effect { .. } | Subject::Lineage { .. } | Subject::Other)
+        || matches!(&subject, Subject::Pool { pool } if pool.contains(':'))
+    {
         return Ok(None);
     }
     // A removal needs no object.
