@@ -11,11 +11,13 @@
 //!   via `clear_superseded_outbox`.
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
+use crate::control::lineages;
 use crate::control::store::{self as cs, OutboxError};
-use crate::execution::ids::AttemptRef;
+use crate::execution::ids::{AttemptRef, WorkerId};
 use crate::execution::state::AttemptPhase;
+use crate::execution::views::LineageState;
 use crate::execution::wire::{Command, Lane, WireCommand};
 
 /// Outcome of [`try_push`].
@@ -49,31 +51,50 @@ pub struct RequeueStats {
 /// Inspect every `superseded = 'feature'` outbox row for `principal` via
 /// `control::store::outbox_superseded`:
 ///
-/// - `Prepare` rows and commands targeting an attempt that has already `Ended`
-///   (or no longer exists) are cleared without re-queueing (for `Prepare`,
-///   Register's `ReleaseOffer` rewrite already releases the reservation and
-///   requeues the run via A3/R4, r2-SF1).
-/// - All other commands are re-queued with `outbox_push` once `principal`'s
-///   negotiated features cover them again, and cleared with
-///   `clear_superseded_outbox`.
-/// - Commands whose feature is still absent stay marked superseded.
+/// - Per-command liveness rules:
+///   - `Prepare`: live only while its attempt is still `Reserved` on this worker.
+///   - `Activate`: live only while its attempt is live on this worker and its
+///     activation is still `issued` (or absent).
+///   - `Finish` and `Refresh`: live only while their attempt is live on this worker.
+///   - `ReleaseLineage`: always live.
+///   - `RunChecks`: live only while its lineage is `Live` on this worker at the
+///     same generation.
+///   - Any other command: live while its attempt (if any) is live on this worker.
+/// - Rows that are no longer live have their superseded marker cleared without
+///   re-queueing.
+/// - Still-live commands are re-queued via `outbox_push` with their original
+///   `lane` and `expected_revision` once `principal`'s negotiated features cover
+///   them again, and cleared via `clear_superseded_outbox` after a successful
+///   push so no row is re-queued twice.
+/// - Commands whose feature is still absent are skipped and left marked.
 pub fn requeue_superseded(c: &Connection, principal: &str, at: &str) -> Result<RequeueStats> {
+    let worker = principal.strip_prefix("worker:").and_then(|h| WorkerId::parse(h).ok());
     let rows = cs::outbox_superseded(c, principal, cs::SUPERSEDED_FEATURE)?;
     let mut stats = RequeueStats::default();
+    let still_live = |a: AttemptRef| -> Result<bool> { Ok(worker.is_some() && cs::attempt(c, a)?.is_some_and(|x| x.worker_id == worker && x.phase != AttemptPhase::Ended)) };
     for row in rows {
         let orig = row.original;
-        if matches!(orig.body, Command::Prepare(_)) {
+        let live = match &orig.body {
+            Command::Prepare(p) => worker.is_some() && cs::attempt(c, p.attempt)?.is_some_and(|x| x.worker_id == worker && x.phase == AttemptPhase::Reserved),
+            Command::Activate(act) => {
+                let not_done = c
+                    .query_row("SELECT state FROM exec_activations WHERE activation_id = ?1", [act.activation.hex()], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .is_none_or(|s| s == "issued");
+                still_live(act.attempt)? && not_done
+            }
+            Command::Finish(f) => still_live(f.attempt)?,
+            Command::Refresh(rf) => still_live(rf.attempt)?,
+            Command::ReleaseLineage(_) => true,
+            Command::RunChecks(rc) => {
+                worker.is_some() && lineages::get(c, &rc.lineage)?.is_some_and(|l| l.state == LineageState::Live && l.worker_id == worker && l.generation == rc.generation)
+            }
+            _ => orig.attempt.map_or(Ok(true), still_live)?,
+        };
+        if !live {
             cs::clear_superseded_outbox(c, principal, row.cmd_seq)?;
             stats.dropped_ended += 1;
             continue;
-        }
-        if let Some(a) = orig.attempt {
-            let live = cs::attempt(c, a)?.is_some_and(|att| att.phase != AttemptPhase::Ended);
-            if !live {
-                cs::clear_superseded_outbox(c, principal, row.cmd_seq)?;
-                stats.dropped_ended += 1;
-                continue;
-            }
         }
         match cs::outbox_push(c, principal, orig.lane, orig.attempt, orig.expected_revision, orig.body, at) {
             Ok(_) => {

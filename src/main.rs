@@ -1512,8 +1512,9 @@ fn serve() -> Result<()> {
         // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
         supervise("run events", shared.clone(), control::api::announce);
         // Compacting the change feed and the event store, hourly (§21.5,
-        // §21.6).
+        // §21.6), plus hourly blob GC keeping pinned checkpoint manifests (§26.5).
         supervise("compaction", shared.clone(), control::compact::run);
+        supervise("blob gc", shared.clone(), control::checkpoints::run_gc);
         // The feed's hint on /api/events, `{"type": "changes", "seq": N}`
         // (§21.4): the web and Mac apps pull the feed on it.
         supervise("change hints", shared.clone(), control::changes::hints);

@@ -89,10 +89,6 @@ fn write_pending(t: &super::journal::Tx<'_>, map: &BTreeMap<String, PendingCheck
     Ok(())
 }
 
-fn safe_component(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
-}
-
 /// The worker's state folder (`<WH_STATE>/worker`), beside `journal.db`.
 fn state_root(w: &Worker) -> Result<PathBuf> {
     w.journal(|j| Ok(j.path().parent().map(Path::to_path_buf)))?.filter(|p| p.is_absolute()).ok_or_else(|| anyhow!("the worker's state folder isn't known"))
@@ -116,23 +112,30 @@ fn checked_sub(root: &Path, name: &str, create: bool) -> Result<Option<PathBuf>>
     Ok(Some(canon))
 }
 
-/// Path to a lineage's worktree on this worker: `<WH_STATE>/worker/lineages/<lineage>/<generation>` (§26.4).
+/// Path to a lineage's worktree on this worker: delegates to [`Worker::lineage_dir`]
+/// so there is one path function with `%2F` encoding (§26.4, r3 merge).
 pub fn lineage_dir(w: &Worker, lineage: &str, generation: u32) -> Result<PathBuf> {
-    if !safe_component(lineage) || generation == 0 {
+    if !super::workspace::valid_lineage(lineage) || generation == 0 {
         bail!("invalid lineage {lineage:?} generation {generation}");
     }
-    let root = state_root(w)?;
-    Ok(root.join(LINEAGES).join(lineage).join(generation.to_string()))
+    let _ = state_root(w)?;
+    Ok(w.lineage_dir(lineage, generation))
 }
 
 /// Verify `lineage_dir` exists as a real folder inside `<worker_state>/lineages` (no symlink escape).
 fn verified_lineage_dir(w: &Worker, lineage: &str, generation: u32) -> Result<Option<PathBuf>> {
-    if !safe_component(lineage) || generation == 0 {
+    if !super::workspace::valid_lineage(lineage) || generation == 0 {
         bail!("invalid lineage {lineage:?} generation {generation}");
     }
     let root = state_root(w)?;
     let Some(lineages) = checked_sub(&root, LINEAGES, false)? else { return Ok(None) };
-    let dir = lineages.join(lineage).join(generation.to_string());
+    let dir = w.lineage_dir(lineage, generation);
+    if let Some(parent) = dir.parent()
+        && let Ok(pm) = std::fs::symlink_metadata(parent)
+        && pm.file_type().is_symlink()
+    {
+        bail!("{} is a symlink: refusing to use it", parent.display());
+    }
     let Ok(meta) = std::fs::symlink_metadata(&dir) else { return Ok(None) };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(None);
@@ -385,7 +388,7 @@ pub async fn execute_with_path(w: &Worker, control: ControlId, rc: &RunChecks, p
 }
 
 async fn run_checks_body(w: &Worker, control: ControlId, rc: &RunChecks, path_dirs: Option<Vec<String>>) -> std::result::Result<EventBody, (ReasonCode, Option<anyhow::Error>)> {
-    if !safe_component(&rc.lineage) || rc.generation == 0 {
+    if !super::workspace::valid_lineage(&rc.lineage) || rc.generation == 0 {
         return Err((ReasonCode::InvalidInput, None));
     }
     for def in &rc.checks {

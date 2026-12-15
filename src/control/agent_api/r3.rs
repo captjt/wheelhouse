@@ -112,6 +112,9 @@ async fn r5_activate_from_the_registered_wrapper_itself_skips_ps() {
             intent_revision: 1,
             ttl_ms: 60_000,
             launch: Launch { argv: vec!["/bin/true".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+            results: vec![],
+            docket: None,
+            lineage_generation: None,
         };
         w.tx(|t| {
             t.put_launch(control, attempt, binding, 1, 1, corr, None)?;

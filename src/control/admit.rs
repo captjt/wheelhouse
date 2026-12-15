@@ -310,12 +310,12 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if let Some(via) = fx.via {
             d["via"] = Value::String(via.into());
         }
-        // An offer or a reservation voided (A3), or an unconsumed activation
-        // voided at boot (A12, `activation_expired`, r5-S-C), stays off the
-        // record (§6.3) unless the run ends with it (R6): placed again (R4),
-        // nothing is written (M1-F, lead). A3w's withdrawal (`quiet`) also
-        // stays off.
-        let off_record = quiet || (matches!(step.edge, Edge::A3 | Edge::A12) && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
+        // An offer or a reservation voided (A3), a failed bundle cut (A3b), or
+        // an unconsumed activation voided at boot (A12, `activation_expired`,
+        // r5-S-C) stays off the record (§6.3, §27.1) unless the run ends with
+        // it (R6): placed again (R4), nothing is written (M1-F, lead). A3w's
+        // withdrawal (`quiet`) also stays off.
+        let off_record = quiet || (matches!(step.edge, Edge::A3 | Edge::A3b | Edge::A12) && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
         if !off_record {
             put(tx, s, entry("observed", d, receipt_digest.iter().map(|d| d.as_str().to_string()).collect()), true)?;
         }
@@ -345,19 +345,24 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
                 written.push(Written::Stored(tx.append_staged(&set)?));
             }
         }
-        // The tracker ended a dispatched attempt: the worker frees what it holds (B1).
-        if step.edge == Edge::A19t
+        // The control plane or tracker ended a dispatched attempt (A19t, A27, A28
+        // when not held under V8): the worker frees what it holds (B1, §26.5).
+        // When `fx.hold` is true (A28 `mark_lost` with no absence proof yet),
+        // the worker keeps watching the pane so its `Ended` receipt releases the hold (V8).
+        if matches!(step.edge, Edge::A19t | Edge::A27 | Edge::A28)
+            && !fx.hold
             && a.kind.dispatched()
             && let Some(w) = a.worker_id
         {
             // A pane that outlives its attempt (a new session in it, `wh leave`,
             // `wh join` elsewhere, a cancel that keeps it) still has the person's
             // terminal in the workspace: the worker keeps it `retained`, then
-            // sweeps it after 7 days (§18.11, M3-I's line). A cancel that closes
-            // the pane ends from Stopping, and releases it.
+            // sweeps it after 7 days (§18.11, M3-I's line). A writable lineage's
+            // workspace stays `kept` on its home until ReleaseLineage.
+            let writable = a.workspace_key.as_deref().is_some_and(|k| k.contains(":writable:"));
             let keeps_pane = matches!(end.reason, ReasonCode::NewSession | ReasonCode::Left | ReasonCode::JoinedElsewhere)
                 || (matches!(end.reason, ReasonCode::CanceledByOwner | ReasonCode::CanceledByController) && a.phase != AttemptPhase::Stopping);
-            let workspace = keeps_pane.then_some(wire::WorkspaceDisposition::Retained);
+            let workspace = if writable { Some(wire::WorkspaceDisposition::Kept) } else { keeps_pane.then_some(wire::WorkspaceDisposition::Retained) };
             let body = Command::Settle(wire::Settle { attempt: me, outcome: end.outcome, reason: end.reason, workspace });
             cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Run, Some(me), Some(next.revision), body, &at)?;
         }
@@ -499,6 +504,9 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
             tx.append_staged(&rel)?;
         }
         let applied = apply(tx, s, &run, &a, step, Effects { claim: Some(claim.clone()), ..Default::default() })?;
+        if let Some(lineage) = a.workspace_key.as_deref().and_then(super::lineages::lineage_from_key) {
+            super::lineages::on_a11(tx.conn(), lineage, a.attempt_ref(), &crate::time::now_ms())?;
+        }
         if let Some(cs) = &changed {
             let n = s.sign(
                 tx,
@@ -831,6 +839,25 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             if let EventBody::Delivered { delivery, disposition } = &body {
                 crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
             }
+            if let (EventBody::ResultReady { name, version, marker, files, bundle }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let (disp, reason) = super::results::admit(tx, worker, *attempt, name, *version, marker, files, bundle.as_ref(), at)?;
+                return Ok((disp, reason, None));
+            }
+            if let (EventBody::CheckpointReady { checkpoint }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let (disp, reason) = super::checkpoints::take(tx, worker, *attempt, checkpoint, at)?;
+                return Ok((disp, reason, None));
+            }
+            if let (EventBody::Refreshed { .. }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let c = tx.conn();
+                let (Some(run), Some(a)) = (cs::run(c, attempt.run)?, cs::attempt(c, *attempt)?) else { return refused(ReasonCode::Other) };
+                if a.worker_id != Some(worker) {
+                    return refused(ReasonCode::IdentityConflict);
+                }
+                if run.current_n != Some(attempt.n) || a.phase == AttemptPhase::Ended {
+                    return Ok((Disposition::Late, None, None));
+                }
+                return Ok((Disposition::Admitted, None, None));
+            }
             if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
                 return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
             }
@@ -866,6 +893,9 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     let binds = cs::binds_of(c, me)?;
     // The facts a guard reads, and the checks the guards don't make (§4.2's Guard column).
     let mut fx = Effects { at: Some(at.to_string()), ..Default::default() };
+    let mut restore_cp: Option<Digest> = None;
+    let mut restore_failed: Option<ReasonCode> = None;
+    let mut mismatch_converted = false;
     let event = match &body {
         EventBody::Reserved { offer, .. } | EventBody::Declined { offer, .. } if a.offer_id != Some(*offer) => return refused(ReasonCode::IdentityConflict),
         EventBody::Reserved { .. } => Event::Reserved,
@@ -875,10 +905,34 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             Event::Declined
         }
         EventBody::Preparing { .. } => Event::Preparing,
-        EventBody::Prepared { .. } => Event::Prepared,
+        EventBody::Prepared { head, tree, .. } => {
+            restore_cp = prepare_checkpoint(c, me)?;
+            if let Some(cp_d) = &restore_cp {
+                let expected: Option<(String, String)> =
+                    c.query_row("SELECT tip, tree FROM exec_checkpoints WHERE digest = ?1 AND state = 'verified'", [cp_d.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let matched =
+                    expected.as_ref().is_some_and(|(tip, tr)| head.as_ref().map(|h| h.as_str()) == Some(tip.as_str()) && tree.as_ref().map(|t| t.as_str()) == Some(tr.as_str()));
+                if !matched {
+                    restore_failed = Some(ReasonCode::CheckpointMismatch);
+                    mismatch_converted = true;
+                    fx.end = Some(End { retryable: false, counted: true, ..End::new(Outcome::NotStarted, ReasonCode::CheckpointMismatch) });
+                    Event::PrepareFailed
+                } else {
+                    Event::Prepared
+                }
+            } else {
+                Event::Prepared
+            }
+        }
         EventBody::PrepareFailed { reason, permanent, .. } => {
-            let (retryable, counted) = declined_fate(c, &run, worker, *reason, *permanent)?;
-            fx.end = Some(End { retryable, counted, ..End::new(Outcome::NotStarted, *reason) });
+            restore_cp = prepare_checkpoint(c, me)?;
+            if restore_cp.is_some() && matches!(reason, ReasonCode::CheckpointMismatch | ReasonCode::CheckpointIncomplete) {
+                restore_failed = Some(*reason);
+                fx.end = Some(End { retryable: false, counted: true, ..End::new(Outcome::NotStarted, *reason) });
+            } else {
+                let (retryable, counted) = declined_fate(c, &run, worker, *reason, *permanent)?;
+                fx.end = Some(End { retryable, counted, ..End::new(Outcome::NotStarted, *reason) });
+            }
             Event::PrepareFailed
         }
         EventBody::Bound { binding: b } => {
@@ -984,8 +1038,12 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                     "INSERT OR IGNORE INTO exec_receipts (run_id, n, digest, worker_id, outcome, disposition, at) VALUES (?1, ?2, ?3, ?4, ?5, 'late', ?6)",
                     params![me.run.hex(), me.n, d.as_str(), worker.hex(), cs::word(&r.outcome), crate::time::now_ms()],
                 )?;
+                fx.end = Some(End { exit: r.exit, receipt: Some((receipt.clone(), worker)), ..End::new(r.outcome, r.reason) });
+            } else {
+                // §27.3: resolve `Exited` against required results (`Completed` or `Exited(ResultMissing)`).
+                let (outcome, reason) = super::results::resolve_outcome(tx.conn(), &run, me, r.outcome, r.reason)?;
+                fx.end = Some(End { exit: r.exit, receipt: Some((receipt.clone(), worker)), ..End::new(outcome, reason) });
             }
-            fx.end = Some(End { exit: r.exit, receipt: Some((receipt.clone(), worker)), ..End::new(r.outcome, r.reason) });
             Event::Ended
         }
         EventBody::Stopped { never_started, process_gone, .. } => {
@@ -999,7 +1057,9 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         }
         _ => return refused(ReasonCode::NoEdge),
     };
-    debug_assert_eq!(event.on(), on);
+    if !mismatch_converted {
+        debug_assert_eq!(event.on(), on);
+    }
     // A create's reply that comes after its wrapper registered, was
     // activated and admitted (the create runs beside the worker's other
     // commands): no edge takes `bound` from Running, but it's the pane's
@@ -1120,6 +1180,16 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         _ => {}
     }
     let applied = apply(tx, s, &run, &a, step, fx)?;
+    if let Some(lineage) = a.workspace_key.as_deref().and_then(super::lineages::lineage_from_key) {
+        if step.edge == Edge::A5 {
+            super::lineages::on_a5(tx.conn(), lineage, worker, me, restore_cp.is_some(), at)?;
+        } else if let Some(why) = restore_failed {
+            super::lineages::on_restore_failed(tx.conn(), lineage, why, at)?;
+        }
+        if remote_start {
+            super::lineages::on_a11(tx.conn(), lineage, me, at)?;
+        }
+    }
     if remote_start {
         remote_started(tx, s, &run, binding.as_ref())?;
     }
@@ -1366,6 +1436,23 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         launch.env.insert("WH_RUN".into(), a.run_id.hex());
         launch.env.insert("WH_BINDING".into(), b.binding_id.hex());
     }
+    // Minor-1 Activate fields (§28.1, r1): sent only when the peer negotiated
+    // the corresponding feature so minor-0 / M1–M3 Activate payloads stay
+    // byte-for-byte identical.
+    let is_embedded = cs::embedded_worker(c)? == Some(w);
+    let feats = if is_embedded { std::collections::BTreeSet::new() } else { cs::principal_features(c, &cs::worker_principal(w))? };
+    let supports = |f: &str| is_embedded || feats.contains(f);
+
+    let results = if supports("results.v1") { super::results::policy_results(&run.policy()) } else { Vec::new() };
+    let writable_lineage = a.workspace_key.as_deref().and_then(super::lineages::lineage_from_key);
+    let lineage_generation = if supports("lineages.v1")
+        && let Some(lineage) = writable_lineage
+    {
+        super::lineages::get(c, lineage)?.map(|row| row.generation)
+    } else {
+        None
+    };
+    let docket = if !results.is_empty() || (writable_lineage.is_some() && supports("checkpoints.v1")) { Some(run.docket.clone()) } else { None };
     let id = ActivationId(cs::new_id());
     c.execute(
         "INSERT INTO exec_activations (activation_id, binding_id, run_id, n, intent_revision, state, issued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6)",
@@ -1379,10 +1466,30 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         intent_revision: run.revision,
         ttl_ms: wire::Tuning::default().activation_ttl_ms,
         launch,
+        results,
+        docket,
+        lineage_generation,
     });
     // The control lane (§10.6).
     cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;
     Ok(true)
+}
+
+/// Read the checkpoint digest named in the `Prepare` command sent for `me`, if any.
+fn prepare_checkpoint(c: &rusqlite::Connection, me: AttemptRef) -> Result<Option<Digest>> {
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND body LIKE '%\"type\":\"prepare\"%' ORDER BY cmd_seq DESC LIMIT 1",
+            params![me.run.hex(), me.n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else { return Ok(None) };
+    let Ok(wc) = serde_json::from_str::<wire::WireCommand>(&body) else { return Ok(None) };
+    match wc.body {
+        Command::Prepare(p) => Ok(p.checkpoint),
+        _ => Ok(None),
+    }
 }
 
 /// Whether the wrapper of `binding` registered: its `Registered` admitted.

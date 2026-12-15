@@ -97,6 +97,12 @@ pub struct DemandJ {
     pub origin: Option<WorkerId>,
     pub lineage_home: Option<WorkerId>,
     #[serde(default)]
+    pub lineage_exclude: Option<WorkerId>,
+    #[serde(default)]
+    pub lineage_parked: Option<ReasonCode>,
+    #[serde(default)]
+    pub lineage_moving: bool,
+    #[serde(default)]
     pub needs: BTreeSet<String>,
     #[serde(default)]
     pub declined: Vec<DeclinedJ>,
@@ -191,6 +197,9 @@ impl From<DemandJ> for Demand {
             waited_ms: d.waited_ms,
             origin: d.origin,
             lineage_home: d.lineage_home,
+            lineage_exclude: d.lineage_exclude,
+            lineage_parked: d.lineage_parked,
+            lineage_moving: d.lineage_moving,
             needs: d.needs,
             declined: d.declined.into_iter().map(|x| Declined { worker: x.worker, reason: x.reason, permanent: x.permanent, ago_ms: x.ago_ms }).collect(),
             writer_key: d.writer_key,

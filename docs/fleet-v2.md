@@ -1402,6 +1402,8 @@ pub struct Prepare {
     pub lease_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,      // M4 r1 (§28.1)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1440,6 +1442,12 @@ pub struct Activate {
     pub intent_revision: Revision,            // the run's revision it was checked at
     pub ttl_ms: u32,
     pub launch: Launch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultSpec>,             // M4 r1 (§28.1, `results.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docket: Option<String>,               // M4 r1 (§28.1, `results.v1` / `checkpoints.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,      // M4 r1 (§28.1, `lineages.v1`)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -5691,6 +5699,8 @@ M3 prepares `isolated` from a local clone (§18.11). M4 adds, in `src/worker/wor
 
 **Which source.** `dispatch::prepare` chooses: `LocalClone` when the worker's `repos` has the repo and its trust is `owner`; else `Bundle`. A bundle is made by the control plane from its own clone, off the lock in `control::bundles::make(repo, base, head, full) -> Result<CodeSource>`, kept as a blob keyed by `(repo, base, head, full)` so a fan-out of reviewers makes one. **Full or thin (M4r1-S3):** a worker whose `repos` doesn't have the repo, and any bundle for a spec with no `base`, gets a **full** bundle (`git bundle create <file> <head>`, every object reachable from `head`; `CodeSource::Bundle.base` none), which clones on an empty worker. A worker that has the repo gets a **thin** one (`base..head`, `base` set as its prerequisite), which it fetches into the clone that already has `base`; a thin bundle whose prerequisite the worker lacks is `PrepareFailed {reason: revision_unavailable, permanent: false}`, and the next Prepare sends a full one. Bundles over 25 MiB go up and down in chunks (§26.5's blob routes). The attempt stays Reserved until the bundle exists; then Prepare goes out. **A bundle that can't be made** (the control plane's clone lacks `head`, a git error) ends the attempt `not_started`, reason `bundle_failed`, through A3b (§27.1), and the run requeues counted (M4r1 notes). A sandbox (`TrustClass::Sandbox`) only ever gets bundles (§12).
 
+**Platform requirement (macOS 11 or later).** Wheelhouse requires macOS 11 (Darwin 20) or later on macOS hubs and workers. All filesystem access beneath a workspace root goes through `src/worker/safe_fs.rs` using kernel directory descriptors (`openat` with `O_NOFOLLOW` / `O_DIRECTORY`, `O_NOFOLLOW_ANY` on macOS 11+, and `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux with a component-walk fallback).
+
 ### 26.5 The writable lineage and the checkpoint handoff (T13)
 
 A Build keeps **one writable workspace lineage**, `build:<docket>`: one worktree, on one worker at a time, across plan, build, check rounds and address rounds. `exec_attempts_writer` (§5.2) keeps one writer on its key at a time; `exec_lineages` says where it lives. **M4-C creates the `exec_lineages` row** in the accept transaction of a Build's first role on that lineage (M4r1 notes).
@@ -5736,7 +5746,7 @@ pub struct Excluded { pub path: String, pub why: ExcludeWhy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExcludeWhy { Ignored, Oversized, SymlinkOutside, Lfs, Submodule }
+pub enum ExcludeWhy { Ignored, Oversized, SymlinkOutside, Lfs, Submodule, HardLink, SpecialFile, UnsafePath }
 ```
 
 **The tree digest (M4r1-S6).** Over every file **a restore produces**, in byte order of their paths: the tracked files at `tip`, with `dirty` applied (untracked writes included), **minus** every `excluded` path:
@@ -6009,11 +6019,11 @@ An **uncounted** requeue passes whatever the count, and doesn't increment `exec_
 | Feature | Adds |
 | --- | --- |
 | `inputs.v1` | `Prepare.inputs` land at `<workspace>/.tmp/inputs/<purpose>/<name>` (§26.3) |
-| `results.v1` | `EventBody::ResultReady`; the worker watches `policy.results` markers (§26.6) |
-| `checkpoints.v1` | `Prepare.checkpoint`, `Prepared.tree`, `EventBody::CheckpointReady`; cutting at a builder's end (§26.5) |
+| `results.v1` | `Activate.results`, `Activate.docket`, `EventBody::ResultReady`; the worker watches `policy.results` markers (§26.6, r1) |
+| `checkpoints.v1` | `Prepare.checkpoint`, `Prepare.lineage_generation` (on restore), `Activate.docket`, `Prepared.tree`, `EventBody::CheckpointReady`; cutting at a builder's end (§26.5, r1) |
 | `refresh.v1` | `Command::Refresh`, `EventBody::Refreshed` (§26.8) |
 | `checks.v1` | `Command::RunChecks`, `EventBody::ChecksReported` (§26.7) |
-| `lineages.v1` | `Command::ReleaseLineage` (§26.5, M4r1-S4) |
+| `lineages.v1` | `Command::ReleaseLineage`, `Prepare.lineage_generation`, `Activate.lineage_generation` (§26.5, M4r1-S4, r1) |
 | `finish.v1` | `Command::Finish` (§26.2, M4r1-S15) |
 
 ```rust
@@ -6061,7 +6071,17 @@ pub struct FileRef { pub path: String, pub digest: Digest, pub bytes: u64 }
 pub struct CheckReport { pub name: String, pub digest: Digest, #[serde(default)] pub exit: Option<i32>, pub ok: bool, pub ms: u64, pub output: Digest, #[serde(default)] pub patch: Option<Digest> }
 
 // Optional fields on existing messages (a minor-0 peer ignores them; nothing sends them without the feature):
-pub struct Prepare { /* … */ #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest> }
+pub struct Prepare {
+    /* … */
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub checkpoint: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub lineage_generation: Option<u32>, // r1
+}
+pub struct Activate {
+    /* … */
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub results: Vec<ResultSpec>,          // r1 (`results.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub docket: Option<String>,          // r1 (`results.v1` / `checkpoints.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub lineage_generation: Option<u32>, // r1 (`lineages.v1`)
+}
 // EventBody::Prepared gains `#[serde(default, skip_serializing_if = "Option::is_none")] tree: Option<Digest>` so minor-0 bytes stay the same (r1).
 ```
 
@@ -6083,7 +6103,8 @@ All are additive: an optional field with `#[serde(default)]`, readable by an old
 | `CodeSource::Bundle` (§3.8) | `base: Option<GitOid>` | M4 | §26.4: the prerequisite of a thin bundle; none: a full one (M4r1-S3) |
 | `RunState` (§3.3) | `results: Vec<ResultView>` (`{attempt: AttemptRef, name, version, marker, files, at}`, r1) | M4 | §26.6 |
 | `RunState` (§3.3) | `finish_requested_at: Option<String>` | M4 | §26.2 |
-| `Prepare` (§3.13) | `checkpoint: Option<Digest>` | M4 | §26.5 |
+| `Prepare` (§3.13) | `checkpoint: Option<Digest>`, `lineage_generation: Option<u32>` (r1) | M4 | §26.5 |
+| `Activate` (§3.13) | `results: Vec<ResultSpec>`, `docket: Option<String>`, `lineage_generation: Option<u32>` (r1) | M4 | §26.5, §26.6, §28.1 |
 | `EventBody::Prepared` | `tree: Option<Digest>` | M4 | §26.5 |
 | `WireEvent`'s `Stream` | none: `ChecksReported` uses `Stream::Principal` | M4 | §28.1 |
 

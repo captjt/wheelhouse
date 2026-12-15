@@ -3762,6 +3762,7 @@ dependencies = [
  "ed25519-compact",
  "fastembed",
  "include_dir",
+ "libc",
  "reqwest",
  "rex-rs",
  "rpassword",

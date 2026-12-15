@@ -69,6 +69,14 @@ pub struct Demand {
     pub origin: Option<WorkerId>, // `exec_runs.origin_worker`
     /// M4: the worker that holds its writable lineage's workspace (§26.5).
     pub lineage_home: Option<WorkerId>,
+    /// M4: the old home to exclude while a writable lineage is `moving`.
+    pub lineage_exclude: Option<WorkerId>,
+    /// M4: when a writable lineage is `parked`, row 11 fails for every
+    /// candidate with its park reason (r2-N4).
+    pub lineage_parked: Option<ReasonCode>,
+    /// M4: true while a writable lineage is `moving` and must land on a
+    /// worker that supports both `writable` and `bundles`.
+    pub lineage_moving: bool,
     /// M4: the protocol features its role needs (`exec_runs.policy.features`, §26.2); empty for M3's runs.
     pub needs: BTreeSet<String>,
     /// M3r1-S3: workers that declined, or failed to prepare, this run's attempts, from
@@ -448,6 +456,9 @@ fn grant_and_caps(
     needs: &BTreeSet<String>,
     locked: bool,
     lineage_home: Option<WorkerId>,
+    lineage_exclude: Option<WorkerId>,
+    lineage_parked: Option<ReasonCode>,
+    lineage_moving: bool,
 ) -> Vec<Fail> {
     let mut out = Vec::new();
     // 3: pin, pool.
@@ -511,9 +522,12 @@ fn grant_and_caps(
     if !caps.is_none_or(|k| k.runtimes.iter().any(|r| r.kind == RuntimeKind::Rex && r.coverage)) {
         out.push((10, ReasonCode::RuntimeUnavailable));
     }
-    // 11: workspace. A locked writer key fails it for every candidate.
+    // 11: workspace. A locked writer key or parked lineage fails it for every candidate.
     if locked {
         out.push((11, ReasonCode::WorkspaceLocked));
+    }
+    if let Some(park) = lineage_parked {
+        out.push((11, park));
     }
     match &spec.workspace {
         WorkspaceSpec::Folder { .. } => {
@@ -529,12 +543,15 @@ fn grant_and_caps(
             }
         }
         WorkspaceSpec::Git { repo, mode, .. } => {
-            if !caps.is_some_and(|k| k.workspace.modes.contains(mode)) {
+            if !caps.is_some_and(|k| k.workspace.modes.contains(mode)) || (lineage_moving && !caps.is_some_and(|k| k.workspace.bundles)) {
                 out.push((11, ReasonCode::UnsupportedMode));
             } else if !c.repos.contains(repo) && !caps.is_some_and(|k| k.workspace.bundles) {
                 out.push((11, ReasonCode::NoSource));
             }
-            if lineage_home.is_some_and(|h| h != c.worker) {
+            if lineage_moving && !c.features.contains("checkpoints.v1") {
+                out.push((11, ReasonCode::MissingFeature));
+            }
+            if lineage_home.is_some_and(|h| h != c.worker) || lineage_exclude.is_some_and(|ex| ex == c.worker) {
                 out.push((11, ReasonCode::WorkspaceLocked));
             }
         }
@@ -566,7 +583,7 @@ fn rows_1_to_11(snap: &Snapshot, d: &Demand, c: &Candidate) -> Vec<Fail> {
         out.push((2, ReasonCode::WorkerUnreachable));
     }
     let locked = d.writer_key.as_ref().is_some_and(|k| snap.locked.contains(k));
-    out.extend(grant_and_caps(&d.spec, c, host_pool(snap, &d.spec), snap.embedded, &d.needs, locked, d.lineage_home));
+    out.extend(grant_and_caps(&d.spec, c, host_pool(snap, &d.spec), snap.embedded, &d.needs, locked, d.lineage_home, d.lineage_exclude, d.lineage_parked, d.lineage_moving));
     out
 }
 
@@ -752,7 +769,12 @@ pub fn eligible_pool(snap: &Snapshot, d: &Demand, p: &PoolCandidate) -> Result<(
         caps: Some(caps),
     };
     let locked = d.writer_key.as_ref().is_some_and(|k| snap.locked.contains(k));
-    out.extend(grant_and_caps(&d.spec, &as_worker, None, None, &d.needs, locked, d.lineage_home).into_iter().filter(|(n, _)| *n != 3).map(|(_, r)| r));
+    out.extend(
+        grant_and_caps(&d.spec, &as_worker, None, None, &d.needs, locked, d.lineage_home, d.lineage_exclude, d.lineage_parked, d.lineage_moving)
+            .into_iter()
+            .filter(|(n, _)| *n != 3)
+            .map(|(_, r)| r),
+    );
     // 13: the offer's max; 15: preparing; 16: permits by the provider's label.
     if p.offer.max.is_some_and(|m| p.charged.saturating_add(d.spec.resources.slots) > m) {
         out.push(ReasonCode::NoCapacity);
@@ -786,7 +808,10 @@ pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec
         Placement::Pool { pool, .. } => pools.get(pool),
         _ => None,
     };
-    workers.iter().filter(|c| !excluded.contains(&c.worker)).any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None).is_empty())
+    workers
+        .iter()
+        .filter(|c| !excluded.contains(&c.worker))
+        .any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None, None, None, false).is_empty())
 }
 
 // ---- the plan (§18.6) ----------------------------------------------------------------
@@ -1178,6 +1203,8 @@ fn why(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonCode, 
             format!("Waiting · {label} turned it down {ago} min ago; no other worker can take it now")
         }
         ReasonCode::WorkspaceLocked => "Waiting · its workspace is still held by an earlier attempt".into(),
+        ReasonCode::CheckpointMismatch => "Waiting · its workspace is parked after a checkpoint mismatch".into(),
+        ReasonCode::CheckpointIncomplete => "Waiting · its workspace is parked with an incomplete checkpoint".into(),
         _ => "Waiting · no worker can take it now".into(),
     };
     (code, text)

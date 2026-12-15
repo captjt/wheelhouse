@@ -20,6 +20,7 @@
 //! Locks (§8.1, N8): the journal's lock is never held while the hub's is
 //! taken; the partition's lock is a leaf; the receipt signer has none.
 
+pub mod checkpoint;
 pub mod checks;
 pub mod commands;
 pub mod deliver;
@@ -33,8 +34,10 @@ pub mod partition;
 pub mod readiness;
 pub mod recover;
 pub mod remote;
+pub mod results;
 pub mod rex;
 pub mod rotate;
+pub mod safe_fs;
 pub mod signer;
 pub mod status;
 #[cfg(test)]
@@ -152,6 +155,17 @@ pub enum Admission {
     Unavailable(String),
 }
 
+/// Blob access for the embedded worker (and tests), bypassing HTTP while
+/// keeping the same digest and authorization rules (§26.5).
+pub trait Blobs: Send + Sync {
+    /// Fetch `digest` for `attempt`.
+    fn get_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>>;
+    /// Store `bytes` under `digest` for `attempt` with `purpose`.
+    fn put_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest, purpose: &str, bytes: &[u8]) -> Result<()>;
+    /// Store `check_output` bytes under `digest` for `(lineage, generation, head)`.
+    fn put_lineage_blob(&self, lineage: &str, generation: u32, head: &str, digest: &crate::execution::ids::Digest, bytes: &[u8]) -> Result<()>;
+}
+
 /// What an embedded worker needs of the control plane it runs beside,
 /// beyond its link (B2, N1, N10). M1-B's `control::admit::started_embedded`
 /// and the tracker's exec-failure release implement it. Called with no
@@ -175,6 +189,8 @@ struct Memory {
     /// Offers reserved this boot: their workspace, then the prepared folder.
     /// A restart voids a reservation that never launched (§8.6 step 1).
     spaces: HashMap<OfferId, (WorkspaceSpec, Option<String>)>,
+    /// Each offered reservation's docket name, for bundle refs and result watches.
+    dockets: HashMap<OfferId, String>,
     /// V4's clock: when each launch was created, on this boot's clock.
     created_at: HashMap<(BindingId, u32), Instant>,
     /// When each launch's wrapper first looked gone or foreign.
@@ -206,10 +222,13 @@ pub struct Inner {
     started: Instant,
     pub signer: ReceiptSigner,
     pub partition: Partition,
+    /// Lock-free leaf tracking attempts whose final embedded result check finished (§26.6).
+    pub results: results::Results,
     pub rex: rex::RexAdapter,
     pub observe: Arc<dyn Observe>,
     pub settings: Settings,
     admit: OnceLock<Arc<dyn Admit>>,
+    blobs: OnceLock<Arc<dyn Blobs>>,
     mem: Mutex<Memory>,
     /// An Activate arrived: wakes `/activate` polls.
     pub activations: tokio::sync::Notify,
@@ -274,10 +293,12 @@ impl Worker {
             started: Instant::now(),
             signer: ReceiptSigner::new(key),
             partition,
+            results: results::Results::default(),
             rex,
             observe,
             settings,
             admit: OnceLock::new(),
+            blobs: OnceLock::new(),
             mem: Mutex::new(Memory { draining, ..Memory::default() }),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
@@ -288,6 +309,16 @@ impl Worker {
         })))
     }
 
+    /// Lock-free handle to `worker::results` state for `agents::tick` (§26.6, §27.3).
+    pub fn results_handle(&self) -> results::Results {
+        self.0.results.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_features(&self, control: ControlId, features: std::collections::BTreeSet<String>) {
+        self.mem(|m| m.features.insert(control, features));
+    }
+
     /// Install what the control plane beside it admits through (M1-B's).
     pub fn set_admit(&self, a: Arc<dyn Admit>) {
         let _ = self.admit.set(a);
@@ -295,6 +326,15 @@ impl Worker {
 
     pub fn admit(&self) -> Option<&Arc<dyn Admit>> {
         self.admit.get()
+    }
+
+    /// Install local blob access for the embedded worker (or a test harness).
+    pub fn set_blobs(&self, b: Arc<dyn Blobs>) {
+        let _ = self.blobs.set(b);
+    }
+
+    pub fn blobs(&self) -> Option<&Arc<dyn Blobs>> {
+        self.blobs.get()
     }
 
     /// Note that the boot's reconciliation has run.
@@ -453,6 +493,13 @@ pub fn signer() -> Option<ReceiptSigner> {
     INSTALLED.get().map(|w| w.signer.clone())
 }
 
+/// The embedded worker's lock-free results tracker (§26.6), read by `agents.rs`
+/// under the hub lock so A19t waits for final result checks without taking the
+/// journal lock.
+pub fn results_handle() -> Option<results::Results> {
+    INSTALLED.get().map(|w| w.results.clone())
+}
+
 /// `worker::boot` (N8): synchronously, before `agents::load`. Opens the
 /// journal (§5.3), makes the boot ID, rebuilds the partition and installs
 /// the receipt signer. Takes no hub lock and calls no runtime.
@@ -495,6 +542,13 @@ pub async fn run_embedded(shared: crate::hub::Shared) {
     }
     // Stopped with the worker, even when its run unwinds.
     let _releases = AbortOnDrop(tokio::spawn(workspace::run(w.clone())));
+    let _results = AbortOnDrop(tokio::spawn(results::run(w.clone())));
+    let w_cp = w.clone();
+    tokio::spawn(async move {
+        if let Err(e) = checkpoint::recover_pending(&w_cp).await {
+            say!("worker: recovering pending checkpoints: {e:#}");
+        }
+    });
     w.run().await;
 }
 

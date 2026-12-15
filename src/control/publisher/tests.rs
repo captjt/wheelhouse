@@ -1317,6 +1317,14 @@ fn v19_producer_defers_unsupported_and_requeues_superseded_when_feature_returns(
     store.conn().execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&feats).unwrap()]).unwrap();
 
     // Queue ReleaseLineage and RunChecks (live) and Finish (for an attempt that has no row -> ended).
+    store
+        .conn()
+        .execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, created_at, updated_at)
+             VALUES ('lin-1', 'acme/api', 'D-1', ?1, 1, 'live', 1, ?2, ?2)",
+            params![wid.hex(), at],
+        )
+        .unwrap();
     assert!(matches!(outbox::try_push(store.conn(), &principal, Lane::Control, None, None, rel, at).unwrap(), outbox::PushOutcome::Queued(_)));
     let checks = WireCmd::RunChecks(RunChecks {
         lineage: "lin-1".into(),

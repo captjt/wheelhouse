@@ -493,6 +493,9 @@ async fn r5_n4_launch_of_checks_process_name_when_mirror_pid_is_none() {
         intent_revision: 1,
         ttl_ms: 60_000,
         launch: Launch { argv: vec!["/bin/true".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true },
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
     };
     let my_pid = std::process::id();
     w.tx(|t| {

@@ -263,6 +263,7 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
     }
     let run = RunId(Id128::from_bytes([0; 16]));
     let writer = dispatch::writer_key(&spec.workspace, run);
+    let (lineage_home, lineage_exclude, lineage_parked, lineage_moving) = dispatch::lineage_demand_fields(c, writer.as_deref())?;
     let d = Demand {
         run,
         revision: 0,
@@ -275,7 +276,10 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
         queue_seq: u64::MAX,
         waited_ms: 0,
         origin: snap.embedded,
-        lineage_home: writer.as_deref().map(|k| dispatch::lineage_home(c, k)).transpose()?.flatten(),
+        lineage_home,
+        lineage_exclude,
+        lineage_parked,
+        lineage_moving,
         needs: Default::default(),
         declined: Vec::new(),
         writer_key: writer,

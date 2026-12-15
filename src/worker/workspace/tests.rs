@@ -198,7 +198,7 @@ impl H {
     /// Offer an attempt with `ws`, and Prepare it from `source`.
     async fn offer_and_prepare(&self, ws: WorkspaceSpec, source: Option<CodeSource>) -> (AttemptRef, OfferId) {
         let (a, offer) = self.offer(ws, None).await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None })).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
         (a, offer)
     }
 
@@ -360,12 +360,12 @@ async fn a_repo_with_no_clone_here_is_refused_before_preparing() {
 #[test]
 fn only_an_isolated_workspace_from_its_own_repos_clone_is_taken() {
     let clone = |r: &str| CodeSource::LocalClone { repo: r.into() };
-    let refused = |s: Option<&CodeSource>, repo: &str, mode| check(s, repo, mode).map_err(|r| (r.reason, r.permanent)).err();
+    let refused = |s: Option<&CodeSource>, repo: &str, mode| check(s, repo, mode, &[], None).map_err(|r| (r.reason, r.permanent)).err();
     assert_eq!(refused(Some(&clone("acme/api")), "acme/api", IsolationMode::Isolated), None);
-    assert_eq!(refused(Some(&clone("acme/api")), "acme/api", IsolationMode::Writable), Some((ReasonCode::UnsupportedMode, true)));
-    assert_eq!(refused(Some(&clone("acme/api")), "acme/api", IsolationMode::Blind), Some((ReasonCode::UnsupportedMode, true)));
+    assert_eq!(refused(Some(&clone("acme/api")), "acme/api", IsolationMode::Writable), None);
+    assert_eq!(refused(Some(&clone("acme/api")), "acme/api", IsolationMode::Blind), None);
     let bundle = CodeSource::Bundle { digest: Digest::of(b"bundle"), bytes: 6, refs: Default::default(), base: None };
-    assert_eq!(refused(Some(&bundle), "acme/api", IsolationMode::Isolated), Some((ReasonCode::UnsupportedMode, true)));
+    assert_eq!(refused(Some(&bundle), "acme/api", IsolationMode::Isolated), None);
     assert_eq!(refused(None, "acme/api", IsolationMode::Isolated), Some((ReasonCode::NoSource, true)));
     assert_eq!(refused(Some(&clone("acme/web")), "acme/api", IsolationMode::Isolated), Some((ReasonCode::NoSource, true)));
     for bad in ["../api", "acme/..", "/etc/passwd", "acme", "acme/api/x", "acme/a b", ""] {
@@ -373,19 +373,10 @@ fn only_an_isolated_workspace_from_its_own_repos_clone_is_taken() {
     }
 }
 
-/// The same, through the worker's own Prepare: a writable workspace and a
-/// bundle are refused `unsupported_mode` with no `Preparing`, and a folder
-/// that isn't on this Mac (a path from another machine) is refused too.
+/// A missing source or a folder that isn't on this Mac is refused by Prepare (A6r).
 #[tokio::test]
 async fn a_mode_or_source_this_worker_doesnt_take_is_refused_by_its_prepare() {
     let h = H::new("modes", |_, _| {});
-    let local = Some(CodeSource::LocalClone { repo: "acme/api".into() });
-    let (a, _) = h.offer_and_prepare(H::git_spec("acme/api", &h.s.first, IsolationMode::Writable), local.clone()).await;
-    assert_eq!(refusal(&h.last(a)).0, "unsupported_mode");
-    assert_eq!(h.kinds(a), ["reserved", "prepare_failed"]);
-    let bundle = Some(CodeSource::Bundle { digest: Digest::of(b"bundle"), bytes: 6, refs: Default::default(), base: None });
-    let (b, _) = h.offer_and_prepare(H::git_spec("acme/api", &h.s.first, IsolationMode::Isolated), bundle).await;
-    assert_eq!(refusal(&h.last(b)).0, "unsupported_mode");
     let (c, _) = h.offer_and_prepare(H::git_spec("acme/api", &h.s.first, IsolationMode::Isolated), None).await;
     assert_eq!(refusal(&h.last(c)).0, "no_source");
     let (d, _) = h.offer_and_prepare(WorkspaceSpec::Folder { path: "/Users/someone-else/git/acme/api".into() }, None).await;
@@ -839,7 +830,18 @@ async fn an_activate_runs_its_agent_in_the_attempts_own_worktree() {
     let h = H::new("activate", |_, _| {});
     let launch = |cwd: &str| Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: cwd.into(), then_deliver: None, token: false };
     let activate = |a: AttemptRef, binding, cwd: &str| {
-        Command::Activate(Activate { attempt: a, activation: ActivationId(random_id()), binding, generation: 1, intent_revision: 3, ttl_ms: 60_000, launch: launch(cwd) })
+        Command::Activate(Activate {
+            attempt: a,
+            activation: ActivationId(random_id()),
+            binding,
+            generation: 1,
+            intent_revision: 3,
+            ttl_ms: 60_000,
+            launch: launch(cwd),
+            results: vec![],
+            docket: None,
+            lineage_generation: None,
+        })
     };
     for asked in ["", "own"] {
         let (a, _) = prepared(&h).await;
@@ -1101,8 +1103,17 @@ async fn a_second_prepare_never_touches_the_worktree() {
     let body = "case \" $* \" in *\" worktree add \"*) sleep 0.6;; esac";
     let h = H::new("again", |s, scratch| s.workspace.git = wrapper(&scratch.root, "git-slow-add", body));
     let (a, offer) = h.prepare(&h.s.first).await;
-    let again =
-        || Command::Prepare(Prepare { offer, attempt: a, source: Some(CodeSource::LocalClone { repo: "acme/api".into() }), inputs: vec![], lease_ms: 120_000, checkpoint: None });
+    let again = || {
+        Command::Prepare(Prepare {
+            offer,
+            attempt: a,
+            source: Some(CodeSource::LocalClone { repo: "acme/api".into() }),
+            inputs: vec![],
+            lease_ms: 120_000,
+            checkpoint: None,
+            lineage_generation: None,
+        })
+    };
     for _ in 0..400 {
         if h.kinds(a).iter().any(|k| k == "preparing") {
             break;

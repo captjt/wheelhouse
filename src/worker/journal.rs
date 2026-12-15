@@ -544,6 +544,18 @@ fn load_key(path: &Path) -> Result<Key> {
     }
 }
 
+/// One row of `wj_results` (§26.6, M4r1-S16): durable result version tracking
+/// so a version number never changes content across a worker crash/restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultRecord {
+    pub control: ControlId,
+    pub attempt: AttemptRef,
+    pub name: String,
+    pub version: u32,
+    pub digest: String,
+    pub sent: bool,
+}
+
 /// One journal transaction's operations.
 pub struct Tx<'a> {
     tx: rusqlite::Transaction<'a>,
@@ -1082,6 +1094,60 @@ impl Tx<'_> {
         )?;
         Ok(WireEvent { stream: stream.clone(), seq: next as u64, event, lane, digest, bytes })
     }
+
+    // ---- results (`wj_results`, §26.6, M4r1-S16) ----
+
+    /// Every journaled version of result `name` for `(control, attempt)`, in version order.
+    pub fn result_versions(&self, control: ControlId, attempt: AttemptRef, name: &str) -> Result<Vec<ResultRecord>> {
+        let mut st = self.tx.prepare("SELECT version, digest, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 ORDER BY version")?;
+        let rows = st.query_map(params![control.hex(), attempt.run.hex(), attempt.n, name], |r| {
+            Ok(ResultRecord { control, attempt, name: name.to_string(), version: r.get::<_, u32>(0)?, digest: r.get::<_, String>(1)?, sent: r.get::<_, i64>(2)? != 0 })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record or look up a result snapshot by sequence (§26.6, r1-Nit):
+    /// - If the latest recorded version for `(control, attempt, name)` already
+    ///   has `digest`, returns `(latest_version, already_sent)` so unchanged
+    ///   content keeps its version across polls and restarts.
+    /// - Otherwise allocates `latest_version + 1` (starting at 1), inserts with
+    ///   `sent = 0`, and returns `(new_version, false)`. Returning to an older
+    ///   digest (A -> B -> A) therefore becomes v3, never re-using v1.
+    pub fn record_result(&self, control: ControlId, attempt: AttemptRef, name: &str, digest: &str) -> Result<(u32, bool)> {
+        let latest: Option<(u32, String, i64)> = self
+            .tx
+            .query_row(
+                "SELECT version, digest, sent FROM wj_results WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 ORDER BY version DESC LIMIT 1",
+                params![control.hex(), attempt.run.hex(), attempt.n, name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((ver, last_digest, sent)) = latest {
+            if last_digest == digest {
+                return Ok((ver, sent != 0));
+            }
+            let next = ver + 1;
+            self.tx.execute(
+                "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                params![control.hex(), attempt.run.hex(), attempt.n, name, next, digest],
+            )?;
+            return Ok((next, false));
+        }
+        self.tx.execute(
+            "INSERT INTO wj_results (control, run_id, n, name, version, digest, sent) VALUES (?1, ?2, ?3, ?4, 1, ?5, 0)",
+            params![control.hex(), attempt.run.hex(), attempt.n, name, digest],
+        )?;
+        Ok((1, false))
+    }
+
+    /// Mark `(control, attempt, name, version)` as sent after journaling `ResultReady`.
+    pub fn mark_result_sent(&self, control: ControlId, attempt: AttemptRef, name: &str, version: u32) -> Result<()> {
+        self.tx.execute(
+            "UPDATE wj_results SET sent = 1 WHERE control = ?1 AND run_id = ?2 AND n = ?3 AND name = ?4 AND version = ?5",
+            params![control.hex(), attempt.run.hex(), attempt.n, name, version],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1257,6 +1323,9 @@ mod tests {
                 intent_revision: 3,
                 ttl_ms: 60_000,
                 launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/w".into(), then_deliver: None, token: false },
+                results: vec![],
+                docket: None,
+                lineage_generation: None,
             };
             j.tx(|t| t.put_activation(c, &act, boot, 60_000)).unwrap();
             b
@@ -1307,6 +1376,9 @@ mod tests {
                 intent_revision: 3,
                 ttl_ms: 60_000,
                 launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/w".into(), then_deliver: None, token: false },
+                results: vec![],
+                docket: None,
+                lineage_generation: None,
             };
             j.tx(|t| t.put_activation(c, &act, act_boot, deadline)).unwrap();
             (a, b)

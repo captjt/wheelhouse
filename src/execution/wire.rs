@@ -14,7 +14,7 @@ use super::ids::{
 };
 use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
-use super::spec::{AgentProfile, Resources, RoleSpec, WorkspaceSpec};
+use super::spec::{AgentProfile, Resources, ResultSpec, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
 use super::worker::{Affinity, Capabilities, Grant};
 use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
@@ -317,6 +317,10 @@ impl Command {
             Command::ReleaseLineage(_) => Some("lineages.v1"),
             Command::Finish(_) => Some("finish.v1"),
             Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
+            Command::Prepare(p) if p.lineage_generation.is_some() => Some("lineages.v1"),
+            Command::Activate(a) if !a.results.is_empty() => Some("results.v1"),
+            Command::Activate(a) if a.lineage_generation.is_some() => Some("lineages.v1"),
+            Command::Activate(a) if a.docket.is_some() => Some("checkpoints.v1"),
             _ => None,
         }
     }
@@ -393,6 +397,9 @@ pub struct Prepare {
     /// (M4, §26.5) Checkpoint manifest digest to restore onto a moving lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Digest>,
+    /// (M4 r1, §28.1) Target generation of a writable lineage; sent only when `lineages.v1` (or `checkpoints.v1` with `checkpoint`) was negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -431,6 +438,15 @@ pub struct Activate {
     pub intent_revision: Revision, // the run's revision it was checked at
     pub ttl_ms: u32,
     pub launch: Launch,
+    /// (M4 r1, §28.1) Role result specs to watch; sent only when `results.v1` was negotiated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultSpec>,
+    /// (M4 r1, §28.1) Docket name for results and checkpoints; sent only when `results.v1` or `checkpoints.v1` was negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docket: Option<String>,
+    /// (M4 r1, §28.1) Writable lineage generation; sent only when `lineages.v1` was negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

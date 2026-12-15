@@ -41,7 +41,7 @@ use crate::execution::codes::{ApiError, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, AuthorityGen, ControlId, EnrollmentGen, SessionId, WorkerId};
 use crate::execution::journal::{ExecReport, ReservationState};
 use crate::execution::receipt::{Receipt, ReceiptClass};
-use crate::execution::wire::{self, EventBody, ExchangeRequest, ExchangeResponse, Lane, Register, Stream, Welcome, WorkspaceDisposition};
+use crate::execution::wire::{self, EventBody, ExchangeRequest, ExchangeResponse, Lane, Register, Stream, Welcome};
 use crate::record::keys::Key;
 
 /// The `wj_meta` prefix a control plane's pins are under (§5.3).
@@ -1072,7 +1072,8 @@ impl Worker {
             && let Some(block) = l.block()
             && self.close_with_proof(l.session(), block).await
         {
-            self.end_remote(l, true)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             return Ok(Some(Some(Evidence::Gone)));
         }
         let reg = l.registered.as_ref();
@@ -1090,10 +1091,13 @@ impl Worker {
             return Ok(Some(Some(Evidence::Doubt)));
         }
         if l.exec_failed() {
-            self.end_remote_with(l, Outcome::Failed, ReasonCode::ExecFailed)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            self.end_remote_with_outputs(l, Outcome::Failed, ReasonCode::ExecFailed, outputs)?;
         } else {
             let closed = matches!(f.pane, Seen::Gone);
-            self.end_remote(l, closed)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            let why = if closed { ReasonCode::PaneClosed } else { ReasonCode::AgentExited };
+            self.end_remote_with_outputs(l, Outcome::Exited, why, outputs)?;
         }
         Ok(Some(Some(Evidence::Gone)))
     }
@@ -1117,8 +1121,14 @@ impl Worker {
     /// and `reason` (A19): `Exited` on exit/close/new session, `Failed` on
     /// post-admission `ExecFailed` (r5-S-B, §8.3 step 5).
     pub(super) fn end_remote_with(&self, l: &Launch, outcome: Outcome, reason: ReasonCode) -> Result<()> {
+        self.end_remote_with_outputs(l, outcome, reason, Vec::new())
+    }
+
+    /// `end_remote_with`, naming `outputs` (e.g. a checkpoint manifest digest, §26.5)
+    /// in the signed receipt.
+    pub(super) fn end_remote_with_outputs(&self, l: &Launch, outcome: Outcome, reason: ReasonCode, outputs: Vec<crate::execution::ids::Digest>) -> Result<()> {
         let stream = Stream::Attempt { attempt: l.attempt };
-        let workspace = WorkspaceDisposition::Kept;
+        let workspace = self.end_disposition(l.control, l.attempt);
         // The pin read and the receipt signed under one journal lock: a
         // rotation (§19.4) swaps the key and raises the pin under it too, so
         // a receipt never names one enrollment with the other's key.
@@ -1154,7 +1164,7 @@ impl Worker {
                     exit: None,
                     events_through: t.next_seq(l.control, &stream)?,
                     workspace,
-                    outputs: vec![],
+                    outputs: outputs.clone(),
                     at: crate::time::now_ms(),
                 };
                 t.event(l.control, &stream, Lane::Control, &EventBody::Ended { receipt: self.signer.sign(&receipt) })?;
@@ -1165,6 +1175,7 @@ impl Worker {
         if let Some(b) = l.block() {
             self.release_block(l.control, b);
         }
+        self.results.forget(l.attempt);
         self.mem(|m| {
             m.remote_gone.remove(&(l.binding, l.spawn));
             m.remote_close.remove(&(l.binding, l.spawn));
@@ -1188,7 +1199,8 @@ impl Worker {
             Ok(t.reservation_of(l.control, l.attempt)?.is_none_or(|r| !matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched)))
         })?;
         if ended {
-            self.end_remote(l, true)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             return Ok(true);
         }
         let Some(block) = l.block() else { return Ok(true) };
@@ -1196,7 +1208,8 @@ impl Worker {
             // Until its close is proven, each sweep tries again (as C2).
             self.mem(|m| m.remote_close.insert((l.binding, l.spawn)));
             if self.close_with_proof(l.session(), block).await {
-                self.end_remote(l, true)?;
+                let outputs = self.before_attempt_end(l.control, l.attempt).await;
+                self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             }
         } else {
             let session = l.session().map(str::to_string).or_else(|| match self.observe.pane(block) {
@@ -1208,6 +1221,120 @@ impl Worker {
             }
         }
         Ok(true)
+    }
+    /// Fetch a blob from `control` for `attempt`.
+    /// Uses local [`Blobs`] for the embedded control plane (or tests) and signed
+    /// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>` for a remote control plane.
+    pub async fn get_blob(&self, control: ControlId, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>> {
+        if !self.is_remote(control)
+            && let Some(b) = self.blobs()
+        {
+            let bytes = b.get_blob(attempt, digest)?;
+            anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "blob {digest} failed digest check");
+            return Ok(bytes);
+        }
+        if let Some(b) = self.blobs()
+            && self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control))).ok().flatten().is_none()
+        {
+            let bytes = b.get_blob(attempt, digest)?;
+            anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "blob {digest} failed digest check");
+            return Ok(bytes);
+        }
+        let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
+        let path = format!("/worker/v1/blobs/{digest}?attempt={attempt}");
+        let url = format!("{}{path}", pin.endpoint.trim_end_matches('/'));
+        let now_ms = crate::fleet::link::now_ms();
+        let headers = crate::control::worker_api::sign_request(&self.signer.key(), control, pin.worker, pin.enrollment, "GET", &path, b"", now_ms);
+        let mut req = client()?.get(&url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let res = req.send().await.with_context(|| format!("GET {path}"))?;
+        let status = res.status().as_u16();
+        let body = res.bytes().await?;
+        if !(200..300).contains(&status) {
+            bail!("GET {path} failed ({status}): {}", String::from_utf8_lossy(&body));
+        }
+        let bytes = body.to_vec();
+        anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "downloaded blob {digest} failed digest verification");
+        Ok(bytes)
+    }
+
+    /// Upload a blob to `control` for `attempt` with `purpose`. Blobs over 25 MiB
+    /// upload in 16 MiB chunks via `/worker/v1/blobs/{digest}/chunks/{i}` (§26.5).
+    pub async fn put_blob(&self, control: ControlId, attempt: AttemptRef, purpose: &str, bytes: &[u8]) -> Result<crate::execution::ids::Digest> {
+        let digest = crate::execution::ids::Digest::of(bytes);
+        if !self.is_remote(control)
+            && let Some(b) = self.blobs()
+        {
+            b.put_blob(attempt, &digest, purpose, bytes)?;
+            return Ok(digest);
+        }
+        if let Some(b) = self.blobs()
+            && self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control))).ok().flatten().is_none()
+        {
+            b.put_blob(attempt, &digest, purpose, bytes)?;
+            return Ok(digest);
+        }
+        let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
+        let query = format!("attempt={attempt}&purpose={purpose}");
+        self.put_blob_http(&pin, &digest, &query, bytes).await?;
+        Ok(digest)
+    }
+
+    /// Upload a `check_output` blob to `control` for `(lineage, generation, head)` (§26.5).
+    #[allow(dead_code)] // M4-F calls this for `RunChecks` outputs.
+    pub async fn put_lineage_blob(&self, control: ControlId, lineage: &str, generation: u32, head: &str, bytes: &[u8]) -> Result<crate::execution::ids::Digest> {
+        let digest = crate::execution::ids::Digest::of(bytes);
+        if !self.is_remote(control)
+            && let Some(b) = self.blobs()
+        {
+            b.put_lineage_blob(lineage, generation, head, &digest, bytes)?;
+            return Ok(digest);
+        }
+        let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
+        let query = format!("lineage={lineage}&generation={generation}&head={head}&purpose=check_output");
+        self.put_blob_http(&pin, &digest, &query, bytes).await?;
+        Ok(digest)
+    }
+
+    async fn put_blob_http(&self, pin: &Pin, digest: &crate::execution::ids::Digest, query: &str, bytes: &[u8]) -> Result<()> {
+        let http = client()?;
+        let base = pin.endpoint.trim_end_matches('/');
+        if bytes.len() <= crate::artifacts::MAX {
+            let path = format!("/worker/v1/blobs/{digest}?{query}");
+            let now_ms = crate::fleet::link::now_ms();
+            let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, bytes, now_ms);
+            let mut req = http.put(format!("{base}{path}")).body(bytes.to_vec());
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let res = req.send().await.with_context(|| format!("PUT {path}"))?;
+            let status = res.status().as_u16();
+            if !(200..300).contains(&status) {
+                let body = res.text().await.unwrap_or_default();
+                bail!("PUT {path} failed ({status}): {body}");
+            }
+            return Ok(());
+        }
+        let chunk_size = crate::control::worker_api::CHUNK_SIZE;
+        let total = bytes.len().div_ceil(chunk_size) as u32;
+        for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let path = format!("/worker/v1/blobs/{digest}/chunks/{i}?total={total}&{query}");
+            let now_ms = crate::fleet::link::now_ms();
+            let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, chunk, now_ms);
+            let mut req = http.put(format!("{base}{path}")).body(chunk.to_vec());
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let res = req.send().await.with_context(|| format!("PUT {path}"))?;
+            let status = res.status().as_u16();
+            if !(200..300).contains(&status) {
+                let body = res.text().await.unwrap_or_default();
+                bail!("PUT {path} failed ({status}): {body}");
+            }
+        }
+        Ok(())
     }
 }
 

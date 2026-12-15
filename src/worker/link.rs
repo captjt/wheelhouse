@@ -233,7 +233,10 @@ impl Worker {
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate".to_string(), super::checks::FEATURE.to_string()].into(),
+            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", super::checks::FEATURE, "lineages.v1", "finish.v1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
             arch: std::env::consts::ARCH.into(),
             runtimes: vec![self.rex.capability()],
@@ -242,9 +245,9 @@ impl Worker {
             workspace: {
                 let repos = self.settings.repos.map(|list| list()).unwrap_or_default();
                 let clones = !repos.is_empty();
-                WorkspaceCaps { folder: true, modes: if clones { [IsolationMode::Isolated].into() } else { Default::default() }, local_clone: clones, bundles: false, repos }
+                WorkspaceCaps { folder: true, modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into(), local_clone: clones, bundles: true, repos }
             },
-            limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(&crate::paths::state_dir())), max_bundle_mb: 0 },
+            limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(&crate::paths::state_dir())), max_bundle_mb: 1024 },
             ephemeral: false,
         }
     }
@@ -277,6 +280,7 @@ impl Worker {
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
         self.mem(|m| m.features.insert(control, w.features.clone()));
         self.journal(|j| j.ack(control, &w.acks))?;
+        self.results.on_acks(control, &w.acks);
         for v in &w.resume {
             match v.verdict {
                 Verdict::Continue => {}
@@ -398,6 +402,7 @@ impl Worker {
             out.limit = None;
             out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
+            self.results.on_acks(control, &reply.acks);
             let mut commands = reply.commands;
             commands.sort_by_key(|c| c.cmd_seq);
             for c in &commands {

@@ -138,7 +138,15 @@ async fn nothing_one_control_plane_sends_touches_the_others_rows() {
         seq += 1;
         cmd(seq, a, body)
     };
-    let prepare = next(Command::Prepare(crate::execution::wire::Prepare { offer: offer_id, attempt: a, source: None, inputs: vec![], lease_ms: 60_000, checkpoint: None }));
+    let prepare = next(Command::Prepare(crate::execution::wire::Prepare {
+        offer: offer_id,
+        attempt: a,
+        source: None,
+        inputs: vec![],
+        lease_ms: 60_000,
+        checkpoint: None,
+        lineage_generation: None,
+    }));
     let release = next(Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer: offer_id, attempt: a }));
     let activate = next(Command::Activate(crate::execution::wire::Activate {
         attempt: a,
@@ -148,6 +156,9 @@ async fn nothing_one_control_plane_sends_touches_the_others_rows() {
         intent_revision: 1,
         ttl_ms: 60_000,
         launch: crate::execution::wire::Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+        results: vec![],
+        docket: None,
+        lineage_generation: None,
     }));
     let bind = next(Command::Bind(crate::execution::wire::Bind {
         attempt: a,

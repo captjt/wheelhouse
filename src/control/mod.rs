@@ -54,7 +54,9 @@ pub mod agent_api;
 pub mod agent_tx;
 pub mod api;
 pub mod bindings;
+pub mod bundles;
 pub mod changes;
+pub mod checkpoints;
 pub mod checks;
 pub mod compact;
 pub mod dispatch;
@@ -64,14 +66,18 @@ pub mod enroll;
 pub mod forward;
 pub mod health;
 pub mod hooks;
+pub mod lineages;
 pub mod live;
 pub mod liveness;
+#[cfg(test)]
+mod m4_workspace_tests;
 pub mod normalize;
 pub mod outbox;
 pub mod placement;
 pub mod pools;
 pub mod publisher;
 pub mod record_outbox;
+pub mod results;
 pub mod role;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;

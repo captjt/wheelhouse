@@ -34,6 +34,7 @@ clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 ed25519-compact = "2.6.0"
 fastembed = { version = "7.8.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "fancy-regex"] }
 include_dir = "0.7.4"
+libc = "0.2"
 # The Rex API client (docs/fleet-v2.md §22.1): exact, as it speaks exactly one
 # API revision (31). Its library is `rex`; write it `::rex::` in code.
 rex-rs = { version = "=0.1.1", default-features = false }

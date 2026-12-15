@@ -936,6 +936,8 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result
             snap.hosts.insert(host.clone(), id.to_string());
         }
         let since = r.queued_at.clone().unwrap_or_else(|| r.updated_at.clone());
+        let (lineage_home, lineage_exclude, lineage_parked, lineage_moving) = lineage_demand_fields(c, writer.as_deref())?;
+        let needs = super::results::policy_features(&r.policy());
         out.push(Demand {
             run: r.run_id,
             revision: r.revision,
@@ -944,8 +946,11 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result
             queue_seq: r.queue_seq.unwrap_or(u64::MAX),
             waited_ms: ms_between(&since, &f.now),
             origin: r.origin_worker,
-            lineage_home: writer.as_deref().map(|k| lineage_home(c, k)).transpose()?.flatten(),
-            needs: BTreeSet::new(),
+            lineage_home,
+            lineage_exclude,
+            lineage_parked,
+            lineage_moving,
+            needs,
             writer_key: writer,
             docket: r.docket.clone(),
             spec,
@@ -1464,13 +1469,39 @@ pub fn writer_key(w: &WorkspaceSpec, run: RunId) -> Option<String> {
     }
 }
 
-/// The worker that holds a writable lineage's workspace: the last attempt's
-/// on its key (§26.5's home, as M3 knows it).
+/// The worker that holds a writable lineage's workspace (§26.5): reads
+/// `exec_lineages` when a row exists (`state = 'live'`), falling back to the
+/// last attempt on its key for rows created before M4.
 pub fn lineage_home(c: &rusqlite::Connection, key: &str) -> Result<Option<WorkerId>> {
+    if let Some(name) = super::lineages::lineage_from_key(key)
+        && let Some(row) = super::lineages::get(c, name)?
+    {
+        return Ok(if row.state == crate::execution::views::LineageState::Live { row.worker_id } else { None });
+    }
     let w: Option<String> = c
         .query_row("SELECT worker_id FROM exec_attempts WHERE workspace_key = ?1 AND worker_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1", [key], |r| r.get(0))
         .optional()?;
     Ok(w.and_then(|w| WorkerId::parse(&w).ok()))
+}
+
+/// Scheduler row 11 fields for a writable lineage: `(home, exclude, parked_reason, moving)` (§18.3, r2-N4).
+pub(crate) type LineageDemandFields = (Option<WorkerId>, Option<WorkerId>, Option<ReasonCode>, bool);
+
+pub(crate) fn lineage_demand_fields(c: &rusqlite::Connection, key: Option<&str>) -> Result<LineageDemandFields> {
+    let Some(key) = key else { return Ok((None, None, None, false)) };
+    if let Some(name) = super::lineages::lineage_from_key(key)
+        && let Some(row) = super::lineages::get(c, name)?
+    {
+        use crate::execution::views::LineageState;
+        return Ok(match row.state {
+            LineageState::Live => (row.worker_id, None, None, false),
+            LineageState::Moving => (None, row.prev_worker, None, true),
+            LineageState::Parked => (None, None, Some(row.reason.unwrap_or(ReasonCode::CheckpointIncomplete)), false),
+            // An ended lineage is never placed anywhere (r1-SF10).
+            LineageState::Ended => (None, None, Some(ReasonCode::DocketClosed), false),
+        });
+    }
+    Ok((lineage_home(c, key)?, None, None, false))
 }
 
 /// Whether a Rex installation (`host_id`) is an enrolled worker's runtime:
@@ -1558,11 +1589,20 @@ pub fn place(core: &mut Core, run: RunId) -> Result<()> {
 pub fn drive(core: &mut Core) -> Result<bool> {
     let prepared = prepare(core)?;
     let activated = activate_withheld(core)?;
-    if prepared || activated {
+    let auto_move_ms = Settings::last().exec.lineage_auto_move_ms;
+    let clock = core.clock.clone();
+    let moved = match super::lineages::auto_move(core, clock.as_ref(), auto_move_ms) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            say!("runs: automatic lineage move check failed: {e:#}");
+            false
+        }
+    };
+    if prepared || activated || moved {
         // Every waiting exchange looks again, each worker's (M2-A).
         core.runs.outbox.notify_waiters();
     }
-    Ok(prepared || activated)
+    Ok(prepared || activated || moved)
 }
 
 /// R2-7: a registered wrapper whose Activate A10 withheld, its docket held
@@ -1599,40 +1639,256 @@ fn activate_withheld(core: &mut Core) -> Result<bool> {
     Ok(any)
 }
 
-/// A reserved offer is prepared: Prepare, once. A Git workspace on a worker
-/// with the repo's clone is prepared from it (`LocalClone`, §18.11).
+/// What `prepare_choice` decided for one `Reserved` attempt.
+enum PrepareChoice {
+    /// Ready to queue `Prepare` synchronously inside `prepare()`.
+    Ready { source: Option<crate::execution::workspace::CodeSource>, checkpoint: Option<crate::execution::ids::Digest>, lineage_generation: Option<u32> },
+    /// Needs an uncached git bundle built off-lock by `prepare_bundles()`.
+    NeedBundle {
+        repo: String,
+        base: Option<crate::execution::ids::GitOid>,
+        head: crate::execution::ids::GitOid,
+        full: bool,
+        checkpoint: Option<crate::execution::ids::Digest>,
+        lineage_generation: Option<u32>,
+    },
+    /// Cannot determine a source commit at all; `prepare_bundles()` ends A3b.
+    NoCommit { repo: String },
+}
+
+/// Inspect worker capabilities, trust class, previous `RevisionUnavailable`
+/// failures, and `exec_lineages` to choose `Prepare.source` and `Prepare.checkpoint`
+/// (§26.4, §26.5 step 5, M4r1-S3, r2-N4).
+fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker: WorkerId, spec: &RunSpec) -> Result<PrepareChoice> {
+    use crate::execution::views::LineageState;
+    use crate::execution::worker::{Capabilities, Grant, TrustClass};
+    use crate::execution::workspace::{Checkpoint, CodeSource};
+
+    let WorkspaceSpec::Git { repo, base, head, mode, lineage } = &spec.workspace else {
+        return Ok(PrepareChoice::Ready { source: None, checkpoint: None, lineage_generation: None });
+    };
+    let is_embedded = cs::embedded_worker(c)? == Some(worker);
+    let feats = if is_embedded { std::collections::BTreeSet::new() } else { cs::principal_features(c, &cs::worker_principal(worker))? };
+    let supports = |f: &str| is_embedded || feats.contains(f);
+    let (grant_json, caps_json): (String, Option<String>) = c
+        .query_row("SELECT grant_json, capabilities FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_else(|| (String::new(), None));
+    let trust = serde_json::from_str::<Grant>(&grant_json).map(|g| g.trust).unwrap_or(TrustClass::Sandbox);
+    let caps = caps_json.as_deref().and_then(|s| serde_json::from_str::<Capabilities>(s).ok());
+    let worker_has_repo = caps.as_ref().is_some_and(|k| k.workspace.repos.contains(repo));
+    let prev_rev_unavail: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE run_id = ?1 AND worker_id = ?2 AND end_reason = 'revision_unavailable')",
+        params![run.run_id.hex(), worker.hex()],
+        |r| r.get(0),
+    )?;
+
+    // §26.5 step 5 (r2-N4): set `Prepare.checkpoint` ONLY while the lineage is `moving`.
+    let mut lineage_generation: Option<u32> = None;
+    if *mode == IsolationMode::Writable {
+        let name = lineage.clone().unwrap_or_else(|| run.run_id.hex());
+        if let Some(row) = super::lineages::get(c, &name)? {
+            if supports("lineages.v1") {
+                lineage_generation = Some(row.generation);
+            }
+            if row.state == LineageState::Moving
+                && let Some(cp_d) = row.checkpoint
+            {
+                let cp_bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [cp_d.hex()], |r| r.get(0)).optional()?;
+                let Some(cp_bytes) = cp_bytes else {
+                    return Ok(PrepareChoice::NoCommit { repo: repo.clone() });
+                };
+                let cp: Checkpoint = serde_json::from_slice(&cp_bytes)?;
+                let restore_gen = if supports("lineages.v1") || supports("checkpoints.v1") { Some(row.generation) } else { None };
+                let want_full = !worker_has_repo || prev_rev_unavail;
+                if !want_full {
+                    let src = CodeSource::Bundle { digest: cp.bundle.digest.clone(), bytes: cp.bundle.bytes, refs: cp.bundle.refs.clone(), base: Some(cp.bundle.base.clone()) };
+                    return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d), lineage_generation: restore_gen });
+                }
+                if let Some(src) = super::bundles::cached(c, repo, None, &cp.tip, true)? {
+                    return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: Some(cp_d), lineage_generation: restore_gen });
+                }
+                return Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: None, head: cp.tip, full: true, checkpoint: Some(cp_d), lineage_generation: restore_gen });
+            }
+        }
+    }
+
+    // §26.4: owner worker with the repo gets LocalClone; otherwise a Bundle.
+    // Keep M3 compatibility when a worker has no caps stored yet or has the repo with owner trust.
+    if (worker_has_repo || caps.is_none()) && trust == TrustClass::Owner {
+        return Ok(PrepareChoice::Ready { source: Some(CodeSource::LocalClone { repo: repo.clone() }), checkpoint: None, lineage_generation });
+    }
+    let _ = me;
+    let head_oid = head.clone();
+    let full = !worker_has_repo || base.is_none() || prev_rev_unavail;
+    let bundle_base = if full { None } else { base.clone() };
+    if let Some(src) = super::bundles::cached(c, repo, bundle_base.as_ref(), &head_oid, full)? {
+        return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: None, lineage_generation });
+    }
+    Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: bundle_base, head: head_oid, full, checkpoint: None, lineage_generation })
+}
+
+fn say_prepare_deferred_once(me: AttemptRef, worker: WorkerId, feature: &'static str) {
+    type DeferredKey = (AttemptRef, WorkerId, &'static str);
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<DeferredKey>>> = std::sync::OnceLock::new();
+    let mut seen = SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 1024 {
+        seen.clear();
+    }
+    if seen.insert((me, worker, feature)) {
+        say!("runs: {me} needs {feature} which {} did not negotiate; Prepare deferred", worker.short());
+    }
+}
+
+/// A reserved offer is prepared: Prepare, once. Folder workspaces, `LocalClone`
+/// sources, and already-cached bundles are queued here synchronously; uncached
+/// bundles are built off the hub lock by [`prepare_bundles`].
 fn prepare(core: &mut Core) -> Result<bool> {
     let at = core.clock.wall();
     core.store.write(|tx| {
         let c = tx.conn();
         let mut st = c.prepare(
-            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision, r.spec FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
              WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
         )?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?)))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(st);
-        for (run, n, offer, worker, rev, spec) in &rows {
-            let me = AttemptRef { run: RunId::parse(run).map_err(|e| anyhow!("{e}"))?, n: *n };
-            let source = match serde_json::from_str::<RunSpec>(spec).map(|s| s.workspace) {
-                Ok(WorkspaceSpec::Git { repo, .. }) => Some(crate::execution::workspace::CodeSource::LocalClone { repo }),
-                _ => None,
+        let mut any = false;
+        for (run_s, n, offer_s, worker_s, rev) in &rows {
+            let run_id = RunId::parse(run_s).map_err(|e| anyhow!("{e}"))?;
+            let me = AttemptRef { run: run_id, n: *n };
+            let w = WorkerId::parse(worker_s).map_err(|e| anyhow!("{e}"))?;
+            let Some(run) = cs::run(c, run_id)? else { continue };
+            let Ok(spec) = run.spec() else { continue };
+            let PrepareChoice::Ready { source, checkpoint, lineage_generation } = prepare_choice(c, &run, me, w, &spec)? else {
+                continue;
             };
+            let inputs = super::results::policy_inputs(&run.policy());
             let body = Command::Prepare(wire::Prepare {
-                offer: OfferId::parse(offer).map_err(|e| anyhow!("{e}"))?,
+                offer: OfferId::parse(offer_s).map_err(|e| anyhow!("{e}"))?,
                 attempt: me,
                 source,
-                inputs: Vec::new(),
+                inputs,
                 lease_ms: wire::Tuning::default().prepare_lease_ms,
-                checkpoint: None,
+                checkpoint,
+                lineage_generation,
             });
-            let w = WorkerId::parse(worker).map_err(|e| anyhow!("{e}"))?;
-            cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at)?;
+            match cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at) {
+                Ok(_) => any = true,
+                Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
+                    say_prepare_deferred_once(me, w, feature);
+                }
+                Err(cs::OutboxError::Db(e)) => return Err(e),
+            }
         }
-        Ok(!rows.is_empty())
+        Ok(any)
     })
+}
+
+/// Build uncached git bundles off the hub lock for `Reserved` attempts and queue
+/// their `Prepare` commands; when bundle creation fails, end the attempt via
+/// A3b (`control::bundles::fail_a3b`, §26.4, §27.1).
+pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
+    struct Job {
+        me: AttemptRef,
+        offer: OfferId,
+        worker: WorkerId,
+        rev: u64,
+        inputs: Vec<crate::execution::wire::InputRef>,
+        choice: PrepareChoice,
+    }
+    let jobs: Vec<Job> = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
+             WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (run_s, n, offer_s, worker_s, rev) in rows {
+            let run_id = RunId::parse(&run_s).map_err(|e| anyhow!("{e}"))?;
+            let me = AttemptRef { run: run_id, n };
+            let offer = OfferId::parse(&offer_s).map_err(|e| anyhow!("{e}"))?;
+            let worker = WorkerId::parse(&worker_s).map_err(|e| anyhow!("{e}"))?;
+            let Some(run) = cs::run(c, run_id)? else { continue };
+            let Ok(spec) = run.spec() else { continue };
+            let choice = prepare_choice(c, &run, me, worker, &spec)?;
+            if !matches!(choice, PrepareChoice::Ready { .. }) {
+                out.push(Job { me, offer, worker, rev: rev as u64, inputs: super::results::policy_inputs(&run.policy()), choice });
+            }
+        }
+        out
+    };
+    let mut prepared = 0usize;
+    for job in jobs {
+        match job.choice {
+            PrepareChoice::Ready { .. } => {}
+            PrepareChoice::NoCommit { repo } => {
+                let _ = super::bundles::fail_a3b(&mut shared.lock(), job.me, &format!("no commit specified to bundle for {repo}"));
+            }
+            PrepareChoice::NeedBundle { repo, base, head, full, checkpoint, lineage_generation } => match super::bundles::make(shared, &repo, base.as_ref(), &head, full).await {
+                Ok(source) => {
+                    let pushed = {
+                        let mut core = shared.lock();
+                        let at = core.clock.wall();
+                        let res = core.store.write(|tx| {
+                            let c = tx.conn();
+                            let Some(a) = cs::attempt(c, job.me)? else { return Ok(false) };
+                            if a.phase != AttemptPhase::Reserved || a.worker_id != Some(job.worker) {
+                                return Ok(false);
+                            }
+                            let already: bool = c.query_row(
+                                "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND body LIKE '%\"type\":\"prepare\"%')",
+                                params![job.me.run.hex(), job.me.n],
+                                |r| r.get(0),
+                            )?;
+                            if already {
+                                return Ok(false);
+                            }
+                            let body = Command::Prepare(wire::Prepare {
+                                offer: job.offer,
+                                attempt: job.me,
+                                source: Some(source),
+                                inputs: job.inputs.clone(),
+                                lease_ms: wire::Tuning::default().prepare_lease_ms,
+                                checkpoint,
+                                lineage_generation,
+                            });
+                            match cs::outbox_push(c, &cs::worker_principal(job.worker), Lane::Run, Some(job.me), Some(job.rev), body, &at) {
+                                Ok(_) => Ok(true),
+                                Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
+                                    say_prepare_deferred_once(job.me, job.worker, feature);
+                                    Ok(false)
+                                }
+                                Err(cs::OutboxError::Db(e)) => Err(e),
+                            }
+                        })?;
+                        if res {
+                            core.runs.outbox.notify_waiters();
+                        }
+                        res
+                    };
+                    if pushed {
+                        prepared += 1;
+                    }
+                }
+                Err(e) => {
+                    let fail_res = super::bundles::fail_a3b(&mut shared.lock(), job.me, &format!("{e:#}"));
+                    if let Err(err) = fail_res {
+                        say!("runs: A3b for {} failed: {err:#}", job.me);
+                    }
+                }
+            },
+        }
+    }
+    Ok(prepared)
 }
 
 /// One pass of the loop (§18.1): withdraw and copy the facts under the
@@ -1700,21 +1956,82 @@ pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
     (std::mem::take(&mut core.runs.basic), held)
 }
 
+fn supervise_bg<F, Fut>(name: &'static str, f: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match tokio::spawn(f()).await {
+                Err(e) if e.is_panic() => {
+                    say!("{name} stopped on a bug (a panic); it starts again in 5s");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
 /// The dispatcher's loop, supervised in `serve`: a pass, then wait for a
 /// wake (a submit, an admitted edge, a requeue), a change on a docket a
 /// run is held for (its pen's return, S8 note: the hold lifts), or five
-/// seconds.
+/// seconds. `prepare_bundles` and `verify_pending` run in their own supervised
+/// background tasks woken by each pass (r1-SF6).
 pub async fn run(shared: Shared) {
     settle_left(&shared);
     let (wake, mut events) = {
         let core = shared.lock();
         (core.runs.wake.clone(), core.events.subscribe())
     };
+    let bundles_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let verify_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let s = shared.clone();
+        let w = bundles_wake.clone();
+        supervise_bg("runs-bundles", move || {
+            let s = s.clone();
+            let w = w.clone();
+            async move {
+                loop {
+                    if let Err(e) = prepare_bundles(&s).await {
+                        say!("runs: preparing bundles: {e:#}");
+                    }
+                    tokio::select! {
+                        _ = w.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        });
+    }
+    {
+        let s = shared.clone();
+        let w = verify_wake.clone();
+        supervise_bg("runs-checkpoints", move || {
+            let s = s.clone();
+            let w = w.clone();
+            async move {
+                loop {
+                    if let Err(e) = super::checkpoints::verify_pending(&s).await {
+                        say!("runs: verifying checkpoints: {e:#}");
+                    }
+                    tokio::select! {
+                        _ = w.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        });
+    }
     loop {
         let (basic, held) = pass(&shared);
         for a in basic {
             tokio::spawn(crate::start::basic(shared.clone(), a));
         }
+        bundles_wake.notify_one();
+        verify_wake.notify_one();
         let tick = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(tick);
         loop {
@@ -1955,7 +2272,7 @@ pub fn cancel(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Resul
 pub fn cancel_command(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<(String, bool), ApiError> {
     let mut core = shared.lock();
     let (_, kept, after) = cancel_in(&mut core, by, run, &req)?;
-    finish(&mut core, run, after);
+    finish_cancel(&mut core, run, after);
     kept.ok_or_else(|| api_error(ErrorCode::Malformed, "A cancel command needs its command ID."))
 }
 
@@ -1964,7 +2281,7 @@ pub fn cancel_command(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) 
 #[allow(clippy::result_large_err)] // The API's own error body (§3.5).
 pub fn cancel_locked(core: &mut Core, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
     let (state, _, after) = cancel_in(core, by, run, &req)?;
-    finish(core, run, after);
+    finish_cancel(core, run, after);
     Ok(state)
 }
 
@@ -2186,7 +2503,7 @@ fn cancel_tx(
 /// After a cancel's commit, under the same lock: the tracker forgets the
 /// panes it let go of, the link and the loop wake, and the runtime calls
 /// (close, interrupt) run off the lock.
-fn finish(core: &mut Core, run: RunId, after: After) {
+fn finish_cancel(core: &mut Core, run: RunId, after: After) {
     for b in &after.forget {
         core.agents.by_block.remove(b);
     }
@@ -2238,7 +2555,7 @@ pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
         let req = Cancel::plain(Pane::Close, Some(format!("{docket}'s pen was given with force")));
         match cancel_in(core, &Submitter::Owner, run, &req) {
             Ok((_, _, after)) => {
-                finish(core, run, after);
+                finish_cancel(core, run, after);
                 done.push(alias);
             }
             Err(e) => say!("runs: {alias} wasn't canceled for {docket}'s pen move: {}", e.message),
@@ -2279,13 +2596,160 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
         let req = Cancel::plain(Pane::Close, Some(format!("{docket} was shared as {to}")));
         match cancel_in(core, &Submitter::Owner, run, &req) {
             Ok((_, _, after)) => {
-                finish(core, run, after);
+                finish_cancel(core, run, after);
                 done.push(alias);
             }
             Err(e) => say!("runs: {alias} wasn't canceled as {docket} was shared: {}", e.message),
         }
     }
     Ok(done)
+}
+
+// ---- finish & refresh (§26.2, §26.8, M4r1-S15) --------------------------------------
+
+/// Controller finish (§26.2, §27.3): close a run's pane after its required
+/// results are admitted without setting `desired = cancel`. Records
+/// `exec_runs.finish_requested_at` and bumps revision; for a remote worker
+/// queues `Command::Finish` on the control lane; for the embedded worker closes
+/// its pane after commit so A19t ends the attempt `Completed`.
+#[allow(clippy::result_large_err)]
+pub fn finish(shared: &Shared, _by: &Submitter, run: RunId) -> Result<RunState, ApiError> {
+    let mut close_pane: Option<(String, String)> = None;
+    let mut outbox = false;
+    let state = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let res = core.commit(&[Who::Hub], |tx, _s| {
+            let c = tx.conn();
+            let Some(r) = cs::run(c, run)? else {
+                return Err(Refused(api_error(ErrorCode::NotFound, format!("There's no run {run}."))).into());
+            };
+            if r.status == RunStatus::Ended {
+                let mut api = api_error(ErrorCode::AlreadyEnded, format!("{} ended already.", r.alias()));
+                api.run = Some(run);
+                return Err(Refused(api).into());
+            }
+            if r.desired != Desired::Run {
+                let mut api = api_error(ErrorCode::InvalidState, format!("{} is already canceling.", r.alias()));
+                api.run = Some(run);
+                return Err(Refused(api).into());
+            }
+            let Some(n) = r.current_n else {
+                let mut api = api_error(ErrorCode::InvalidState, format!("{} has no active attempt to finish.", r.alias()));
+                api.run = Some(run);
+                return Err(Refused(api).into());
+            };
+            let me = AttemptRef { run, n };
+            let Some(a) = cs::attempt(c, me)? else {
+                return Err(Refused(api_error(ErrorCode::InvalidState, format!("{} has no attempt {n}.", r.alias()))).into());
+            };
+            if a.phase == AttemptPhase::Ended {
+                return Err(Refused(api_error(ErrorCode::AlreadyEnded, format!("{}.{n} ended already.", r.alias()))).into());
+            }
+            if !super::results::all_required_admitted(c, &r, me)? {
+                let mut api = api_error(ErrorCode::InvalidState, format!("{} has required results not yet admitted.", r.alias()));
+                api.run = Some(run);
+                return Err(Refused(api).into());
+            }
+            let Some(b) = cs::binding_of(c, me)? else {
+                return Err(Refused(api_error(ErrorCode::InvalidState, format!("{}.{n} has no live binding to finish.", r.alias()))).into());
+            };
+            c.execute(
+                "UPDATE exec_runs SET finish_requested_at = COALESCE(finish_requested_at, ?2), revision = revision + 1, updated_at = ?2 WHERE run_id = ?1",
+                params![run.hex(), at],
+            )?;
+            if a.kind == AttemptKind::Remote {
+                if let Some(w) = a.worker_id {
+                    let body = Command::Finish(wire::Finish { attempt: me, generation: b.generation });
+                    match cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(me), Some(a.revision), body, &at) {
+                        Ok(_) => outbox = true,
+                        Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
+                            return Err(Refused(api_error(ErrorCode::UnsupportedFeature, format!("Worker {} lacks {feature}.", w.short()))).into());
+                        }
+                        Err(cs::OutboxError::Db(e)) => return Err(e),
+                    }
+                }
+            } else if let Some(block) = b.block {
+                close_pane = Some((b.session.unwrap_or_default(), block));
+            }
+            let state = cs::run_state(c, run)?.ok_or_else(|| anyhow!("run {run} wasn't kept"))?;
+            Ok(state)
+        });
+        let state = match res {
+            Ok((st, _)) => st,
+            Err(e) => match e.downcast::<Refused>() {
+                Ok(Refused(api)) => return Err(api),
+                Err(e) => return Err(unavailable("finish the run", &e)),
+            },
+        };
+        if outbox {
+            core.runs.outbox.notify_waiters();
+        }
+        core.runs.changed(run);
+        core.runs.wake();
+        state
+    };
+    if let Some((session, block)) = close_pane
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        rt.spawn(async move {
+            if let Err(e) = crate::runtime::for_id(&block).close(&session, &block).await {
+                say!("runs: closing {block} for finish: {e:#}");
+            }
+        });
+    }
+    Ok(state)
+}
+
+/// Queue `Command::Refresh` for a live Git attempt (§26.8): fetches `head` into
+/// `git_ref` (typically `refs/wh/round-head`) without touching the working tree.
+pub async fn refresh(shared: &Shared, attempt: AttemptRef, head: crate::execution::ids::GitOid, git_ref: &str) -> Result<()> {
+    use crate::execution::worker::{Capabilities, Grant, TrustClass};
+    use crate::execution::workspace::CodeSource;
+
+    let (worker, repo, base, needs_bundle, full) = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let run = cs::run(c, attempt.run)?.ok_or_else(|| anyhow!("no run {}", attempt.run))?;
+        let a = cs::attempt(c, attempt)?.ok_or_else(|| anyhow!("no attempt {attempt}"))?;
+        if a.phase == AttemptPhase::Ended {
+            anyhow::bail!("attempt {attempt} already ended");
+        }
+        let worker = a.worker_id.ok_or_else(|| anyhow!("attempt {attempt} has no worker"))?;
+        let spec = run.spec()?;
+        let WorkspaceSpec::Git { repo, base, .. } = spec.workspace else {
+            anyhow::bail!("attempt {attempt} is not a Git workspace");
+        };
+        let (grant_json, caps_json): (String, Option<String>) = c
+            .query_row("SELECT grant_json, capabilities FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_else(|| (String::new(), None));
+        let trust = serde_json::from_str::<Grant>(&grant_json).map(|g| g.trust).unwrap_or(TrustClass::Sandbox);
+        let caps = caps_json.as_deref().and_then(|s| serde_json::from_str::<Capabilities>(s).ok());
+        let has_repo = caps.as_ref().is_some_and(|k| k.workspace.repos.contains(&repo));
+        let needs_bundle = !(has_repo && trust == TrustClass::Owner);
+        let full = !has_repo || base.is_none();
+        (worker, repo, base, needs_bundle, full)
+    };
+
+    let source = if needs_bundle { super::bundles::make(shared, &repo, if full { None } else { base.as_ref() }, &head, full).await? } else { CodeSource::LocalClone { repo } };
+
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let pushed = core.store.write(|tx| {
+        let c = tx.conn();
+        let Some(a) = cs::attempt(c, attempt)? else { return Ok(false) };
+        if a.phase == AttemptPhase::Ended || a.worker_id != Some(worker) {
+            return Ok(false);
+        }
+        let body = Command::Refresh(wire::Refresh { attempt, source, head, git_ref: git_ref.to_string() });
+        cs::outbox_push(c, &cs::worker_principal(worker), Lane::Run, Some(attempt), Some(a.revision), body, &at).map_err(|e| anyhow!("{e}"))?;
+        Ok(true)
+    })?;
+    if pushed {
+        core.runs.outbox.notify_waiters();
+    }
+    Ok(())
 }
 
 /// An attempt's pane whatever its binding's state, once it has a block:

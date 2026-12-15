@@ -628,7 +628,17 @@ impl Worker {
                 None => self.journal(|j| j.set_meta(&key, &s))?,
                 Some(cur) if cur == s => {}
                 Some(_) => {
-                    if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
+                    let is_writable = self.workspace_meta(l.control, l.attempt).is_some_and(|m| m.mode == crate::execution::spec::IsolationMode::Writable);
+                    if is_writable {
+                        let w = self.clone();
+                        let l_owned = l.clone();
+                        tokio::spawn(async move {
+                            let outputs = w.before_attempt_end(l_owned.control, l_owned.attempt).await;
+                            if let Err(e) = w.end_remote_with_outputs(&l_owned, crate::execution::codes::Outcome::Exited, ReasonCode::NewSession, outputs) {
+                                say!("worker: ending {} on its new session: {e:#}", l_owned.attempt);
+                            }
+                        });
+                    } else if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
                         say!("worker: ending {} on its new session: {e:#}", l.attempt);
                     }
                 }

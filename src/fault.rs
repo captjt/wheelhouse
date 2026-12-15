@@ -44,6 +44,12 @@ pub const POINTS: &[&str] = &[
     "tracker.released",
     // control/embedded.rs `exchange`: a worker's events admitted, the ack not sent.
     "admit.commit",
+    // worker/checkpoint.rs `cut`: checkpoint blobs uploaded, CheckpointReady not journaled (M4).
+    "checkpoint.cut",
+    // control/results.rs `admit`: result blobs verified, exec_results row not committed (M4).
+    "results.admit",
+    // control/lineages.rs `move_lineage`: lineage moved in control store, callers not notified (M4).
+    "lineage.move",
     // control/publisher/mod.rs `process_authorized`: E5 committed, request not sent (M4, T15).
     "publisher.sending",
     // control/publisher/mod.rs `process_authorized`: provider answered, E6 not committed (M4, T15).
