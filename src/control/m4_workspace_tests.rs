@@ -2393,3 +2393,225 @@ async fn wait_prepare_failed(w: &Worker, control: ControlId, a: AttemptRef) -> (
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+// ---- Round 1 review probes (regression tests) ------------------------------------------
+
+/// P1 (r1-B1): a symlink chain whose targets look inside lexically must NOT
+/// escape the worktree in `apply_and_verify` (write, delete, or excluded removal).
+#[test]
+fn probe_p1_symlink_chain_does_not_escape_worktree_in_apply_and_verify() {
+    let root = std::env::temp_dir().join(format!("wh-m4c-probe-p1-{}", random_id().short()));
+    let wt = root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(root.join("victim_dir/deep")).unwrap();
+    std::fs::write(root.join("victim_dir/deep/keep.txt"), b"precious").unwrap();
+    std::fs::write(root.join("victim_file.txt"), b"precious").unwrap();
+
+    let entries: Vec<(&str, u32, &[u8])> = vec![("sub/b", 0o120000, b".."), ("sub/c", 0o120000, b"b/.."), ("sub/c/escaped.txt", 0o100644, b"pwned\n")];
+    let tar = wcp::pack(entries.iter().map(|(p, m, b)| (*p, *m, *b))).unwrap();
+    let mut dirty: Vec<FileChange> = entries
+        .iter()
+        .map(|(p, m, b)| FileChange::Write { path: p.to_string(), mode: *m, digest: Digest::of(b), bytes: b.len() as u64, untracked: true })
+        .collect();
+    dirty.push(FileChange::Delete { path: "sub/c/victim_file.txt".into() });
+    let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-p1".into(),
+        generation: 1,
+        repo: "acme/api".into(),
+        base: oid.clone(),
+        tip: oid.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(b"x"), bytes: 1, base: oid.clone(), refs: BTreeMap::new() },
+        dirty,
+        files: Some(Digest::of(&tar)),
+        excluded: vec![crate::execution::workspace::Excluded { path: "sub/c/victim_dir".into(), why: ExcludeWhy::Ignored }],
+        tree: Digest::of(b"whatever"),
+        creator: AttemptRef { run: RunId(random_id()), n: 1 },
+        worker: WorkerId(random_id()),
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let res = wcp::apply_and_verify(&wt, &cp, Some(&tar));
+    let escaped = root.join("escaped.txt").exists();
+    let victim_file_gone = !root.join("victim_file.txt").exists();
+    let victim_dir_gone = !root.join("victim_dir").exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "crafted symlink escape must be refused");
+    assert!(!escaped, "crafted checkpoint wrote outside the worktree");
+    assert!(!victim_file_gone, "crafted checkpoint deleted a file outside the worktree");
+    assert!(!victim_dir_gone, "crafted checkpoint removed a directory outside the worktree");
+}
+
+/// P2 (r1-B2): an attempt on lineage A handing in a CheckpointReady whose
+/// manifest names lineage B is stored `late` and never moves B's pointer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_p2_cross_lineage_checkpoint_is_refused_and_leaves_pointer_unchanged() {
+    let git = GitFixture::new("p2");
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+    let (w_id, me_a, _me_b, cp_b) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run_a = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-A".into()), Policy::default());
+        let run_b = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-B".into()), Policy::default());
+        let me_a = AttemptRef { run: run_a, n: 1 };
+        let me_b = AttemptRef { run: run_b, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        for (me, key_s) in [(me_a, "git:acme/api:writable:build:D-A"), (me_b, "git:acme/api:writable:build:D-B")] {
+            cs::insert_attempt(
+                c,
+                &cs::NewAttempt { run_id: me.run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some(key_s), placement: None, at: &at },
+            )
+            .unwrap();
+        }
+        c.execute("UPDATE exec_lineages SET writer_seq = 4 WHERE lineage = 'build:D-A'", []).unwrap();
+        lineages::on_a5(c, "build:D-A", w_id, me_a, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-A", me_a, &at).unwrap();
+        lineages::on_a5(c, "build:D-B", w_id, me_b, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-B", me_b, &at).unwrap();
+        let cp_b = Digest::of(b"cp-b");
+        c.execute(
+            "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, state, at) VALUES (?1, 'build:D-B', 1, ?2, 1, ?3, ?4, ?5, 'verified', ?6)",
+            params![cp_b.as_str(), me_b.run.hex(), w_id.hex(), git.c1.as_str(), Digest::of(b"t").as_str(), at],
+        )
+        .unwrap();
+        c.execute("UPDATE exec_lineages SET checkpoint = ?1 WHERE lineage = 'build:D-B'", [cp_b.as_str()]).unwrap();
+        (w_id, me_a, me_b, cp_b)
+    };
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/wh/D-B").unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-B".into(),
+        generation: 1,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: git.c2.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![],
+        files: None,
+        excluded: vec![],
+        tree,
+        creator: me_a,
+        worker: w_id,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let raw = serde_json::to_vec(&cp).unwrap();
+    let cpd = Digest::of(&raw);
+    let (disp, _) = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(cpd.hex(), &raw, &at)?;
+                checkpoints::take(tx, w_id, me_a, &cpd, &at)
+            })
+            .unwrap()
+    };
+    assert_eq!(disp, crate::control::admit::Disposition::Late);
+    let out = checkpoints::verify_with(&shared, &bsettings, &cpd).await.unwrap();
+    assert_eq!(out, checkpoints::VerifyOutcome::Skipped);
+    let ptr = lineages::get(shared.lock().store.conn(), "build:D-B").unwrap().unwrap().checkpoint;
+    assert_eq!(ptr.as_ref(), Some(&cp_b), "B's pointer must stay unchanged");
+}
+
+/// P3 (r1-B2): a CheckpointReady from an older generation is stored `late` and
+/// never runs scratch apply or moves the pointer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_p3_stale_generation_checkpoint_never_moves_pointer() {
+    let git = GitFixture::new("p3");
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+    let (w_id, me) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-P3".into()), Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt { run_id: run, n: 1, worker_id: w_id, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-P3"), placement: None, at: &at },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-P3", w_id, me, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-P3", me, &at).unwrap();
+        c.execute("UPDATE exec_lineages SET generation = 2 WHERE lineage = 'build:D-P3'", []).unwrap();
+        (w_id, me)
+    };
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/wh/D-P3").unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-P3".into(),
+        generation: 1,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: git.c2.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![],
+        files: None,
+        excluded: vec![],
+        tree,
+        creator: me,
+        worker: w_id,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let raw = serde_json::to_vec(&cp).unwrap();
+    let cpd = Digest::of(&raw);
+    let (disp, _) = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(cpd.hex(), &raw, &at)?;
+                checkpoints::take(tx, w_id, me, &cpd, &at)
+            })
+            .unwrap()
+    };
+    assert_eq!(disp, crate::control::admit::Disposition::Late);
+    let out = checkpoints::verify_with(&shared, &bsettings, &cpd).await.unwrap();
+    let ptr = lineages::get(shared.lock().store.conn(), "build:D-P3").unwrap().unwrap().checkpoint;
+    assert_eq!(out, checkpoints::VerifyOutcome::Skipped);
+    assert_eq!(ptr, None);
+}
+
+/// P4: a blob PUT or GET naming an attempt that another worker holds is refused.
+#[tokio::test]
+async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
+    let shared = hub();
+    let caller = Caller::new(&shared, "mbp", laptop_key());
+    let mut r = caller.register_body(BootId(random_id()), "host-mbp");
+    r.minor_max = 1;
+    let (st, _, _) = send(&shared, caller.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let me = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let other = register_worker_caps(&mut core, "other", &Key::generate("o"), BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
+        let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &oid, None, Some("build:D-P4".into()), Policy::default());
+        let at = core.clock.wall();
+        cs::insert_attempt(
+            core.store.conn(),
+            &cs::NewAttempt { run_id: run, n: 1, worker_id: other, kind: AttemptKind::Remote, phase: AttemptPhase::Running, offer_id: Some(OfferId(cs::new_id())), workspace_key: Some("git:acme/api:writable:build:D-P4"), placement: None, at: &at },
+        )
+        .unwrap();
+        AttemptRef { run, n: 1 }
+    };
+    let payload = b"not yours";
+    let d = Digest::of(payload);
+    for purpose in ["result", "checkpoint", "return_bundle"] {
+        let (st, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d}?attempt={me}&purpose={purpose}"), payload)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+    let (st, _, _) = send(&shared, caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

@@ -39,7 +39,11 @@ pub enum VerifyOutcome {
 }
 
 /// Admit `EventBody::CheckpointReady { checkpoint }` in `admit::batch`'s
-/// transaction (§26.5, §28.1). Inserts a `pending` row in `exec_checkpoints`.
+/// transaction (§26.5, §28.1). Inserts a `pending` row in `exec_checkpoints`
+/// only when the attempt's workspace key names `:writable:<cp.lineage>`,
+/// `cp.repo` equals the lineage's repo, and `cp.generation` equals the
+/// lineage's current generation; otherwise stores the event `late` and never
+/// runs hub scratch verification for it (r1-B2).
 pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Digest, at: &str) -> Result<(Disposition, Option<ReasonCode>)> {
     let c = tx.conn();
     let Some(a) = cs::attempt(c, attempt)? else {
@@ -60,10 +64,15 @@ pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Dig
     if cp.v != CHECKPOINT_VERSION || cp.creator != attempt || cp.worker != worker {
         return Ok((Disposition::Refused, Some(ReasonCode::IdentityConflict)));
     }
-    // Lineage must exist.
-    let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_lineages WHERE lineage = ?1)", [&cp.lineage], |r| r.get(0))?;
-    if !exists {
-        return Ok((Disposition::Refused, Some(ReasonCode::Other)));
+    // Tie the checkpoint to the attempt's own lineage, repo, and current generation (r1-B2).
+    let Some((lin_repo, lin_gen)): Option<(String, u32)> =
+        c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+    else {
+        return Ok((Disposition::Late, None));
+    };
+    let expected_key = format!("git:{lin_repo}:writable:{}", cp.lineage);
+    if a.workspace_key.as_deref() != Some(expected_key.as_str()) || cp.repo != lin_repo || cp.generation != lin_gen {
+        return Ok((Disposition::Late, None));
     }
     c.execute(
         "INSERT OR IGNORE INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, reason, at)
@@ -110,6 +119,16 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
         let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
             return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
         };
+        // Defense in depth (r1-B2): never run scratch apply for a checkpoint
+        // whose creator attempt does not belong to `cp.lineage` / `cp.repo`.
+        let lin_row: Option<(String, u32)> =
+            c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((lin_repo, lin_gen)) = lin_row else {
+            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
+        };
+        if cp.repo != lin_repo || cp.generation != lin_gen || !attempt_matches_lineage(c, cp.creator, &lin_repo, &cp.lineage)? {
+            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
+        }
         let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else {
             return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
         };
@@ -267,16 +286,16 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
 ///   strictly greater than the current pointer's creator's `lineage_seq` (and
 ///   not older than `last_writer`'s `lineage_seq`).
 fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str) -> Result<bool> {
-    type LinRow = (u32, Option<String>, Option<String>, Option<u32>);
-    let Some((gen_now, cur_cp, lw_run, lw_n)): Option<LinRow> = c
-        .query_row("SELECT generation, checkpoint, last_writer_run, last_writer_n FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    type LinRow = (String, u32, Option<String>, Option<String>, Option<u32>);
+    let Some((lin_repo, gen_now, cur_cp, lw_run, lw_n)): Option<LinRow> = c
+        .query_row("SELECT repo, generation, checkpoint, last_writer_run, last_writer_n FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?
     else {
         return Ok(false);
     };
-    if cp.generation != gen_now {
+    if cp.repo != lin_repo || cp.generation != gen_now || !attempt_matches_lineage(c, cp.creator, &lin_repo, &cp.lineage)? {
         return Ok(false);
     }
     let last_writer = match (lw_run.as_deref(), lw_n) {
@@ -321,6 +340,12 @@ fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str) -
     }
     c.execute("UPDATE exec_lineages SET checkpoint = ?2, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1", params![cp.lineage, digest.as_str(), at])?;
     Ok(true)
+}
+
+fn attempt_matches_lineage(c: &Connection, a: AttemptRef, repo: &str, lineage: &str) -> Result<bool> {
+    let key: Option<Option<String>> = c.query_row("SELECT workspace_key FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run.hex(), a.n], |r| r.get(0)).optional()?;
+    let expected = format!("git:{repo}:writable:{lineage}");
+    Ok(key.flatten().as_deref() == Some(expected.as_str()))
 }
 
 fn attempt_lineage_seq(c: &Connection, a: AttemptRef) -> Result<Option<u64>> {
