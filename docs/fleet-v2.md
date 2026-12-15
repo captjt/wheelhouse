@@ -3088,7 +3088,14 @@ Reasons:
 
 `WorkerView` is `{worker, label, kind, state, observation, capacity: CapacityNow, capabilities (summary: os, runtimes, agents, tools), grant, attempts: [AttemptRef], last_seen_at}`. A worker's view never shows another project's repo names to a principal that can't see them (WH-FLEET §7 step 6).
 
-The change feed and snapshot (`/api/v1/changes`, `/api/v1/snapshot`) are M3. Until then, clients learn of changes from `/api/events`, which gains a `{"type": "run", "run": "<id>", "docket": "D-12", "revision": 4}` event, and re-read the run.
+On `GET /api/v1/runs/{run}` and `GET /api/v1/runs`, a live remote run carries two M2 runtime fields read from `control::live` and `exec_deliveries`:
+
+- `live: {state, prompt, seen}`: `state` is the pane's latest headline (`working`, `idle`, `blocked`, `exited`, or `null`), `prompt` is the validated `PromptSeen` (§3.13) when one permission prompt is waiting for a supported app (else `null`), and `seen` is the current attempt's `Observation` (§3.4, or `unreachable` when its worker is unreachable).
+- `attempts[*].binding.blocked_by: {delivery, state}`: present on the current attempt's binding while an unresolved delivery (`queued`, `expired`, or `uncertain`) blocks more typing (T11). The 409 from `POST /api/v1/bindings/{binding}/deliveries` and the 409/502 from docket Chat `send` also include `delivery` and `binding` directly on the error body.
+
+`/api/state`'s `attention` list carries one `kind: "prompt"` item per live remote binding that has a validated permission prompt or a `blocked` live state: `{kind: "prompt", docket, title, run, alias, binding, generation, worker, prompt: PromptSeen | null, text, at, actions}`. Answerable permission prompts on reachable workers carry `actions: ["approve", "deny"]`. Unreachable workers carry `actions: []` with `"last heard ..."` in `text`; blocked panes with no answerable prompt (questions, multiple prompts, hidden characters, missing timestamp, or unsupported apps) carry `prompt: null`, `actions: []`, and `"{alias} on {worker} is waiting: answer it in its pane"`.
+
+The change feed and snapshot (`/api/v1/changes`, `/api/v1/snapshot`) are M3. Until then, clients learn of changes from `/api/events`, which gains a `{"type": "run", "run": "<id>", "docket": "D-12", "revision": 4}` event, and re-read the run. Remote live state changes emit docket-scoped `{"type": "live", "dockets": ["D-12"]}` events, and prompt or reachability transitions emit `{"type": "docket", "docket": "D-12"}`.
 
 ### 9.3 Examples
 
