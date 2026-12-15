@@ -20,6 +20,7 @@
 //! Locks (§8.1, N8): the journal's lock is never held while the hub's is
 //! taken; the partition's lock is a leaf; the receipt signer has none.
 
+pub mod checks;
 pub mod commands;
 pub mod deliver;
 pub mod journal;

@@ -233,7 +233,7 @@ impl Worker {
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate".to_string()].into(),
+            features: ["activation.exec_gate".to_string(), super::checks::FEATURE.to_string()].into(),
             os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
             arch: std::env::consts::ARCH.into(),
             runtimes: vec![self.rex.capability()],

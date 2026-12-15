@@ -109,8 +109,10 @@ impl Worker {
                 })?;
                 self.events.notify_waiters();
             }
-            // M4 minor-1 commands: implemented by M4-C and M4-F.
-            Command::Refresh(_) | Command::RunChecks(_) | Command::ReleaseLineage(_) | Command::Finish(_) => {
+            // M4-F: RunChecks on the worker in a scratch worktree (§26.7).
+            Command::RunChecks(rc) => super::checks::run(self, control, cmd, rc)?,
+            // M4 minor-1 commands: implemented by M4-C.
+            Command::Refresh(_) | Command::ReleaseLineage(_) | Command::Finish(_) => {
                 self.tx(|t| {
                     t.put_command(control, cmd, "rejected")?;
                     t.event(
