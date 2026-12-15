@@ -656,6 +656,9 @@ pub const M4_COLUMNS: &[(&str, &str)] = &[
     ("exec_outbox", "superseded TEXT"),
     // V19: original WireCommand JSON before Register rewrote `body`, for producers to re-queue.
     ("exec_outbox", "superseded_body TEXT"),
+    // r1-S4: when absence proof completed; present in M4_TABLES for fresh stores,
+    // listed here so a store migrated by an earlier build of this branch gains it too.
+    ("exec_effects", "absence_proved_at TEXT"),
 ];
 
 /// M4's tables and indexes (§25.7, §26.10), each made only if it isn't there.
@@ -681,6 +684,7 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
   resolved_by TEXT,                        -- E12 (M4r1-S17)
   absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
+  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10 (r1-S4)
   parent TEXT REFERENCES exec_effects(effect_id),
   next_at TEXT,                            -- the next lookup or deferred send
   handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
@@ -752,9 +756,10 @@ pub const M4_TRIGGERS: &str = r"
 CREATE TRIGGER IF NOT EXISTS exec_changes_effect_new AFTER INSERT ON exec_effects BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
-CREATE TRIGGER IF NOT EXISTS exec_changes_effect AFTER UPDATE OF revision, state, basis, receipt, reason, handled_at ON exec_effects
+CREATE TRIGGER IF NOT EXISTS exec_changes_effect AFTER UPDATE OF revision, state, basis, receipt, reason, handled_at, absent_at, absence_proved_at ON exec_effects
   WHEN OLD.revision IS NOT NEW.revision OR OLD.state IS NOT NEW.state OR OLD.basis IS NOT NEW.basis OR OLD.receipt IS NOT NEW.receipt
-    OR OLD.reason IS NOT NEW.reason OR OLD.handled_at IS NOT NEW.handled_at BEGIN
+    OR OLD.reason IS NOT NEW.reason OR OLD.handled_at IS NOT NEW.handled_at OR OLD.absent_at IS NOT NEW.absent_at
+    OR OLD.absence_proved_at IS NOT NEW.absence_proved_at BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at) VALUES ('effect:' || NEW.effect_id, NEW.revision, 'upsert', NEW.docket, NEW.updated_at);
 END;
 
@@ -834,6 +839,7 @@ pub fn mark_in_flight_legacy(c: &Connection) -> Result<(usize, usize)> {
 /// triggers. Run again, it changes nothing.
 pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
     let tx = c.unchecked_transaction()?;
+    tx.execute_batch(M4_TABLES)?;
     for (table, column) in M4_COLUMNS {
         let name = column.split_whitespace().next().unwrap_or_default();
         let has: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, name], |r| r.get(0))?;
@@ -841,7 +847,6 @@ pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
             tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
         }
     }
-    tx.execute_batch(M4_TABLES)?;
     let upgrading: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ?1)", [META_M4_AT], |r| r.get(0))?;
     if upgrading {
         mark_in_flight_legacy(&tx)?;

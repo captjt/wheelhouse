@@ -129,19 +129,32 @@ fn m4_triggers_write_effect_lineage_and_result_run_rows() {
         }),
         [up(&format!("effect:{e}"), 2, Some("D-40"))]
     );
-    // Internal backoff (`next_at`, `absent_at`) produces no feed row.
+    // Internal backoff (`next_at`) produces no feed row.
     assert_eq!(
         writes(c, |c| {
-            c.execute("UPDATE exec_effects SET next_at = ?2, absent_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
+            c.execute("UPDATE exec_effects SET next_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
         }),
         []
+    );
+    // r1-S4: writing `absent_at` or `absence_proved_at` raises `revision` and writes a change row.
+    assert_eq!(
+        writes(c, |c| {
+            c.execute("UPDATE exec_effects SET absent_at = ?2, revision = 3, updated_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
+        }),
+        [up(&format!("effect:{e}"), 3, Some("D-40"))]
+    );
+    assert_eq!(
+        writes(c, |c| {
+            c.execute("UPDATE exec_effects SET absence_proved_at = ?2, revision = 4, updated_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
+        }),
+        [up(&format!("effect:{e}"), 4, Some("D-40"))]
     );
     // Updating `handled_at` writes a row.
     assert_eq!(
         writes(c, |c| {
-            c.execute("UPDATE exec_effects SET handled_at = ?2, revision = 3, updated_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
+            c.execute("UPDATE exec_effects SET handled_at = ?2, revision = 5, updated_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
         }),
-        [up(&format!("effect:{e}"), 3, Some("D-40"))]
+        [up(&format!("effect:{e}"), 5, Some("D-40"))]
     );
 
     // exec_lineages: insert, revision update, same-revision no-op, worker rename.

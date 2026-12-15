@@ -378,13 +378,27 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     let v_rev = effect_view(c, rev_id).unwrap().unwrap();
     assert_eq!(v_rev.target, "acme/api#88");
 
-    // E14 (r2-N2): Unknown below MAX_SENDS permits resolve + lookup; at MAX_SENDS with absent_at it adds retry.
-    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, 1, None), ["resolve", "lookup"]);
-    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, MAX_SENDS, None), ["resolve", "lookup"]);
-    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::CommentReply, MAX_SENDS, Some(AT)), ["resolve", "lookup", "retry"]);
-    assert_eq!(effect_permitted(EffectState::Unknown, EffectKind::ReviewersRequest, MAX_SENDS, None), ["resolve", "lookup", "retry"]);
-    assert_eq!(effect_permitted(EffectState::Failed, EffectKind::Push, 1, None), ["retry"]);
-    assert_eq!(effect_permitted(EffectState::Invalidated, EffectKind::Push, 1, None), ["retry"]);
+    // E3: deny is permitted on Authorized only when sends == 0 ("not yet sent").
+    assert_eq!(effect_permitted(EffectState::Authorized, 0, None), ["deny"]);
+    assert!(effect_permitted(EffectState::Authorized, 1, None).is_empty(), "Authorized with sends > 0 must not permit deny");
+    // E14 (r2-N2, r1-S4): Unknown below MAX_SENDS permits resolve + lookup;
+    // at MAX_SENDS it adds retry only when `absence_proved_at` is set (absent_at alone is not enough).
+    assert_eq!(effect_permitted(EffectState::Unknown, 1, None), ["resolve", "lookup"]);
+    assert_eq!(effect_permitted(EffectState::Unknown, MAX_SENDS, None), ["resolve", "lookup"]);
+    assert_eq!(effect_permitted(EffectState::Unknown, MAX_SENDS, Some(AT)), ["resolve", "lookup", "retry"]);
+    assert_eq!(effect_permitted(EffectState::Failed, 1, None), ["retry"]);
+    assert_eq!(effect_permitted(EffectState::Invalidated, 1, None), ["retry"]);
+    // Verify effect_view reads `absence_proved_at` (not `absent_at`) for E14 retry.
+    let unk_id = EffectId(Id128::from_bytes([0x83; 16]));
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, absent_at, revision, created_at, updated_at)
+         VALUES (?1, 'review:acme/api#61:r2:reply:9001:v1', 'review', 'comment_reply', 'D-42', 'acme/api', 'acme/api#61', ?2, 'unknown', ?3, ?4, 1, ?4, ?4)",
+        params![unk_id.hex(), d2, MAX_SENDS, AT],
+    )
+    .unwrap();
+    assert_eq!(effect_view(c, unk_id).unwrap().unwrap().permitted, ["resolve", "lookup"], "absent_at alone does not permit E14 retry");
+    c.execute("UPDATE exec_effects SET absence_proved_at = ?2, revision = 2, updated_at = ?2 WHERE effect_id = ?1", params![unk_id.hex(), AT]).unwrap();
+    assert_eq!(effect_view(c, unk_id).unwrap().unwrap().permitted, ["resolve", "lookup", "retry"], "absence_proved_at permits E14 retry");
     assert!(effect_view(c, EffectId(Id128::from_bytes([0x99; 16]))).unwrap().is_none());
 }
 

@@ -5429,12 +5429,12 @@ Proposing an existing `op_key` with the same payload digest returns the existing
 | E7d | Sending → Authorized | `deferred` (Publisher) | a refusal that says "not now" and proves no write, or a local failure before anything was sent (§25.5's table); `publisher` is current | `next_at`, and `sends − 1`: **a deferral doesn't count** (M4r1-S8). Its next preflight follows the absence rule (M4r1-B2) |
 | E8 | Sending → Unknown | `lost` (Publisher; at boot, `restarted`) | a timeout, a lost connection, a 5xx other than 503, any answer it can't read; at boot, every Sending row; `publisher` is current, or the row is the boot sweep's | `reason: lookup_needed` or `publisher_restarted`. Record: `… event: "unknown"`. Attention after 10 min. |
 | E9 | Unknown → Confirmed | `found` (Publisher) | a lookup that succeeded and found it (§25.5) | `receipt`. Record: `… event: "confirmed"`; then its hook |
-| E10 | Unknown → Authorized | `absent` (Publisher) | absence **proved by §25.5's rule**, its preconditions still hold, `sends < MAX_SENDS`, and **`basis` is set** (M4r1-B1) | `reason` cleared; it sends again through E5 |
+| E10 | Unknown → Authorized | `absent` (Publisher) | absence **proved by §25.5's rule**, its preconditions still hold, `sends < MAX_SENDS`, and **`basis` is set** (M4r1-B1) | `reason`, `absent_at` and `absence_proved_at` cleared (r1-S4); it sends again through E5 |
 | E10p | Unknown → Proposed | `absent` (Publisher) | as E10, but `basis` is none (M4r1-B1) | `reason: restored`: it needs its approval again |
 | E11 | Unknown → Invalidated | `absent` (Publisher) | proved absent, and a precondition no longer holds | Record: `… event: "invalidated"` |
 | E12 | Unknown → Confirmed or Failed | `resolve` (Owner) | the owner's word, with a reason (`wh effect resolve E --as confirmed\|failed --reason TEXT`); as confirmed, it may carry the receipt fields the controller needs, `receipt?: ProviderReceipt` (a `pr_number` the owner read on GitHub) (M4r1-S17) | `reason: resolved`, `detail` = the owner's text, `resolved_by`, `receipt` when given. Record: `… event: "resolved"`; then its hook |
 | E13 | Authorized or Sending → Unknown | `restored` (Control, at boot) | `exec.authority` rose since the publisher last ran: the store was restored, and anything authorized may have gone out after the backup. **Proposed rows stay Proposed** (M4r1-B1): they were never approved in this ledger | `reason: restored` |
-| E14 | Unknown → Failed | `retry` (Owner) (r2-N2) | `sends = MAX_SENDS` and absence proved by §25.5's rule and recorded (`absent_at`, and the second read for the kinds that need two) | `reason: retried`. In the same transaction the effect's controller proposes `v<n+1>` (E1, §25.9), which the v+1 rule then allows: the older version is no longer Unknown. Record: `… event: "failed"` |
+| E14 | Unknown → Failed | `retry` (Owner) (r2-N2, r1-S4) | `sends = MAX_SENDS` and absence proved by §25.5's rule and recorded (`absence_proved_at` set, r1-S4) | `reason: retried`. In the same transaction the effect's controller proposes `v<n+1>` (E1, §25.9), which the v+1 rule then allows: the older version is no longer Unknown. Record: `… event: "failed"` |
 
 `retry` is a row only from Unknown (E14, r2-N2). After Failed or Invalidated, the owner's `retry` asks the effect's controller to propose `v<n+1>` of the same action, built afresh (§25.9) (M4r1-B6), and the old row stays as it ended. From Unknown at `MAX_SENDS` with a recorded absence, E14 ends the old row Failed (`retried`) and proposes `v<n+1>` in one transaction, so the v+1 rule holds without a 409.
 
@@ -5455,10 +5455,11 @@ A lookup that **fails** (GitHub unreachable, a 5xx, a read error, a login failur
 | `issue_comment` | `GET repos/{r}/issues/{n}/comments`, paginated | a comment by this login with the marker | the list answered without it | the PR or issue is open |
 | `reviewers_request` | no read: GitHub ignores a reviewer already requested, so a second send can't duplicate it (r2 notes) | | **absent by rule**, at once: no 2 min wait and no second read | the PR is open (its number from the parent's receipt, r2-N2b) |
 
-**When "absent" counts (M4r1-B2).** GitHub's lists can lag an object just made, and a request cut off by a deadline or a crash can still complete. So, for any effect with `sends > 0` (a lookup after E8, and the preflight after E7d):
+**When "absent" counts (M4r1-B2, r1-S4).** GitHub's lists can lag an object just made, and a request cut off by a deadline or a crash can still complete. So, for any effect with `sends > 0` (a lookup after E8, and the preflight after E7d):
 - an `Absent` counts only from a lookup that **started at least `ABSENCE_AFTER_MS` (2 min) after the last `sent_at`**; an earlier one is retried at that time;
 - for `review_post`, `comment_reply` and `issue_comment`, which GitHub doesn't dedupe, it needs **two `Absent` reads at least `ABSENCE_GAP_MS` (60 s) apart**, both after that 2 min (`exec_effects.absent_at` keeps the first);
 - `push` (a resend of the same `new` is "up to date") and `pr_create` (GitHub refuses a second open PR for one head, below) need one; `reviewers_request` needs none, since it's absent by rule (r2 notes).
+- **Recording proof (r1-S4):** the publisher sets `exec_effects.absence_proved_at` when proof completes (two reads 60 s apart and 2 min after `sent_at` where the kind needs two; one read after 2 min for `push` and `pr_create`; at once for `reviewers_request`). E10 clears both `absent_at` and `absence_proved_at`. Any write of `absent_at` or `absence_proved_at` raises `revision`, so the feed emits a change row and `effect_permitted` offers `retry` (E14) only with `absence_proved_at` set.
 A preflight for an effect never sent (`sends = 0`) takes one `Absent` at once.
 
 **How a send's answer is read (M4r1-S8):**
@@ -5507,6 +5508,7 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
   resolved_by TEXT,                        -- E12 (M4r1-S17)
   absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
+  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10 (r1-S4)
   parent TEXT REFERENCES exec_effects(effect_id),
   next_at TEXT,                            -- the next lookup or deferred send
   handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
@@ -5515,7 +5517,7 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   updated_at TEXT NOT NULL,
   sent_at TEXT,
   settled_at TEXT,
-  CHECK (state <> 'confirmed' OR receipt IS NOT NULL OR reason = 'resolved')  -- confirmed by the provider's ids, or by the owner's word (E12)
+  CHECK (state <> 'confirmed' OR receipt IS NOT NULL OR reason IS 'resolved')  -- confirmed by the provider's ids, or by the owner's word (E12, r1)
 );
 CREATE INDEX IF NOT EXISTS exec_effects_state ON exec_effects(state, next_at);
 CREATE INDEX IF NOT EXISTS exec_effects_docket ON exec_effects(docket, created_at);
@@ -5524,7 +5526,7 @@ CREATE INDEX IF NOT EXISTS exec_effects_unhandled ON exec_effects(state) WHERE h
 CREATE UNIQUE INDEX IF NOT EXISTS exec_effects_sending ON exec_effects(repo) WHERE state = 'sending';
 ```
 
-The change feed's triggers (§21.7) write `effect:` rows for `exec_effects` inserts and changes of `state`, `basis`, `receipt`, `reason` and `handled_at`. `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
+The change feed's triggers (§21.7) write `effect:` rows for `exec_effects` inserts and changes of `revision`, `state`, `basis`, `receipt`, `reason`, `handled_at`, `absent_at` and `absence_proved_at` (r1, r1-S4). `exec_effects` is **Local** and **essential to disaster recovery**: the signed log can't rebuild what was sent (WH-FLEET §3).
 
 ### 25.8 How controllers use it
 

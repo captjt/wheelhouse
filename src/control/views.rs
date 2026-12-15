@@ -329,7 +329,7 @@ pub fn docket_hint(c: &Connection, docket: &str) -> Result<Option<serde_json::Va
 // ---- effects (§25.3, M4) ------------------------------------------------------------------
 
 /// What owner actions an effect takes in its current state (§25.4, §25.9, §28.4).
-pub fn effect_permitted(state: EffectState, kind: EffectKind, sends: u32, absent_at: Option<&str>) -> Vec<String> {
+pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     match state {
         EffectState::Proposed => {
@@ -337,14 +337,16 @@ pub fn effect_permitted(state: EffectState, kind: EffectKind, sends: u32, absent
             out.push("deny".into());
         }
         EffectState::Authorized => {
-            out.push("deny".into());
+            // E3 (M4r1-S18): an Authorized effect may be denied only before it has been sent.
+            if sends == 0 {
+                out.push("deny".into());
+            }
         }
         EffectState::Unknown => {
             out.push("resolve".into());
             out.push("lookup".into());
-            // E14 (r2-N2): retry from Unknown at MAX_SENDS once absence is recorded
-            // (or for reviewers_request, which is absent by rule, §25.5).
-            if sends >= MAX_SENDS && (absent_at.is_some() || kind == EffectKind::ReviewersRequest) {
+            // E14 (r2-N2, r1-S4): retry from Unknown at MAX_SENDS only once absence proof completed.
+            if sends >= MAX_SENDS && absence_proved_at.is_some() {
                 out.push("retry".into());
             }
         }
@@ -384,7 +386,7 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
     );
     let row: Option<Row> = c
         .query_row(
-            "SELECT op_key, kind, controller, docket, run_id, repo, target, payload, basis, state, sends, receipt, reason, detail, resolved_by, parent, handled_at, absent_at, revision, created_at, updated_at
+            "SELECT op_key, kind, controller, docket, run_id, repo, target, payload, basis, state, sends, receipt, reason, detail, resolved_by, parent, handled_at, absence_proved_at, revision, created_at, updated_at
              FROM exec_effects WHERE effect_id = ?1",
             [id.hex()],
             |r| {
@@ -432,7 +434,7 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
         resolved_by,
         parent,
         handled_at,
-        absent_at,
+        absence_proved_at,
         revision,
         created_at,
         updated_at,
@@ -459,7 +461,7 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
             target = format!("{repo}#{number}");
         }
     }
-    let permitted = effect_permitted(state, kind, sends, absent_at.as_deref());
+    let permitted = effect_permitted(state, sends, absence_proved_at.as_deref());
     Ok(Some(EffectView {
         effect: id,
         op_key,
