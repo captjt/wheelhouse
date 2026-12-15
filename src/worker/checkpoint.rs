@@ -17,11 +17,12 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use super::Worker;
+use super::safe_fs::{self, SafeFsError};
 use super::workspace::Refusal;
 use crate::execution::codes::ReasonCode;
 use crate::execution::ids::{AttemptRef, ControlId, Digest, GitOid};
@@ -94,72 +95,28 @@ fn parse_octal(slot: &[u8]) -> Result<u64> {
 }
 
 /// Whether a single path component names `.git` under case-insensitive,
-/// Unicode-decomposed (NFD/NFKC), HFS+-ignorable, or NTFS trailing-dot rules
-/// (r2-SF1).
+/// Unicode-decomposed, HFS+-ignorable, NTFS trailing-dot, or alternate-stream rules.
 pub fn is_dot_git_component(seg: &str) -> bool {
-    let mut norm = String::with_capacity(seg.len());
-    for ch in seg.chars() {
-        if matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{0300}'..='\u{036F}'
-                | '\u{1AB0}'..='\u{1AFF}'
-                | '\u{1DC0}'..='\u{1DFF}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{20D0}'..='\u{20FF}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FE20}'..='\u{FE2F}'
-                | '\u{FEFF}'
-        ) {
-            continue;
-        }
-        let folded = match ch {
-            '\u{0130}' | '\u{0131}' | '\u{FF29}' | '\u{FF49}' => 'i',
-            '\u{FF0E}' | '\u{3002}' | '\u{FF61}' => '.',
-            '\u{FF27}' | '\u{FF47}' => 'g',
-            '\u{FF34}' | '\u{FF54}' => 't',
-            c => c.to_ascii_lowercase(),
-        };
-        norm.push(folded);
-    }
-    let trimmed = norm.trim_end_matches(['.', ' ']);
-    trimmed == ".git" || trimmed == "git~1"
+    safe_fs::is_dot_git_component(seg)
 }
 
-/// Validate a workspace-relative file path strictly against its normalized form
-/// (no leading `/`, no trailing `/` or `/.`, no `//`, no `.` or `..`, no NUL or `\`,
-/// and no `.git` component under any case or Unicode normalization).
+/// Whether `path` targets Wheelhouse's reserved `.tmp/inputs` folder.
+pub(crate) fn is_tmp_inputs_path(path: &str) -> bool {
+    path == ".tmp/inputs" || path.starts_with(".tmp/inputs/")
+}
+
+/// Validate a workspace-relative file path strictly against its normalized form.
 pub fn safe_rel_path(path: &str) -> Result<PathBuf> {
-    if path.is_empty() || path.contains('\0') || path.contains('\\') || path.starts_with('/') || path.ends_with('/') {
-        bail!("unsafe relative path {path:?}");
+    let segs = safe_fs::validate_rel_path(path).map_err(|e| anyhow!("{e}"))?;
+    let mut out = PathBuf::new();
+    for s in segs {
+        out.push(s);
     }
-    let mut rebuilt = PathBuf::new();
-    for seg in path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            bail!("unsafe relative path {path:?}");
-        }
-        if is_dot_git_component(seg) {
-            bail!("path {path:?} touches .git");
-        }
-        let mut comps = Path::new(seg).components();
-        match (comps.next(), comps.next()) {
-            (Some(Component::Normal(s)), None) if s.to_str() == Some(seg) => rebuilt.push(s),
-            _ => bail!("path {path:?} contains disallowed component"),
-        }
-    }
-    if rebuilt.as_os_str().is_empty() || rebuilt.to_str() != Some(path) {
-        bail!("path {path:?} is not normalized");
-    }
-    Ok(rebuilt)
+    Ok(out)
 }
 
 /// Walk every parent component of `rel` under `root` with `symlink_metadata`
-/// and refuse if any existing ancestor is a symlink (or non-directory). Always
-/// returns a path rebuilt strictly from `Component::Normal` segments (never
-/// `root.join(raw)`). When `create_parents` is true, creates missing parent
-/// directories step by step.
+/// (retained temporarily until `results.rs` switches to `safe_fs`).
 pub fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, create_parents: bool) -> std::result::Result<PathBuf, Refusal> {
     let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
     for c in rel.components() {
@@ -205,129 +162,39 @@ pub fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, create_parents: bool
     Ok(cur)
 }
 
-/// Walk `worktree` after checkout and refuse any existing/tracked symlink whose
-/// target resolves outside `worktree` (using [`symlink_stays_inside`]).
-pub fn verify_worktree_symlinks(worktree: &Path) -> std::result::Result<(), Refusal> {
-    fn walk(root: &Path, dir: &Path) -> std::result::Result<(), Refusal> {
-        let rd = std::fs::read_dir(dir).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-        for entry in rd {
-            let entry = entry.map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-            let path = entry.path();
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel_str = rel.to_string_lossy();
-            if rel_str == ".git" || rel_str == ".tmp/inputs" || rel_str.starts_with(".tmp/inputs/") {
-                continue;
-            }
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-            if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(&path).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-                if !symlink_stays_inside(root, rel, &target) {
-                    return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("tracked symlink {} escapes worktree", rel.display()) });
-                }
-            } else if meta.is_dir() {
-                walk(root, &path)?;
-            }
+fn map_apply_fs_err(err: SafeFsError) -> Refusal {
+    match err {
+        SafeFsError::NameTooLong(d) => Refusal { reason: ReasonCode::InvalidInput, permanent: true, detail: d },
+        SafeFsError::InvalidPath(d)
+        | SafeFsError::SymlinkParent(d)
+        | SafeFsError::SymlinkLeaf(d)
+        | SafeFsError::HardLink(d)
+        | SafeFsError::NotRegularFile(d)
+        | SafeFsError::IsDirectory(d)
+        | SafeFsError::EscapesRoot(d) => Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: d },
+        SafeFsError::Oversized { path, limit } => {
+            Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("file {path} exceeds limit of {limit} bytes") }
         }
-        Ok(())
+        SafeFsError::NotFound => Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "path not found".into() },
+        SafeFsError::Io(e) => Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() },
     }
-    walk(worktree, worktree)
+}
+
+/// Walk `worktree` via `safe_fs` (skipping only top-level `.git`; `.tmp/inputs`
+/// is checked) and refuse any symlink whose real-filesystem resolution leaves
+/// `worktree`, touches `.git`, or has `..` after a missing component (r4-B1-r3).
+pub fn verify_worktree_symlinks(worktree: &Path) -> std::result::Result<(), Refusal> {
+    let root = safe_fs::Root::open(worktree).map_err(map_apply_fs_err)?;
+    root.verify_all_symlinks().map_err(map_apply_fs_err)
 }
 
 /// Whether a symlink at `link_rel` inside `root` pointing to `target` stays
-/// within `root` when resolved against the real filesystem (canonicalizing the
-/// parent and expanding every symlink encountered along `target`).
+/// within `root` when resolved against the real filesystem via `safe_fs`.
 pub fn symlink_stays_inside(root: &Path, link_rel: &Path, target: &Path) -> bool {
-    use std::collections::VecDeque;
-    use std::ffi::OsString;
-
-    #[derive(Clone)]
-    enum Seg {
-        Root,
-        Parent,
-        Normal(OsString),
-    }
-
-    fn push_components(out: &mut Vec<Seg>, p: &Path) -> bool {
-        for c in p.components() {
-            match c {
-                Component::RootDir => out.push(Seg::Root),
-                Component::CurDir => {}
-                Component::ParentDir => out.push(Seg::Parent),
-                Component::Normal(s) => out.push(Seg::Normal(s.to_os_string())),
-                Component::Prefix(_) => return false,
-            }
-        }
-        true
-    }
-
-    if target.as_os_str().is_empty() {
-        return false;
-    }
-    let Ok(canon_root) = std::fs::canonicalize(root) else {
+    let Ok(r) = safe_fs::Root::open(root) else {
         return false;
     };
-    let parent_path = match link_rel.parent() {
-        Some(p) if !p.as_os_str().is_empty() => root.join(p),
-        _ => root.to_path_buf(),
-    };
-    if ensure_no_symlink_ancestors(root, link_rel, false).is_err() {
-        return false;
-    }
-    let Ok(canon_parent) = std::fs::canonicalize(&parent_path) else {
-        return false;
-    };
-    if !canon_parent.starts_with(&canon_root) {
-        return false;
-    }
-
-    let mut initial = Vec::new();
-    if !push_components(&mut initial, target) {
-        return false;
-    }
-    let mut queue: VecDeque<Seg> = initial.into();
-    let mut cur = canon_parent;
-    let mut hops: usize = 0;
-
-    while let Some(seg) = queue.pop_front() {
-        match seg {
-            Seg::Root => {
-                cur = PathBuf::from("/");
-            }
-            Seg::Parent => {
-                let was_inside = cur.starts_with(&canon_root);
-                if !cur.pop() {
-                    return false;
-                }
-                if was_inside && !cur.starts_with(&canon_root) {
-                    return false;
-                }
-            }
-            Seg::Normal(s) => {
-                cur.push(s);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    hops += 1;
-                    if hops > 40 {
-                        return false;
-                    }
-                    let Ok(link_target) = std::fs::read_link(&cur) else {
-                        return false;
-                    };
-                    cur.pop();
-                    let mut expanded = Vec::new();
-                    if !push_components(&mut expanded, &link_target) {
-                        return false;
-                    }
-                    for s in expanded.into_iter().rev() {
-                        queue.push_front(s);
-                    }
-                }
-            }
-        }
-    }
-
-    cur.starts_with(&canon_root)
+    r.symlink_resolves_inside(link_rel, target)
 }
 
 fn run_git(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -572,9 +439,11 @@ fn detect_lfs_paths(worktree: &Path, git: &Path, env: &[(String, String)], paths
 }
 
 /// Apply `cp` (its `dirty` writes/deletions and `excluded` removals) onto a
-/// clean worktree checked out at `cp.tip`, then compute and verify §26.5's
-/// `tree_digest` against `cp.tree`.
+/// clean worktree checked out at `cp.tip` via `safe_fs`, then verify every
+/// symlink in the resulting worktree and recompute §26.5's `tree_digest`
+/// against `cp.tree`.
 pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8]>) -> std::result::Result<Digest, Refusal> {
+    let root = safe_fs::Root::open(worktree).map_err(map_apply_fs_err)?;
     let has_writes = cp.dirty.iter().any(|c| matches!(c, FileChange::Write { .. }));
     let extracted = match (has_writes, files_tar) {
         (false, _) => BTreeMap::new(),
@@ -589,38 +458,36 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
         }
     };
 
-    // Validate every path and verify checked-out symlinks before touching disk.
+    // Validate every path, refuse `.tmp/inputs` entries, and verify all
+    // checked-out symlinks before touching disk (r4-B1-r3).
     for change in &cp.dirty {
         let path = match change {
             FileChange::Delete { path } | FileChange::Write { path, .. } => path,
         };
-        let _ = safe_rel_path(path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
+        safe_fs::validate_rel_path(path).map_err(map_apply_fs_err)?;
+        if is_tmp_inputs_path(path) {
+            return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("checkpoint path {path} targets reserved .tmp/inputs") });
+        }
     }
     for ex in &cp.excluded {
-        let _ = safe_rel_path(&ex.path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
+        safe_fs::validate_rel_path(&ex.path).map_err(map_apply_fs_err)?;
+        if is_tmp_inputs_path(&ex.path) {
+            return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("excluded path {} targets reserved .tmp/inputs", ex.path) });
+        }
     }
-    verify_worktree_symlinks(worktree)?;
+    if root.lstat_exists(".tmp/inputs").map_err(map_apply_fs_err)? {
+        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "tracked entries under .tmp/inputs are not allowed".into() });
+    }
+    root.verify_all_symlinks().map_err(map_apply_fs_err)?;
 
-    // Pass 1: apply non-symlink writes and deletions, checking every ancestor
-    // with `symlink_metadata` so no write or delete ever traverses a symlink.
-    let mut deferred_symlinks: Vec<(&str, PathBuf, String)> = Vec::new();
+    // Pass 1: apply non-symlink writes and deletions relative to pinned dirfds.
+    let mut deferred_symlinks: Vec<(&str, String)> = Vec::new();
     for change in &cp.dirty {
         match change {
             FileChange::Delete { path } => {
-                let rel = safe_rel_path(path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
-                let full = ensure_no_symlink_ancestors(worktree, &rel, false)?;
-                if let Ok(meta) = std::fs::symlink_metadata(&full) {
-                    if meta.file_type().is_symlink() {
-                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("delete target {path} is a symlink") });
-                    }
-                    if meta.is_dir() {
-                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("delete target {path} is a directory") });
-                    }
-                    let _ = std::fs::remove_file(&full);
-                }
+                root.remove_file_no_symlink(path).map_err(map_apply_fs_err)?;
             }
             FileChange::Write { path, mode, digest, bytes, .. } => {
-                let rel = safe_rel_path(path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
                 let Some(data) = extracted.get(path) else {
                     return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("checkpoint tar is missing file {path}") });
                 };
@@ -634,66 +501,39 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
                 if *mode == 0o120000 {
                     let target_str =
                         std::str::from_utf8(data).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink target: {e}") })?;
-                    deferred_symlinks.push((path.as_str(), rel, target_str.to_string()));
+                    if safe_fs::target_touches_dot_git(Path::new(target_str)) {
+                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} target touches .git") });
+                    }
+                    deferred_symlinks.push((path.as_str(), target_str.to_string()));
                     continue;
                 }
-                let full = ensure_no_symlink_ancestors(worktree, &rel, true)?;
-                if let Ok(meta) = std::fs::symlink_metadata(&full) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
-                        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("write target {path} collides with a directory") });
-                    }
-                    std::fs::remove_file(&full).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-                }
-                std::fs::write(&full, data).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
                 let perm = if *mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                std::fs::set_permissions(&full, std::fs::Permissions::from_mode(perm)).map_err(|e| Refusal {
-                    reason: ReasonCode::PrepareFailed,
-                    permanent: false,
-                    detail: e.to_string(),
-                })?;
+                root.write_file(path, data, perm, false).map_err(map_apply_fs_err)?;
             }
         }
     }
 
-    // Pass 2: remove excluded paths (e.g., oversized tracked files or
-    // submodules), refusing any path that traverses or targets a symlink.
+    // Pass 2: remove excluded paths via dirfd walk (never following symlinks, refusing symlink leaves).
     for ex in &cp.excluded {
-        let rel = safe_rel_path(&ex.path).map_err(|e| Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: e.to_string() })?;
-        let full = ensure_no_symlink_ancestors(worktree, &rel, false)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&full) {
-            if meta.file_type().is_symlink() {
-                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("excluded path {} is a symlink", ex.path) });
-            }
-            if meta.is_dir() {
-                let _ = std::fs::remove_dir_all(&full);
-            } else {
-                let _ = std::fs::remove_file(&full);
-            }
-        }
+        root.remove_entry_recursive_no_symlink(&ex.path).map_err(map_apply_fs_err)?;
     }
 
-    // Pass 3: apply symlink entries last, resolving every target against the
-    // real filesystem and re-checking all created symlinks once all are in place.
-    for (path, rel, target_str) in &deferred_symlinks {
-        let full = ensure_no_symlink_ancestors(worktree, rel, true)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&full) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} collides with a directory") });
-            }
-            std::fs::remove_file(&full).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-        }
-        if !symlink_stays_inside(worktree, rel, Path::new(target_str)) {
+    // Pass 3: apply symlink entries last via `symlinkat`.
+    for (path, target_str) in &deferred_symlinks {
+        if !root.symlink_resolves_inside(Path::new(path), Path::new(target_str)) {
             return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} escapes worktree") });
         }
-        std::os::unix::fs::symlink(target_str, &full).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
-    }
-    for (path, rel, target_str) in &deferred_symlinks {
-        if !symlink_stays_inside(worktree, rel, Path::new(target_str)) {
-            return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: format!("symlink {path} escapes worktree") });
-        }
+        root.create_symlink(path, target_str).map_err(map_apply_fs_err)?;
     }
 
-    let computed = compute_worktree_tree(worktree).map_err(|e| Refusal { reason: ReasonCode::PrepareFailed, permanent: false, detail: e.to_string() })?;
+    // Re-verify EVERY symlink in the worktree (tracked and checkpoint, `.tmp/inputs` included)
+    // after the last pass and before computing the tree digest (r4-B1-r3).
+    root.verify_all_symlinks().map_err(map_apply_fs_err)?;
+    if root.lstat_exists(".tmp/inputs").map_err(map_apply_fs_err)? {
+        return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "tracked entries under .tmp/inputs are not allowed".into() });
+    }
+
+    let computed = compute_worktree_tree_from_root(&root).map_err(map_apply_fs_err)?;
     if computed != cp.tree {
         return Err(Refusal { reason: ReasonCode::CheckpointMismatch, permanent: true, detail: "restored tree differs from the checkpoint's".into() });
     }
@@ -701,39 +541,27 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
 }
 
 /// Compute §26.5's `tree_digest` over every file currently in `worktree`
-/// (excluding `.git` and `.tmp/inputs/`).
+/// (excluding `.git` lookalikes and `.tmp/inputs/`) via `safe_fs`.
 pub fn compute_worktree_tree(worktree: &Path) -> Result<Digest> {
-    let mut entries: Vec<(u32, Digest, String)> = Vec::new();
-    walk_tree(worktree, worktree, &mut entries)?;
-    Ok(tree_digest(entries.iter().map(|(m, d, p)| (*m, d, p.as_str()))))
+    let root = safe_fs::Root::open(worktree).map_err(|e| anyhow!("{e}"))?;
+    compute_worktree_tree_from_root(&root).map_err(|e| anyhow!("{e}"))
 }
 
-fn walk_tree(root: &Path, dir: &Path, out: &mut Vec<(u32, Digest, String)>) -> Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(is_dot_git_component) {
-            continue;
-        }
-        let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy();
-        if rel_str == ".tmp/inputs" || rel_str.starts_with(".tmp/inputs/") {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&path)?;
-            let d = Digest::of(target.to_string_lossy().as_bytes());
-            out.push((0o120000, d, rel_str.into_owned()));
-        } else if meta.is_dir() {
-            walk_tree(root, &path, out)?;
-        } else if meta.is_file() {
-            let bytes = std::fs::read(&path)?;
-            let mode = if meta.mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
-            out.push((mode, Digest::of(&bytes), rel_str.into_owned()));
+fn compute_worktree_tree_from_root(root: &safe_fs::Root) -> std::result::Result<Digest, SafeFsError> {
+    let walked = root.walk_tree()?;
+    let mut entries: Vec<(u32, Digest, String)> = Vec::with_capacity(walked.len());
+    for item in walked {
+        match item {
+            safe_fs::WalkedEntry::Regular { rel, mode, bytes } => {
+                entries.push((mode, Digest::of(&bytes), rel));
+            }
+            safe_fs::WalkedEntry::Symlink { rel, target } => {
+                let d = Digest::of(target.to_string_lossy().as_bytes());
+                entries.push((0o120000, d, rel));
+            }
         }
     }
-    Ok(())
+    Ok(tree_digest(entries.iter().map(|(m, d, p)| (*m, d, p.as_str()))))
 }
 
 /// Persisted in `wj_meta` while a checkpoint cut is in progress so a crash at

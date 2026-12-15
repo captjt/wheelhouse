@@ -3881,3 +3881,171 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
         })
         .unwrap();
 }
+
+// ---- Round 4 adversarial probes (r4-B1-r3 / r4-B-cut / r4-SF1..4 / r4-Nits) ------------
+
+fn r4_symlink_write(path: &str, target: &str) -> (FileChange, Vec<u8>) {
+    let b = target.as_bytes().to_vec();
+    (FileChange::Write { path: path.into(), mode: 0o120000, digest: Digest::of(&b), bytes: b.len() as u64, untracked: true }, b)
+}
+
+fn r4_apply_with_matching_tree(wt: &Path, mut cp: Checkpoint, tar: Option<&[u8]>) -> std::result::Result<Digest, String> {
+    let scratch = wt.with_file_name(format!("scratch-{}", random_id().short()));
+    let _ = std::process::Command::new("cp").arg("-a").arg(wt).arg(&scratch).status();
+    let _ = wcp::apply_and_verify(&scratch, &cp, tar);
+    cp.tree = wcp::compute_worktree_tree(&scratch).unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+    wcp::apply_and_verify(wt, &cp, tar).map_err(|r| r.detail)
+}
+
+/// R1 & R1b (r4-B1-r3): tracked symlink retargeted outside root by a checkpoint symlink
+/// (either via missing/.. or by retargeting an existing hop) must be refused.
+#[test]
+fn probe_r4_r1_and_r1b_retargeted_tracked_symlink_refused() {
+    // R1: tracked dangling `sub/link -> n/../victim` + checkpoint `sub/n -> ..`
+    let (root, wt) = q_root("r4r1");
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    std::os::unix::fs::symlink("n/../victim", wt.join("sub/link")).unwrap();
+    let (w, b) = r4_symlink_write("sub/n", "..");
+    let tar = wcp::pack([("sub/n", 0o120000u32, b.as_slice())]).unwrap();
+    let cp = q_cp(vec![w], Some(Digest::of(&tar)), vec![]);
+    let res = r4_apply_with_matching_tree(&wt, cp, Some(&tar));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "R1 retargeted tracked symlink must be refused, got {res:?}");
+
+    // R1b: tracked `sub/n -> .` + `sub/link -> n/../victim` + checkpoint retargets `sub/n -> ..`
+    let (root, wt) = q_root("r4r1b");
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    std::os::unix::fs::symlink(".", wt.join("sub/n")).unwrap();
+    std::os::unix::fs::symlink("n/../victim", wt.join("sub/link")).unwrap();
+    let (w, b) = r4_symlink_write("sub/n", "..");
+    let tar = wcp::pack([("sub/n", 0o120000u32, b.as_slice())]).unwrap();
+    let cp = q_cp(vec![w], Some(Digest::of(&tar)), vec![]);
+    let res = r4_apply_with_matching_tree(&wt, cp, Some(&tar));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "R1b retargeted existing hop must be refused, got {res:?}");
+}
+
+/// R2 (r4-B1-r3): tracked symlinks or entries under `.tmp/inputs` are never skipped and are refused.
+#[test]
+fn probe_r4_r2_tracked_tmp_inputs_refused() {
+    let (root, wt) = q_root("r4r2");
+    std::fs::create_dir_all(wt.join(".tmp/inputs")).unwrap();
+    std::os::unix::fs::symlink(root.join("victim"), wt.join(".tmp/inputs/esc")).unwrap();
+    let ver = wcp::verify_worktree_symlinks(&wt);
+    let res = r4_apply_with_matching_tree(&wt, q_cp(vec![], None, vec![]), None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(ver.is_err(), "R2 verify_worktree_symlinks must refuse escaping symlink in .tmp/inputs");
+    assert!(res.is_err(), "R2 apply_and_verify must refuse tracked entries under .tmp/inputs");
+
+    // Even a plain tracked file under `.tmp/inputs` is refused on restore/verify.
+    let (root, wt) = q_root("r4r2-file");
+    std::fs::create_dir_all(wt.join(".tmp/inputs")).unwrap();
+    std::fs::write(wt.join(".tmp/inputs/foo.txt"), b"tracked").unwrap();
+    let res = r4_apply_with_matching_tree(&wt, q_cp(vec![], None, vec![]), None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "tracked plain file under .tmp/inputs must be refused on restore/verify");
+}
+
+/// R3 (r4-B1-r3, hub + restore end to end): deep tracked symlink retargeted to an absolute
+/// path outside root via a checkpoint symlink must be refused on both hub verify and worker restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_r4_r3_hub_and_restore_refuse_retargeted_tracked_symlink() {
+    let git = GitFixture::new("r4r3");
+    let victim = std::fs::canonicalize(&git.root).unwrap().join("hub-victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), b"precious").unwrap();
+    let depth = 24usize;
+    let mut rel = PathBuf::new();
+    for i in 0..depth {
+        rel.push(format!("d{i}"));
+    }
+    std::fs::create_dir_all(git.clone.join(&rel)).unwrap();
+    let ups = "../".repeat(depth + 1);
+    let victim_rel = victim.to_string_lossy().trim_start_matches('/').to_string();
+    let link_target = format!("n/{ups}{victim_rel}");
+    std::os::unix::fs::symlink(&link_target, git.clone.join(&rel).join("link")).unwrap();
+    std::fs::write(git.clone.join(&rel).join("keep"), b"k").unwrap();
+    git_in(&git.clone, &git.env, &["add", "."]);
+    git_in(&git.clone, &git.env, &["commit", "-m", "deep link"]);
+    let c3 = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
+    let n_rel = format!("{}/n", rel.to_string_lossy());
+    let n_target = "../".repeat(depth).trim_end_matches('/').to_string();
+    std::os::unix::fs::symlink(&n_target, git.clone.join(&n_rel)).unwrap();
+    let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
+    std::fs::remove_file(git.clone.join(&n_rel)).unwrap();
+
+    let shared = hub();
+    let bsettings = git.bundle_settings();
+    let key = Key::generate("test");
+    let (w_id, me) = {
+        let mut core = shared.lock();
+        let docket = open_docket(&mut core);
+        let w_id = register_worker_caps(&mut core, "mbp", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, full_features());
+        let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-R3".into()), Policy::default());
+        let me = AttemptRef { run, n: 1 };
+        let at = core.clock.wall();
+        let c = core.store.conn();
+        cs::insert_attempt(
+            c,
+            &cs::NewAttempt {
+                run_id: me.run,
+                n: 1,
+                worker_id: w_id,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("git:acme/api:writable:build:D-R3"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        lineages::on_a5(c, "build:D-R3", w_id, me, false, &at).unwrap();
+        lineages::on_a11(c, "build:D-R3", me, &at).unwrap();
+        (w_id, me)
+    };
+    let gen_now = lineages::get(shared.lock().store.conn(), "build:D-R3").unwrap().unwrap();
+    let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &c3, false, "refs/heads/wh/D-R3").unwrap();
+    let nb = n_target.as_bytes().to_vec();
+    let tar = wcp::pack([(n_rel.as_str(), 0o120000u32, nb.as_slice())]).unwrap();
+    let cp = Checkpoint {
+        v: 1,
+        lineage: "build:D-R3".into(),
+        generation: gen_now.generation,
+        repo: "acme/api".into(),
+        base: git.c1.clone(),
+        tip: c3.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(&bundle_bytes), bytes: bundle_bytes.len() as u64, base: git.c1.clone(), refs },
+        dirty: vec![FileChange::Write { path: n_rel.clone(), mode: 0o120000, digest: Digest::of(&nb), bytes: nb.len() as u64, untracked: true }],
+        files: Some(Digest::of(&tar)),
+        excluded: vec![],
+        tree,
+        creator: me,
+        worker: w_id,
+        at: "2026-12-15T00:00:00.000Z".into(),
+    };
+    let raw = serde_json::to_vec(&cp).unwrap();
+    let cpd = Digest::of(&raw);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .write(|tx| {
+                tx.put_blob(Digest::of(&bundle_bytes).hex(), &bundle_bytes, &at)?;
+                tx.put_blob(Digest::of(&tar).hex(), &tar, &at)?;
+                tx.put_blob(cpd.hex(), &raw, &at)?;
+                checkpoints::take(tx, w_id, me, &cpd, &at)
+            })
+            .unwrap();
+    }
+    let out = checkpoints::verify_with(&shared, &bsettings, &cpd).await.unwrap();
+    let ptr = lineages::get(shared.lock().store.conn(), "build:D-R3").unwrap().unwrap().checkpoint;
+    assert!(matches!(out, checkpoints::VerifyOutcome::Refused(_)), "R3 hub verify must refuse, got {out:?}");
+    assert_eq!(ptr, None, "R3 must never advance lineage pointer");
+
+    let rwt = git.root.join("restore-wt");
+    git_in(&git.clone, &git.env, &["worktree", "add", "--quiet", "--detach", rwt.to_str().unwrap(), c3.as_str()]);
+    let res = wcp::apply_and_verify(&rwt, &cp, Some(&tar));
+    assert!(res.is_err(), "R3 restoring worker must refuse retargeted symlink");
+}

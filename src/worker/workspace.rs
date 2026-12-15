@@ -765,26 +765,23 @@ impl Worker {
         if !v1 {
             std::fs::create_dir_all(&run_dir).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("creating {}: {e}", run_dir.display())))?;
         }
+        let root_path = if v1 { cwd } else { run_dir.as_path() };
+        let fs_root = super::safe_fs::Root::open(root_path).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("opening {}: {e}", root_path.display())))?;
         for inp in inputs {
             let bytes = self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
             if bytes.len() as u64 != inp.bytes || crate::execution::ids::Digest::of(&bytes) != inp.digest {
                 return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
             }
-            let (root, rel) = if v1 {
-                let rel_s = format!(".tmp/inputs/{}/{}", inp.purpose, inp.name);
-                let rel = super::checkpoint::safe_rel_path(&rel_s).map_err(|e| Refusal::new(ReasonCode::InvalidInput, true, e.to_string()))?;
-                (cwd, rel)
-            } else {
-                let rel = super::checkpoint::safe_rel_path(&inp.name).map_err(|e| Refusal::new(ReasonCode::InvalidInput, true, e.to_string()))?;
-                (run_dir.as_path(), rel)
-            };
-            let dest = super::checkpoint::ensure_no_symlink_ancestors(root, &rel, true).map_err(|r| Refusal::new(ReasonCode::InvalidInput, true, r.detail))?;
-            if let Ok(meta) = std::fs::symlink_metadata(&dest)
-                && (meta.file_type().is_symlink() || meta.is_dir())
-            {
-                return Err(Refusal::new(ReasonCode::InvalidInput, true, format!("input target {} is a symlink or directory", rel.display())));
-            }
-            std::fs::write(&dest, &bytes).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("writing {}: {e}", dest.display())))?;
+            let rel_s = if v1 { format!(".tmp/inputs/{}/{}", inp.purpose, inp.name) } else { inp.name.clone() };
+            fs_root.write_file(&rel_s, &bytes, 0o644, true).map_err(|e| match e {
+                super::safe_fs::SafeFsError::InvalidPath(d)
+                | super::safe_fs::SafeFsError::NameTooLong(d)
+                | super::safe_fs::SafeFsError::SymlinkParent(d)
+                | super::safe_fs::SafeFsError::SymlinkLeaf(d)
+                | super::safe_fs::SafeFsError::IsDirectory(d)
+                | super::safe_fs::SafeFsError::EscapesRoot(d) => Refusal::new(ReasonCode::InvalidInput, true, d),
+                other => Refusal::new(ReasonCode::PrepareFailed, false, format!("writing {rel_s}: {other}")),
+            })?;
         }
         Ok(())
     }
