@@ -3793,3 +3793,91 @@ async fn r2_sf3_symlinked_result_is_refused_and_nothing_uploaded() {
     assert!(shared.lock().store.blob(secret_digest.hex()).unwrap().is_none(), "secret blob must never exist on hub");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// r2-Nits: `requeue_superseded` replays `Command::Activate`, chunk cap <= 256 MiB,
+/// and `checkpoints::take` checks blob length without re-hashing inside the transaction.
+#[test]
+fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
+    use super::worker_api;
+    use crate::execution::ids::{ActivationId, BindingId};
+
+    // Nit 2: per-worker chunk cap is well below 1 GiB (no ~2 GiB peak).
+    const { assert!(worker_api::MAX_CHUNK_BYTES_PER_WORKER <= 256 << 20) };
+
+    // Nit 1: `requeue_superseded` replays a superseded `Command::Activate` once `results.v1` returns.
+    let shared = hub();
+    let key = Key::generate("test");
+    let mut core = shared.lock();
+    let docket = open_docket(&mut core);
+    let w_id = register_worker_caps(&mut core, "nits", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
+    let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &GitOid::parse("1111111111111111111111111111111111111111").unwrap(), None, None, Policy::default());
+    let me = AttemptRef { run, n: 1 };
+    let at = core.clock.wall();
+    let principal = cs::worker_principal(w_id);
+    let c = core.store.conn();
+    cs::insert_attempt(
+        c,
+        &cs::NewAttempt {
+            run_id: me.run,
+            n: 1,
+            worker_id: w_id,
+            kind: AttemptKind::Remote,
+            phase: AttemptPhase::Running,
+            offer_id: Some(OfferId(cs::new_id())),
+            workspace_key: Some("git:acme/api:isolated"),
+            placement: None,
+            at: &at,
+        },
+    )
+    .unwrap();
+    let act_id = ActivationId(cs::new_id());
+    let bind_id = BindingId(cs::new_id());
+    let act = Command::Activate(crate::execution::wire::Activate {
+        attempt: me,
+        activation: act_id,
+        binding: bind_id,
+        generation: 1,
+        intent_revision: 1,
+        ttl_ms: 60_000,
+        launch: crate::execution::wire::Launch { argv: vec!["true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+        results: vec![ResultSpec {
+            name: "draft".into(),
+            files: vec!["draft.json".into()],
+            marker: Marker { file: "READY".into(), prefix: "READY_TO_POST".into() },
+            required: true,
+            bundle: false,
+        }],
+        docket: Some(docket.clone()),
+        lineage_generation: None,
+    });
+    cs::outbox_push(c, &principal, Lane::Control, Some(me), Some(1), act, &at).unwrap();
+    // Simulate a downgrade that drops `results.v1`: Activate is superseded.
+    let downgraded: BTreeSet<String> = ["activation.exec_gate".to_string()].into_iter().collect();
+    let superseded = cs::supersede_unsupported_outbox(c, &principal, &downgraded).unwrap();
+    assert_eq!(superseded.len(), 1, "Activate carrying results must be superseded when results.v1 drops");
+    assert!(!cs::outbox_pending(c, &principal).unwrap().iter().any(|wc| matches!(wc.body, Command::Activate(_))), "superseded Activate must be rewritten in place to ReleaseOffer");
+
+    // Worker upgrades back with `results.v1`: `requeue_superseded` must replay Activate on Control lane.
+    let full = full_features();
+    let replayed = worker_api::requeue_superseded(c, &principal, w_id, &full, &at).unwrap();
+    assert_eq!(replayed, 1, "requeue_superseded must replay superseded Activate");
+    let pending = cs::outbox_pending(c, &principal).unwrap();
+    assert!(
+        pending.iter().any(|wc| wc.lane == Lane::Control && matches!(&wc.body, Command::Activate(a) if a.activation == act_id && a.results.len() == 1)),
+        "replayed Activate must be pending on Control lane with its results"
+    );
+
+    // Nit 3: `checkpoints::take` checks stored `size` against `bytes.len()` without re-hashing in tx.
+    let bad_digest = Digest::of(b"bad-size-key");
+    let cp_raw = serde_json::to_vec(&q_cp(vec![], None, vec![])).unwrap();
+    core.store
+        .write(|tx| {
+            tx.conn()
+                .execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![bad_digest.hex(), (cp_raw.len() + 5) as i64, cp_raw, at])?;
+            let (disp, reason) = checkpoints::take(tx, w_id, me, &bad_digest, &at)?;
+            assert_eq!(disp, crate::control::admit::Disposition::Refused);
+            assert_eq!(reason, Some(ReasonCode::CheckpointIncomplete));
+            Ok(())
+        })
+        .unwrap();
+}

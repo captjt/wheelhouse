@@ -492,12 +492,24 @@ struct AttemptPut {
     large_bytes: u64,
 }
 
-/// In-flight chunked upload state for blobs over 25 MiB (§26.5).
+/// In-flight chunked upload state for blobs over 25 MiB (§26.5, r2-Nit).
+/// Parts are staged on disk under `dir` so partial uploads hold zero heap
+/// buffers and assembly hashes by streaming before allocating once.
 struct ChunkUpload {
     total: u32,
-    parts: BTreeMap<u32, Vec<u8>>,
+    dir: std::path::PathBuf,
+    /// Completed part sizes on disk by chunk index.
+    parts: BTreeMap<u32, u64>,
+    /// In-flight part writes not yet finished on disk.
+    inflight: BTreeMap<u32, u64>,
     total_bytes: u64,
     updated_mono: u64,
+}
+
+impl Drop for ChunkUpload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Blobs one attempt may put, and their bytes (Sec-4, §26.5).
@@ -516,8 +528,8 @@ pub const CHUNK_SIZE: usize = 16 << 20;
 pub const MAX_CHUNKS: u32 = 128;
 /// Maximum concurrent in-flight chunked upload sessions per worker (r1-SF5).
 pub const MAX_CHUNK_SESSIONS_PER_WORKER: usize = 4;
-/// Maximum total buffered bytes across all in-flight chunk sessions per worker (r1-SF5).
-pub const MAX_CHUNK_BYTES_PER_WORKER: u64 = MAX_BLOB_BYTES;
+/// Maximum total staged bytes across all in-flight chunk sessions per worker (r1-SF5, r2-Nit).
+pub const MAX_CHUNK_BYTES_PER_WORKER: u64 = 256 << 20;
 /// How long an unfinished chunked upload is held in memory before pruning.
 const CHUNK_STALE_MS: u64 = 10 * 60 * 1000;
 /// Every allowed blob upload purpose (§26.5).
@@ -1501,6 +1513,15 @@ pub(crate) fn requeue_superseded(c: &rusqlite::Connection, principal: &str, work
                     push(crate::execution::wire::Lane::Run, Some(p.attempt), wc.expected_revision, Command::Prepare(p))?;
                 }
             }
+            Command::Activate(act) => {
+                let not_done = c
+                    .query_row("SELECT state FROM exec_activations WHERE activation_id = ?1", [act.activation.hex()], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .is_none_or(|s| s == "issued");
+                if still_live(act.attempt)? && not_done {
+                    push(crate::execution::wire::Lane::Control, Some(act.attempt), wc.expected_revision, Command::Activate(act))?;
+                }
+            }
             Command::RunChecks(rc) => {
                 let live_gen = super::lineages::get(c, &rc.lineage)?
                     .is_some_and(|l| l.state == crate::execution::views::LineageState::Live && l.worker_id == Some(worker) && l.generation == rc.generation);
@@ -2428,8 +2449,8 @@ async fn blob_put(
 
 /// `PUT /worker/v1/blobs/{digest}/chunks/{index}?total=<n>&…`: upload blobs
 /// larger than 25 MiB in 16 MiB chunks, each verified by `x-wh-content-sha256`,
-/// bounded per worker, quota-charged per chunk, and assembled/hashed off the
-/// hub lock on the last chunk, up to 1 GiB (§26.5, r1-SF4, r1-SF5).
+/// staged on disk per worker under a 256 MiB cap, quota-charged per chunk, and
+/// stream-hashed + assembled off the hub lock on the last chunk (§26.5, r1-SF4, r1-SF5, r2-Nit).
 async fn blob_put_chunk(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -2454,7 +2475,11 @@ async fn blob_put_chunk(
     let Some(purpose) = q.purpose.as_deref().filter(|p| BLOB_PURPOSES.contains(p)) else {
         return error(api_error(ErrorCode::Malformed, "A blob's purpose must be receipt, artifact, result, return_bundle, checkpoint, checkpoint_files or check_output."));
     };
-    let (done_upload, target) = {
+    let key = (who.worker, d.hex().to_string());
+    let new_len = body.len() as u64;
+
+    // Step 1: reserve session & quota under the lock, returning the disk part path.
+    let (part_path, target) = {
         let core = shared.lock();
         let target = match authorize_blob_put(&core, who.worker, &q, purpose, &d, None) {
             Ok(t) => t,
@@ -2462,7 +2487,6 @@ async fn blob_put_chunk(
         };
         let already_stored = core.store.blob_size(d.hex()).ok().flatten().is_some();
         let mono = core.workers.now();
-        let key = (who.worker, d.hex().to_string());
         let mut chunks = lock(&core.workers.0.chunks);
         chunks.retain(|_, u| mono.saturating_sub(u.updated_mono) < CHUNK_STALE_MS);
         let is_new_session = !chunks.contains_key(&key);
@@ -2477,8 +2501,7 @@ async fn blob_put_chunk(
         {
             return error(api_error(ErrorCode::Malformed, "Chunk total differs from earlier chunks for this digest."));
         }
-        let prev_len = chunks.get(&key).and_then(|e| e.parts.get(&index)).map_or(0, Vec::len) as u64;
-        let new_len = body.len() as u64;
+        let prev_len = chunks.get(&key).and_then(|e| e.parts.get(&index).or_else(|| e.inflight.get(&index))).copied().unwrap_or(0);
         let session_next_bytes = chunks.get(&key).map_or(0, |e| e.total_bytes).saturating_sub(prev_len).saturating_add(new_len);
         if session_next_bytes > MAX_BLOB_BYTES {
             chunks.remove(&key);
@@ -2498,32 +2521,88 @@ async fn blob_put_chunk(
                 return r;
             }
         }
-        let entry = chunks.entry(key.clone()).or_insert_with(|| ChunkUpload { total, parts: BTreeMap::new(), total_bytes: 0, updated_mono: mono });
+        let entry = if let Some(existing) = chunks.get_mut(&key) {
+            existing
+        } else {
+            let dir = std::env::temp_dir().join(format!("wh-chunks-{}-{}", who.worker.short(), cs::new_id().hex()));
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return error(unavailable("staging a blob chunk", &e.into()));
+            }
+            chunks.entry(key.clone()).or_insert_with(|| ChunkUpload { total, dir, parts: BTreeMap::new(), inflight: BTreeMap::new(), total_bytes: 0, updated_mono: mono })
+        };
         entry.total_bytes = session_next_bytes;
         entry.updated_mono = mono;
-        entry.parts.insert(index, body.to_vec());
-        if entry.parts.len() < total as usize {
+        entry.inflight.insert(index, new_len);
+        (entry.dir.join(format!("{index}.part")), target)
+    };
+
+    // Step 2: write this chunk to disk off the hub lock (r2-Nit).
+    let write_path = part_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || std::fs::write(&write_path, &body)).await;
+    if !matches!(write_res, Ok(Ok(()))) {
+        let core = shared.lock();
+        let mut chunks = lock(&core.workers.0.chunks);
+        if let Some(entry) = chunks.get_mut(&key)
+            && let Some(sz) = entry.inflight.remove(&index)
+            && !entry.parts.contains_key(&index)
+        {
+            entry.total_bytes = entry.total_bytes.saturating_sub(sz);
+        }
+        return error(unavailable("writing a blob chunk", &anyhow::anyhow!("chunk staging write failed")));
+    }
+
+    // Step 3: mark part complete under the lock; assemble only when all `total` parts are on disk.
+    let done_upload = {
+        let core = shared.lock();
+        let mono = core.workers.now();
+        let mut chunks = lock(&core.workers.0.chunks);
+        let Some(entry) = chunks.get_mut(&key) else {
+            return error(api_error(ErrorCode::Malformed, "Chunk upload session expired or was reset."));
+        };
+        entry.inflight.remove(&index);
+        entry.parts.insert(index, new_len);
+        entry.updated_mono = mono;
+        if entry.parts.len() < total as usize || !entry.inflight.is_empty() {
             let received = entry.parts.len();
             return (StatusCode::ACCEPTED, axum::Json(json!({ "digest": d, "received": received, "total": total }))).into_response();
         }
-        (chunks.remove(&key).expect("present"), target)
+        chunks.remove(&key).expect("present")
     };
 
-    // Assemble and verify SHA-256 off the hub lock (r1-SF4).
+    // Step 4: stream-verify SHA-256 across part files first (zero large allocation on mismatch),
+    // then read into a single buffer off the hub lock (r1-SF4, r2-Nit).
     let d_check = d.clone();
-    let assembled = match tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(done_upload.total_bytes as usize);
+    let assembled = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
         for i in 0..total {
-            if let Some(p) = done_upload.parts.get(&i) {
-                out.extend_from_slice(p);
+            let mut f = std::fs::File::open(done_upload.dir.join(format!("{i}.part")))?;
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
             }
         }
-        if Digest::of(&out) != d_check { None } else { Some(out) }
+        let hex = crate::record::hex::encode(&hasher.finalize());
+        if hex != d_check.hex() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(done_upload.total_bytes as usize);
+        for i in 0..total {
+            let mut f = std::fs::File::open(done_upload.dir.join(format!("{i}.part")))?;
+            f.read_to_end(&mut out)?;
+        }
+        drop(done_upload);
+        Ok(Some(out))
     })
     .await
     {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return error(api_error(ErrorCode::Malformed, "The assembled chunks do not hash to that digest.")),
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) => return error(api_error(ErrorCode::Malformed, "The assembled chunks do not hash to that digest.")),
+        Ok(Err(e)) => return error(unavailable("assembling a blob", &e.into())),
         Err(e) => return error(unavailable("assembling a blob", &anyhow::Error::from(e))),
     };
     let mut core = shared.lock();

@@ -52,10 +52,11 @@ pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Dig
     if a.worker_id != Some(worker) {
         return Ok((Disposition::Refused, Some(ReasonCode::IdentityConflict)));
     }
-    let Some(raw) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+    let Some((size, raw)) = c.query_row("SELECT size, bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).optional()?
+    else {
         return Ok((Disposition::Refused, Some(ReasonCode::CheckpointIncomplete)));
     };
-    if Digest::of(&raw) != *digest {
+    if size < 0 || raw.len() as i64 != size {
         return Ok((Disposition::Refused, Some(ReasonCode::CheckpointIncomplete)));
     }
     let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw) else {
