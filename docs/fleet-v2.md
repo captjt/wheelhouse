@@ -1402,6 +1402,8 @@ pub struct Prepare {
     pub lease_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,      // M4 r1 (§28.1)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1440,6 +1442,12 @@ pub struct Activate {
     pub intent_revision: Revision,            // the run's revision it was checked at
     pub ttl_ms: u32,
     pub launch: Launch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ResultSpec>,             // M4 r1 (§28.1, `results.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docket: Option<String>,               // M4 r1 (§28.1, `results.v1` / `checkpoints.v1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_generation: Option<u32>,      // M4 r1 (§28.1, `lineages.v1`)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
