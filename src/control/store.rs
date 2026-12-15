@@ -2344,6 +2344,50 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     })
 }
 
+/// M4-B (r1-S5): when `parent` confirms, resolve and store each child's
+/// `target` from the parent's `ProviderReceipt` (r2-N2b) and raise the child's
+/// `revision` so the change feed emits an `effect:` row. `effect_view` reads
+/// only the stored target. Returns how many children changed.
+pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId, at: &str) -> Result<usize> {
+    use crate::execution::effect::{Payload, PrRef, ProviderReceipt};
+    let parent_row: Option<(String, Option<String>)> =
+        c.query_row("SELECT state, receipt FROM exec_effects WHERE effect_id = ?1", [parent.hex()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((state, Some(receipt_json))) = parent_row else { return Ok(0) };
+    if state != "confirmed" {
+        return Ok(0);
+    }
+    let parent_receipt: ProviderReceipt = serde_json::from_str(&receipt_json).with_context(|| format!("parent effect {parent}'s receipt"))?;
+    let mut st = c.prepare("SELECT effect_id, kind, repo, target, payload FROM exec_effects WHERE parent = ?1")?;
+    let children: Vec<(String, String, String, String, String)> =
+        st.query_map([parent.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut updated = 0usize;
+    for (child_id, kind, repo, target, payload_digest) in children {
+        let resolved_number = if let Ok(d) = Digest::parse(&payload_digest)
+            && let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [d.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()?
+        {
+            let payload: Payload = serde_json::from_slice(&bytes).with_context(|| format!("child effect {child_id}'s payload blob"))?;
+            match payload {
+                Payload::ReviewersRequest { pr: PrRef::Parent(pref), .. } => pref.resolve(&parent_receipt),
+                _ => None,
+            }
+        } else if kind == "reviewers_request" && !target.contains('#') {
+            match &parent_receipt {
+                ProviderReceipt::Pr { number, .. } => Some(*number),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(number) = resolved_number else { continue };
+        let new_target = format!("{repo}#{number}");
+        if new_target != target {
+            c.execute("UPDATE exec_effects SET target = ?2, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1", params![child_id, new_target, at])?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 /// Every admitted result version for `run`, ordered by attempt, name and
 /// version (§26.6, §28.2). Late results are never included.
 pub fn admitted_results(c: &Connection, run: RunId) -> Result<Vec<ResultView>> {

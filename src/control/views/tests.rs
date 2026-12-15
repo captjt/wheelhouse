@@ -370,13 +370,27 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     assert_eq!(v_rev.target, "acme/api (the PR its parent opens)");
     assert_eq!(v_rev.permitted, ["deny"]);
 
-    // Parent confirms with PR #88: child's target resolves to `acme/api#88`.
+    // Parent confirms with PR #88: effect_view reads only the stored target (r1-S5);
+    // calling `control::store::resolve_children` in the confirming transaction updates
+    // the child's stored target, raises its revision, and writes a change row.
     let receipt = r#"{"kind":"pr","number":88,"url":"https://github.com/acme/api/pull/88","reused":false}"#;
     c.execute("UPDATE exec_effects SET state = 'confirmed', receipt = ?2, revision = 2 WHERE effect_id = ?1", params![pr_id.hex(), receipt]).unwrap();
     let v_pr = effect_view(c, pr_id).unwrap().unwrap();
     assert!(v_pr.permitted.is_empty());
+    let v_rev_before = effect_view(c, rev_id).unwrap().unwrap();
+    assert_eq!(v_rev_before.target, "acme/api (the PR its parent opens)", "r1-S5: effect_view must not resolve parent target at read time");
+    let seq_before: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0)).unwrap();
+    assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 1);
     let v_rev = effect_view(c, rev_id).unwrap().unwrap();
     assert_eq!(v_rev.target, "acme/api#88");
+    assert_eq!(v_rev.revision, 2);
+    let changed: Vec<(String, i64)> = {
+        let mut st = c.prepare("SELECT subject, revision FROM exec_changes WHERE seq > ?1").unwrap();
+        st.query_map([seq_before], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(changed, [(format!("effect:{rev_id}"), 2)]);
+    // Idempotent: calling resolve_children again changes nothing.
+    assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 0);
 
     // E3: deny is permitted on Authorized only when sends == 0 ("not yet sent").
     assert_eq!(effect_permitted(EffectState::Authorized, 0, None), ["deny"]);

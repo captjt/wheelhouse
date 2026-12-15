@@ -423,7 +423,7 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
         docket,
         run_id,
         repo,
-        mut target,
+        target,
         payload,
         basis,
         state,
@@ -450,17 +450,8 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
     let receipt: Option<ProviderReceipt> = receipt.map(|r| serde_json::from_str(&r).with_context(|| format!("effect {id}'s receipt"))).transpose()?;
     let reason: Option<ReasonCode> = reason.map(|r| cs::parse(&r)).transpose()?;
     let parent = parent.map(|p| EffectId::parse(&p).map_err(|e| anyhow!("{p:?}: {e}"))).transpose()?;
-    // r2-N2b: once a reviewers_request's pr_create parent confirms, display `repo#N`.
-    if kind == EffectKind::ReviewersRequest
-        && !target.contains('#')
-        && let Some(parent_id) = parent
-    {
-        let parent_receipt: Option<String> =
-            c.query_row("SELECT receipt FROM exec_effects WHERE effect_id = ?1 AND state = 'confirmed'", [parent_id.hex()], |r| r.get(0)).optional()?.flatten();
-        if let Some(ProviderReceipt::Pr { number, .. }) = parent_receipt.and_then(|s| serde_json::from_str(&s).ok()) {
-            target = format!("{repo}#{number}");
-        }
-    }
+    // r1-S5: target is resolved and stored when the parent confirms (`control::store::resolve_children`);
+    // the view reads only the stored target.
     let permitted = effect_permitted(state, sends, absence_proved_at.as_deref());
     Ok(Some(EffectView {
         effect: id,
