@@ -1129,7 +1129,8 @@ async fn older_generation_answer_is_dropped_and_old_tasks_are_joined() {
         .unwrap()
         .0
     };
-    assert!(p1.commit_e5(eff_id, &w.clock.wall()).unwrap());
+    let stamp = RowStamp::of(&effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap());
+    assert!(p1.commit_e5(&stamp, &w.clock.wall()).unwrap());
 
     // Boot gen 2: aborts & joins gen 1's hanging task, moves Sending -> Unknown.
     let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
@@ -2989,4 +2990,142 @@ async fn r2_nb1_restore_resets_unknown_and_proposed_and_rejects_early_absent_at(
     let r3 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
     assert_eq!(r3.state, EffectState::Confirmed);
     assert_eq!(w.writes_of("comment"), 0);
+}
+
+// ---- Regression test (r2-S-1, probe2_a): generation fencing + CAS on every publisher write
+// (commit_e5c, commit_e5i, commit_e9, commit_e10_or_e10p, commit_e11, absent_at, absence_proved_at,
+// next_at) prevents a stale generation's lookup straddling a resend from duplicating writes.
+#[tokio::test]
+async fn r2_s1_stale_gen_lookup_straddling_resend_never_duplicates() {
+    struct GatedCred {
+        inner: Arc<GhCredential>,
+        armed: AtomicBool,
+        hit: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+    }
+    impl Credential for GatedCred {
+        fn api<'a>(&'a self, method: &'a str, path: &'a str, body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+            Box::pin(async move {
+                let r = self.inner.api(method, path, body).await;
+                if method == "GET" && path.contains("issues/61/comments") && self.armed.swap(false, Ordering::SeqCst) {
+                    self.hit.notify_one();
+                    self.gate.notified().await;
+                }
+                r
+            })
+        }
+        fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+            self.inner.login()
+        }
+        fn ls_remote<'a>(&'a self, checkout: &'a Path, repo: &'a str, branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+            self.inner.ls_remote(checkout, repo, branch)
+        }
+        fn git_push<'a>(
+            &'a self,
+            checkout: &'a Path,
+            repo: &'a str,
+            branch: &'a str,
+            local_ref: &'a str,
+            lease: Option<GitOid>,
+        ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+            self.inner.git_push(checkout, repo, branch, local_ref, lease)
+        }
+        fn git_env(&self) -> push::GitEnv {
+            self.inner.git_env()
+        }
+    }
+
+    let w = TestWorld::new("r2-s1", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{
+            "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"},
+            "base": {"ref": "main"}, "url": "u"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let gated = Arc::new(GatedCred { inner: w.cred.clone(), armed: AtomicBool::new(false), hit: tokio::sync::Notify::new(), gate: tokio::sync::Notify::new() });
+    let p1 = Publisher::boot_with(w.shared.clone(), gated.clone(), w.checkouts(), Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await.unwrap();
+    let t0 = w.clock.wall();
+    let op = "build:D-40:a1:answers:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'unknown', sends = 1, sent_at = ?2, reason = 'lookup_needed', next_at = NULL, revision = revision + 1 WHERE effect_id = ?1",
+                params![id.hex(), t0],
+            )?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    let g = |w: &TestWorld| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+
+    // +2 min: first Absent (gen 1) records absent_at.
+    w.clock.advance(120_000);
+    w.sync_fake_gh_now();
+    p1.tick().await.unwrap();
+    assert!(g(&w).absent_at.is_some());
+
+    // +3 min: gen 1 starts its second read; answer (Absent) is captured and held off-lock.
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "600").unwrap();
+    gated.armed.store(true, Ordering::SeqCst);
+    let p1c = p1.clone();
+    let t1 = tokio::spawn(async move { p1c.tick().await });
+    gated.hit.notified().await;
+
+    // Gen 2 boots, proves absence itself (E10), resends (E5), drops after write (E8).
+    let p2 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    std::fs::write(w.gh_dir.join("drop-after-write"), "once").unwrap();
+    p2.tick().await.unwrap();
+    let r = g(&w);
+    assert_eq!(r.state, EffectState::Unknown);
+    assert_eq!(w.writes_of("comment"), 1);
+
+    // Gen 1's held read now finishes; stale gen + CAS must reject every write!
+    gated.gate.notify_one();
+    let _ = t1.await.unwrap();
+    let after_p1 = g(&w);
+    assert_eq!(after_p1.state, EffectState::Unknown, "stale gen 1 must not move row back to Authorized");
+    assert_eq!(after_p1.revision, r.revision, "stale gen 1 must not mutate the row at all");
+
+    // Gen 2's next tick stays Unknown and makes zero duplicate writes!
+    w.clock.advance(1_000);
+    w.sync_fake_gh_now();
+    p2.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 1, "no duplicate write when older gen lookup straddles resend");
+
+    // Direct fence checks on stale p1 for all remaining publisher writes.
+    let stamp = RowStamp::of(&after_p1);
+    let now = w.clock.wall();
+    assert!(!p1.update_next_at_fenced(&stamp, &now, None, &now).unwrap());
+    assert!(!p1.record_first_absent_fenced(&stamp, &now, &now, &now).unwrap());
+    assert!(!p1.record_absence_proved_fenced(&stamp, &now).unwrap());
+    assert!(!p1.commit_e10_or_e10p(&stamp, &now).unwrap());
+    assert!(p1.commit_e11(&stamp, ReasonCode::PrClosed, &now).unwrap().is_none());
+    assert!(p1.commit_e9(id, ProviderReceipt::Comment { id: 1, url: "u".into() }, &now).unwrap().is_none());
+    assert!(p1.commit_e5c(id, ProviderReceipt::Comment { id: 1, url: "u".into() }, &now).unwrap().is_none());
+    assert!(p1.commit_e5i(&stamp, ReasonCode::PrClosed, &now).unwrap().is_none());
 }

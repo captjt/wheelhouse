@@ -531,6 +531,26 @@ fn parse_write_receipt(kind: EffectKind, payload: &Payload, body: &str) -> std::
 
 // ---- The Publisher -----------------------------------------------------------------------
 
+/// Snapshot of a row's CAS columns captured before an off-lock lookup (r2-S-1).
+#[derive(Clone, Debug)]
+struct RowStamp {
+    effect_id: EffectId,
+    state: EffectState,
+    sends: u32,
+    sent_at: Option<String>,
+    revision: u64,
+}
+
+impl RowStamp {
+    fn of(row: &EffectRow) -> Self {
+        Self { effect_id: row.effect_id, state: row.state, sends: row.sends, sent_at: row.sent_at.clone(), revision: row.revision }
+    }
+
+    fn matches(&self, row: &EffectRow) -> bool {
+        row.state == self.state && row.sends == self.sends && row.sent_at == self.sent_at && row.revision == self.revision
+    }
+}
+
 /// The control plane's single credentialed publisher (§25.2, §25.5, §25.6).
 #[derive(Clone)]
 pub struct Publisher {
@@ -703,22 +723,32 @@ impl Publisher {
     pub async fn tick(&self) -> Result<usize> {
         let mut stepped = 0usize;
 
+        if !self.is_current_gen_now()? {
+            return Ok(0);
+        }
+
         // 1. Durable hooks.
         let _ = self.drive_unhandled_hooks().await;
 
         // 2. Unknown lookups (always run, even when kill switch is `hold`, §25.6).
         let unknown_rows = self.eligible_unknown()?;
         for row in unknown_rows {
+            if !self.is_current_gen_now()? {
+                return Ok(stepped);
+            }
             if self.process_unknown(row).await? {
                 stepped += 1;
             }
         }
 
-        // 4. Cascade any waiting children whose parent is already Failed/Denied/Invalidated.
+        // 3. Cascade any waiting children whose parent is already Failed/Denied/Invalidated.
+        if !self.is_current_gen_now()? {
+            return Ok(stepped);
+        }
         self.cascade_orphaned_children()?;
 
-        // 5. Authorized sends (only when kill switch is `on`, §25.6).
-        if !self.publisher_on() {
+        // 4. Authorized sends (only when kill switch is `on`, §25.6).
+        if !self.publisher_on() || !self.is_current_gen_now()? {
             return Ok(stepped);
         }
 
@@ -880,8 +910,12 @@ impl Publisher {
 
     /// Process one `Unknown` effect's lookup (E9 / E10 / E10p / E11 / `absent_at` / `absence_proved_at`).
     async fn process_unknown(&self, row: EffectRow) -> Result<bool> {
+        if !self.is_current_gen_now()? {
+            return Ok(false);
+        }
+        let stamp = RowStamp::of(&row);
         let started_at = self.shared.lock().clock.wall();
-        // Whenever `sent_at` is set (after E5 or after an E13 restore, r1-S10) and
+        // Whenever `sent_at` is set (after E5 or after an E13 restore, r1-S10, r2-N-B1) and
         // kind != ReviewersRequest, defer the lookup until `sent_at + 2 min`.
         if row.kind != EffectKind::ReviewersRequest
             && let Some(ref sent) = row.sent_at
@@ -891,26 +925,12 @@ impl Publisher {
                     let n = bump_failed_lookup(row.effect_id);
                     let next = lookup::add_ms(&started_at, lookup::failed_lookup_backoff_ms(n));
                     effects::record_lookup(row.effect_id, started_at.clone(), "failed", Some(format!("unparseable sent_at {sent:?}")));
-                    let mut core = self.shared.lock();
-                    core.store.write(|tx| {
-                        tx.conn().execute(
-                            "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'unknown'",
-                            params![row.effect_id.hex(), next, started_at],
-                        )?;
-                        Ok(())
-                    })?;
+                    let _ = self.update_next_at_fenced(&stamp, &next, None, &started_at)?;
                     return Ok(false);
                 }
                 Some(elapsed) if elapsed < ABSENCE_AFTER_MS as i64 => {
                     let next = lookup::add_ms(sent, ABSENCE_AFTER_MS);
-                    let mut core = self.shared.lock();
-                    core.store.write(|tx| {
-                        tx.conn().execute(
-                            "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'unknown'",
-                            params![row.effect_id.hex(), next, started_at],
-                        )?;
-                        Ok(())
-                    })?;
+                    let _ = self.update_next_at_fenced(&stamp, &next, None, &started_at)?;
                     return Ok(false);
                 }
                 Some(_) => {}
@@ -927,6 +947,9 @@ impl Publisher {
         // Run lookup off the hub lock. In Unknown (E9, including E13 restored rows),
         // a found PR may have been created by this effect, so `reused` is false.
         let outcome = lookup::check(&*self.cred, &payload, &row.op_key, false, resolved_pr, checkout.as_deref()).await;
+        if !self.is_current_gen_now()? {
+            return Ok(false);
+        }
         let now = self.shared.lock().clock.wall();
 
         match outcome.lookup {
@@ -947,12 +970,7 @@ impl Publisher {
                 let backoff = lookup::failed_lookup_backoff_ms(n);
                 let next = lookup::add_ms(&now, backoff);
                 effects::record_lookup(row.effect_id, started_at, "failed", Some(why));
-                let mut core = self.shared.lock();
-                core.store.write(|tx| {
-                    tx.conn()
-                        .execute("UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'unknown'", params![row.effect_id.hex(), next, now])?;
-                    Ok(())
-                })?;
+                let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                 Ok(false)
             }
             Lookup::Absent => {
@@ -964,45 +982,26 @@ impl Publisher {
                         let n = bump_failed_lookup(row.effect_id);
                         let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
                         effects::record_lookup(row.effect_id, started_at, "failed", Some(why));
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'unknown'",
-                                params![row.effect_id.hex(), next, now],
-                            )?;
-                            Ok(())
-                        })?;
+                        let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                         Ok(false)
                     }
                     lookup::AbsenceVerdict::WaitUntil(next) => {
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'unknown'",
-                                params![row.effect_id.hex(), next, now],
-                            )?;
-                            Ok(())
-                        })?;
+                        let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                         Ok(false)
                     }
                     lookup::AbsenceVerdict::RecordFirstAbsent { absent_at, next_at } => {
-                        // Every write of `absent_at` raises `revision` (r1-S4, M4-A Round 4).
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET absent_at = ?2, next_at = ?3, revision = revision + 1, updated_at = ?4 WHERE effect_id = ?1 AND state = 'unknown'",
-                                params![row.effect_id.hex(), absent_at, next_at, now],
-                            )?;
-                            Ok(())
-                        })?;
-                        effects::notify(row.effect_id);
-                        Ok(true)
+                        // Every write of `absent_at` raises `revision` (r1-S4) and is fenced (r2-S-1).
+                        if self.record_first_absent_fenced(&stamp, &absent_at, &next_at, &now)? {
+                            effects::notify(row.effect_id);
+                            return Ok(true);
+                        }
+                        Ok(false)
                     }
                     lookup::AbsenceVerdict::Proved => {
                         match outcome.precondition {
                             Err(why) => {
-                                // E11: Unknown -> Invalidated.
-                                let view = self.commit_e11(row.effect_id, why, &now)?;
+                                // E11: Unknown -> Invalidated (fenced + CAS, r2-S-1).
+                                let view = self.commit_e11(&stamp, why, &now)?;
                                 if let Some(v) = view {
                                     effects::notify(row.effect_id);
                                     let _ = self.drive_one_hook(&v).await;
@@ -1012,21 +1011,15 @@ impl Publisher {
                             }
                             Ok(()) => {
                                 if row.sends >= MAX_SENDS {
-                                    // At MAX_SENDS: record `absence_proved_at` (raising `revision`) and leave Unknown for owner (E14).
-                                    let mut core = self.shared.lock();
-                                    core.store.write(|tx| {
-                                        tx.conn().execute(
-                                            "UPDATE exec_effects SET absence_proved_at = ?2, next_at = NULL, revision = revision + 1, updated_at = ?2
-                                             WHERE effect_id = ?1 AND state = 'unknown'",
-                                            params![row.effect_id.hex(), now],
-                                        )?;
-                                        Ok(())
-                                    })?;
-                                    effects::notify(row.effect_id);
-                                    Ok(true)
+                                    // At MAX_SENDS: record `absence_proved_at` (fenced + CAS, r2-S-1).
+                                    if self.record_absence_proved_fenced(&stamp, &now)? {
+                                        effects::notify(row.effect_id);
+                                        return Ok(true);
+                                    }
+                                    Ok(false)
                                 } else {
-                                    // E10 (basis set -> Authorized) or E10p (basis none -> Proposed).
-                                    let changed = self.commit_e10_or_e10p(row.effect_id, &now)?;
+                                    // E10 (basis set -> Authorized) or E10p (basis none -> Proposed), fenced + CAS (r2-S-1).
+                                    let changed = self.commit_e10_or_e10p(&stamp, &now)?;
                                     if changed {
                                         effects::notify(row.effect_id);
                                     }
@@ -1042,6 +1035,10 @@ impl Publisher {
 
     /// Process one eligible `Authorized` effect: preflight -> E5c/E5i/E5 -> provider write -> E6/E7/E7d/E8.
     async fn process_authorized(&self, row: EffectRow) -> Result<bool> {
+        if !self.is_current_gen_now()? {
+            return Ok(false);
+        }
+        let stamp = RowStamp::of(&row);
         let started_at = self.shared.lock().clock.wall();
         let payload = {
             let core = self.shared.lock();
@@ -1051,7 +1048,7 @@ impl Publisher {
         if matches!(payload, Payload::ReviewersRequest { pr: PrRef::Parent(_), .. }) && resolved_pr.is_none() {
             // Parent was Confirmed without a PR number receipt (e.g. resolved without receipt).
             let now = self.shared.lock().clock.wall();
-            if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::InvalidInput, &now)? {
+            if let Some(v) = self.commit_e5i(&stamp, ReasonCode::InvalidInput, &now)? {
                 effects::notify(row.effect_id);
                 let _ = self.drive_one_hook(&v).await;
                 return Ok(true);
@@ -1063,6 +1060,9 @@ impl Publisher {
 
         // 1. Preflight lookup off the hub lock (§25.5).
         let outcome = lookup::check(&*self.cred, &payload, &row.op_key, row.sends == 0, resolved_pr, checkout.as_deref()).await;
+        if !self.is_current_gen_now()? {
+            return Ok(false);
+        }
         let now = self.shared.lock().clock.wall();
 
         match outcome.lookup {
@@ -1081,12 +1081,7 @@ impl Publisher {
                 let n = bump_failed_lookup(row.effect_id);
                 let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
                 effects::record_lookup(row.effect_id, started_at, "failed", Some(why));
-                let mut core = self.shared.lock();
-                core.store.write(|tx| {
-                    tx.conn()
-                        .execute("UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'authorized'", params![row.effect_id.hex(), next, now])?;
-                    Ok(())
-                })?;
+                let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                 return Ok(false);
             }
             Lookup::Absent => {
@@ -1097,38 +1092,19 @@ impl Publisher {
                         let n = bump_failed_lookup(row.effect_id);
                         let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
                         effects::record_lookup(row.effect_id, started_at, "failed", Some(why));
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'authorized'",
-                                params![row.effect_id.hex(), next, now],
-                            )?;
-                            Ok(())
-                        })?;
+                        let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                         return Ok(false);
                     }
                     lookup::AbsenceVerdict::WaitUntil(next) => {
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'authorized'",
-                                params![row.effect_id.hex(), next, now],
-                            )?;
-                            Ok(())
-                        })?;
+                        let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                         return Ok(false);
                     }
                     lookup::AbsenceVerdict::RecordFirstAbsent { absent_at, next_at } => {
-                        let mut core = self.shared.lock();
-                        core.store.write(|tx| {
-                            tx.conn().execute(
-                                "UPDATE exec_effects SET absent_at = ?2, next_at = ?3, revision = revision + 1, updated_at = ?4 WHERE effect_id = ?1 AND state = 'authorized'",
-                                params![row.effect_id.hex(), absent_at, next_at, now],
-                            )?;
-                            Ok(())
-                        })?;
-                        effects::notify(row.effect_id);
-                        return Ok(true);
+                        if self.record_first_absent_fenced(&stamp, &absent_at, &next_at, &now)? {
+                            effects::notify(row.effect_id);
+                            return Ok(true);
+                        }
+                        return Ok(false);
                     }
                     lookup::AbsenceVerdict::Proved => {}
                 }
@@ -1137,7 +1113,7 @@ impl Publisher {
 
         // Check preflight preconditions (E5i if broken).
         if let Err(why) = outcome.precondition {
-            if let Some(v) = self.commit_e5i(row.effect_id, why, &now)? {
+            if let Some(v) = self.commit_e5i(&stamp, why, &now)? {
                 effects::notify(row.effect_id);
                 let _ = self.drive_one_hook(&v).await;
                 return Ok(true);
@@ -1151,12 +1127,7 @@ impl Publisher {
             let Some(dir) = checkout.clone() else {
                 note_local_failure(self.control_id, &format!("no publishing checkout for {repo}"), &now);
                 let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
-                let mut core = self.shared.lock();
-                core.store.write(|tx| {
-                    tx.conn()
-                        .execute("UPDATE exec_effects SET next_at = ?2, updated_at = ?3 WHERE effect_id = ?1 AND state = 'authorized'", params![row.effect_id.hex(), next, now])?;
-                    Ok(())
-                })?;
+                let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                 return Ok(false);
             };
             let bundle_bytes: Option<Vec<u8>> = {
@@ -1164,7 +1135,7 @@ impl Publisher {
                 core.store.blob(bundle.hex())?
             };
             let Some(bytes) = bundle_bytes else {
-                if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::BundleBad, &now)? {
+                if let Some(v) = self.commit_e5i(&stamp, ReasonCode::BundleBad, &now)? {
                     effects::notify(row.effect_id);
                     let _ = self.drive_one_hook(&v).await;
                     return Ok(true);
@@ -1175,7 +1146,7 @@ impl Publisher {
             match push::prepare_bundle_ref(&dir, repo, row.effect_id, &bytes, bundle, new, lease.as_ref(), rewrite, &git_env).await {
                 Ok(local_ref) => prepared_push_ref = Some((dir, local_ref)),
                 Err(push::BundleCheckError::BundleBad(_)) => {
-                    if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::BundleBad, &now)? {
+                    if let Some(v) = self.commit_e5i(&stamp, ReasonCode::BundleBad, &now)? {
                         effects::notify(row.effect_id);
                         let _ = self.drive_one_hook(&v).await;
                         return Ok(true);
@@ -1183,7 +1154,7 @@ impl Publisher {
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::NotFastForward(_)) => {
-                    if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::BranchMoved, &now)? {
+                    if let Some(v) = self.commit_e5i(&stamp, ReasonCode::BranchMoved, &now)? {
                         effects::notify(row.effect_id);
                         let _ = self.drive_one_hook(&v).await;
                         return Ok(true);
@@ -1191,29 +1162,21 @@ impl Publisher {
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::AuthExpired(why)) => {
-                    raise_alert(self.control_id, AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into(), &now);
+                    if self.is_current_gen_now()? {
+                        raise_alert(self.control_id, AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into(), &now);
+                    }
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
-                    let mut core = self.shared.lock();
-                    core.store.write(|tx| {
-                        tx.conn().execute(
-                            "UPDATE exec_effects SET next_at = ?2, detail = ?3, updated_at = ?4 WHERE effect_id = ?1 AND state = 'authorized'",
-                            params![row.effect_id.hex(), next, compact_detail(&why), now],
-                        )?;
-                        Ok(())
-                    })?;
+                    let detail = compact_detail(&why);
+                    let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::Local(why)) => {
-                    note_local_failure(self.control_id, &why, &now);
+                    if self.is_current_gen_now()? {
+                        note_local_failure(self.control_id, &why, &now);
+                    }
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
-                    let mut core = self.shared.lock();
-                    core.store.write(|tx| {
-                        tx.conn().execute(
-                            "UPDATE exec_effects SET next_at = ?2, detail = ?3, updated_at = ?4 WHERE effect_id = ?1 AND state = 'authorized'",
-                            params![row.effect_id.hex(), next, compact_detail(&why), now],
-                        )?;
-                        Ok(())
-                    })?;
+                    let detail = compact_detail(&why);
+                    let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
                     return Ok(false);
                 }
             }
@@ -1223,7 +1186,7 @@ impl Publisher {
         let pr_body_text: Option<String> = if let Payload::PrCreate { ref body, .. } = payload {
             let bytes = self.shared.lock().store.blob(body.hex())?;
             let Some(b) = bytes else {
-                if let Some(v) = self.commit_e5i(row.effect_id, ReasonCode::BundleBad, &now)? {
+                if let Some(v) = self.commit_e5i(&stamp, ReasonCode::BundleBad, &now)? {
                     effects::notify(row.effect_id);
                     let _ = self.drive_one_hook(&v).await;
                     return Ok(true);
@@ -1237,7 +1200,7 @@ impl Publisher {
 
         // 2. Commit E5 (Authorized -> Sending) BEFORE the request leaves (§25.4).
         let sent_at = self.shared.lock().clock.wall();
-        if !self.commit_e5(row.effect_id, &sent_at)? {
+        if !self.commit_e5(&stamp, &sent_at)? {
             if let Some((dir, lref)) = prepared_push_ref {
                 push::cleanup_publish_ref(&dir, &lref).await;
             }
@@ -1392,16 +1355,67 @@ impl Publisher {
     // ---- Transactional commits for publisher edges (E5, E5c, E5i, E6, E7, E7d, E8, E9, E10, E10p, E11) ----
 
     /// Check inside a write transaction that `exec.publisher_gen` in `meta` still
-    /// matches this publisher's generation (r1-S4).
+    /// matches this publisher's generation (r1-S4, r2-S-1).
     fn is_current_gen(&self, c: &rusqlite::Connection) -> Result<bool> {
         let meta_gen: Option<u64> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_GEN], |r| r.get::<_, String>(0)).optional()?.and_then(|s| s.parse().ok());
         Ok(meta_gen == Some(self.generation))
     }
 
-    fn commit_e5(&self, id: EffectId, at: &str) -> Result<bool> {
+    fn is_current_gen_now(&self) -> Result<bool> {
+        let core = self.shared.lock();
+        self.is_current_gen(core.store.conn())
+    }
+
+    fn update_next_at_fenced(&self, stamp: &RowStamp, next_at: &str, detail: Option<&str>, at: &str) -> Result<bool> {
+        let mut core = self.shared.lock();
+        core.store.write(|tx| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(false);
+            }
+            let n = tx.conn().execute(
+                "UPDATE exec_effects SET next_at = ?2, detail = COALESCE(?3, detail), updated_at = ?4
+                 WHERE effect_id = ?1 AND state = ?5 AND sends = ?6 AND sent_at IS ?7 AND revision = ?8",
+                params![stamp.effect_id.hex(), next_at, detail, at, cs::word(&stamp.state), stamp.sends, stamp.sent_at, stamp.revision as i64],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    fn record_first_absent_fenced(&self, stamp: &RowStamp, absent_at: &str, next_at: &str, at: &str) -> Result<bool> {
+        let mut core = self.shared.lock();
+        core.store.write(|tx| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(false);
+            }
+            let n = tx.conn().execute(
+                "UPDATE exec_effects SET absent_at = ?2, next_at = ?3, revision = revision + 1, updated_at = ?4
+                 WHERE effect_id = ?1 AND state = ?5 AND sends = ?6 AND sent_at IS ?7 AND revision = ?8",
+                params![stamp.effect_id.hex(), absent_at, next_at, at, cs::word(&stamp.state), stamp.sends, stamp.sent_at, stamp.revision as i64],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    fn record_absence_proved_fenced(&self, stamp: &RowStamp, at: &str) -> Result<bool> {
+        let mut core = self.shared.lock();
+        core.store.write(|tx| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(false);
+            }
+            let n = tx.conn().execute(
+                "UPDATE exec_effects SET absence_proved_at = ?2, next_at = NULL, revision = revision + 1, updated_at = ?2
+                 WHERE effect_id = ?1 AND state = 'unknown' AND sends = ?3 AND sent_at IS ?4 AND revision = ?5",
+                params![stamp.effect_id.hex(), at, stamp.sends, stamp.sent_at, stamp.revision as i64],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    fn commit_e5(&self, stamp: &RowStamp, at: &str) -> Result<bool> {
         if !self.publisher_on() {
             return Ok(false);
         }
+        let id = stamp.effect_id;
         let mut core = self.shared.lock();
         let (ok, _) = core.commit(&[Who::Hub], |tx, _s| {
             if !self.is_current_gen(tx.conn())? {
@@ -1409,7 +1423,7 @@ impl Publisher {
                 return Ok(false);
             }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(false) };
-            if row.state != EffectState::Authorized || docket_held(tx, &row.docket)? {
+            if !stamp.matches(&row) || row.state != EffectState::Authorized || docket_held(tx, &row.docket)? {
                 return Ok(false);
             }
             if let Some(pid) = row.parent {
@@ -1425,13 +1439,13 @@ impl Publisher {
             }
             let facts = EffectFacts { ready_to_send: true, lookup: LookupFact::ProvedAbsent, preconditions: true, ..Default::default() };
             effects::step(Some(row.state), EffectOn::Send, EffectActor::Publisher, &facts).map_err(|e| anyhow!("E5 refused: {e}"))?;
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = 'sending', sends = sends + 1, publisher = ?2, sent_at = ?3, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?3
-                 WHERE effect_id = ?1 AND state = 'authorized'",
-                params![id.hex(), self.generation as i64, at],
+                 WHERE effect_id = ?1 AND state = 'authorized' AND sends = ?4 AND sent_at IS ?5 AND revision = ?6",
+                params![id.hex(), self.generation as i64, at, stamp.sends, stamp.sent_at, stamp.revision as i64],
             )?;
-            Ok(true)
+            Ok(n > 0)
         })?;
         Ok(ok)
     }
@@ -1439,18 +1453,24 @@ impl Publisher {
     fn commit_e5c(&self, id: EffectId, receipt: ProviderReceipt, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(None);
+            }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(None) };
             let facts = EffectFacts { lookup: LookupFact::Found, ..Default::default() };
             if effects::step(Some(row.state), EffectOn::Found, EffectActor::Publisher, &facts).is_err() {
                 return Ok(None);
             }
             let handled = (row.controller == hooks::OWNER_CONTROLLER).then_some(at);
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = 'confirmed', receipt = ?2, settled_at = ?3, handled_at = COALESCE(handled_at, ?4), next_at = NULL, revision = revision + 1, updated_at = ?3
-                 WHERE effect_id = ?1",
+                 WHERE effect_id = ?1 AND state = 'authorized'",
                 params![id.hex(), serde_json::to_string(&receipt)?, at, handled],
             )?;
+            if n == 0 {
+                return Ok(None);
+            }
             cs::resolve_children(tx.conn(), id, at)?;
             write_effect_entry(
                 tx,
@@ -1464,21 +1484,31 @@ impl Publisher {
         Ok(view)
     }
 
-    fn commit_e5i(&self, id: EffectId, why: ReasonCode, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
+    fn commit_e5i(&self, stamp: &RowStamp, why: ReasonCode, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
+        let id = stamp.effect_id;
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(None);
+            }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(None) };
+            if !stamp.matches(&row) {
+                return Ok(None);
+            }
             let facts = EffectFacts { preconditions: false, ..Default::default() };
             if effects::step(Some(row.state), EffectOn::Stale, EffectActor::Publisher, &facts).is_err() {
                 return Ok(None);
             }
             let handled = (row.controller == hooks::OWNER_CONTROLLER).then_some(at);
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = 'invalidated', reason = ?2, settled_at = ?3, handled_at = COALESCE(handled_at, ?4), next_at = NULL, revision = revision + 1, updated_at = ?3
-                 WHERE effect_id = ?1",
-                params![id.hex(), cs::word(&why), at, handled],
+                 WHERE effect_id = ?1 AND state = 'authorized' AND sends = ?5 AND sent_at IS ?6 AND revision = ?7",
+                params![id.hex(), cs::word(&why), at, handled, stamp.sends, stamp.sent_at, stamp.revision as i64],
             )?;
+            if n == 0 {
+                return Ok(None);
+            }
             write_effect_entry(
                 tx,
                 s,
@@ -1606,22 +1636,28 @@ impl Publisher {
         Ok(ok)
     }
 
-    /// E9: Unknown -> Confirmed (resolves children in the same transaction, r1-S5).
+    /// E9: Unknown -> Confirmed (fenced on current gen, resolves children in the same transaction, r1-S5, r2-S-1).
     fn commit_e9(&self, id: EffectId, receipt: ProviderReceipt, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(None);
+            }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(None) };
             let facts = EffectFacts { lookup: LookupFact::Found, ..Default::default() };
             if effects::step(Some(row.state), EffectOn::Found, EffectActor::Publisher, &facts).is_err() {
                 return Ok(None);
             }
             let handled = (row.controller == hooks::OWNER_CONTROLLER).then_some(at);
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = 'confirmed', receipt = ?2, reason = NULL, settled_at = ?3, handled_at = COALESCE(handled_at, ?4), next_at = NULL, revision = revision + 1, updated_at = ?3
                  WHERE effect_id = ?1 AND state = 'unknown'",
                 params![id.hex(), serde_json::to_string(&receipt)?, at, handled],
             )?;
+            if n == 0 {
+                return Ok(None);
+            }
             cs::resolve_children(tx.conn(), id, at)?;
             write_effect_entry(
                 tx,
@@ -1635,45 +1671,63 @@ impl Publisher {
         Ok(view)
     }
 
-    /// E10 (basis set -> Authorized) or E10p (basis none -> Proposed).
+    /// E10 (basis set -> Authorized) or E10p (basis none -> Proposed), fenced on current gen
+    /// and CAS-checked against `stamp` (`sends`, `sent_at`, `revision`, r2-S-1).
     /// Clears `reason` (or sets `'restored'` for E10p), `absent_at`, `absence_proved_at`, and `sent_at`
     /// (so the next send's preflight runs immediately after proved absence).
-    fn commit_e10_or_e10p(&self, id: EffectId, at: &str) -> Result<bool> {
+    fn commit_e10_or_e10p(&self, stamp: &RowStamp, at: &str) -> Result<bool> {
+        let id = stamp.effect_id;
         let mut core = self.shared.lock();
         let (ok, _) = core.commit(&[Who::Hub], |tx, _s| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(false);
+            }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(false) };
+            if !stamp.matches(&row) {
+                return Ok(false);
+            }
             let facts = EffectFacts { lookup: LookupFact::ProvedAbsent, preconditions: true, sends: row.sends, has_basis: row.basis.is_some(), ..Default::default() };
             let Ok(step_res) = effects::step(Some(row.state), EffectOn::Absent, EffectActor::Publisher, &facts) else {
                 return Ok(false);
             };
             let next_reason: Option<&str> = if step_res.to == EffectState::Proposed { Some("restored") } else { None };
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = ?2, reason = ?3, absent_at = NULL, absence_proved_at = NULL, sent_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?4
-                 WHERE effect_id = ?1 AND state = 'unknown'",
-                params![id.hex(), cs::word(&step_res.to), next_reason, at],
+                 WHERE effect_id = ?1 AND state = 'unknown' AND sends = ?5 AND sent_at IS ?6 AND revision = ?7",
+                params![id.hex(), cs::word(&step_res.to), next_reason, at, stamp.sends, stamp.sent_at, stamp.revision as i64],
             )?;
-            Ok(true)
+            Ok(n > 0)
         })?;
         Ok(ok)
     }
 
-    /// E11: Unknown -> Invalidated (proved absent and precondition broken).
-    fn commit_e11(&self, id: EffectId, why: ReasonCode, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
+    /// E11: Unknown -> Invalidated (proved absent and precondition broken, fenced + CAS, r2-S-1).
+    fn commit_e11(&self, stamp: &RowStamp, why: ReasonCode, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
+        let id = stamp.effect_id;
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
+            if !self.is_current_gen(tx.conn())? {
+                return Ok(None);
+            }
             let Some(row) = effects::get(tx.conn(), id)? else { return Ok(None) };
+            if !stamp.matches(&row) {
+                return Ok(None);
+            }
             let facts = EffectFacts { lookup: LookupFact::ProvedAbsent, preconditions: false, ..Default::default() };
             if effects::step(Some(row.state), EffectOn::Absent, EffectActor::Publisher, &facts).is_err() {
                 return Ok(None);
             }
             let handled = (row.controller == hooks::OWNER_CONTROLLER).then_some(at);
-            tx.conn().execute(
+            let n = tx.conn().execute(
                 "UPDATE exec_effects
                  SET state = 'invalidated', reason = ?2, absence_proved_at = ?3, settled_at = ?3, handled_at = COALESCE(handled_at, ?4), next_at = NULL, revision = revision + 1, updated_at = ?3
-                 WHERE effect_id = ?1 AND state = 'unknown'",
-                params![id.hex(), cs::word(&why), at, handled],
+                 WHERE effect_id = ?1 AND state = 'unknown' AND sends = ?5 AND sent_at IS ?6 AND revision = ?7",
+                params![id.hex(), cs::word(&why), at, handled, stamp.sends, stamp.sent_at, stamp.revision as i64],
             )?;
+            if n == 0 {
+                return Ok(None);
+            }
             write_effect_entry(
                 tx,
                 s,
