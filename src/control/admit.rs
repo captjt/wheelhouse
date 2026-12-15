@@ -923,7 +923,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         }
         EventBody::PrepareFailed { reason, permanent, .. } => {
             restore_cp = prepare_checkpoint(c, me)?;
-            if restore_cp.is_some() {
+            if restore_cp.is_some() && matches!(reason, ReasonCode::CheckpointMismatch | ReasonCode::CheckpointIncomplete) {
                 restore_failed = Some(*reason);
                 fx.end = Some(End { retryable: false, counted: true, ..End::new(Outcome::NotStarted, *reason) });
             } else {

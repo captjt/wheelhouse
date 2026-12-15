@@ -608,6 +608,27 @@ impl Worker {
         self.journal(|j| j.set_meta(&meta_key(control, a), &raw))
     }
 
+    /// All persisted per-attempt workspace metadata entries (`wsmeta.<control>.<run>.<n>`).
+    pub(super) fn all_workspace_metas(&self) -> Result<Vec<(ControlId, AttemptRef, AttemptWorkspaceMeta)>> {
+        let rows = self.journal(|j| j.metas(META_PREFIX))?;
+        let mut out = Vec::new();
+        for (k, v) in rows {
+            let Some(rest) = k.strip_prefix(META_PREFIX) else { continue };
+            let mut parts = rest.splitn(3, '.');
+            let (Some(c_s), Some(r_s), Some(n_s)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let (Ok(cid), Ok(rid), Ok(n), Ok(meta)) = (
+                crate::execution::ids::Id128::parse(c_s),
+                crate::execution::ids::RunId::parse(r_s),
+                n_s.parse::<u32>(),
+                serde_json::from_str::<AttemptWorkspaceMeta>(&v),
+            ) else {
+                continue;
+            };
+            out.push((ControlId(cid), AttemptRef { run: rid, n }, meta));
+        }
+        Ok(out)
+    }
+
     /// The folder an attempt's isolated or blind workspace is made in.
     pub fn ws_path(&self, a: AttemptRef) -> PathBuf {
         self.ws_root().join(a.to_string())

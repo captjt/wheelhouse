@@ -514,6 +514,10 @@ pub const MAX_BLOB_BYTES: u64 = 1 << 30;
 pub const CHUNK_SIZE: usize = 16 << 20;
 /// Maximum chunks per upload (1 GiB / 16 MiB = 64; allow up to 128 for smaller chunks).
 pub const MAX_CHUNKS: u32 = 128;
+/// Maximum concurrent in-flight chunked upload sessions per worker (r1-SF5).
+pub const MAX_CHUNK_SESSIONS_PER_WORKER: usize = 4;
+/// Maximum total buffered bytes across all in-flight chunk sessions per worker (r1-SF5).
+pub const MAX_CHUNK_BYTES_PER_WORKER: u64 = MAX_BLOB_BYTES;
 /// How long an unfinished chunked upload is held in memory before pruning.
 const CHUNK_STALE_MS: u64 = 10 * 60 * 1000;
 /// Every allowed blob upload purpose (§26.5).
@@ -639,10 +643,14 @@ impl Links {
 
     /// Count a blob `attempt` puts for `purpose`, if its quota has room (Sec-4, §26.5).
     fn put(&self, attempt: AttemptRef, purpose: &str, bytes: u64) -> bool {
+        self.put_delta(attempt, purpose, true, bytes)
+    }
+
+    fn put_delta(&self, attempt: AttemptRef, purpose: &str, new_blob: bool, bytes: u64) -> bool {
         let mut put = lock(&self.0.put);
         let q = put.entry(attempt).or_default();
         let large = matches!(purpose, "return_bundle" | "checkpoint_files");
-        if q.count >= PUT_MAX {
+        if new_blob && q.count >= PUT_MAX {
             return false;
         }
         if large {
@@ -656,18 +664,26 @@ impl Links {
             }
             q.normal_bytes += bytes;
         }
-        q.count += 1;
+        if new_blob {
+            q.count += 1;
+        }
         true
     }
 
     /// Count a `check_output` blob for `(lineage, generation, head)` (§26.5).
     fn put_check_output(&self, lineage: &str, generation: u32, head: &str, bytes: u64) -> bool {
+        self.put_check_output_delta(lineage, generation, head, true, bytes)
+    }
+
+    fn put_check_output_delta(&self, lineage: &str, generation: u32, head: &str, new_blob: bool, bytes: u64) -> bool {
         let mut put = lock(&self.0.lineage_put);
         let (n, b) = put.entry((lineage.to_string(), generation, head.to_string())).or_insert((0, 0));
-        if *n >= CHECK_OUTPUT_MAX || b.saturating_add(bytes) > CHECK_OUTPUT_BYTES {
+        if (new_blob && *n >= CHECK_OUTPUT_MAX) || b.saturating_add(bytes) > CHECK_OUTPUT_BYTES {
             return false;
         }
-        *n += 1;
+        if new_blob {
+            *n += 1;
+        }
         *b += bytes;
         true
     }
@@ -2030,14 +2046,30 @@ fn attempt_of(s: &str) -> Option<AttemptRef> {
     Some(AttemptRef { run: crate::execution::ids::RunId::parse(run).ok()?, n: n.parse().ok()? })
 }
 
+/// Whether an ended attempt is still within `execution.blob_grace` on `core.clock`.
+fn within_blob_grace(core: &crate::hub::Core, row: &cs::AttemptRow) -> bool {
+    let grace_ms = crate::settings::registry::execution_settings().blob_grace_ms;
+    let now = core.clock.wall();
+    if let Some(ended) = row.ended_at.as_deref()
+        && let (Some(t_end), Some(t_now)) = (crate::time::parse(ended), crate::time::parse(&now))
+    {
+        let elapsed_ms = ((t_now.unix_timestamp_nanos() - t_end.unix_timestamp_nanos()) / 1_000_000).max(0) as u64;
+        return elapsed_ms <= grace_ms;
+    }
+    false
+}
+
 /// Whether `d` is authorized for `worker` to GET for `attempt` (§26.5):
 /// named in the attempt's `Prepare` (`inputs`, `source` bundle, `checkpoint`),
 /// inside that checkpoint's manifest (`bundle`, `files`), or in a `Refresh.source`
-/// bundle for that attempt.
+/// bundle for that attempt; refused for an ended attempt past the grace window.
 pub(crate) fn blob_get_allowed(core: &crate::hub::Core, worker: WorkerId, a: AttemptRef, d: &Digest) -> bool {
     let c = core.store.conn();
     let Ok(Some(row)) = cs::attempt(c, a) else { return false };
     if row.worker_id != Some(worker) {
+        return false;
+    }
+    if row.phase == AttemptPhase::Ended && !within_blob_grace(core, &row) {
         return false;
     }
     for cmd in cs::outbox_of(c, a).unwrap_or_default() {
@@ -2099,7 +2131,8 @@ fn parse_range(h: &HeaderMap, len: usize) -> std::result::Result<Option<(usize, 
 
 /// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>`: the bytes, only for a
 /// blob named in that attempt's `Prepare`, checkpoint manifest, or `Refresh`,
-/// to its own worker; supports HTTP `Range` (§26.5).
+/// to its own worker; supports HTTP `Range` read directly from storage off the
+/// hub lock (§26.5, r1-SF4).
 async fn blob_get(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -2113,19 +2146,65 @@ async fn blob_get(
     }
     let not_found = || error(api_error(ErrorCode::NotFound, "There's no such input for this attempt."));
     let (Ok(d), Some(a)) = (Digest::parse(&digest), attempt_of(&q.attempt)) else { return not_found() };
-    let bytes = {
+    let readers = {
         let core = shared.lock();
         if !blob_get_allowed(&core, who.worker, a, &d) {
             return not_found();
         }
-        let Ok(Some(bytes)) = core.store.blob(d.hex()) else { return not_found() };
-        bytes
+        core.store.readers()
     };
-    let total = bytes.len();
-    match parse_range(&headers, total) {
-        Ok(None) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream"), (header::ACCEPT_RANGES, "bytes")], bytes).into_response(),
-        Ok(Some((start, end))) => {
-            let slice = bytes[start..=end].to_vec();
+
+    enum BlobRead {
+        Missing,
+        Unsatisfiable(usize),
+        Full(Vec<u8>),
+        Partial { start: usize, end: usize, total: usize, slice: Vec<u8> },
+    }
+
+    fn read_from_conn(c: &rusqlite::Connection, hex: &str, headers: &HeaderMap) -> Result<BlobRead> {
+        let Some(size) = c.query_row("SELECT size FROM blobs WHERE digest = ?1", [hex], |r| r.get::<_, i64>(0)).optional()? else {
+            return Ok(BlobRead::Missing);
+        };
+        let total = size.max(0) as usize;
+        match parse_range(headers, total) {
+            Ok(None) => {
+                let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [hex], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                    return Ok(BlobRead::Missing);
+                };
+                Ok(BlobRead::Full(bytes))
+            }
+            Ok(Some((start, end))) => {
+                // SQLite `substr(blob, start_1_based, length)` slices directly in storage without loading the whole blob.
+                let len = (end - start + 1) as i64;
+                let offset = (start + 1) as i64;
+                let Some(slice) = c.query_row("SELECT substr(bytes, ?2, ?3) FROM blobs WHERE digest = ?1", params![hex, offset, len], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                    return Ok(BlobRead::Missing);
+                };
+                Ok(BlobRead::Partial { start, end, total, slice })
+            }
+            Err(()) => Ok(BlobRead::Unsatisfiable(total)),
+        }
+    }
+
+    let hex = d.hex().to_string();
+    let headers_c = headers.clone();
+    let read_res = tokio::task::spawn_blocking(move || readers.read(|c| read_from_conn(c, &hex, &headers_c))).await;
+    let outcome = match read_res {
+        Ok(Ok(Some(res))) => res,
+        Ok(Ok(None)) => {
+            // In-memory SQLite store (tests): no file for `Readers` to open.
+            let core = shared.lock();
+            match read_from_conn(core.store.conn(), d.hex(), &headers) {
+                Ok(res) => res,
+                Err(_) => return not_found(),
+            }
+        }
+        _ => return not_found(),
+    };
+    match outcome {
+        BlobRead::Missing => not_found(),
+        BlobRead::Full(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream"), (header::ACCEPT_RANGES, "bytes")], bytes).into_response(),
+        BlobRead::Partial { start, end, total, slice } => {
             let cr = format!("bytes {start}-{end}/{total}");
             let mut r = (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_TYPE, "application/octet-stream"), (header::ACCEPT_RANGES, "bytes")], slice).into_response();
             if let Ok(v) = HeaderValue::from_str(&cr) {
@@ -2133,7 +2212,7 @@ async fn blob_get(
             }
             r
         }
-        Err(()) => {
+        BlobRead::Unsatisfiable(total) => {
             let mut r = (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty()).into_response();
             if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
                 r.headers_mut().insert(header::CONTENT_RANGE, v);
@@ -2150,14 +2229,20 @@ enum PutTarget {
 }
 
 /// Check PUT authorization (§26.5): live attempt, ended within `blob_grace`,
-/// lineage's current home uploading its checkpoint blobs with no time limit,
-/// or lineage's current home uploading `check_output`.
-fn authorize_blob_put(core: &crate::hub::Core, worker: WorkerId, q: &BlobPutQuery, purpose: &str) -> std::result::Result<PutTarget, Response> {
+/// lineage's current home uploading its latest checkpoint's blobs with no time
+/// limit, or lineage's current home uploading `check_output` with a valid `head`.
+fn authorize_blob_put(core: &crate::hub::Core, worker: WorkerId, q: &BlobPutQuery, purpose: &str, digest: &Digest, manifest_body: Option<&[u8]>) -> std::result::Result<PutTarget, Response> {
     let c = core.store.conn();
     if purpose == "check_output" && q.lineage.is_some() {
         let lineage = q.lineage.as_deref().unwrap_or_default();
         let Some(generation) = q.generation else {
             return Err(error(api_error(ErrorCode::Malformed, "check_output requires generation.")));
+        };
+        let Some(head_raw) = q.head.as_deref() else {
+            return Err(error(api_error(ErrorCode::Malformed, "check_output requires a valid git head.")));
+        };
+        let Ok(head) = crate::execution::ids::GitOid::parse(head_raw) else {
+            return Err(error(api_error(ErrorCode::Malformed, "check_output head must be a git object ID.")));
         };
         let is_home: bool = c
             .query_row("SELECT EXISTS (SELECT 1 FROM exec_lineages WHERE lineage = ?1 AND generation = ?2 AND worker_id = ?3)", params![lineage, generation, worker.hex()], |r| {
@@ -2167,7 +2252,7 @@ fn authorize_blob_put(core: &crate::hub::Core, worker: WorkerId, q: &BlobPutQuer
         if !is_home {
             return Err(error(api_error(ErrorCode::NotFound, "This worker isn't that lineage generation's home.")));
         }
-        return Ok(PutTarget::Lineage { lineage: lineage.to_string(), generation, head: q.head.clone().unwrap_or_default() });
+        return Ok(PutTarget::Lineage { lineage: lineage.to_string(), generation, head: head.as_str().to_string() });
     }
     let Some(attempt_str) = q.attempt.as_deref() else {
         return Err(error(api_error(ErrorCode::Malformed, "attempt is <run>.<n>.")));
@@ -2185,31 +2270,61 @@ fn authorize_blob_put(core: &crate::hub::Core, worker: WorkerId, q: &BlobPutQuer
         return Ok(PutTarget::Attempt(a));
     }
     // Grace window after end (§26.5, `execution.blob_grace`, default 10 min).
-    let grace_ms = crate::settings::registry::execution_settings().blob_grace_ms;
-    let now = core.clock.wall();
-    if let Some(ended) = row.ended_at.as_deref()
-        && let (Some(t_end), Some(t_now)) = (crate::time::parse(ended), crate::time::parse(&now))
-    {
-        let elapsed_ms = ((t_now.unix_timestamp_nanos() - t_end.unix_timestamp_nanos()) / 1_000_000).max(0) as u64;
-        if elapsed_ms <= grace_ms {
-            return Ok(PutTarget::Attempt(a));
-        }
+    if within_blob_grace(core, &row) {
+        return Ok(PutTarget::Attempt(a));
     }
     // Lineage's current home finishing upload of its latest checkpoint: no time limit (§26.5).
     if matches!(purpose, "checkpoint" | "checkpoint_files" | "return_bundle")
         && let Some(key) = row.workspace_key.as_deref()
         && let Some((_, lineage)) = key.split_once(":writable:")
     {
-        let is_home: bool = c
+        type LinInfo = (u32, Option<String>);
+        let home_row: Option<LinInfo> = c
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM exec_lineages WHERE lineage = ?1 AND worker_id = ?2 AND state <> 'ended'
-                   AND (last_writer_run IS NULL OR (last_writer_run = ?3 AND last_writer_n = ?4)))",
+                "SELECT generation, checkpoint FROM exec_lineages WHERE lineage = ?1 AND worker_id = ?2 AND state <> 'ended'
+                 AND (last_writer_run IS NULL OR (last_writer_run = ?3 AND last_writer_n = ?4))",
                 params![lineage, worker.hex(), a.run.hex(), a.n],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(false);
-        if is_home {
-            return Ok(PutTarget::Attempt(a));
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((lin_gen, cur_cp)) = home_row {
+            // Check whether `digest` belongs to the lineage's latest checkpoint for this attempt.
+            let latest_cp: Option<(String, String)> = c
+                .query_row(
+                    "SELECT digest, state FROM exec_checkpoints WHERE lineage = ?1 AND generation = ?2 ORDER BY at DESC, digest DESC LIMIT 1",
+                    params![lineage, lin_gen],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let allowed = if let Some((latest_d, latest_state)) = latest_cp {
+                if digest.as_str() == latest_d {
+                    true
+                } else if let Ok(Some(raw)) = core.store.blob(Digest::parse(&latest_d).map(|x| x.hex().to_string()).unwrap_or_default().as_str())
+                    && let Ok(cp) = serde_json::from_slice::<crate::execution::workspace::Checkpoint>(&raw)
+                {
+                    cp.bundle.digest == *digest || cp.files.as_ref() == Some(digest)
+                } else {
+                    latest_state != "verified" && purpose != "checkpoint"
+                }
+            } else if cur_cp.is_some() {
+                false
+            } else if purpose == "checkpoint" {
+                match manifest_body {
+                    Some(bytes) => serde_json::from_slice::<crate::execution::workspace::Checkpoint>(bytes)
+                        .is_ok_and(|cp| cp.lineage == lineage && cp.generation == lin_gen && cp.creator == a && cp.worker == worker),
+                    None => false,
+                }
+            } else {
+                // `return_bundle` / `checkpoint_files` uploaded before the manifest finishes.
+                true
+            };
+            if allowed {
+                return Ok(PutTarget::Attempt(a));
+            }
         }
     }
     Err(error(api_error(ErrorCode::NotFound, "This attempt ended past the blob upload grace window.")))
@@ -2219,15 +2334,19 @@ fn charge_blob_put(core: &crate::hub::Core, target: &PutTarget, purpose: &str, d
     if core.store.blob(d.hex()).ok().flatten().is_some() {
         return Ok(());
     }
+    charge_blob_delta(core, target, purpose, true, bytes)
+}
+
+fn charge_blob_delta(core: &crate::hub::Core, target: &PutTarget, purpose: &str, new_blob: bool, bytes: u64) -> std::result::Result<(), Response> {
     match target {
         PutTarget::Attempt(a) => {
-            if !core.workers.put(*a, purpose, bytes) {
+            if !core.workers.put_delta(*a, purpose, new_blob, bytes) {
                 let limit_mb = if matches!(purpose, "return_bundle" | "checkpoint_files") { PUT_LARGE_BYTES >> 20 } else { PUT_BYTES >> 20 };
                 return Err(error(api_error(ErrorCode::Forbidden, format!("This attempt has put its {PUT_MAX} blobs, or {limit_mb} MiB, already."))));
             }
         }
         PutTarget::Lineage { lineage, generation, head } => {
-            if !core.workers.put_check_output(lineage, *generation, head, bytes) {
+            if !core.workers.put_check_output_delta(lineage, *generation, head, new_blob, bytes) {
                 return Err(error(api_error(
                     ErrorCode::Forbidden,
                     format!("This lineage check has put its {CHECK_OUTPUT_MAX} blobs, or {} MiB, already.", CHECK_OUTPUT_BYTES >> 20),
@@ -2239,8 +2358,8 @@ fn charge_blob_put(core: &crate::hub::Core, target: &PutTarget, purpose: &str, d
 }
 
 /// `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>` (or
-/// `?lineage=<l>&generation=<g>&purpose=check_output`): 201 once the bytes
-/// hash to the digest, within quota and grace window (§26.5); at most 25 MiB.
+/// `?lineage=<l>&generation=<g>&head=<oid>&purpose=check_output`): 201 once the
+/// bytes hash to the digest, within quota and grace window (§26.5); at most 25 MiB.
 async fn blob_put(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -2260,7 +2379,7 @@ async fn blob_put(
         return error(api_error(ErrorCode::Malformed, "A blob's purpose must be receipt, artifact, result, return_bundle, checkpoint, checkpoint_files or check_output."));
     };
     let mut core = shared.lock();
-    let target = match authorize_blob_put(&core, who.worker, &q, purpose) {
+    let target = match authorize_blob_put(&core, who.worker, &q, purpose, &d, Some(&body)) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -2276,7 +2395,8 @@ async fn blob_put(
 
 /// `PUT /worker/v1/blobs/{digest}/chunks/{index}?total=<n>&…`: upload blobs
 /// larger than 25 MiB in 16 MiB chunks, each verified by `x-wh-content-sha256`,
-/// assembled and checked against `{digest}` on the last chunk, up to 1 GiB (§26.5).
+/// bounded per worker, quota-charged per chunk, and assembled/hashed off the
+/// hub lock on the last chunk, up to 1 GiB (§26.5, r1-SF4, r1-SF5).
 async fn blob_put_chunk(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -2301,48 +2421,79 @@ async fn blob_put_chunk(
     let Some(purpose) = q.purpose.as_deref().filter(|p| BLOB_PURPOSES.contains(p)) else {
         return error(api_error(ErrorCode::Malformed, "A blob's purpose must be receipt, artifact, result, return_bundle, checkpoint, checkpoint_files or check_output."));
     };
-    let mut core = shared.lock();
-    let target = match authorize_blob_put(&core, who.worker, &q, purpose) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let mono = core.workers.now();
-    let key = (who.worker, d.hex().to_string());
-    let assembled = {
+    let done_upload = {
+        let core = shared.lock();
+        let target = match authorize_blob_put(&core, who.worker, &q, purpose, &d, None) {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
+        let already_stored = core.store.blob_size(d.hex()).ok().flatten().is_some();
+        let mono = core.workers.now();
+        let key = (who.worker, d.hex().to_string());
         let mut chunks = lock(&core.workers.0.chunks);
         chunks.retain(|_, u| mono.saturating_sub(u.updated_mono) < CHUNK_STALE_MS);
-        let entry = chunks.entry(key.clone()).or_insert_with(|| ChunkUpload { total, parts: BTreeMap::new(), total_bytes: 0, updated_mono: mono });
-        if entry.total != total {
+        let is_new_session = !chunks.contains_key(&key);
+        if is_new_session {
+            let worker_sessions = chunks.keys().filter(|(w, _)| *w == who.worker).count();
+            if worker_sessions >= MAX_CHUNK_SESSIONS_PER_WORKER {
+                return error(api_error(ErrorCode::AdmissionPressure, format!("At most {MAX_CHUNK_SESSIONS_PER_WORKER} chunked uploads may be open per worker.")));
+            }
+        }
+        if let Some(existing) = chunks.get(&key)
+            && existing.total != total
+        {
             return error(api_error(ErrorCode::Malformed, "Chunk total differs from earlier chunks for this digest."));
         }
-        let prev_len = entry.parts.get(&index).map_or(0, Vec::len) as u64;
-        let next_bytes = entry.total_bytes.saturating_sub(prev_len).saturating_add(body.len() as u64);
-        if next_bytes > MAX_BLOB_BYTES {
+        let prev_len = chunks.get(&key).and_then(|e| e.parts.get(&index)).map_or(0, Vec::len) as u64;
+        let new_len = body.len() as u64;
+        let session_next_bytes = chunks.get(&key).map_or(0, |e| e.total_bytes).saturating_sub(prev_len).saturating_add(new_len);
+        if session_next_bytes > MAX_BLOB_BYTES {
             chunks.remove(&key);
             return error(api_error(ErrorCode::Forbidden, "Assembled blob exceeds 1 GiB."));
         }
-        entry.total_bytes = next_bytes;
+        let worker_bytes: u64 = chunks.iter().filter(|((w, _), _)| *w == who.worker).map(|(_, u)| u.total_bytes).sum();
+        let worker_next_bytes = worker_bytes.saturating_sub(prev_len).saturating_add(new_len);
+        if worker_next_bytes > MAX_CHUNK_BYTES_PER_WORKER {
+            return error(api_error(ErrorCode::Forbidden, "Buffered chunked uploads for this worker exceed the limit."));
+        }
+        // Charge attempt/lineage quota per chunk (r1-SF5).
+        if !already_stored {
+            let delta = new_len.saturating_sub(prev_len);
+            if (is_new_session || delta > 0)
+                && let Err(r) = charge_blob_delta(&core, &target, purpose, is_new_session, delta)
+            {
+                return r;
+            }
+        }
+        let entry = chunks.entry(key.clone()).or_insert_with(|| ChunkUpload { total, parts: BTreeMap::new(), total_bytes: 0, updated_mono: mono });
+        entry.total_bytes = session_next_bytes;
         entry.updated_mono = mono;
         entry.parts.insert(index, body.to_vec());
         if entry.parts.len() < total as usize {
             let received = entry.parts.len();
             return (StatusCode::ACCEPTED, axum::Json(json!({ "digest": d, "received": received, "total": total }))).into_response();
         }
-        let done = chunks.remove(&key).expect("present");
-        let mut out = Vec::with_capacity(done.total_bytes as usize);
+        chunks.remove(&key).expect("present")
+    };
+
+    // Assemble and verify SHA-256 off the hub lock (r1-SF4).
+    let d_check = d.clone();
+    let assembled = match tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(done_upload.total_bytes as usize);
         for i in 0..total {
-            if let Some(p) = done.parts.get(&i) {
+            if let Some(p) = done_upload.parts.get(&i) {
                 out.extend_from_slice(p);
             }
         }
-        out
+        if Digest::of(&out) != d_check { None } else { Some(out) }
+    })
+    .await
+    {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return error(api_error(ErrorCode::Malformed, "The assembled chunks do not hash to that digest.")),
+        Err(e) => return error(unavailable("assembling a blob", &anyhow::Error::from(e))),
     };
-    if Digest::of(&assembled) != d {
-        return error(api_error(ErrorCode::Malformed, "The assembled chunks do not hash to that digest."));
-    }
-    if let Err(r) = charge_blob_put(&core, &target, purpose, &d, assembled.len() as u64) {
-        return r;
-    }
+    let mut core = shared.lock();
     let at = core.clock.wall();
     match core.store.put_blob(d.hex(), &assembled, &at) {
         Ok(()) => (StatusCode::CREATED, axum::Json(json!({ "digest": d }))).into_response(),

@@ -1727,6 +1727,17 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
     Ok(PrepareChoice::NeedBundle { repo: repo.clone(), base: bundle_base, head: head_oid, full, checkpoint: None, lineage_generation })
 }
 
+fn say_prepare_deferred_once(me: AttemptRef, worker: WorkerId, feature: &'static str) {
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(AttemptRef, WorkerId, &'static str)>>> = std::sync::OnceLock::new();
+    let mut seen = SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 1024 {
+        seen.clear();
+    }
+    if seen.insert((me, worker, feature)) {
+        say!("runs: {me} needs {feature} which {} did not negotiate; Prepare deferred", worker.short());
+    }
+}
+
 /// A reserved offer is prepared: Prepare, once. Folder workspaces, `LocalClone`
 /// sources, and already-cached bundles are queued here synchronously; uncached
 /// bundles are built off the hub lock by [`prepare_bundles`].
@@ -1766,7 +1777,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
             match cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at) {
                 Ok(_) => any = true,
                 Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
-                    say!("runs: {me} needs {feature} which {} did not negotiate; Prepare deferred", w.short());
+                    say_prepare_deferred_once(me, w, feature);
                 }
                 Err(cs::OutboxError::Db(e)) => return Err(e),
             }
@@ -1851,7 +1862,7 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
                             match cs::outbox_push(c, &cs::worker_principal(job.worker), Lane::Run, Some(job.me), Some(job.rev), body, &at) {
                                 Ok(_) => Ok(true),
                                 Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
-                                    say!("runs: {} needs {feature} which {} did not negotiate; Prepare deferred", job.me, job.worker.short());
+                                    say_prepare_deferred_once(job.me, job.worker, feature);
                                     Ok(false)
                                 }
                                 Err(cs::OutboxError::Db(e)) => Err(e),
@@ -1943,27 +1954,82 @@ pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
     (std::mem::take(&mut core.runs.basic), held)
 }
 
+fn supervise_bg<F, Fut>(name: &'static str, f: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match tokio::spawn(f()).await {
+                Err(e) if e.is_panic() => {
+                    say!("{name} stopped on a bug (a panic); it starts again in 5s");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
 /// The dispatcher's loop, supervised in `serve`: a pass, then wait for a
 /// wake (a submit, an admitted edge, a requeue), a change on a docket a
 /// run is held for (its pen's return, S8 note: the hold lifts), or five
-/// seconds.
+/// seconds. `prepare_bundles` and `verify_pending` run in their own supervised
+/// background tasks woken by each pass (r1-SF6).
 pub async fn run(shared: Shared) {
     settle_left(&shared);
     let (wake, mut events) = {
         let core = shared.lock();
         (core.runs.wake.clone(), core.events.subscribe())
     };
+    let bundles_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let verify_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let s = shared.clone();
+        let w = bundles_wake.clone();
+        supervise_bg("runs-bundles", move || {
+            let s = s.clone();
+            let w = w.clone();
+            async move {
+                loop {
+                    if let Err(e) = prepare_bundles(&s).await {
+                        say!("runs: preparing bundles: {e:#}");
+                    }
+                    tokio::select! {
+                        _ = w.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        });
+    }
+    {
+        let s = shared.clone();
+        let w = verify_wake.clone();
+        supervise_bg("runs-checkpoints", move || {
+            let s = s.clone();
+            let w = w.clone();
+            async move {
+                loop {
+                    if let Err(e) = super::checkpoints::verify_pending(&s).await {
+                        say!("runs: verifying checkpoints: {e:#}");
+                    }
+                    tokio::select! {
+                        _ = w.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        });
+    }
     loop {
         let (basic, held) = pass(&shared);
         for a in basic {
             tokio::spawn(crate::start::basic(shared.clone(), a));
         }
-        if let Err(e) = prepare_bundles(&shared).await {
-            say!("runs: preparing bundles: {e:#}");
-        }
-        if let Err(e) = super::checkpoints::verify_pending(&shared).await {
-            say!("runs: verifying checkpoints: {e:#}");
-        }
+        bundles_wake.notify_one();
+        verify_wake.notify_one();
         let tick = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(tick);
         loop {
@@ -2675,7 +2741,7 @@ pub async fn refresh(shared: &Shared, attempt: AttemptRef, head: crate::executio
             return Ok(false);
         }
         let body = Command::Refresh(wire::Refresh { attempt, source, head, git_ref: git_ref.to_string() });
-        cs::outbox_push(c, &cs::worker_principal(worker), Lane::Control, Some(attempt), Some(a.revision), body, &at).map_err(|e| anyhow!("{e}"))?;
+        cs::outbox_push(c, &cs::worker_principal(worker), Lane::Run, Some(attempt), Some(a.revision), body, &at).map_err(|e| anyhow!("{e}"))?;
         Ok(true)
     })?;
     if pushed {

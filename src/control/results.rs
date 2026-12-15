@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use super::admit::Disposition;
 use super::store::{self as cs, Policy, RunRow};
 use crate::execution::codes::{Outcome, ReasonCode};
-use crate::execution::ids::{AttemptRef, Digest, GitOid, RunId, WorkerId};
+use crate::execution::ids::{AttemptRef, GitOid, RunId, WorkerId};
 use crate::execution::spec::ResultSpec;
 use crate::execution::state::AttemptPhase;
 use crate::execution::wire::{FileRef, InputRef};
@@ -63,11 +63,12 @@ pub fn has_required_results(run: &RunRow) -> bool {
     policy_results(&run.policy()).iter().any(|r| r.required)
 }
 
-/// Whether every required result of `run` has an admitted version for `attempt`.
+/// Whether every required result of `run` has an admitted version for `attempt`
+/// (vacuously true when `run` has no required results).
 pub fn all_required_admitted(c: &Connection, run: &RunRow, attempt: AttemptRef) -> Result<bool> {
     let req = required_results(run);
     if req.is_empty() {
-        return Ok(false);
+        return Ok(true);
     }
     for spec in &req {
         let ok: bool = c.query_row(
@@ -121,20 +122,21 @@ pub fn admit(
     if version == 0 || name.is_empty() {
         return Ok((Disposition::Refused, Some(ReasonCode::InvalidInput)));
     }
-    // Every blob named by `files` (and `bundle`) must be present with matching digest & size.
+    // Every blob named by `files` (and `bundle`) must be present with matching byte length.
+    // Digests are already the verified keys of `blobs`, so never hash again inside the tx (r1-SF4).
     for f in files {
-        let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [f.digest.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+        let Some(size) = c.query_row("SELECT size FROM blobs WHERE digest = ?1", [f.digest.hex()], |r| r.get::<_, i64>(0)).optional()? else {
             return Ok((Disposition::Refused, Some(ReasonCode::Other)));
         };
-        if bytes.len() as u64 != f.bytes || Digest::of(&bytes) != f.digest {
+        if size < 0 || size as u64 != f.bytes {
             return Ok((Disposition::Refused, Some(ReasonCode::Other)));
         }
     }
     if let Some(b) = bundle {
-        let Some(bytes) = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [b.digest.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+        let Some(size) = c.query_row("SELECT size FROM blobs WHERE digest = ?1", [b.digest.hex()], |r| r.get::<_, i64>(0)).optional()? else {
             return Ok((Disposition::Refused, Some(ReasonCode::Other)));
         };
-        if bytes.len() as u64 != b.bytes || Digest::of(&bytes) != b.digest {
+        if size < 0 || size as u64 != b.bytes {
             return Ok((Disposition::Refused, Some(ReasonCode::Other)));
         }
     }

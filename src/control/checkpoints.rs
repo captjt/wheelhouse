@@ -99,71 +99,132 @@ pub async fn verify(shared: &Shared, digest: &Digest) -> Result<VerifyOutcome> {
     verify_with(shared, &settings, digest).await
 }
 
-/// `verify` with explicit clone [`Settings`].
+/// `verify` with explicit clone [`Settings`]. Large blob reads and SHA-256
+/// hashes run off the hub lock via [`Store::readers`] (r1-SF4).
 pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) -> Result<VerifyOutcome> {
-    // Step 1: read checkpoint row and all referenced blobs under the lock.
-    let loaded = {
+    // Step 1a: quick metadata check under the lock (no large reads or hashes).
+    let (readers, lin_meta, mem_fallback) = {
         let core = shared.lock();
         let c = core.store.conn();
-        let state: Option<String> = c.query_row("SELECT state FROM exec_checkpoints WHERE digest = ?1", [digest.as_str()], |r| r.get(0)).optional()?;
-        match state.as_deref() {
-            Some("pending") => {}
-            _ => return Ok(VerifyOutcome::Skipped),
-        }
-        let Some(cp_bytes) = core.store.blob(digest.hex())? else {
-            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        type Row = (String, String, u32, String, u32);
+        let row: Option<Row> = c
+            .query_row("SELECT state, lineage, generation, run_id, n FROM exec_checkpoints WHERE digest = ?1", [digest.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let Some((state, row_lin, row_gen, run_s, n)) = row else {
+            return Ok(VerifyOutcome::Skipped);
         };
-        if Digest::of(&cp_bytes) != *digest {
-            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        if state != "pending" {
+            return Ok(VerifyOutcome::Skipped);
         }
-        let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
-            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        let Ok(run_id) = RunId::parse(&run_s) else {
+            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
         };
-        // Defense in depth (r1-B2): never run scratch apply for a checkpoint
-        // whose creator attempt does not belong to `cp.lineage` / `cp.repo`.
+        let creator = AttemptRef { run: run_id, n };
         let lin_row: Option<(String, u32)> =
-            c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&row_lin], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let Some((lin_repo, lin_gen)) = lin_row else {
             return mark_refused(shared, digest, ReasonCode::IdentityConflict);
         };
-        if cp.repo != lin_repo || cp.generation != lin_gen || !attempt_matches_lineage(c, cp.creator, &lin_repo, &cp.lineage)? {
+        if row_gen != lin_gen || !attempt_matches_lineage(c, creator, &lin_repo, &row_lin)? {
             return mark_refused(shared, digest, ReasonCode::IdentityConflict);
         }
-        let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else {
-            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-        };
-        if bundle_bytes.len() as u64 != cp.bundle.bytes || Digest::of(&bundle_bytes) != cp.bundle.digest {
-            return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-        }
-        let tar_bytes = match &cp.files {
-            Some(fd) => {
-                let Some(b) = core.store.blob(fd.hex())? else {
-                    return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-                };
-                if Digest::of(&b) != *fd {
-                    return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+        let readers = core.store.readers();
+        // In-memory test stores have no file for `Readers` to open; read the
+        // raw blob bytes without hashing so hashing still runs off-lock.
+        let mem = if readers.read(|_| Ok(())).ok().flatten().is_none() {
+            let Some(cp_bytes) = core.store.blob(digest.hex())? else {
+                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+            };
+            let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
+                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+            };
+            let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else {
+                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+            };
+            let tar_bytes = match &cp.files {
+                Some(fd) => {
+                    let Some(b) = core.store.blob(fd.hex())? else {
+                        return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
+                    };
+                    Some(b)
                 }
-                Some(b)
-            }
-            None => None,
+                None => None,
+            };
+            Some((cp_bytes, bundle_bytes, tar_bytes))
+        } else {
+            None
         };
-        (cp, bundle_bytes, tar_bytes)
+        (readers, (row_lin, lin_repo, lin_gen, creator), mem)
     };
 
-    let (cp, bundle_bytes, tar_bytes) = loaded;
     let settings = settings.clone();
+    let digest_c = digest.clone();
     let digest_hex = digest.hex().to_string();
-    let cp_check = cp.clone();
 
-    // Steps 2 & 3: off the lock, verify bundle in control plane's clone and
-    // recompute the restored tree in a scratch worktree.
-    let checked = tokio::task::spawn_blocking(move || verify_git_and_tree(&settings, &digest_hex, &cp_check, &bundle_bytes, tar_bytes.as_deref()))
-        .await
-        .context("checkpoint verify task failed")?;
+    // Steps 1b, 2 & 3: off the lock, read blobs via `Readers` (when file-backed),
+    // verify all SHA-256 digests, verify bundle in control plane's clone, and
+    // recompute the restored tree in `<WH_STATE>/checkpoints/<digest>`.
+    let checked = tokio::task::spawn_blocking(move || -> std::result::Result<Checkpoint, ReasonCode> {
+        let (row_lin, lin_repo, lin_gen, creator) = lin_meta;
+        let (cp_bytes, bundle_bytes, tar_bytes) = match mem_fallback {
+            Some(v) => v,
+            None => {
+                let read_res = readers.read(|rc| -> Result<Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>> {
+                    let Some(cp_bytes) = rc.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest_c.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                        return Ok(None);
+                    };
+                    let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
+                        return Ok(None);
+                    };
+                    let Some(bundle_bytes) = rc.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [cp.bundle.digest.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                        return Ok(None);
+                    };
+                    let tar_bytes = match &cp.files {
+                        Some(fd) => {
+                            let Some(b) = rc.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [fd.hex()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                                return Ok(None);
+                            };
+                            Some(b)
+                        }
+                        None => None,
+                    };
+                    Ok(Some((cp_bytes, bundle_bytes, tar_bytes)))
+                });
+                match read_res {
+                    Ok(Some(Some(v))) => v,
+                    _ => return Err(ReasonCode::CheckpointIncomplete),
+                }
+            }
+        };
+        if Digest::of(&cp_bytes) != digest_c {
+            return Err(ReasonCode::CheckpointIncomplete);
+        }
+        let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
+            return Err(ReasonCode::CheckpointIncomplete);
+        };
+        if cp.lineage != row_lin || cp.repo != lin_repo || cp.generation != lin_gen || cp.creator != creator {
+            return Err(ReasonCode::IdentityConflict);
+        }
+        if bundle_bytes.len() as u64 != cp.bundle.bytes || Digest::of(&bundle_bytes) != cp.bundle.digest {
+            return Err(ReasonCode::CheckpointIncomplete);
+        }
+        if let (Some(fd), Some(tb)) = (&cp.files, &tar_bytes)
+            && Digest::of(tb) != *fd
+        {
+            return Err(ReasonCode::CheckpointIncomplete);
+        }
+        verify_git_and_tree(&settings, &digest_hex, &cp, &bundle_bytes, tar_bytes.as_deref())?;
+        Ok(cp)
+    })
+    .await
+    .context("checkpoint verify task failed")?;
 
-    if let Err(reason) = checked {
-        return mark_refused(shared, digest, reason);
-    }
+    let cp = match checked {
+        Ok(cp) => cp,
+        Err(reason) => return mark_refused(shared, digest, reason),
+    };
 
     // Step 4: under the lock, mark verified and conditionally move the lineage pointer.
     let mut core = shared.lock();
@@ -217,7 +278,22 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     let lock = bundles::clone_lock(&clone);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp_dir = std::env::temp_dir().join(format!("wh-cp-verify-{}-{}", &digest_hex[..12.min(digest_hex.len())], cs::new_id().hex()));
+    // §26.5 step 3: scratch worktree under `<WH_STATE>/checkpoints/<digest>`
+    // (cleaned up before returning). Use a unique subdir inside it if concurrent
+    // verifications ever touch the same digest; in tests when `WH_STATE` isn't
+    // overridden, keep it under `temp_dir` so live `~/.local/state/wheelhouse`
+    // is never touched.
+    let base_dir = if std::env::var_os("WH_STATE").is_some() {
+        crate::paths::state_dir().join("checkpoints")
+    } else if cfg!(test) {
+        std::env::temp_dir().join("wh-test-checkpoints")
+    } else {
+        crate::paths::state_dir().join("checkpoints")
+    };
+    let tmp_dir = base_dir.join(digest_hex);
+    if tmp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return Err(ReasonCode::CheckpointIncomplete);
     }

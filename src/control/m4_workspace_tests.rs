@@ -1629,10 +1629,34 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
     let (st_late, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_late}?attempt={me}&purpose=result"), late_data)).await;
     assert!(st_late == StatusCode::FORBIDDEN || st_late == StatusCode::NOT_FOUND, "result upload past grace window must be refused: {st_late}");
 
-    let cp_data = b"checkpoint manifest after grace";
-    let d_cp = Digest::of(cp_data);
-    let (st_cp, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_cp}?attempt={me}&purpose=checkpoint"), cp_data)).await;
+    let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+    let cp_manifest = Checkpoint {
+        v: 1,
+        lineage: "build:D-blob".into(),
+        generation: 3,
+        repo: "acme/api".into(),
+        base: oid.clone(),
+        tip: oid.clone(),
+        bundle: crate::execution::workspace::ReturnBundle { digest: Digest::of(b"rb"), bytes: 2, base: oid.clone(), refs: BTreeMap::new() },
+        dirty: vec![],
+        files: None,
+        excluded: vec![],
+        tree: Digest::of(b"tree"),
+        creator: me,
+        worker: caller.worker,
+        at: clock.wall(),
+    };
+    let cp_data = serde_json::to_vec(&cp_manifest).unwrap();
+    let d_cp = Digest::of(&cp_data);
+    let (st_cp, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_cp}?attempt={me}&purpose=checkpoint"), &cp_data)).await;
     assert!(st_cp == StatusCode::OK || st_cp == StatusCode::CREATED, "lineage home checkpoint upload has no grace time limit: {st_cp}");
+    // Past grace, GET is refused and an unrelated checkpoint blob is also refused.
+    let (st_get_late, _, _) = send(&shared, caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"")).await;
+    assert_eq!(st_get_late, StatusCode::NOT_FOUND, "blob GET for ended attempt past grace must be refused");
+    let bogon = b"not a valid checkpoint manifest";
+    let d_bogon = Digest::of(bogon);
+    let (st_bogon, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_bogon}?attempt={me}&purpose=checkpoint"), bogon)).await;
+    assert_eq!(st_bogon, StatusCode::NOT_FOUND, "unrelated checkpoint blob past grace must be refused");
 
     // 5. `check_output` quota: 16 blobs per (lineage, generation, head); 17th refused!
     let head = "1111111111111111111111111111111111111111";

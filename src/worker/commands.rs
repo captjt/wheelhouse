@@ -700,6 +700,7 @@ impl Worker {
         if let Some(b) = l.block() {
             self.release_block(l.control, b);
         }
+        self.results.forget(l.attempt);
         self.events.notify_waiters();
         Ok(())
     }
@@ -724,6 +725,7 @@ impl Worker {
         for b in blocks {
             self.release_block(control, &b);
         }
+        self.results.forget(s.attempt);
         // Settle journals no event: wake the look itself.
         self.release_soon();
         Ok(())
@@ -775,27 +777,52 @@ impl Worker {
         Ok(())
     }
 
-    /// §26.2, §28.1 (M4r1-S15): `Command::Finish` closes the attempt's pane and
-    /// ends a remote attempt with `Outcome::Exited, ReasonCode::Finished` (after
-    /// final result check and optional checkpoint cut); the control plane's A19
-    /// promotes it to `Outcome::Completed` when required results are admitted.
+    /// §26.2, §28.1 (M4r1-S15, r1-SF3): `Command::Finish` closes the attempt's
+    /// pane and ends a remote attempt with `Outcome::Exited, ReasonCode::Finished`
+    /// (after final result check and optional checkpoint cut). Runs off `apply`'s
+    /// command loop; refuses (`CommandRejected`) if no launch exists for
+    /// `f.generation`; never ends an attempt whose pane failed to close.
     async fn finish_cmd(&self, control: ControlId, cmd: &WireCommand, f: &crate::execution::wire::Finish) -> Result<()> {
-        let launches = self.tx(|t| {
+        let launch = self.tx(|t| {
+            let launches = t.launches_of(control, f.attempt)?;
+            let found = launches.into_iter().filter(|l| l.void.is_none() && l.generation == f.generation).max_by_key(|l| l.spawn);
+            if found.is_none() {
+                t.put_command(control, cmd, "rejected")?;
+                t.event(
+                    control,
+                    &Stream::Principal,
+                    Lane::Control,
+                    &EventBody::CommandRejected {
+                        command: cmd.command,
+                        reason: ReasonCode::InvalidInput,
+                        detail: format!("no launch for {} generation {}", f.attempt, f.generation),
+                    },
+                )?;
+                return Ok(None);
+            }
             t.put_command(control, cmd, "accepted")?;
-            t.launches_of(control, f.attempt)
+            Ok(found)
         })?;
-        let Some(l) = launches.into_iter().filter(|l| l.void.is_none() && l.generation == f.generation).max_by_key(|l| l.spawn) else {
+        let Some(l) = launch else {
+            self.events.notify_waiters();
             return Ok(());
         };
-        if let Some(block) = l.block() {
-            let _ = self.close_with_proof(l.session(), block).await;
-        }
-        if self.is_remote(control) {
-            let outputs = self.before_attempt_end(control, f.attempt).await;
-            self.end_remote_with_outputs(&l, crate::execution::codes::Outcome::Exited, ReasonCode::Finished, outputs)?;
-        } else {
-            let _ = self.before_attempt_end(control, f.attempt).await;
-        }
+        let w = self.clone();
+        let attempt = f.attempt;
+        tokio::spawn(async move {
+            if let Some(block) = l.block()
+                && !w.close_with_proof(l.session(), block).await
+            {
+                say!("worker: Finish for {attempt} did not close pane {block}; keeping attempt alive");
+                return;
+            }
+            let outputs = w.before_attempt_end(control, attempt).await;
+            if w.is_remote(control)
+                && let Err(e) = w.end_remote_with_outputs(&l, crate::execution::codes::Outcome::Exited, ReasonCode::Finished, outputs)
+            {
+                say!("worker: Finish ending {attempt}: {e:#}");
+            }
+        });
         Ok(())
     }
 
@@ -814,6 +841,35 @@ impl Worker {
         Ok(())
     }
 
+    /// Cut a checkpoint for a writable lineage attempt once (idempotent per
+    /// `(control, attempt)`), returning its manifest digest if cut (§26.5, r1-SF2).
+    pub(super) async fn cut_attempt_checkpoint(&self, control: ControlId, attempt: AttemptRef) -> Option<crate::execution::ids::Digest> {
+        let done_key = format!("cp.cut.{control}.{attempt}");
+        if let Ok(Some(raw)) = self.journal(|j| j.meta(&done_key))
+            && let Ok(d) = crate::execution::ids::Digest::parse(&raw)
+        {
+            return Some(d);
+        }
+        let meta = self.workspace_meta(control, attempt)?;
+        if meta.mode != crate::execution::spec::IsolationMode::Writable {
+            return None;
+        }
+        let (Some(lineage), Some(base)) = (meta.lineage, meta.base) else {
+            return None;
+        };
+        let pending = super::checkpoint::PendingCut { control, attempt, lineage, generation: meta.generation.unwrap_or(1), repo: meta.repo, base, worktree: meta.cwd };
+        match super::checkpoint::cut(self, &pending).await {
+            Ok(d) => {
+                let _ = self.journal(|j| j.set_meta(&done_key, d.as_str()));
+                Some(d)
+            }
+            Err(e) => {
+                say!("worker: cutting checkpoint for {attempt}: {e:#}");
+                None
+            }
+        }
+    }
+
     /// Final result check and (for a writable lineage) checkpoint cut before an
     /// attempt ends (§26.5, §26.6). Returns any checkpoint manifest digests to
     /// include in the receipt's `outputs`.
@@ -821,16 +877,10 @@ impl Worker {
         let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
         let _ = super::results::forget_watch(self, control, attempt);
         let mut outputs = Vec::new();
-        if let Some(meta) = self.workspace_meta(control, attempt)
-            && meta.mode == crate::execution::spec::IsolationMode::Writable
-            && let (Some(lineage), Some(base)) = (meta.lineage, meta.base)
-        {
-            let pending = super::checkpoint::PendingCut { control, attempt, lineage, generation: meta.generation.unwrap_or(1), repo: meta.repo, base, worktree: meta.cwd };
-            match super::checkpoint::cut(self, &pending).await {
-                Ok(d) => outputs.push(d),
-                Err(e) => say!("worker: cutting checkpoint for {attempt}: {e:#}"),
-            }
+        if let Some(d) = self.cut_attempt_checkpoint(control, attempt).await {
+            outputs.push(d);
         }
+        super::results::finish_when_acked(self, control, attempt);
         outputs
     }
 }

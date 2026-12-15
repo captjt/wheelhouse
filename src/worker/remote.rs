@@ -1072,7 +1072,8 @@ impl Worker {
             && let Some(block) = l.block()
             && self.close_with_proof(l.session(), block).await
         {
-            self.end_remote(l, true)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             return Ok(Some(Some(Evidence::Gone)));
         }
         let reg = l.registered.as_ref();
@@ -1174,6 +1175,7 @@ impl Worker {
         if let Some(b) = l.block() {
             self.release_block(l.control, b);
         }
+        self.results.forget(l.attempt);
         self.mem(|m| {
             m.remote_gone.remove(&(l.binding, l.spawn));
             m.remote_close.remove(&(l.binding, l.spawn));
@@ -1197,7 +1199,8 @@ impl Worker {
             Ok(t.reservation_of(l.control, l.attempt)?.is_none_or(|r| !matches!(r.state, ReservationState::Held | ReservationState::Preparing | ReservationState::Launched)))
         })?;
         if ended {
-            self.end_remote(l, true)?;
+            let outputs = self.before_attempt_end(l.control, l.attempt).await;
+            self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             return Ok(true);
         }
         let Some(block) = l.block() else { return Ok(true) };
@@ -1205,7 +1208,8 @@ impl Worker {
             // Until its close is proven, each sweep tries again (as C2).
             self.mem(|m| m.remote_close.insert((l.binding, l.spawn)));
             if self.close_with_proof(l.session(), block).await {
-                self.end_remote(l, true)?;
+                let outputs = self.before_attempt_end(l.control, l.attempt).await;
+                self.end_remote_with_outputs(l, Outcome::Exited, ReasonCode::PaneClosed, outputs)?;
             }
         } else {
             let session = l.session().map(str::to_string).or_else(|| match self.observe.pane(block) {

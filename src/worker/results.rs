@@ -13,7 +13,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use super::Worker;
 use super::checkpoint::safe_rel_path;
 use crate::execution::ids::{AttemptRef, ControlId, Digest, GitOid};
 use crate::execution::spec::ResultSpec;
-use crate::execution::wire::{EventBody, FileRef, Lane, Stream};
+use crate::execution::wire::{EventBody, FileRef, Lane, Stream, StreamCursor};
 use crate::execution::workspace::ReturnBundle;
 
 /// How often the result watcher polls active attempts (§26.6).
@@ -34,22 +34,78 @@ pub const STABLE_WAIT: Duration = Duration::from_secs(2);
 /// `wj_meta` key prefix for active result watch specs so they survive restarts.
 pub const WATCH_PREFIX: &str = "results.";
 
-/// Lock-free leaf tracking attempts whose final embedded result check finished
-/// after their pane disappeared (§26.6, §8.1).
+#[derive(Default)]
+struct ResultsState {
+    finished: HashSet<AttemptRef>,
+    awaiting_ack: HashMap<(ControlId, AttemptRef), u64>,
+}
+
+/// Lock-free leaf tracking attempts whose final embedded result check and
+/// checkpoint cut finished AND were admitted (acked) by the control plane
+/// (§26.6, §8.1, r1-SF7).
 #[derive(Clone, Default)]
-pub struct Results(Arc<Mutex<HashSet<AttemptRef>>>);
+pub struct Results(Arc<Mutex<ResultsState>>);
 
 impl Results {
     pub fn mark_finished(&self, attempt: AttemptRef) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(attempt);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.awaiting_ack.retain(|(_, a), _| *a != attempt);
+        st.finished.insert(attempt);
+    }
+
+    /// Record that `(control, attempt)` has finished its final pass and is
+    /// waiting for the control plane to acknowledge (admit) through `seq`
+    /// before releasing A19t (r1-SF7).
+    pub fn mark_awaiting_ack(&self, control: ControlId, attempt: AttemptRef, seq: u64) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.finished.remove(&attempt);
+        let cur = st.awaiting_ack.entry((control, attempt)).or_insert(seq);
+        if seq > *cur {
+            *cur = seq;
+        }
+    }
+
+    /// Advance any awaiting attempts whose events the control plane just
+    /// acknowledged (admitted) in `Welcome.acks` or `ExchangeResponse.acks` (r1-SF7).
+    pub fn on_acks(&self, control: ControlId, acks: &[StreamCursor]) {
+        if acks.is_empty() {
+            return;
+        }
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for ack in acks {
+            if let Stream::Attempt { attempt } = ack.stream
+                && let Some(&need) = st.awaiting_ack.get(&(control, attempt))
+                && ack.seq >= need
+            {
+                st.awaiting_ack.remove(&(control, attempt));
+                st.finished.insert(attempt);
+            }
+        }
     }
 
     pub fn finished(&self, attempt: AttemptRef) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains(&attempt)
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).finished.contains(&attempt)
     }
 
     pub fn forget(&self, attempt: AttemptRef) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&attempt);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.finished.remove(&attempt);
+        st.awaiting_ack.retain(|(_, a), _| *a != attempt);
+    }
+}
+
+/// Mark `(control, attempt)` finished once all its journaled events on
+/// `Stream::Attempt { attempt }` have been acknowledged (admitted) by `control`
+/// (r1-SF7). If none are unacked, marks finished immediately.
+pub fn finish_when_acked(worker: &Worker, control: ControlId, attempt: AttemptRef) {
+    let stream = Stream::Attempt { attempt };
+    let max_unacked = worker
+        .journal(|j| j.unacked(control))
+        .ok()
+        .and_then(|evs| evs.into_iter().filter(|e| e.stream == stream).map(|e| e.seq).max());
+    match max_unacked {
+        Some(seq) => worker.results.mark_awaiting_ack(control, attempt, seq),
+        None => worker.results.mark_finished(attempt),
     }
 }
 
@@ -235,17 +291,29 @@ pub fn forget_watch(worker: &Worker, control: ControlId, attempt: AttemptRef) ->
     worker.journal(|j| j.forget_meta(&key)).map(|_| ())
 }
 
-/// Run the final result check for `(control, attempt)` and mark it finished in
-/// [`Results`] so an embedded A19t release can proceed immediately (§26.6).
+/// Run the final result check for `(control, attempt)` and arm `Results` to
+/// mark finished once all journaled events are admitted/acked (§26.6, r1-SF7).
 pub async fn final_check(worker: &Worker, control: ControlId, attempt: AttemptRef, stable_wait: Duration) -> Result<usize> {
     let n = if let Some(w) = load_watch(worker, control, attempt)? { check_attempt(worker, &w, stable_wait).await? } else { 0 };
-    worker.results.mark_finished(attempt);
+    finish_when_acked(worker, control, attempt);
     Ok(n)
 }
 
-/// Background poller: checks every watched attempt every 2 s while it runs,
-/// and for embedded attempts whose pane disappeared runs one final check and
-/// sets `worker.results.mark_finished(attempt)` (§26.6).
+/// Whether an embedded attempt's pane is gone and past fresh startup grace.
+fn embedded_pane_gone(worker: &Worker, control: ControlId, attempt: AttemptRef) -> bool {
+    !worker.is_remote(control)
+        && worker
+            .read(|t| t.launches_of(control, attempt))
+            .ok()
+            .and_then(|ls| ls.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn))
+            .and_then(|l| l.block().map(str::to_string))
+            .is_some_and(|block| matches!(worker.observe.pane(&block), super::observe::Seen::Gone) && !worker.fresh(&block))
+}
+
+/// Background poller: checks every watched attempt concurrently every 2 s while
+/// it runs (r1-SF7), and for embedded attempts (results or writable builders,
+/// r1-SF2) whose pane disappeared runs one final check + checkpoint cut and
+/// arms `Results` to release A19t once the control plane acknowledges admission.
 pub async fn run(worker: Worker) {
     loop {
         tokio::time::sleep(POLL_EVERY).await;
@@ -253,34 +321,57 @@ pub async fn run(worker: Worker) {
             Ok(e) => e,
             Err(_) => continue,
         };
+        let mut seen_attempts: HashSet<(ControlId, AttemptRef)> = HashSet::new();
+        let mut set = tokio::task::JoinSet::new();
         for (key, raw) in entries {
             let Ok(watch) = serde_json::from_str::<WatchSpec>(&raw) else {
                 let _ = worker.journal(|j| j.forget_meta(&key));
                 continue;
             };
-            let live = worker
-                .read(|t| Ok(t.reservation_of(watch.control, watch.attempt)?.is_some_and(|r| matches!(r.state, crate::execution::journal::ReservationState::Launched))))
-                .unwrap_or(false);
-            if !live {
-                let _ = check_attempt(&worker, &watch, Duration::ZERO).await;
-                worker.results.mark_finished(watch.attempt);
-                let _ = worker.journal(|j| j.forget_meta(&key));
-                continue;
-            }
-            if let Err(e) = check_attempt(&worker, &watch, STABLE_WAIT).await {
-                say!("worker: checking results for {}: {e:#}", watch.attempt);
-            }
-            // Embedded pane gone: run final check and signal A19t immediately.
-            if !worker.is_remote(watch.control)
-                && let Ok(launches) = worker.read(|t| t.launches_of(watch.control, watch.attempt))
-                && let Some(l) = launches.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn)
-                && let Some(block) = l.block()
-                && matches!(worker.observe.pane(block), super::observe::Seen::Gone)
-                && !worker.fresh(block)
-            {
-                let _ = check_attempt(&worker, &watch, Duration::ZERO).await;
-                worker.results.mark_finished(watch.attempt);
+            seen_attempts.insert((watch.control, watch.attempt));
+            let w = worker.clone();
+            set.spawn(async move {
+                let live = w
+                    .read(|t| Ok(t.reservation_of(watch.control, watch.attempt)?.is_some_and(|r| matches!(r.state, crate::execution::journal::ReservationState::Launched))))
+                    .unwrap_or(false);
+                if !live {
+                    let _ = check_attempt(&w, &watch, Duration::ZERO).await;
+                    if !w.is_remote(watch.control) {
+                        let _ = w.cut_attempt_checkpoint(watch.control, watch.attempt).await;
+                    }
+                    finish_when_acked(&w, watch.control, watch.attempt);
+                    let _ = w.journal(|j| j.forget_meta(&key));
+                    return;
+                }
+                if let Err(e) = check_attempt(&w, &watch, STABLE_WAIT).await {
+                    say!("worker: checking results for {}: {e:#}", watch.attempt);
+                }
+                if embedded_pane_gone(&w, watch.control, watch.attempt) {
+                    let _ = check_attempt(&w, &watch, Duration::ZERO).await;
+                    let _ = w.cut_attempt_checkpoint(watch.control, watch.attempt).await;
+                    finish_when_acked(&w, watch.control, watch.attempt);
+                }
+            });
+        }
+        // Embedded writable-lineage builders without `policy.results` still cut
+        // a checkpoint at their end so A19t's embedded receipt names it (r1-SF2).
+        if let Ok(metas) = worker.all_workspace_metas() {
+            for (control, attempt, meta) in metas {
+                if worker.is_remote(control) || meta.mode != crate::execution::spec::IsolationMode::Writable || seen_attempts.contains(&(control, attempt)) {
+                    continue;
+                }
+                let live = worker
+                    .read(|t| Ok(t.reservation_of(control, attempt)?.is_some_and(|r| matches!(r.state, crate::execution::journal::ReservationState::Launched))))
+                    .unwrap_or(false);
+                if live && embedded_pane_gone(&worker, control, attempt) {
+                    let w = worker.clone();
+                    set.spawn(async move {
+                        let _ = w.cut_attempt_checkpoint(control, attempt).await;
+                        finish_when_acked(&w, control, attempt);
+                    });
+                }
             }
         }
+        while set.join_next().await.is_some() {}
     }
 }

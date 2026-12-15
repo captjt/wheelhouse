@@ -277,6 +277,7 @@ impl Worker {
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
         self.mem(|m| m.features.insert(control, w.features.clone()));
         self.journal(|j| j.ack(control, &w.acks))?;
+        self.results.on_acks(control, &w.acks);
         for v in &w.resume {
             match v.verdict {
                 Verdict::Continue => {}
@@ -398,6 +399,7 @@ impl Worker {
             out.limit = None;
             out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
+            self.results.on_acks(control, &reply.acks);
             let mut commands = reply.commands;
             commands.sort_by_key(|c| c.cmd_seq);
             for c in &commands {

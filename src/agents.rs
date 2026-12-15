@@ -140,9 +140,9 @@ thread_local! {
     pub(crate) static TEST_RESULTS_FINISHED: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether `block` is an embedded attempt with required results whose final
-/// result read has not finished yet and is still within `GRACE + RESULT_WAIT`
-/// (§26.6, §27.3). Lock-free check on `worker::results::Results`.
+/// Whether `block` is an embedded attempt with required results or a writable
+/// lineage checkpoint whose final pass has not been admitted yet and is still
+/// within `GRACE + RESULT_WAIT` (§26.5, §26.6, §27.3, r1-SF2, r1-SF7).
 fn waiting_for_results(core: &Core, block: &str, g: &Grace) -> bool {
     if g.elapsed() >= GRACE + RESULT_WAIT {
         return false;
@@ -154,10 +154,15 @@ fn waiting_for_results(core: &Core, block: &str, g: &Grace) -> bool {
         return false;
     }
     let Ok(Some(run)) = cs::run(c, b.run_id) else { return false };
-    if run.desired != crate::execution::state::Desired::Run || !crate::control::results::has_required_results(&run) {
-        return false;
-    }
-    if crate::control::results::all_required_admitted(c, &run, a.attempt_ref()).unwrap_or(false) {
+    let needs_results = run.desired == crate::execution::state::Desired::Run
+        && crate::control::results::has_required_results(&run)
+        && !crate::control::results::all_required_admitted(c, &run, a.attempt_ref()).unwrap_or(false);
+    let is_writable = a.workspace_key.as_deref().and_then(crate::control::lineages::lineage_from_key).is_some();
+    let needs_checkpoint = is_writable
+        && !c
+            .query_row("SELECT EXISTS (SELECT 1 FROM exec_checkpoints WHERE run_id = ?1 AND n = ?2)", rusqlite::params![a.run_id.hex(), a.n], |r| r.get::<_, bool>(0))
+            .unwrap_or(false);
+    if !needs_results && !needs_checkpoint {
         return false;
     }
     #[cfg(test)]
