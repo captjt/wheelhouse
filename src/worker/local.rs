@@ -290,8 +290,27 @@ impl Worker {
 /// journal, admit (A11, or A23a), then journal `started` and answer 200.
 /// The wrapper execs only after that 200.
 async fn exec(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ExecBody>) -> Response {
-    if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "Only a launch's own live wrapper reports its exec.").await {
-        return resp;
+    if peer.on_socket && peer.pid.is_none() {
+        return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket.");
+    }
+    if let Some(p) = peer.pid
+        && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
+        && let Some(r) = &l.registered
+    {
+        let post_admission = matches!(l.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started | ExecReport::Failed { .. } | ExecReport::Refused { .. }));
+        if !b.ok && post_admission {
+            // r6-1: once admitted, the wrapper's pid belongs to the agent and
+            // its children. Accept a post-admission exec failure only from
+            // the registered pid itself while its `ps comm` is still the
+            // wrapper (`wh __activate` before `execvp` succeeds).
+            let wrapper = w.settings.wrapper_name();
+            let ok = p == r.pid as i32 && ancestry().await.get(&p).is_some_and(|(_, comm)| comm == &wrapper);
+            if !ok {
+                return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports a post-admission exec failure.");
+            }
+        } else if p != r.pid as i32 && !may_activate(&ancestry().await, p, r.pid as i32) {
+            return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports its exec.");
+        }
     }
     match w.exec(&b).await {
         Ok(r) => r,
@@ -320,20 +339,23 @@ impl Worker {
             block: l.block().unwrap_or_default().to_string(),
         };
         if !b.ok {
+            // r6-1: a repeat `ok: false` after `Failed` or `Refused` is a no-op.
+            if matches!(a.exec, Some(ExecReport::Failed { .. } | ExecReport::Refused { .. })) {
+                return Ok((StatusCode::OK, Json(json!({}))).into_response());
+            }
             let why = b.why.clone().unwrap_or_else(|| "the agent didn't start".into());
             if l.ran() {
                 // N10: after its admission, the embedded tracker ends it
                 // (A19t, failed). On a remote worker, journal `Failed` and
-                // `ExecFailed` in one transaction so a crash cannot split
-                // them (r6-2); `settle_remote` also settles any `Failed`
-                // launch once its process is gone.
+                // `ExecFailed` in one transaction (r6-2), and never emit
+                // `Ended` or `Stopped` from this POST: `settle_remote` ends
+                // it once the wrapper process is actually seen gone (r6-1).
                 if self.is_remote(l.control) {
                     self.tx(|t| {
                         t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() })?;
                         t.event(l.control, &Stream::Attempt { attempt: l.attempt }, Lane::Run, &EventBody::ExecFailed { binding: l.binding, why: why.clone() })
                     })?;
                     self.events.notify_waiters();
-                    self.end_remote_with(&l, crate::execution::codes::Outcome::Failed, ReasonCode::ExecFailed)?;
                 } else {
                     self.tx(|t| t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() }))?;
                     if let Some(admit) = self.admit() {
@@ -353,7 +375,7 @@ impl Worker {
         }
         match &a.exec {
             Some(ExecReport::Started) => return Ok((StatusCode::OK, Json(json!({}))).into_response()),
-            Some(ExecReport::Refused { .. }) => return Ok(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")),
+            Some(ExecReport::Failed { .. } | ExecReport::Refused { .. }) => return Ok(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")),
             _ => {}
         }
         // C1: canceled before its admission: no admission now, the Cancel

@@ -130,11 +130,11 @@ async fn r5_sb_exec_refuses_outsider_and_never_falls_through_to_local_tracker() 
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "mbp's own hub must have no stray dockets");
 }
 
-/// r5-S-B: a remote exec failure after admission (from the wrapper's own
-/// process tree) emits `ExecFailed` and `Ended {failed, exec_failed}` to
-/// the control plane, ending the attempt there; and while a remote launch
-/// still holds a block in the partition, `/agent/v1/hook` refuses (403)
-/// instead of falling through to the local tracker.
+/// r5-S-B: while a remote launch holds a block in the partition (even after
+/// `exec: Failed`), `/agent/v1/hook` refuses (403) instead of falling through
+/// to the local tracker; and per r6-1, a descendant in the pane cannot forge
+/// `/worker/local/v1/exec { ok: false }` after admission (403). Real wrapper
+/// exec failure is covered in `r6::r6_1_real_wrapper_exec_failure_ends_remote_attempt_once_gone`.
 #[tokio::test]
 async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_refuses_fallback() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -150,8 +150,8 @@ async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_
     // `legacy_hook` would otherwise accept a hook from this pane if the
     // remote-partition guard didn't block it.
     b.until("mirror shows pane pid", || b.hub.lock().mirror.panes.get(&block).and_then(|p| p.pid).is_some()).await;
-    // First verify the fallback guard directly: mark exec as Failed while
-    // partition still holds the block, then post /agent/v1/hook from the pane.
+    // Mark exec as Failed while partition still holds the block, then post
+    // /agent/v1/hook from the pane: must refuse (403) and never leak locally.
     b.w.tx(|t| t.set_exec(l.binding, &crate::execution::journal::ExecReport::Failed { why: "test".into() })).unwrap();
     assert!(b.w.partition.remote(&block).is_some(), "block still held for remote control plane");
     let hook_cmd = format!(
@@ -163,26 +163,17 @@ async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_
     assert_eq!(code, "403", "held remote block must refuse legacy_hook fallback: {out} {err}");
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "held remote block must never create a local docket");
 
-    // Restore Started and report a real exec failure from the pane's own tree.
+    // Restore Started and confirm a descendant in the pane cannot spoof
+    // post-admission /exec { ok: false } (r6-1).
     b.w.tx(|t| t.set_exec(l.binding, &crate::execution::journal::ExecReport::Started)).unwrap();
     let exec_fail = format!(
         "curl -s -w '\\n%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H 'Content-Type: application/json' -d '{}' http://localhost/worker/local/v1/exec",
-        json!({ "correlation": l.correlation, "ok": false, "why": "could not run claude: No such file" })
+        json!({ "correlation": l.correlation, "ok": false, "why": "descendant spoof" })
     );
     let (_, out, err) = p.sh(&exec_fail).await;
     let code = out.lines().last().unwrap_or_default().trim();
-    assert_eq!(code, "200", "wrapper's own /exec failure is accepted: {out} {err}");
-
-    // The control plane must receive ExecFailed + Ended(Failed, ExecFailed).
-    until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
-    let at = cs::attempt(a.shared.lock().store.conn(), crate::execution::ids::AttemptRef { run, n: 1 }).unwrap().unwrap();
-    assert_eq!(
-        (at.outcome, at.end_reason),
-        (Some(crate::execution::codes::Outcome::Failed), Some(crate::execution::codes::ReasonCode::ExecFailed)),
-        "remote exec failure must end attempt failed/exec_failed on control plane"
-    );
-    let has_exec_failed: i64 = a.shared.lock().store.conn().query_row("SELECT count(*) FROM exec_events WHERE bytes LIKE '%\"type\":\"exec_failed\"%'", [], |r| r.get(0)).unwrap();
-    assert_eq!(has_exec_failed, 1, "ExecFailed event must reach control plane");
+    assert_eq!(code, "403", "post-admission descendant /exec failure must be refused: {out} {err}");
+    assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
 }
 
 /// r5-S-C: an activation received in boot 1 and never consumed before a
