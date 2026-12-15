@@ -1018,7 +1018,9 @@ mod tests {
         assert!(String::from_utf8_lossy(&out).contains("timed out"));
         if let Some(b) = before {
             let grew_kib = peak.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(b);
-            assert!(grew_kib < 32 * 1024, "peak RSS grew by {grew_kib} KiB during 2s of `yes` (expected bounded streaming buffer)");
+            // Allow headroom for sibling tests allocating in the same test binary while
+            // staying far below the multi-GiB spike from unbounded buffering of `yes`.
+            assert!(grew_kib < 128 * 1024, "peak RSS grew by {grew_kib} KiB during 2s of `yes` (expected bounded streaming buffer)");
         }
         // Also verify RingTail stays bounded under repeated large writes.
         let mut ring = RingTail::new(64);
