@@ -1,13 +1,14 @@
-//! V19 producer-side outbox handling (docs/fleet-v2.md §28.1, §31 V19):
+//! V19 producer-side outbox handling (docs/fleet-v2.md §28.1, §31 V19, r1-Open1):
 //!
 //! - When `control::store::outbox_push` refuses with
 //!   [`OutboxError::UnsupportedFeature`], callers can defer cleanly instead of
 //!   failing the pass.
 //! - When a worker rolls back and `Register` supersedes pending minor-1 rows
 //!   (`superseded = 'feature'`, keeping the original command in
-//!   `superseded_body`), [`requeue_superseded`] / [`requeue_all`] re-queues
-//!   each still-live command once the worker's negotiated features include it
-//!   again, clearing the superseded marker via `clear_superseded_outbox`.
+//!   `superseded_body`), `Register` calls [`requeue_superseded`] whenever a
+//!   worker's negotiated features grow, re-queueing each still-live command
+//!   once its feature is negotiated again and clearing the superseded marker
+//!   via `clear_superseded_outbox`.
 
 use anyhow::Result;
 use rusqlite::Connection;

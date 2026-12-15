@@ -8,11 +8,10 @@
 //!   across repos, 60 s deadlines, compare-and-swap leases on every push,
 //!   preflight lookups before every send, absence proof rules (2 min + two
 //!   reads 60 s apart where required), generation fencing with old-task joins,
-//!   E13 restore handling, the `execution.publisher` kill switch, durable
-//!   hooks through `control::hooks`, and V19 superseded-outbox re-queueing.
+//!   E13 restore handling, the `execution.publisher` kill switch, and durable
+//!   hooks through `control::hooks`.
 
 pub mod lookup;
-pub mod outbox;
 pub mod push;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -694,8 +693,8 @@ impl Publisher {
 
     /// Run one full publisher pass:
     /// 1. Re-drive unhandled durable hooks.
-    /// 2. Re-queue V19 superseded outbox commands whose feature has returned.
-    /// 3. Process every eligible `Unknown` effect's lookup (even when `execution.publisher = hold`).
+    /// 2. Process every eligible `Unknown` effect's lookup (even when `execution.publisher = hold`).
+    /// 3. Cascade any waiting children whose parent ended Failed/Denied/Invalidated.
     /// 4. If `execution.publisher = on`, pick the oldest eligible `Authorized` effect per repo
     ///    (skipping repos with a `Sending` row, held dockets, unconfirmed parents, `next_at > now`)
     ///    and drive them in parallel across distinct repos.
@@ -707,17 +706,7 @@ impl Publisher {
         // 1. Durable hooks.
         let _ = self.drive_unhandled_hooks().await;
 
-        // 2. V19 superseded outbox re-queue.
-        {
-            let mut core = self.shared.lock();
-            let at = core.clock.wall();
-            let _ = core.store.write(|tx| {
-                let _ = outbox::requeue_all(tx.conn(), &at)?;
-                Ok(())
-            });
-        }
-
-        // 3. Unknown lookups (always run, even when kill switch is `hold`, §25.6).
+        // 2. Unknown lookups (always run, even when kill switch is `hold`, §25.6).
         let unknown_rows = self.eligible_unknown()?;
         for row in unknown_rows {
             if self.process_unknown(row).await? {

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use crate::clock::{Clock, FakeClock};
 use crate::control::effects::{Proposal, authorize_checked, propose_at, retry_in};
 use crate::control::hooks::{EffectHook, Registry};
+use crate::control::outbox;
 use crate::execution::effect::{Basis, BasisKind, EffectView, ParentField, ParentRef, effect_marker};
 use crate::execution::ids::{AttemptRef, Digest, Id128, RunId, WorkerId};
 use crate::execution::wire::{CheckDef, Command as WireCmd, Finish, Lane, ReleaseLineage, RunChecks};
@@ -1329,6 +1330,86 @@ fn v19_producer_defers_unsupported_and_requeues_superseded_when_feature_returns(
     let s3 = outbox::requeue_all(store.conn(), at).unwrap();
     assert_eq!(s3, outbox::RequeueStats { requeued: 1, still_waiting: 0, dropped_ended: 0 });
     assert!(cs::outbox_superseded(store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
+}
+
+/// r1-Open1: Register automatically re-queues superseded minor-1 commands via
+/// `control::outbox::requeue_superseded` whenever negotiated features grow,
+/// without running inside the publisher's tick loop.
+#[tokio::test]
+async fn r1_open1_register_requeues_superseded_when_features_grow() {
+    use crate::execution::ids::BootId;
+    use crate::execution::wire::{CapacityNow, Cursors, Inventory, Principal, Register};
+    use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+    use crate::worker::link::ControlLink;
+
+    let shared = Shared::new(test_core());
+    let (wid, cid, principal) = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let cid = cs::control_id(c).unwrap();
+        let wid = WorkerId(cs::new_id());
+        let at = "2026-12-13T16:00:00.000Z";
+        let feats: Vec<&str> = vec!["lineages.v1", "checks.v1", "finish.v1"];
+        cs::enroll_embedded(c, wid, "emb", "k1", at).unwrap();
+        c.execute("UPDATE exec_workers SET minor = 1, features = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&feats).unwrap()]).unwrap();
+        let principal = cs::worker_principal(wid);
+        let rel = WireCmd::ReleaseLineage(ReleaseLineage { lineage: "lin-1".into(), generation: 1 });
+        assert!(matches!(outbox::try_push(c, &principal, Lane::Control, None, None, rel, at).unwrap(), outbox::PushOutcome::Queued(_)));
+        (wid, cid, principal)
+    };
+
+    let emb = crate::control::embedded::Embedded::for_test(shared.clone(), cid, wid);
+    let make_reg = |minor_max: u16, feats: BTreeSet<String>| Register {
+        v: 1,
+        minor_min: 0,
+        minor_max,
+        control: cid,
+        principal: Principal::Worker { worker: wid, enrollment: 1 },
+        boot: BootId(cs::new_id()),
+        capabilities: Some(Capabilities {
+            protocol: ProtocolRange { major: 1, minor_min: 0, minor_max },
+            features: feats,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            runtimes: Vec::new(),
+            agents: Vec::new(),
+            tools: BTreeSet::new(),
+            workspace: WorkspaceCaps { folder: true, modes: BTreeSet::new(), local_clone: true, bundles: true, repos: BTreeSet::new() },
+            limits: Limits { slots: 2, disk_free_mb: 10_000, max_bundle_mb: 64 },
+            ephemeral: false,
+        }),
+        pools: Vec::new(),
+        inventory: Inventory {
+            revision: 1,
+            base: None,
+            runtimes: Vec::new(),
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            capacity: CapacityNow { slots_free: 2, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 10_000, draining: false },
+        },
+        cursors: Cursors { commands_acked: 0, written: Vec::new() },
+    };
+
+    // 1. Worker rolls back to minor 0 (features shrink to empty) -> Register supersedes ReleaseLineage.
+    emb.register(make_reg(0, BTreeSet::new())).await.unwrap();
+    {
+        let core = shared.lock();
+        let sup = cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap();
+        assert_eq!(sup.len(), 1, "rollback Register must supersede ReleaseLineage");
+    }
+
+    // 2. Worker upgrades back to minor 1 with `lineages.v1` -> Register detects features grew
+    //    and calls `control::outbox::requeue_superseded` automatically!
+    let mut restored = BTreeSet::new();
+    restored.insert("lineages.v1".into());
+    emb.register(make_reg(1, restored)).await.unwrap();
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        assert!(cs::outbox_superseded(c, &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty(), "upgraded Register must clear superseded queue");
+        let pending = cs::outbox_pending(c, &principal).unwrap();
+        assert!(pending.iter().any(|cmd| matches!(cmd.body, WireCmd::ReleaseLineage(_))), "ReleaseLineage must be re-queued in outbox");
+    }
 }
 
 // ---- §25.2 Grep rule (M4r1-S11, M4r1-S12, r1-S3) -----------------------------------------

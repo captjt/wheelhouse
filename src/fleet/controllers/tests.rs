@@ -517,3 +517,51 @@ async fn linked_hub_refuses_turning_controllers_on() {
         assert_eq!(err, "Review and Build take new work on the Studio (studio): turn them on there", "for {c:?}");
     }
 }
+
+/// r1-S8: route-level refusal on a hub with `execution.control` set and NO fleet roster.
+#[tokio::test]
+async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (dir, _env) = stand_in_config("linked-routes");
+    let settings_path = dir.0.join("cfg/settings.json");
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+
+    let shared = Shared::new(test_core());
+    assert!(!shared.lock().link.in_fleet(), "test hub must not have a fleet roster");
+    let app = crate::server::router(shared.clone());
+
+    let cases = [
+        ("/api/review/settings", json!({ "enabled": true })),
+        ("/api/build/settings", json!({ "paused": false })),
+        ("/api/settings", json!({ "review": { "enabled": true } })),
+        ("/api/settings", json!({ "build": { "paused": false } })),
+    ];
+    for (uri, payload) in cases {
+        let req = Request::post(uri)
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{uri} with {payload} must answer 409 Conflict");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let msg = body["error"].as_str().unwrap_or("");
+        assert_eq!(msg, "Review and Build take new work on the Studio (studio): turn them on there", "{uri} body={body}");
+    }
+
+    // Turning controllers OFF still succeeds on a linked hub.
+    let req_off = Request::post("/api/review/settings")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "enabled": false }).to_string()))
+        .unwrap();
+    let res_off = app.clone().oneshot(req_off).await.unwrap();
+    assert_eq!(res_off.status(), StatusCode::OK, "turning review off on a linked hub must still succeed");
+}

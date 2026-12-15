@@ -43,7 +43,8 @@
 //!   (§23.3, M3).
 //! - `hooks`: durable controller hooks for settled effects (§25.8, M4).
 //! - `effects`: the effect ledger, state machine, transactions and routes (§25.4, §25.8, §28.4, M4).
-//! - `publisher`: the single credentialed publisher, lookups, push mechanics and V19 outbox requeue (§25.2, §25.5, §25.6, M4).
+//! - `outbox`: V19 producer-side outbox deferral and superseded-command re-queue on Register (§28.1, §31 V19, M4).
+//! - `publisher`: the single credentialed publisher, lookups and push mechanics (§25.2, §25.5, §25.6, M4).
 //! - `role`: whether this hub takes new controller work (§25.1, M4).
 
 pub mod accept;
@@ -65,6 +66,7 @@ pub mod hooks;
 pub mod live;
 pub mod liveness;
 pub mod normalize;
+pub mod outbox;
 pub mod placement;
 pub mod pools;
 pub mod publisher;

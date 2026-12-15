@@ -1238,6 +1238,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // negotiated features (§18.12, V19) are written on each Register
         // (keeping the prior features when `capabilities` is None).
         let worker_principal = cs::worker_principal(w);
+        let prev_features = cs::principal_features(c, &worker_principal)?;
         let features = negotiated_features(c, &worker_principal, r.capabilities.as_ref(), minor)?;
         let features_json = serde_json::to_string(&features)?;
         c.execute(
@@ -1298,6 +1299,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // negotiated in place as a minor-0 no-op ReleaseOffer so cmd_seq never
         // leaves an unackable hole.
         cs::supersede_unsupported_outbox(c, &cs::worker_principal(w), &features)?;
+        if !features.is_subset(&prev_features) {
+            let _ = crate::control::outbox::requeue_superseded(c, &worker_principal, &at)?;
+        }
         let mut acks = Vec::new();
         for sc in &r.cursors.written {
             let committed: Option<i64> =

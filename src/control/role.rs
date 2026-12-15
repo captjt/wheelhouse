@@ -26,9 +26,11 @@ pub fn intake_from(settings: &Value) -> bool {
 }
 
 /// Whether this hub takes new Review and Build work (§25.1): true when
-/// `execution.control` is unset, false on a hub linked to another control plane.
+/// settings load cleanly and `execution.control` is unset, false on a hub
+/// linked to another control plane or when settings cannot be read (fails
+/// closed, r1-S8).
 pub fn intake(_core: &Core) -> bool {
-    control_url().is_none()
+    crate::settings::load().ok().is_some_and(|s| registry::control_from(&s).is_none())
 }
 
 /// The linked control plane's display name for refusal messages: the worker's
@@ -108,5 +110,9 @@ mod tests {
         std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
         assert!(!intake(&core), "set execution.control disables intake");
         assert_eq!(linked_refusal(&core).as_deref(), Some("Review and Build take new work on the Studio (studio): turn them on there"));
+
+        // r1-S8: unreadable/corrupt settings file fails closed (no intake).
+        std::fs::write(&settings_path, "{not valid json").unwrap();
+        assert!(!intake(&core), "corrupt settings must fail closed with intake() == false");
     }
 }
