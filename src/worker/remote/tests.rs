@@ -334,7 +334,10 @@ pub(crate) async fn pair(tag: &str) -> (TestDir, Plane, Mac, Pin) {
 }
 
 pub(crate) async fn until_phase(b: &Mac, a: &Plane, run: RunId, n: u32, phase: AttemptPhase) {
-    for _ in 0..600 {
+    // 90 s: a remote run reaches a phase in about a second alone, but a
+    // full parallel `cargo test` (two hubs per test, 1,700+ tests) can
+    // stretch it past 30 s. Only a hang should fail here.
+    for _ in 0..1800 {
         if cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n }).unwrap().is_some_and(|x| x.phase == phase) {
             return;
         }
