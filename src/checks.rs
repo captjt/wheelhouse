@@ -10,20 +10,39 @@
 //! you say so at the gate, which the record keeps.
 
 use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::build::config::CheckSpec;
+use crate::execution::ids::{Digest as ExecDigest, GitOid};
+use crate::execution::wire::CheckDef;
+use crate::execution::workspace::{Checkpoint, ReturnBundle};
 use crate::hub::{Shared, Who};
 use crate::record::Entry;
 use crate::review::rounds::git;
 
-/// The most of a check's output that's kept: its end, where failures are.
+/// The most of a check's output that's kept locally: its end, where failures are.
 pub const OUTPUT_MAX: usize = 256 * 1024;
+
+/// The most of a `RunChecks` output uploaded as a `check_output` blob (§26.5):
+/// cut to its last 4 MiB before PUT.
+pub const REPORT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
+
+/// Digest pinning a check's definition (§26.7): SHA-256 of `name\nrun\ntimeout_s`.
+pub fn def_digest(name: &str, run: &str, timeout_s: u32) -> ExecDigest {
+    ExecDigest::of(format!("{name}\n{run}\n{timeout_s}").as_bytes())
+}
+
+/// Build a wire `CheckDef` from Build's `CheckSpec`, pinning its digest (§26.7).
+pub fn check_def(spec: &CheckSpec) -> CheckDef {
+    let timeout_s = u32::try_from(spec.timeout).unwrap_or(u32::MAX);
+    CheckDef { name: spec.name.clone(), run: spec.run.clone(), timeout_s, required: spec.required, digest: def_digest(&spec.name, &spec.run, timeout_s) }
+}
 
 /// Dockets with a run going, and its name, so two never overlap.
 static RUNNING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -173,11 +192,12 @@ fn walled(cmd: &mut tokio::process::Command, dir: &Path, path: &[String]) {
         .kill_on_drop(true);
 }
 
-/// One check's result: its exit (none when it timed out) and its output.
-async fn run_one(spec: &CheckSpec, dir: &Path, path: &[String]) -> (Option<i32>, Vec<u8>, Duration) {
+/// One check's result behind the wall: its exit (none when it timed out),
+/// its output truncated to the last `output_max` bytes, and how long it took.
+pub(crate) async fn run_walled(command: &str, timeout_s: u64, dir: &Path, path: &[String], output_max: usize) -> (Option<i32>, Vec<u8>, Duration) {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = tokio::process::Command::new(shell);
-    cmd.arg("-lc").arg(&spec.run);
+    cmd.arg("-lc").arg(command);
     walled(&mut cmd, dir, path);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let started = Instant::now();
@@ -185,16 +205,34 @@ async fn run_one(spec: &CheckSpec, dir: &Path, path: &[String]) -> (Option<i32>,
         Ok(c) => c,
         Err(e) => return (Some(127), format!("couldn't start the check: {e}").into_bytes(), started.elapsed()),
     };
-    match tokio::time::timeout(Duration::from_secs(spec.timeout), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let mut all = out.stdout;
             all.extend_from_slice(&out.stderr);
-            let tail = if all.len() > OUTPUT_MAX { all[all.len() - OUTPUT_MAX..].to_vec() } else { all };
+            let tail = if all.len() > output_max { all[all.len() - output_max..].to_vec() } else { all };
             (Some(out.status.code().unwrap_or(-1)), tail, started.elapsed())
         }
         Ok(Err(e)) => (Some(-1), format!("the check didn't finish: {e}").into_bytes(), started.elapsed()),
-        Err(_) => (None, format!("timed out after {}s", spec.timeout).into_bytes(), started.elapsed()),
+        Err(_) => (None, format!("timed out after {}s", timeout_s).into_bytes(), started.elapsed()),
     }
+}
+
+/// One check's result: its exit (none when it timed out) and its output.
+async fn run_one(spec: &CheckSpec, dir: &Path, path: &[String]) -> (Option<i32>, Vec<u8>, Duration) {
+    run_walled(&spec.run, spec.timeout, dir, path, OUTPUT_MAX).await
+}
+
+/// A unique name for one check run on `docket`.
+pub fn run_name(docket: &str) -> String {
+    format!("{}-{}", docket.to_lowercase(), crate::time::now_ms().replace([':', '.', '-'], ""))
+}
+
+/// Run a docket's checks now, at its worktree's HEAD, and write what the
+/// hub saw (`check` entries, witnessed). For an embedded lineage's worktree
+/// on the hub's own disk, Build calls this directly with no repeat (§26.7).
+#[allow(dead_code)] // M4-E calls it for embedded lineages (§26.7 item 4).
+pub async fn run_witnessed(shared: &Shared, docket: &str, t: &Target, run: &str, why: &str) -> Result<Vec<Value>> {
+    self::run(shared, docket, t, run, why).await
 }
 
 /// Run a docket's checks now, at its worktree's HEAD, and write what the
@@ -203,10 +241,10 @@ async fn run(shared: &Shared, docket: &str, t: &Target, run: &str, why: &str) ->
     if t.specs.is_empty() {
         bail!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo);
     }
-    run_inner(shared, docket, t, run, why).await
+    run_inner(shared, docket, t, run, why, None).await
 }
 
-async fn run_inner(shared: &Shared, docket: &str, t: &Target, run: &str, why: &str) -> Result<Vec<Value>> {
+async fn run_inner(shared: &Shared, docket: &str, t: &Target, run: &str, why: &str, reported_passed: Option<&BTreeMap<String, String>>) -> Result<Vec<Value>> {
     let head = git(&t.dir, &["rev-parse", "HEAD"]).await.context("reading HEAD")?.trim().to_string();
     // Uncommitted changes to tracked files: then the check covers more than
     // the commit, and says so.
@@ -228,12 +266,14 @@ async fn run_inner(shared: &Shared, docket: &str, t: &Target, run: &str, why: &s
             blobs.push(p.clone());
         }
         let short: String = head.chars().take(7).collect();
+        let disagreed = if !ok { reported_passed.and_then(|m| m.get(&spec.name)).map(|label| format!(" (passed on {label}, failed here)")) } else { None };
         let body = format!(
-            "{}: `{}` · {} at {short}{}",
+            "{}: `{}` · {} at {short}{}{}",
             spec.name,
             spec.run,
             if ok { "passed".to_string() } else { exit.map(|c| format!("failed, exit {c}")).unwrap_or_else(|| "timed out".into()) },
-            if dirty { " (with uncommitted changes)" } else { "" }
+            if dirty { " (with uncommitted changes)" } else { "" },
+            disagreed.as_deref().unwrap_or("")
         );
         let data = json!({
             "name": spec.name, "command": spec.run, "required": spec.required,
@@ -251,7 +291,7 @@ async fn run_inner(shared: &Shared, docket: &str, t: &Target, run: &str, why: &s
 /// marked running before this returns, so a step that looks right after
 /// sees it going. When one is going already, that one's name comes back.
 pub fn spawn(shared: &Shared, docket: &str, t: Target, why: &str) -> String {
-    let run = format!("{}-{}", docket.to_lowercase(), crate::time::now_ms().replace([':', '.', '-'], ""));
+    let run = run_name(docket);
     {
         let mut going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = going.get(docket) {
@@ -275,6 +315,316 @@ pub fn spawn(shared: &Shared, docket: &str, t: Target, why: &str) -> String {
     run
 }
 
+/// Per-clone lock serializing bundle fetches and worktree add/remove on the
+/// control plane's own clone during `repeat`.
+fn repeat_clone_lock(clone: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    let key = std::fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
+}
+
+/// Removes `docket` from `RUNNING` even if an async repeat returns early or is dropped.
+struct RunningGuard(String);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Verified bundle bytes and metadata needed to repeat a lineage's checks at `head`.
+struct VerifiedBundle {
+    repo: String,
+    base: Option<String>,
+    bundle: ReturnBundle,
+    bytes: Vec<u8>,
+}
+
+/// Look up the lineage's latest verified bundle that supplies `head`, reading
+/// from `exec_checkpoints` (state = `verified`) first and admitted `exec_results`
+/// bundles second. Verifies each blob's SHA-256 digest before returning.
+fn load_verified_bundle(core: &crate::hub::Core, docket: &str, lineage: &str, head: &GitOid) -> Result<VerifiedBundle> {
+    let c = core.store.conn();
+    let row: Option<(String, String, Option<String>)> =
+        c.query_row("SELECT repo, docket, checkpoint FROM exec_lineages WHERE lineage = ?1", [lineage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((repo, lin_docket, current_cp)) = row else {
+        bail!("no lineage {lineage}");
+    };
+    if lin_docket != docket {
+        bail!("lineage {lineage} belongs to {lin_docket}, not {docket}");
+    }
+    let build_base = crate::build::get(core, docket)?.and_then(|t| t.base_head);
+
+    // 1. Verified checkpoints for this lineage, preferring tip == head and the
+    //    lineage's current checkpoint pointer.
+    let cp_digests: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT digest FROM exec_checkpoints
+             WHERE lineage = ?1 AND state = 'verified'
+             ORDER BY (tip = ?2) DESC, (digest = ?3) DESC, rowid DESC",
+        )?;
+        st.query_map(params![lineage, head.as_str(), current_cp.as_deref().unwrap_or("")], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    for digest_str in cp_digests {
+        let Ok(cp_digest) = ExecDigest::parse(&digest_str) else { continue };
+        let Some(manifest_bytes) = core.store.blob(cp_digest.hex())? else { continue };
+        if ExecDigest::of(&manifest_bytes) != cp_digest {
+            continue;
+        }
+        let Ok(cp) = serde_json::from_slice::<Checkpoint>(&manifest_bytes) else { continue };
+        if cp.lineage != lineage {
+            continue;
+        }
+        // Only use a checkpoint whose tip is `head` or whose bundle refs carry `head`.
+        if cp.tip != *head && !cp.bundle.refs.values().any(|oid| oid == head) {
+            continue;
+        }
+        let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else { continue };
+        if ExecDigest::of(&bundle_bytes) != cp.bundle.digest {
+            continue;
+        }
+        let base = build_base.clone().or_else(|| Some(cp.base.as_str().to_string()));
+        return Ok(VerifiedBundle { repo, base, bundle: cp.bundle, bytes: bundle_bytes });
+    }
+
+    // 2. Fallback: an admitted result's ReturnBundle for a run on this docket
+    //    whose refs name `head`.
+    let result_bundles: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT er.bundle FROM exec_results er
+             JOIN exec_runs r ON r.run_id = er.run_id
+             WHERE r.docket = ?1 AND er.disposition = 'admitted' AND er.bundle IS NOT NULL
+             ORDER BY er.rowid DESC",
+        )?;
+        st.query_map([docket], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    for bundle_json in result_bundles {
+        let Ok(rb) = serde_json::from_str::<ReturnBundle>(&bundle_json) else { continue };
+        if !rb.refs.values().any(|oid| oid == head) {
+            continue;
+        }
+        let Some(bundle_bytes) = core.store.blob(rb.digest.hex())? else { continue };
+        if ExecDigest::of(&bundle_bytes) != rb.digest {
+            continue;
+        }
+        let base = build_base.clone().or_else(|| Some(rb.base.as_str().to_string()));
+        return Ok(VerifiedBundle { repo, base, bundle: rb, bytes: bundle_bytes });
+    }
+
+    bail!("no verified bundle for {lineage} at {head}")
+}
+
+fn safe_path_component(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
+}
+
+/// Best-effort cleanup of `<WH_STATE>/checks/<docket>` if `repeat_with` is
+/// dropped/cancelled mid-run.
+struct RepeatScratchGuard(Option<PathBuf>);
+
+impl RepeatScratchGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RepeatScratchGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take()
+            && std::fs::symlink_metadata(&p).is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Remove a repeat scratch worktree and its temporary ref under the clone lock.
+async fn cleanup_repeat_worktree(clone: &Path, wt: &Path, refname: &str) {
+    let wt_s = wt.to_string_lossy().into_owned();
+    let _ = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "worktree", "remove", "--force", &wt_s]).await;
+    if std::fs::symlink_metadata(wt).is_ok() {
+        let _ = std::fs::remove_dir_all(wt);
+    }
+    let _ = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "update-ref", "-d", refname]).await;
+}
+
+/// Repeat a lineage's checks on the control plane (§26.7): fetch the lineage's
+/// latest verified bundle into a scratch worktree of the control plane's own
+/// clone (`<WH_STATE>/checks/<docket>`), check out `head`, run `checks::run`
+/// behind `checks::walled`, and remove the scratch worktree. Writes witnessed
+/// `check` entries that `passed_at` reads.
+pub async fn repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) -> Result<Vec<Value>> {
+    let head = GitOid::parse(head).map_err(|e| anyhow!("invalid head for repeat: {e}"))?;
+    let cfg = crate::build::config(shared)?;
+    let repo = {
+        let core = shared.lock();
+        core.store
+            .conn()
+            .query_row("SELECT repo FROM exec_lineages WHERE lineage = ?1", [lineage], |r| r.get::<_, String>(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("no lineage {lineage}"))?
+    };
+    let r = cfg.repos.get(&repo).ok_or_else(|| anyhow!("{repo} isn't configured in build.lua"))?;
+    repeat_with(shared, docket, lineage, &head, &r.checkout, &r.checks, &cfg.path_dirs, &crate::paths::state_dir()).await
+}
+
+/// Testable core of [`repeat`], taking the control plane's clone, check specs,
+/// PATH directories and state directory explicitly.
+#[allow(clippy::too_many_arguments)]
+pub async fn repeat_with(
+    shared: &Shared,
+    docket: &str,
+    lineage: &str,
+    head: &GitOid,
+    clone: &Path,
+    specs: &[CheckSpec],
+    path_dirs: &[String],
+    state_dir: &Path,
+) -> Result<Vec<Value>> {
+    if !safe_path_component(docket) {
+        bail!("invalid docket name for checks worktree: {docket:?}");
+    }
+    if specs.is_empty() {
+        bail!("no checks configured to repeat for {docket}");
+    }
+    if !clone.is_dir() {
+        bail!("the control plane's clone at {} doesn't exist", clone.display());
+    }
+    let (vb, why, reported_passed) = {
+        let core = shared.lock();
+        let vb = load_verified_bundle(&core, docket, lineage, head)?;
+        let entries: Vec<Entry> = core.store.entries(docket)?.iter().filter_map(|s| s.entry().ok()).collect();
+        let reports = latest_reports(&entries, head.as_str());
+        let mut passed = BTreeMap::new();
+        let mut reporter: Option<String> = None;
+        for (name, data) in &reports {
+            let label = data["reported_by"]["label"].as_str().unwrap_or("worker").to_string();
+            reporter = Some(label.clone());
+            if data["ok"] == true {
+                passed.insert(name.clone(), label);
+            }
+        }
+        let why = match reporter {
+            Some(label) => format!("repeat of {label}'s report"),
+            None => "repeat".into(),
+        };
+        (vb, why, passed)
+    };
+
+    let run = run_name(docket);
+    {
+        let mut going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if going.contains_key(docket) {
+            bail!("checks are already running for {docket}");
+        }
+        going.insert(docket.to_string(), run.clone());
+    }
+    let _running = RunningGuard(docket.to_string());
+
+    let checks_root = state_dir.join("checks");
+    std::fs::create_dir_all(&checks_root).with_context(|| format!("making {}", checks_root.display()))?;
+    let wt = checks_root.join(docket);
+    let refname = format!("refs/wh/checks/{docket}");
+    let src_ref = vb
+        .bundle
+        .refs
+        .iter()
+        .find_map(|(r, oid)| (oid == head).then(|| r.clone()))
+        .or_else(|| vb.bundle.refs.keys().next().cloned())
+        .ok_or_else(|| anyhow!("the verified bundle for {lineage} has no refs"))?;
+
+    let lock = repeat_clone_lock(clone);
+    let mut wt_guard = RepeatScratchGuard(Some(wt.clone()));
+    {
+        let _held = lock.lock().await;
+        let bundle_file = checks_root.join(format!(".bundle-{docket}-{}.bundle", crate::control::store::new_id().hex()));
+        std::fs::write(&bundle_file, &vb.bytes).with_context(|| format!("writing {}", bundle_file.display()))?;
+        let bundle_s = bundle_file.to_string_lossy().into_owned();
+        let refspec = format!("+{src_ref}:{refname}");
+        let fetch_res = git(clone, &["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle_s, &refspec]).await;
+        let _ = std::fs::remove_file(&bundle_file);
+        fetch_res.with_context(|| format!("fetching verified bundle for {lineage}"))?;
+
+        let commit_spec = format!("{}^{{commit}}", head.as_str());
+        git(clone, &["cat-file", "-e", &commit_spec]).await.with_context(|| format!("commit {head} not in verified bundle for {lineage}"))?;
+
+        if std::fs::symlink_metadata(&wt).is_ok() {
+            cleanup_repeat_worktree(clone, &wt, &refname).await;
+            // Re-fetch ref isn't needed for detached checkout of `head`, which is already in the object store.
+        }
+        let wt_s = wt.to_string_lossy().into_owned();
+        let add_res = git(
+            clone,
+            &[
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "worktree.useRelativePaths=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "advice.detachedHead=false",
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &wt_s,
+                head.as_str(),
+            ],
+        )
+        .await;
+        if let Err(e) = add_res {
+            cleanup_repeat_worktree(clone, &wt, &refname).await;
+            wt_guard.disarm();
+            return Err(e).context("creating repeat scratch worktree");
+        }
+        let got_head = git(&wt, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
+        if got_head.as_deref().ok() != Some(head.as_str()) {
+            cleanup_repeat_worktree(clone, &wt, &refname).await;
+            wt_guard.disarm();
+            bail!("repeat scratch worktree checked out {:?}, expected {head}", got_head);
+        }
+    }
+
+    let target = Target { repo: vb.repo, dir: wt.clone(), base: vb.base, specs: specs.to_vec(), path: path_dirs.to_vec() };
+    let out = run_inner(shared, docket, &target, &run, &why, Some(&reported_passed)).await;
+
+    {
+        let _held = lock.lock().await;
+        cleanup_repeat_worktree(clone, &wt, &refname).await;
+        wt_guard.disarm();
+    }
+
+    shared.lock().build.check_now.notify_one();
+    out
+}
+
+/// Start [`repeat`] in the background; returns the run name if started, or the
+/// name of an already-running check for `docket`.
+#[allow(dead_code)] // M4-E calls it to trigger background repeats from Build's loop.
+pub fn spawn_repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) -> String {
+    {
+        let going = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = going.get(docket) {
+            return r.clone();
+        }
+    }
+    let (s, d, l, h) = (shared.clone(), docket.to_string(), lineage.to_string(), head.to_string());
+    let run = run_name(docket);
+    let r = run.clone();
+    tokio::spawn(async move {
+        if let Err(e) = repeat(&s, &d, &l, &h).await {
+            say!("checks: repeat {d} ({l}): {e:#}");
+            let mut core = s.lock();
+            let _ = core.append(&d, "observed", &Who::Hub, Some(format!("The repeated checks didn't run: {e:#}")), json!({ "what": "check-error", "run": r }));
+            core.build.check_now.notify_one();
+        }
+    });
+    run
+}
+
 pub fn running(docket: &str) -> bool {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(docket)
 }
@@ -284,7 +634,19 @@ pub fn running(docket: &str) -> bool {
 /// here: a gate waits for a trusted runner (M4).
 pub fn latest(entries: &[Entry]) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    for e in entries.iter().filter(|e| e.kind == "check" && e.data.get("reported_by").is_none()) {
+    for e in entries.iter().filter(|e| e.kind == "check" && e.data.get("reported_by").is_none_or(Value::is_null)) {
+        if let Some(n) = e.data["name"].as_str() {
+            out.insert(n.to_string(), e.data.clone());
+        }
+    }
+    out
+}
+
+/// Each check's latest worker-reported `check-report` entry at `head`, by name.
+/// Reports are `said`, never witnessed, and never open a gate (`passed_at`).
+pub fn latest_reports(entries: &[Entry], head: &str) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.kind == "observed" && e.data["what"] == "check-report" && e.data["head"] == head) {
         if let Some(n) = e.data["name"].as_str() {
             out.insert(n.to_string(), e.data.clone());
         }
@@ -309,7 +671,7 @@ pub fn passed_at(specs: &[CheckSpec], entries: &[Entry], head: &str) -> std::res
 
 /// The witnessed entries of one run: never a reported one (M2-C r1, S1).
 pub fn of_run<'a>(entries: &'a [Entry], run: &str) -> Vec<&'a Entry> {
-    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run && e.data.get("reported_by").is_none()).collect()
+    entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run && e.data.get("reported_by").is_none_or(Value::is_null)).collect()
 }
 
 /// The last lines of a check's output, for a prompt or a gate.
@@ -374,5 +736,35 @@ mod tests {
         assert_eq!(exit, None);
         assert!(String::from_utf8_lossy(&out).contains("timed out"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_def_digests_match_m4_checks_fixture() {
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/m4/checks.json")).unwrap();
+        let f: Value = serde_json::from_str(&raw).unwrap();
+        let checks = f["command"]["body"]["body"]["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 2);
+        for c in checks {
+            let name = c["name"].as_str().unwrap();
+            let run = c["run"].as_str().unwrap();
+            let timeout_s = c["timeout_s"].as_u64().unwrap() as u32;
+            let required = c["required"].as_bool().unwrap();
+            let want = c["digest"].as_str().unwrap();
+            let def = check_def(&CheckSpec { name: name.into(), run: run.into(), required, timeout: u64::from(timeout_s) });
+            assert_eq!(def.digest.as_str(), want, "digest mismatch for {name}");
+            assert_eq!(def_digest(name, run, timeout_s).as_str(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_walled_caps_output_to_tail_limit() {
+        let dir = std::env::temp_dir().join(format!("wh-check-cap-{}", crate::control::store::new_id().hex()));
+        let _gone = crate::hub::TestDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exit, out, _) = run_walled("printf 'HEAD_MARKER'; printf '%04096d' 0; printf 'TAIL_MARKER'", 30, &dir, &[], 64).await;
+        assert_eq!(exit, Some(0));
+        assert_eq!(out.len(), 64);
+        assert!(String::from_utf8_lossy(&out).ends_with("TAIL_MARKER"));
+        assert!(!String::from_utf8_lossy(&out).contains("HEAD_MARKER"));
     }
 }
