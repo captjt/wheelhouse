@@ -473,6 +473,7 @@ fn reset_failed_lookup(id: EffectId) {
 
 type MonoSendMap = Mutex<HashMap<(ControlId, EffectId, String), u64>>;
 type MonoRestoreMap = Mutex<HashMap<(ControlId, String), u64>>;
+type MonoAbsentMap = Mutex<HashMap<(ControlId, EffectId, String), u64>>;
 
 fn mono_send_times() -> &'static MonoSendMap {
     static M: OnceLock<MonoSendMap> = OnceLock::new();
@@ -484,6 +485,11 @@ fn mono_restore_times() -> &'static MonoRestoreMap {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn mono_absent_times() -> &'static MonoAbsentMap {
+    static A: OnceLock<MonoAbsentMap> = OnceLock::new();
+    A.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn record_mono_send(control_id: ControlId, effect_id: EffectId, sent_at: &str, mono_ms: u64) {
     mono_send_times().lock().unwrap_or_else(|e| e.into_inner()).insert((control_id, effect_id, sent_at.to_string()), mono_ms);
 }
@@ -492,9 +498,21 @@ fn record_mono_restore(control_id: ControlId, restored_at: &str, mono_ms: u64) {
     mono_restore_times().lock().unwrap_or_else(|e| e.into_inner()).insert((control_id, restored_at.to_string()), mono_ms);
 }
 
+fn record_mono_absent(control_id: ControlId, effect_id: EffectId, absent_at: &str, mono_ms: u64) {
+    mono_absent_times().lock().unwrap_or_else(|e| e.into_inner()).insert((control_id, effect_id, absent_at.to_string()), mono_ms);
+}
+
+fn lookup_mono_restore(control_id: ControlId, restored_at: &str) -> Option<u64> {
+    mono_restore_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, restored_at.to_string())).copied()
+}
+
+fn lookup_mono_absent(control_id: ControlId, effect_id: EffectId, absent_at: &str) -> Option<u64> {
+    mono_absent_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, effect_id, absent_at.to_string())).copied()
+}
+
 fn lookup_mono_start(control_id: ControlId, effect_id: EffectId, eff_sent_at: &str) -> Option<u64> {
     let send_m = mono_send_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, effect_id, eff_sent_at.to_string())).copied();
-    let rest_m = mono_restore_times().lock().unwrap_or_else(|e| e.into_inner()).get(&(control_id, eff_sent_at.to_string())).copied();
+    let rest_m = lookup_mono_restore(control_id, eff_sent_at);
     match (send_m, rest_m) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
@@ -984,19 +1002,28 @@ impl Publisher {
         }
     }
 
-    /// Compute the effective `sent_at` for absence proof (§25.5, r4-B1):
+    /// Compute the effective `sent_at` for absence proof (§25.5, r4-B1, r5-S1):
     /// `max(row.sent_at, exec.publisher_restored_at)` whenever `restored_at` is
-    /// within `ABSENCE_AFTER_MS + ABSENCE_GAP_MS` of `started_at` (or of a
-    /// recorded `absent_at` taken inside that restore window).
-    fn effective_sent_at(&self, row: &EffectRow, started_at: &str) -> Result<Option<String>> {
+    /// within `ABSENCE_AFTER_MS + ABSENCE_GAP_MS` of the preflight. Inside one
+    /// boot (when a monotonic timestamp is recorded for `restored_at`), window
+    /// membership uses the monotonic clock so a forward wall-clock step cannot
+    /// drop a re-proposed row out of the window (r5-S1).
+    fn effective_sent_at(&self, row: &EffectRow, started_at: &str, mono_now: u64) -> Result<Option<String>> {
         let restored_at = {
             let core = self.shared.lock();
             core.store.meta_get(META_PUBLISHER_RESTORED_AT)?
         };
-        let window_ms = (ABSENCE_AFTER_MS + ABSENCE_GAP_MS) as i64;
+        let window_u64 = ABSENCE_AFTER_MS + ABSENCE_GAP_MS;
+        let window_ms = window_u64 as i64;
         let active_restored = restored_at.filter(|r| {
-            let within_now = lookup::diff_ms(r, started_at).is_none_or(|d| d <= window_ms);
-            let within_absent = row.absent_at.as_deref().is_some_and(|a| lookup::diff_ms(r, a).is_none_or(|d| d <= window_ms));
+            let within_now = match lookup_mono_restore(self.control_id, r) {
+                Some(mono_r) => mono_now.saturating_sub(mono_r) <= window_u64,
+                None => lookup::diff_ms(r, started_at).is_none_or(|d| d <= window_ms),
+            };
+            let within_absent = row.absent_at.as_deref().is_some_and(|a| match (lookup_mono_restore(self.control_id, r), lookup_mono_absent(self.control_id, row.effect_id, a)) {
+                (Some(mono_r), Some(mono_a)) => mono_a.saturating_sub(mono_r) <= window_u64,
+                _ => lookup::diff_ms(r, a).is_none_or(|d| d <= window_ms),
+            });
             within_now || within_absent
         });
         Ok(match (row.sent_at.as_deref(), active_restored.as_deref()) {
@@ -1027,6 +1054,18 @@ impl Publisher {
         ABSENCE_AFTER_MS.checked_sub(elapsed).filter(|&r| r > 0)
     }
 
+    /// Remaining monotonic wait (ms) for the 60 s gap (`ABSENCE_GAP_MS`) between two
+    /// `Absent` reads inside this process boot (r5-S1).
+    fn mono_gap_remaining_ms(&self, row: &EffectRow, mono_now: u64) -> Option<u64> {
+        if !lookup::needs_two_reads(row.kind) {
+            return None;
+        }
+        let abs = row.absent_at.as_deref()?;
+        let mono_abs = lookup_mono_absent(self.control_id, row.effect_id, abs)?;
+        let elapsed = mono_now.saturating_sub(mono_abs);
+        ABSENCE_GAP_MS.checked_sub(elapsed).filter(|&r| r > 0)
+    }
+
     /// Process one `Unknown` effect's lookup (E9 / E10 / E10p / E11 / `absent_at` / `absence_proved_at`).
     async fn process_unknown(&self, row: EffectRow) -> Result<bool> {
         if !self.is_current_gen_now()? {
@@ -1037,7 +1076,7 @@ impl Publisher {
             let core = self.shared.lock();
             (core.clock.wall(), core.clock.mono_ms())
         };
-        let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
+        let eff_sent_at = self.effective_sent_at(&row, &started_at, mono_started)?;
         // Whenever `effective_sent_at` is set (after E5, after E13 restore, or inside the
         // post-restore window, r1-S10, r2-N-B1, r4-B1) and kind != ReviewersRequest, defer
         // the lookup until `effective_sent_at + 2 min` on BOTH wall clock and in-boot monotonic clock.
@@ -1109,6 +1148,11 @@ impl Publisher {
                 reset_failed_lookup(row.effect_id);
                 clear_alerts(self.control_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
+                if let Some(rem) = self.mono_gap_remaining_ms(&row, mono_started) {
+                    let next = lookup::add_ms(&now, rem);
+                    let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
+                    return Ok(false);
+                }
                 match lookup::evaluate_absence(row.kind, eff_sent_at.as_deref(), row.absent_at.as_deref(), &started_at) {
                     lookup::AbsenceVerdict::InvalidTimestamp(why) => {
                         let n = bump_failed_lookup(row.effect_id);
@@ -1124,6 +1168,7 @@ impl Publisher {
                     lookup::AbsenceVerdict::RecordFirstAbsent { absent_at, next_at } => {
                         // Every write of `absent_at` raises `revision` (r1-S4) and is fenced (r2-S-1).
                         if self.record_first_absent_fenced(&stamp, &absent_at, &next_at, &now)? {
+                            record_mono_absent(self.control_id, row.effect_id, &absent_at, mono_started);
                             effects::notify(row.effect_id);
                             return Ok(true);
                         }
@@ -1175,7 +1220,7 @@ impl Publisher {
             let core = self.shared.lock();
             (core.clock.wall(), core.clock.mono_ms())
         };
-        let eff_sent_at = self.effective_sent_at(&row, &started_at)?;
+        let eff_sent_at = self.effective_sent_at(&row, &started_at, mono_started)?;
         let payload = {
             let core = self.shared.lock();
             effects::payload_of(core.store.conn(), &row.payload)?
@@ -1226,7 +1271,7 @@ impl Publisher {
             Lookup::Absent => {
                 reset_failed_lookup(row.effect_id);
                 effects::record_lookup(row.effect_id, started_at.clone(), "absent", None);
-                if let Some(rem) = self.mono_wait_remaining_ms(&row, eff_sent_at.as_deref(), mono_started) {
+                if let Some(rem) = self.mono_wait_remaining_ms(&row, eff_sent_at.as_deref(), mono_started).or_else(|| self.mono_gap_remaining_ms(&row, mono_started)) {
                     let next = lookup::add_ms(&now, rem);
                     let _ = self.update_next_at_fenced(&stamp, &next, None, &now)?;
                     return Ok(false);
@@ -1245,6 +1290,7 @@ impl Publisher {
                     }
                     lookup::AbsenceVerdict::RecordFirstAbsent { absent_at, next_at } => {
                         if self.record_first_absent_fenced(&stamp, &absent_at, &next_at, &now)? {
+                            record_mono_absent(self.control_id, row.effect_id, &absent_at, mono_started);
                             effects::notify(row.effect_id);
                             return Ok(true);
                         }
@@ -1920,13 +1966,15 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     let prev_authority: Option<u64> =
         tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_AUTHORITY], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok());
 
+    let authority_at: Option<String> = tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_AUTHORITY_AT], |r| r.get::<_, String>(0)).optional()?;
     let has_non_terminal: bool =
         tx.conn().query_row("SELECT EXISTS(SELECT 1 FROM exec_effects WHERE state IN ('proposed', 'authorized', 'sending', 'unknown'))", [], |r| r.get(0))?;
     // E13 triggers when `exec.authority` differs from `exec.publisher_authority`, OR when
-    // `exec.publisher_authority` is missing while any non-terminal row exists (r4-B1b).
+    // `exec.publisher_authority` is missing and either `exec.authority > 1` (pre-M4-upgrade
+    // backup restored, r5-S2) or any non-terminal row exists (r4-B1b).
     let is_restore = match prev_authority {
         Some(prev) => prev != authority,
-        None => has_non_terminal,
+        None => authority > 1 || has_non_terminal,
     };
 
     let mut moved = Vec::new();
@@ -1936,6 +1984,11 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
         // the restored ledger) also require the full 2 min + two-read proof (r4-B1).
         tx.conn().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![META_PUBLISHER_RESTORED_AT, at])?;
 
+        // Rows created strictly after the last `exec.authority` bump were proposed after the
+        // restore and are not marked `restored` by E13 (r5-N1), though they still observe
+        // `exec.publisher_restored_at` on preflight.
+        let created_after_bump = |created_at: &str| authority_at.as_deref().is_some_and(|bump| created_at > bump);
+
         // E13 (M4r1-B1, r1-S10, r2-N-B1):
         // - Authorized and Sending rows move to Unknown (`restored`) with sent_at = boot time
         //   and absent_at / absence_proved_at cleared.
@@ -1943,6 +1996,9 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
         //   clear absent_at and absence_proved_at so no restored row carries an old absence proof.
         let rows = effects::list_where(tx.conn(), "WHERE state IN ('authorized', 'sending') ORDER BY created_at, effect_id", &[])?;
         for row in rows {
+            if created_after_bump(&row.created_at) {
+                continue;
+            }
             effects::step(Some(row.state), EffectOn::Restored, EffectActor::Control, &EffectFacts::default()).map_err(|e| anyhow!("E13 refused: {e}"))?;
             tx.conn().execute(
                 "UPDATE exec_effects SET state = 'unknown', reason = 'restored', sent_at = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
@@ -1963,6 +2019,9 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
             &[&at],
         )?;
         for row in reset_rows {
+            if created_after_bump(&row.created_at) {
+                continue;
+            }
             tx.conn().execute(
                 "UPDATE exec_effects SET sent_at = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
                 params![row.effect_id.hex(), at],

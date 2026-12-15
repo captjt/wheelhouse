@@ -4405,3 +4405,223 @@ async fn r5_b2_n2_publisher_gh_config_dir_and_every_call_socket_check() {
     assert!(fail_cred.check_gh_socket().await.is_err(), "N2: non-zero exit from gh config get must fail closed");
     assert!(fail_cred.api("GET", "user", None).await.is_err(), "N2: api call must fail closed when socket check exits non-zero");
 }
+
+// ---- Regression test (r5-S1, probe5_a): inside one boot, restore-window membership AND
+// the 60 s gap between the two Absent reads both use the monotonic clock, so a forward
+// wall-clock step cannot drop a re-proposed row out of the restore window or collapse the 60 s gap.
+#[tokio::test]
+async fn r5_s1_monotonic_restore_window_and_60s_gap_defeat_wall_steps() {
+    use std::sync::atomic::AtomicU64;
+
+    struct StepClock {
+        wall_ms: AtomicU64,
+        mono_ms: AtomicU64,
+    }
+    impl StepClock {
+        fn at(start: &str) -> Arc<Self> {
+            let ms = (crate::time::parse(start).unwrap().unix_timestamp_nanos() / 1_000_000) as u64;
+            Arc::new(Self { wall_ms: AtomicU64::new(ms), mono_ms: AtomicU64::new(0) })
+        }
+        fn both(&self, d: u64) {
+            self.wall_ms.fetch_add(d, Ordering::SeqCst);
+            self.mono_ms.fetch_add(d, Ordering::SeqCst);
+        }
+        fn wall_only(&self, d: u64) {
+            self.wall_ms.fetch_add(d, Ordering::SeqCst);
+        }
+    }
+    impl crate::clock::Clock for StepClock {
+        fn mono_ms(&self) -> u64 {
+            self.mono_ms.load(Ordering::SeqCst)
+        }
+        fn wall(&self) -> String {
+            crate::time::from_unix_ms(self.wall_ms.load(Ordering::SeqCst) as i64).unwrap()
+        }
+    }
+
+    let start = "2026-12-13T12:00:00.000Z";
+    let start_s = crate::time::parse(start).unwrap().unix_timestamp() as f64;
+    let w = TestWorld::new("r5-s1", start);
+    let c = StepClock::at(start);
+    w.shared.lock().clock = c.clone();
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. probe5_a: E13 restore, then wall jumps +4 min (mono unchanged), then row re-proposed 10 s later.
+    let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    c.both(600_000);
+    let op = "build:D-40:a1:answers:v1";
+    let true_now = || start_s + c.mono_ms() as f64 / 1000.0;
+    std::fs::write(w.gh_dir.join("now"), format!("{}", true_now())).unwrap();
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{ "repo": "acme/api", "number": 61, "id": 606, "body": format!("Answers.\n\n{}", effect_marker(op)),
+            "user": {"login": "you"}, "html_url": "x", "created_ts": true_now() - 30.0 }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+
+    c.wall_only(240_000); // forward wall-clock step of +4 min (mono unchanged!)
+    c.both(10_000);
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    std::fs::write(w.gh_dir.join("now"), format!("{}", true_now())).unwrap();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "wall step must not drop re-proposed row out of monotonic restore window");
+
+    // 2. Monotonic 60 s gap floor between two Absent reads inside one boot:
+    //    Advance both clocks by 110 s (total mono 120 s since restore, comment lag increased to 600 s so still Absent).
+    std::fs::write(w.gh_dir.join("list-lag-s"), "600").unwrap();
+    c.both(110_000);
+    std::fs::write(w.gh_dir.join("now"), format!("{}", true_now())).unwrap();
+    p.tick().await.unwrap();
+    let r1 = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert!(r1.absent_at.is_some(), "first Absent should be recorded at mono +120 s");
+    assert_eq!(w.writes_of("comment"), 0);
+
+    // Jump wall clock forward by +2 min WITHOUT advancing monotonic clock: must NOT collapse the 60 s gap!
+    c.wall_only(120_000);
+    std::fs::write(w.gh_dir.join("now"), format!("{}", true_now())).unwrap();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "wall step must not shorten monotonic 60 s gap between two Absent reads");
+
+    // Advance monotonic clock by 60 s (with lag cleared so second read finds it -> E5c Confirmed, 0 writes).
+    std::fs::remove_file(w.gh_dir.join("list-lag-s")).unwrap();
+    c.both(60_000);
+    std::fs::write(w.gh_dir.join("now"), format!("{}", true_now())).unwrap();
+    p.tick().await.unwrap();
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Confirmed);
+    assert_eq!(w.writes_of("comment"), 0);
+}
+
+// ---- Regression test (r5-S2, probe5_b & r5-N1):
+// 1. Pre-publisher backup with exec.authority > 1 and NO live rows still triggers E13 and
+//    sets exec.publisher_restored_at so a re-proposed row cannot duplicate on one lagging read.
+// 2. A row whose created_at is after exec.authority_at is not marked `restored` by E13 (N1).
+#[tokio::test]
+async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row() {
+    let w = TestWorld::new("r5-s2", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+    w.clock.advance(600_000);
+    let op = "build:D-40:a1:answers:v1";
+    w.sync_fake_gh_now();
+    let now_s = std::fs::read_to_string(w.gh_dir.join("now")).unwrap().trim().parse::<f64>().unwrap();
+    std::fs::write(
+        w.gh_dir.join("issue_comments.json"),
+        json!([{ "repo": "acme/api", "number": 61, "id": 606, "body": format!("Answers.\n\n{}", effect_marker(op)),
+            "user": {"login": "you"}, "html_url": "x", "created_ts": now_s - 30.0 }])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(w.gh_dir.join("list-lag-s"), "150").unwrap();
+
+    // Pre-publisher backup: exec.publisher_authority is None, ZERO live rows, exec.authority = 2.
+    assert!(w.shared.lock().store.meta_get(META_PUBLISHER_AUTHORITY).unwrap().is_none());
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    assert!(w.shared.lock().store.meta_get(META_PUBLISHER_RESTORED_AT).unwrap().is_some(), "authority > 1 with missing publisher_authority must set restored_at");
+
+    w.clock.advance(10_000);
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Answers.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "probe5_b: re-proposed row must not duplicate on lagging read");
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Authorized);
+
+    // N1: a row created strictly after `exec.authority_at` is NOT marked `restored` by E13 on boot.
+    let w2 = TestWorld::new("r5-n1", "2026-12-13T12:00:00.000Z");
+    w2.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    w2.shared.lock().store.meta_set(cs::META_AUTHORITY_AT, "2026-12-13T12:00:00.000Z").unwrap();
+    w2.clock.advance(5_000); // created_at = 12:00:05.000Z > authority_at
+    let op_fresh = "build:D-40:a1:fresh:v1";
+    let fresh_id = {
+        let mut core = w2.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op_fresh.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Fresh.\n\n{}", effect_marker(op_fresh)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+    let _p2 = w2.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    let fresh_row = effects::get(w2.shared.lock().store.conn(), fresh_id).unwrap().unwrap();
+    assert_eq!(fresh_row.state, EffectState::Authorized, "N1: row created after exec.authority_at must stay Authorized (not restored)");
+    assert_ne!(fresh_row.reason, Some(ReasonCode::Restored));
+}
