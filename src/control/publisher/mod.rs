@@ -987,7 +987,7 @@ impl Publisher {
         let sent = eff_sent_at?;
         let mono_start = lookup_mono_start(self.control_id, row.effect_id, sent)?;
         let elapsed = mono_now.saturating_sub(mono_start);
-        (elapsed < ABSENCE_AFTER_MS).then_some(ABSENCE_AFTER_MS - elapsed)
+        ABSENCE_AFTER_MS.checked_sub(elapsed).filter(|&r| r > 0)
     }
 
     /// Process one `Unknown` effect's lookup (E9 / E10 / E10p / E11 / `absent_at` / `absence_proved_at`).
