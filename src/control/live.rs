@@ -149,14 +149,10 @@ pub struct View {
     /// The worker that holds this binding (for clearing on revoke or complete inventory).
     #[serde(skip)]
     worker_id: Option<WorkerId>,
-    /// The run's prompt (or a delivered message's text), until the agent's
-    /// prompt hook reports it: already noted on the record, so not noted twice.
+    /// The run's prompt, until the agent's first prompt hook reports it:
+    /// already noted on the record by A11, so not noted twice.
     #[serde(skip)]
     pending_prompt: Option<String>,
-    /// A delivered message's text that `UserPromptSubmit` already noted before
-    /// `Delivered` arrived, so `bindings::delivered` skips a duplicate note.
-    #[serde(skip)]
-    hook_noted: Option<String>,
 }
 
 impl View {
@@ -254,27 +250,6 @@ impl Bindings {
             }
         });
         dockets
-    }
-
-    /// Remember a prompt text already written to the record for `binding`, so a
-    /// subsequent `UserPromptSubmit` hook does not write a duplicate note.
-    pub fn set_pending_prompt(&self, a: &Agent, text: String) {
-        self.update(a, |v| {
-            v.pending_prompt = Some(text);
-        });
-    }
-
-    /// Check and clear whether `UserPromptSubmit` already noted `text` on the
-    /// record before `Delivered` arrived.
-    pub fn take_hook_noted(&self, b: BindingId, text: &str) -> bool {
-        self.with(|m| {
-            let Some(v) = m.get_mut(&b) else { return false };
-            let hit = v.hook_noted.as_deref().is_some_and(|x| crate::agents::holds(x, text) || x.trim() == text.trim());
-            if hit {
-                v.hook_noted = None;
-            }
-            hit
-        })
     }
 
     /// Update views from `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`),
@@ -442,11 +417,11 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             let entry = if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
                 put(tx, s, &agent, "note", &Who::Hub, Some(prompt.to_string()), json!({ "via": "message", "block": block }))?
             } else {
-                let from_wh = matches_delivery(tx.conn(), agent.binding, agent.generation, prompt)?;
-                let from = if from_wh { json!("wheelhouse") } else { Value::Null };
-                if from_wh {
-                    live.update(&agent, |v| v.hook_noted = Some(prompt.to_string()));
+                let matched = match_delivery(tx.conn(), agent.binding, agent.generation, prompt)?;
+                if matched == DeliveryMatch::AlreadyNoted {
+                    return Ok(first);
                 }
+                let from = if matched == DeliveryMatch::NoteAsWheelhouse { json!("wheelhouse") } else { Value::Null };
                 let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": from }))?;
                 let untitled = tx.state(&agent.docket)?.is_some_and(|st| st.title_source == "pane");
                 if untitled && let Some(title) = crate::agents::title_from(prompt) {
@@ -486,17 +461,48 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
     }
 }
 
-/// Whether `prompt` matches a Wheelhouse delivery queued or delivered for
-/// this binding (so a `UserPromptSubmit` hook that arrives ahead of
-/// `Delivered` marks it `from: "wheelhouse"` and deduplicates it).
-fn matches_delivery(c: &Connection, b: BindingId, generation: u32, prompt: &str) -> Result<bool> {
-    let d_msg = crate::execution::ids::Digest::of(format!("message\n{prompt}").as_bytes());
-    let d_ins = crate::execution::ids::Digest::of(format!("instruction\n{prompt}").as_bytes());
-    Ok(c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM exec_deliveries WHERE binding_id = ?1 AND generation = ?2 AND kind IN ('message', 'instruction') AND state IN ('queued', 'delivered') AND (text_digest = ?3 OR text_digest = ?4))",
-        params![b.hex(), generation, d_msg.as_str(), d_ins.as_str()],
-        |r| r.get(0),
-    )?)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryMatch {
+    None,
+    NoteAsWheelhouse,
+    AlreadyNoted,
+}
+
+/// Match `prompt` against a recent Wheelhouse delivery for this binding
+/// (r1-N1, r1-N2): trims both ends, uses one digest, bounds matches to the
+/// delivery's time window, and updates `exec_deliveries.noted` inside the
+/// transaction so both arrival orders note it once and survive rollbacks.
+fn match_delivery(c: &Connection, b: BindingId, generation: u32, prompt: &str) -> Result<DeliveryMatch> {
+    let want = super::bindings::normalized_prompt_digest(prompt);
+    let now = time::OffsetDateTime::now_utc();
+    let window = super::bindings::DELIVERY_MATCH_WINDOW_SECS;
+    let mut st = c.prepare(
+        "SELECT delivery_id, text, noted, state, created_at, updated_at FROM exec_deliveries
+         WHERE binding_id = ?1 AND generation = ?2 AND kind IN ('message', 'instruction')
+           AND state IN ('queued', 'delivered') AND COALESCE(noted, '') NOT IN ('hook', 'both')
+         ORDER BY created_at ASC",
+    )?;
+    type Candidate = (String, Option<String>, Option<String>, String, String, String);
+    let rows: Vec<Candidate> =
+        st.query_map(params![b.hex(), generation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (delivery_id, text, noted, state, created_at, updated_at) in rows {
+        let ref_at = if state == "delivered" { &updated_at } else { &created_at };
+        let within = crate::time::parse(ref_at).is_some_and(|t| (now - t).whole_seconds().abs() <= window);
+        if !within {
+            continue;
+        }
+        let Some(text) = text else { continue };
+        if super::bindings::normalized_prompt_digest(&text) != want {
+            continue;
+        }
+        if noted.as_deref() == Some("delivered") {
+            c.execute("UPDATE exec_deliveries SET noted = 'both' WHERE delivery_id = ?1", [&delivery_id])?;
+            return Ok(DeliveryMatch::AlreadyNoted);
+        }
+        c.execute("UPDATE exec_deliveries SET noted = 'hook' WHERE delivery_id = ?1", [&delivery_id])?;
+        return Ok(DeliveryMatch::NoteAsWheelhouse);
+    }
+    Ok(DeliveryMatch::None)
 }
 
 /// The claim of the agent's first session, as `agent_tx::claim_in` writes

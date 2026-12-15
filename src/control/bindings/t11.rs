@@ -574,3 +574,133 @@ async fn r1_s4_n6_blocked_without_answerable_prompt_reaches_inbox_without_action
     })
     .await;
 }
+
+/// r1-S3 (Probe 3): a confirmed remote answer via `/api/v1/bindings/{b}/answer`
+/// fills `body` and `data["record"]` from `control::live` when the digest
+/// matches, and always writes `data["prompt"]` with the prompt digest.
+#[tokio::test]
+async fn r1_s3_approval_entry_names_prompt_record_words_and_digest() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-s3").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    pane(&b, &block, blocked("perm-5", "2099-12-13T10:00:05Z", "Bash: rm -rf build", "claude-code"), None).await;
+    b.until("prompt shows", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| x["kind"] == "prompt" && x["actions"] == json!(["approve", "deny"]))
+    })
+    .await;
+
+    let d5 = digest("perm-5", "2099-12-13T10:00:05Z", "Bash: rm -rf build");
+    let (s, ans) = owner(&a.shared, "POST", &format!("/api/v1/bindings/{}/answer", bound.binding_id), Some(ask(DeliveryId(cs::new_id()), 1, &d5, "approve"))).await;
+    assert_eq!((s, ans["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{ans}");
+
+    let es: Vec<_> = crate::worker::remote::tests::entries(&a, &docket).into_iter().filter(|e| e.kind == "approval").collect();
+    assert_eq!(es.len(), 1, "one approval entry");
+    assert_eq!(es[0].body.as_deref(), Some("Bash: rm -rf build"), "approval body names prompt words: {:?}", es[0]);
+    assert_eq!(es[0].data["record"], "perm-5", "approval data names prompt record: {}", es[0].data);
+    assert_eq!(es[0].data["prompt"], d5.as_str(), "approval data always carries prompt digest: {}", es[0].data);
+
+    // Even when control::live does not hold the prompt at answer time, data["prompt"] still carries the digest.
+    pane(&b, &block, blocked("perm-6", "2099-12-13T10:00:06Z", "Bash: cargo test", "claude-code"), None).await;
+    a.shared.lock().live.forget(bound.binding_id);
+    let d6 = digest("perm-6", "2099-12-13T10:00:06Z", "Bash: cargo test");
+    let (s, ans) = owner(&a.shared, "POST", &format!("/api/v1/bindings/{}/answer", bound.binding_id), Some(ask(DeliveryId(cs::new_id()), 1, &d6, "deny"))).await;
+    assert_eq!((s, ans["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{ans}");
+    let es: Vec<_> = crate::worker::remote::tests::entries(&a, &docket).into_iter().filter(|e| e.kind == "approval").collect();
+    assert_eq!(es.len(), 2);
+    assert_eq!(es[1].data["prompt"], d6.as_str(), "digest always present even without live view: {}", es[1].data);
+}
+
+/// r1-N1 & r1-N2: delivered text lives on `exec_deliveries` so a rolled-back
+/// batch or restart never drops Line 3's note; `matches_delivery` trims both
+/// ends with one digest and bounds matches to the delivery's time window.
+#[tokio::test]
+async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_window() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("r1-n1n2").await;
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+    pane(&b, &block, json!([{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2099-12-13T10:00:00Z" }]), Some(READY)).await;
+
+    let notes = |text: &str| {
+        let core = a.shared.lock();
+        core.store
+            .entries(&docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref() == Some(text))
+            .collect::<Vec<_>>()
+    };
+
+    // 1. N1: a rolled-back batch calling `delivered()` must not consume delivery text.
+    let d1 = DeliveryId(cs::new_id());
+    {
+        let mut core = a.shared.lock();
+        let req = DeliveryRequest { delivery_id: d1, generation: bound.generation, kind: DeliveryKind::Message, text: "  Run unit tests  ".into(), wait_ms: 0 };
+        deliver_in(&mut core, bound.binding_id, &req).unwrap();
+        let live_b = core.live.clone();
+        let rolled = core.commit::<()>(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            delivered(tx, s, &live_b, pin.worker, d1, &DeliveryDisposition::Delivered { started: true })?;
+            anyhow::bail!("simulated rollback")
+        });
+        assert!(rolled.is_err());
+        // Retry commits cleanly and writes the note (trimmed).
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| delivered(tx, s, &live_b, pin.worker, d1, &DeliveryDisposition::Delivered { started: true })).unwrap();
+    }
+    let found1 = notes("Run unit tests");
+    assert_eq!(found1.len(), 1, "note survives rollback and trims both ends: {found1:?}");
+    assert_eq!(found1[0].data["from"], "wheelhouse");
+
+    // 2. N2: UserPromptSubmit after Delivered with trimmed text deduplicates (no second note).
+    {
+        let mut core = a.shared.lock();
+        let live_b = core.live.clone();
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            crate::control::live::hook(tx, s, &live_b, bound.attempt_ref(), "UserPromptSubmit", Some("sess-1"), &json!({ "prompt": "Run unit tests" }))
+        })
+        .unwrap();
+    }
+    assert_eq!(notes("Run unit tests").len(), 1, "trimmed hook after Delivered does not duplicate");
+
+    // 3. N2 reverse order: leading+trailing whitespace queued, UserPromptSubmit arrives first, then Delivered -> one note, from wheelhouse.
+    let d2 = DeliveryId(cs::new_id());
+    {
+        let mut core = a.shared.lock();
+        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: "  Build release  ".into(), wait_ms: 0 };
+        deliver_in(&mut core, bound.binding_id, &req).unwrap();
+        let live_b = core.live.clone();
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            crate::control::live::hook(tx, s, &live_b, bound.attempt_ref(), "UserPromptSubmit", Some("sess-1"), &json!({ "prompt": "Build release" }))?;
+            delivered(tx, s, &live_b, pin.worker, d2, &DeliveryDisposition::Delivered { started: true })
+        })
+        .unwrap();
+    }
+    let found2 = notes("Build release");
+    assert_eq!(found2.len(), 1, "reverse order with leading spaces deduplicates: {found2:?}");
+    assert_eq!(found2[0].data["from"], "wheelhouse");
+
+    // 4. N2 time bound: an old delivered message outside the window does not claim a later typed prompt.
+    let d3 = DeliveryId(cs::new_id());
+    {
+        let mut core = a.shared.lock();
+        let req = DeliveryRequest { delivery_id: d3, generation: bound.generation, kind: DeliveryKind::Message, text: "status".into(), wait_ms: 0 };
+        deliver_in(&mut core, bound.binding_id, &req).unwrap();
+        let live_b = core.live.clone();
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| delivered(tx, s, &live_b, pin.worker, d3, &DeliveryDisposition::Delivered { started: true })).unwrap();
+        // Age the delivery row far past the match window (without any hook ever firing for it).
+        core.store
+            .conn()
+            .execute("UPDATE exec_deliveries SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z' WHERE delivery_id = ?1", [d3.hex()])
+            .unwrap();
+        // A human now types "status" into the pane -> must NOT be deduplicated or labeled from wheelhouse.
+        core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            crate::control::live::hook(tx, s, &live_b, bound.attempt_ref(), "UserPromptSubmit", Some("sess-1"), &json!({ "prompt": "status" }))
+        })
+        .unwrap();
+    }
+    let found3 = notes("status");
+    assert_eq!(found3.len(), 2, "later typed prompt matching old delivery is noted on its own: {found3:?}");
+    assert_eq!(found3[0].data["from"], "wheelhouse");
+    assert!(found3[1].data["from"].is_null(), "later typed prompt is not labeled wheelhouse: {}", found3[1].data);
+}
