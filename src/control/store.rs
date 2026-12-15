@@ -644,12 +644,18 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
 
 // ---- M4's tables, columns, triggers and engine backfill (§25.7, §26.10, §21.7) ----
 
-/// Columns M4 adds to §5.2's tables (§26.10, M4r1-S15, r2-N4).
+/// Columns M4 adds to §5.2's tables (§26.10, M4r1-S15, r2-N4, V19).
 pub const M4_COLUMNS: &[(&str, &str)] = &[
     // A controller's `finish` (§26.2, M4r1-S15).
     ("exec_runs", "finish_requested_at TEXT"),
     // The lineage's sequence when this writer attempt took A5; NULL for every other attempt (r2-N4).
     ("exec_attempts", "lineage_seq INTEGER"),
+    // V19: the worker's last negotiated feature set, JSON array of strings.
+    ("exec_workers", "features TEXT"),
+    // V19: set when Register rewrites a pending row in place as a no-op ReleaseOffer.
+    ("exec_outbox", "superseded TEXT"),
+    // V19: original WireCommand JSON before Register rewrote `body`, for producers to re-queue.
+    ("exec_outbox", "superseded_body TEXT"),
 ];
 
 /// M4's tables and indexes (§25.7, §26.10), each made only if it isn't there.
@@ -2025,9 +2031,86 @@ pub fn worker_principal(w: WorkerId) -> String {
     format!("worker:{w}")
 }
 
+/// Reason written into `exec_outbox.superseded` when Register rewrites a pending
+/// command whose required feature is no longer negotiated (V19).
+pub const SUPERSEDED_FEATURE: &str = "feature";
+
+/// Typed refusal from [`outbox_push`] (V19). Implements `std::error::Error` so
+/// `?` into `anyhow::Result` keeps working for callers that do not branch on it.
+#[derive(Debug)]
+pub enum OutboxError {
+    /// The principal's negotiated features do not include the feature this
+    /// command requires (§28.1, V19, r1-S3).
+    UnsupportedFeature { principal: String, feature: &'static str },
+    /// Underlying database or serialization error.
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for OutboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutboxError::UnsupportedFeature { principal, feature } => write!(f, "{principal} did not negotiate feature {feature}"),
+            OutboxError::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for OutboxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OutboxError::UnsupportedFeature { .. } => None,
+            OutboxError::Db(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for OutboxError {
+    fn from(e: rusqlite::Error) -> Self {
+        OutboxError::Db(e.into())
+    }
+}
+
+impl From<serde_json::Error> for OutboxError {
+    fn from(e: serde_json::Error) -> Self {
+        OutboxError::Db(e.into())
+    }
+}
+
+impl From<anyhow::Error> for OutboxError {
+    fn from(e: anyhow::Error) -> Self {
+        OutboxError::Db(e)
+    }
+}
+
+/// The negotiated features stored for `principal` (V19, r1-S3).
+/// For `worker:<id>`, reads `exec_workers.features` when set by Register, else
+/// intersects `exec_workers.capabilities.features` with `feature_minor <= minor`.
+pub fn principal_features(c: &Connection, principal: &str) -> Result<std::collections::BTreeSet<String>> {
+    let Some(wid) = principal.strip_prefix("worker:") else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let row: Option<(Option<String>, Option<String>, i64)> =
+        c.query_row("SELECT features, capabilities, minor FROM exec_workers WHERE worker_id = ?1", [wid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((features_json, caps_json, minor)) = row else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    if let Some(json) = features_json {
+        return Ok(serde_json::from_str(&json).unwrap_or_default());
+    }
+    let minor = u16::try_from(minor.max(0)).unwrap_or(0);
+    let Some(caps_str) = caps_json else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let Ok(caps) = serde_json::from_str::<crate::execution::worker::Capabilities>(&caps_str) else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    Ok(caps.features.into_iter().filter(|f| crate::execution::wire::feature_minor(f) <= minor).collect())
+}
+
 /// Queue a command for a worker or provider, kept until acknowledged: the
-/// principal's next `cmd_seq`, a new command ID. The `WireCommand` is what
-/// the row keeps.
+/// principal's next `cmd_seq`, a new command ID. Refuses with
+/// [`OutboxError::UnsupportedFeature`] when the command requires a minor-1
+/// feature the principal's negotiated features do not include (V19, r1-S3).
 pub fn outbox_push(
     c: &Connection,
     principal: &str,
@@ -2036,7 +2119,13 @@ pub fn outbox_push(
     expected_revision: Option<u64>,
     body: crate::execution::wire::Command,
     at: &str,
-) -> Result<crate::execution::wire::WireCommand> {
+) -> std::result::Result<crate::execution::wire::WireCommand, OutboxError> {
+    if let Some(feature) = body.feature() {
+        let negotiated = principal_features(c, principal)?;
+        if !negotiated.contains(feature) {
+            return Err(OutboxError::UnsupportedFeature { principal: principal.to_string(), feature });
+        }
+    }
     let seq: u64 = c.query_row("SELECT COALESCE(MAX(cmd_seq), 0) + 1 FROM exec_outbox WHERE principal = ?1", [principal], |r| r.get::<_, i64>(0))? as u64;
     let cmd = crate::execution::wire::WireCommand { cmd_seq: seq, command: crate::execution::ids::CommandId(new_id()), lane, attempt, expected_revision, body };
     c.execute(
@@ -2044,6 +2133,96 @@ pub fn outbox_push(
         params![principal, seq as i64, cmd.command.hex(), word(&lane), attempt.map(|a| a.run.hex()), attempt.map(|a| a.n), serde_json::to_string(&cmd)?, at],
     )?;
     Ok(cmd)
+}
+
+/// A pending outbox command that Register rewrote in place as a minor-0 no-op
+/// `ReleaseOffer` because the worker's features no longer covered it (V19).
+#[derive(Clone, Debug)]
+pub struct SupersededCommand {
+    pub principal: String,
+    pub cmd_seq: u64,
+    pub command: crate::execution::ids::CommandId,
+    pub reason: String,
+    pub original: crate::execution::wire::WireCommand,
+    pub created_at: String,
+}
+
+/// V19: rewrite every pending command for `principal` whose required feature is
+/// not in `features` in place as the minor-0 no-op `ReleaseOffer {offer: nil,
+/// attempt}` (V16), preserving `cmd_seq`, `command_id`, and `state = 'pending'`
+/// so `ack_commands` advances without a hole. Records `superseded = 'feature'`
+/// and the original `WireCommand` JSON so producers can re-queue once the
+/// feature returns.
+pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &std::collections::BTreeSet<String>) -> Result<Vec<SupersededCommand>> {
+    let mut st = c.prepare("SELECT cmd_seq, body, created_at FROM exec_outbox WHERE principal = ?1 AND state = 'pending' ORDER BY cmd_seq")?;
+    let rows: Vec<(i64, String, String)> = st.query_map([principal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (seq, body_json, created_at) in rows {
+        let orig: crate::execution::wire::WireCommand = serde_json::from_str(&body_json)?;
+        let Some(feat) = orig.body.feature() else { continue };
+        if features.contains(feat) {
+            continue;
+        }
+        let attempt = orig
+            .attempt
+            .or_else(|| match &orig.body {
+                crate::execution::wire::Command::Prepare(p) => Some(p.attempt),
+                crate::execution::wire::Command::Refresh(r) => Some(r.attempt),
+                crate::execution::wire::Command::Finish(f) => Some(f.attempt),
+                _ => None,
+            })
+            .unwrap_or(AttemptRef { run: RunId(Id128::from_bytes([0; 16])), n: 0 });
+        let noop = crate::execution::wire::WireCommand {
+            cmd_seq: orig.cmd_seq,
+            command: orig.command,
+            lane: orig.lane,
+            attempt: orig.attempt,
+            expected_revision: orig.expected_revision,
+            body: crate::execution::wire::Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer: OfferId(Id128::from_bytes([0; 16])), attempt }),
+        };
+        c.execute(
+            "UPDATE exec_outbox SET body = ?3, superseded = ?4, superseded_body = ?5 WHERE principal = ?1 AND cmd_seq = ?2",
+            params![principal, seq, serde_json::to_string(&noop)?, SUPERSEDED_FEATURE, body_json],
+        )?;
+        out.push(SupersededCommand {
+            principal: principal.to_string(),
+            cmd_seq: seq as u64,
+            command: orig.command,
+            reason: SUPERSEDED_FEATURE.to_string(),
+            original: orig,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Query commands for `principal` that Register superseded with `reason` (V19),
+/// ordered by `cmd_seq`, so a producer can re-queue them once the feature returns.
+pub fn outbox_superseded(c: &Connection, principal: &str, reason: &str) -> Result<Vec<SupersededCommand>> {
+    let mut st = c.prepare(
+        "SELECT cmd_seq, command_id, superseded, superseded_body, created_at
+         FROM exec_outbox
+         WHERE principal = ?1 AND superseded = ?2 AND superseded_body IS NOT NULL
+         ORDER BY cmd_seq",
+    )?;
+    let rows: Vec<(i64, String, String, String, String)> =
+        st.query_map(params![principal, reason], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (seq, cmd_id, rsn, body_json, created_at) in rows {
+        let command = crate::execution::ids::CommandId::parse(&cmd_id).map_err(|e| anyhow!("{cmd_id:?}: {e}"))?;
+        let original: crate::execution::wire::WireCommand = serde_json::from_str(&body_json)?;
+        out.push(SupersededCommand { principal: principal.to_string(), cmd_seq: seq as u64, command, reason: rsn, original, created_at });
+    }
+    Ok(out)
+}
+
+/// Clear the `superseded` marker on an outbox row once its producer has handled
+/// or re-queued the command (V19).
+pub fn clear_superseded_outbox(c: &Connection, principal: &str, cmd_seq: u64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE exec_outbox SET superseded = NULL, superseded_body = NULL WHERE principal = ?1 AND cmd_seq = ?2 AND superseded IS NOT NULL",
+        params![principal, cmd_seq as i64],
+    )? == 1)
 }
 
 /// The worker journaled every command through `through` (§5.4 #5,

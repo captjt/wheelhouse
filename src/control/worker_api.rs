@@ -918,11 +918,13 @@ impl LinkSource for Links {
 pub const STOPPED_EVERY: Duration = Duration::from_secs(10);
 
 /// What a worker's link view counts, read under the lock at its Register:
-/// its commands not acknowledged, and its streams a conflict stopped.
+/// its commands not acknowledged (only those the worker's negotiated features
+/// cover, V19), and its streams a conflict stopped.
 fn link_counts(c: &rusqlite::Connection, w: WorkerId) -> Result<(u32, u32)> {
     let principal = cs::worker_principal(w);
-    let pending: i64 = c.query_row("SELECT COUNT(*) FROM exec_outbox WHERE principal = ?1 AND state = 'pending'", [&principal], |r| r.get(0))?;
-    Ok((pending.clamp(0, u32::MAX as i64) as u32, stopped_streams(c, w)?))
+    let features = cs::principal_features(c, &principal)?;
+    let pending = cs::outbox_pending(c, &principal)?.into_iter().filter(|cmd| cmd.body.feature().is_none_or(|f| features.contains(f))).count();
+    Ok((pending.min(u32::MAX as usize) as u32, stopped_streams(c, w)?))
 }
 
 /// The streams a conflict stopped on `w`: their markers in `exec_events`
@@ -1182,12 +1184,13 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if enrollment != i64::from(who.enrollment) {
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
-        // Its observation is current from its Register on, and its minor
-        // the negotiated one (§18.12): each written only when it changes.
+        // Its observation is current from its Register on, and its minor and
+        // negotiated features (§18.12, V19): each written only when it changes.
+        let features_json = serde_json::to_string(&features)?;
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
-               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8 WHERE worker_id = ?1",
-            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor)],
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9 WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
         // One driver per Rex (I06): a Rex another live worker drives is a
@@ -1238,6 +1241,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let quarantined = duplicate || state == "quarantined";
         cs::ack_commands(c, &cs::worker_principal(w), r.cursors.commands_acked)?;
+        // V19: rewrite any pending command whose feature is no longer
+        // negotiated in place as a minor-0 no-op ReleaseOffer so cmd_seq never
+        // leaves an unackable hole.
+        cs::supersede_unsupported_outbox(c, &cs::worker_principal(w), &features)?;
         let mut acks = Vec::new();
         for sc in &r.cursors.written {
             let committed: Option<i64> =
@@ -1567,10 +1574,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let (commands, gone, revoked) = {
             let core = shared.lock();
             let c = core.store.conn();
-            let raw_pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
-            let pending_count = raw_pending.len().min(u32::MAX as usize) as u32;
-            // §28.1: a minor-0 session is never sent a minor-1 command.
-            let pending: Vec<WireCommand> = raw_pending.into_iter().filter(|cmd| cmd.body.min_minor() <= h.minor).collect();
+            // V19: exchange never filters exec_outbox; feature gating happens at
+            // outbox_push and via Register's in-place ReleaseOffer rewrite.
+            let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+            let pending_count = pending.len().min(u32::MAX as usize) as u32;
             let st: Option<(Option<String>, String, String)> = c
                 .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
                 .optional()

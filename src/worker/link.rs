@@ -231,10 +231,16 @@ impl Worker {
         })
     }
 
+    /// Whether `control`'s last `Welcome` negotiated `feature` (§28.1, r1-S3).
+    pub fn control_supports(&self, control: ControlId, feature: &str) -> bool {
+        self.mem(|m| m.features.get(&control).is_some_and(|f| f.contains(feature)))
+    }
+
     /// Act on Welcome's verdicts (§10.4): `Void` releases a reservation the
     /// control plane no longer holds; `Stop` stops it as a Cancel would;
     /// `Inspect` reconciles it; `Continue` goes on.
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
+        self.mem(|m| m.features.insert(control, w.features.clone()));
         self.journal(|j| j.ack(control, &w.acks))?;
         for v in &w.resume {
             match v.verdict {
@@ -323,6 +329,9 @@ impl Worker {
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
+            // r1-S3: send a minor-1 event only to a control plane whose
+            // negotiated features include it.
+            let events = filter_events_by_features(events, &welcome.features);
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
@@ -454,6 +463,26 @@ impl Worker {
         v["capacity"] = serde_json::Value::Null;
         v.to_string()
     }
+}
+
+/// Drop any minor-1 event whose required feature is not in `features`
+/// (§28.1, r1-S3). Stops the event's stream at the first unsupported event so
+/// no later event on that stream is sent across a hole.
+pub fn filter_events_by_features(events: Vec<crate::execution::wire::WireEvent>, features: &std::collections::BTreeSet<String>) -> Vec<crate::execution::wire::WireEvent> {
+    let mut stopped: Vec<crate::execution::wire::Stream> = Vec::new();
+    let mut out = Vec::with_capacity(events.len());
+    for e in events {
+        if stopped.contains(&e.stream) {
+            continue;
+        }
+        let unsupported = serde_json::from_str::<crate::execution::wire::EventBody>(&e.bytes).ok().and_then(|b| b.feature()).is_some_and(|f| !features.contains(f));
+        if unsupported {
+            stopped.push(e.stream);
+            continue;
+        }
+        out.push(e);
+    }
+    out
 }
 
 /// Events to §10.8's limits: at most `max_events`, each at most
@@ -629,5 +658,55 @@ mod caps_tests {
         let unmade = tmp.join("state");
         refresh_disk(unmade.clone()).await;
         assert!(disk_free_mb(&unmade) > 0);
+    }
+
+    /// §28.1, r1-S3: minor-1 events are sent only to a control plane whose
+    /// negotiated features include `EventBody::feature()`, stopping a stream at
+    /// an unsupported event so no hole is sent across it.
+    #[test]
+    fn minor_1_events_are_gated_by_negotiated_features() {
+        use crate::execution::ids::{AttemptRef, Digest, EventId, GitOid, RunId};
+        use crate::execution::wire::{EventBody, Lane, Stream, WireEvent};
+        use crate::worker::journal::random_id;
+        let mk = |stream: Stream, seq: u64, body: &EventBody| {
+            let bytes = serde_json::to_string(body).unwrap();
+            let digest = Digest::of(bytes.as_bytes());
+            WireEvent { stream, seq, event: EventId(random_id()), lane: Lane::Run, digest, bytes }
+        };
+        let a = AttemptRef { run: RunId(random_id()), n: 1 };
+        let s_a = Stream::Attempt { attempt: a };
+        let b_res = EventBody::ResultReady { name: "draft".into(), version: 1, marker: "READY".into(), files: vec![], bundle: None };
+        let b_fin = EventBody::Finishing;
+        let b_chk = EventBody::ChecksReported {
+            lineage: "build:D-40".into(),
+            generation: 1,
+            head: GitOid::parse("1111111111111111111111111111111111111111").unwrap(),
+            dirty: false,
+            reports: vec![],
+            refused: None,
+        };
+        let b_prep = EventBody::Prepared { cwd: "/tmp".into(), head: None, tree: Some(Digest::of(b"tree")) };
+        let events = vec![
+            mk(s_a.clone(), 1, &b_res),
+            mk(s_a.clone(), 2, &b_fin),
+            mk(Stream::Principal, 1, &b_chk),
+            mk(Stream::Attempt { attempt: AttemptRef { run: RunId(random_id()), n: 1 } }, 1, &b_prep),
+        ];
+
+        // Minor-0 control plane (only activation.exec_gate): every minor-1 event is held back,
+        // and seq 2 on stream `a` is held back too so seq 2 is never sent across a hole.
+        let m0: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string()].into();
+        assert!(filter_events_by_features(events.clone(), &m0).is_empty());
+
+        // Control plane with `results.v1` only: stream `a` (seq 1 + seq 2) goes through,
+        // while `ChecksReported` (`checks.v1`) and `Prepared { tree: Some(..) }` (`checkpoints.v1`) stay held.
+        let only_results: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string(), "results.v1".to_string()].into();
+        let kept = filter_events_by_features(events.clone(), &only_results);
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[0].seq, kept[1].seq), (1, 2));
+
+        // Control plane with all three features: every event goes through.
+        let all: std::collections::BTreeSet<String> = ["results.v1", "checks.v1", "checkpoints.v1"].into_iter().map(str::to_string).collect();
+        assert_eq!(filter_events_by_features(events, &all).len(), 4);
     }
 }

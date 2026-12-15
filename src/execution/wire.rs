@@ -308,14 +308,23 @@ pub enum Command {
 }
 
 impl Command {
-    /// The minimum negotiated protocol minor a worker session must speak to
-    /// receive this command (§28.1): minor-0 peers never see minor-1 commands.
-    pub fn min_minor(&self) -> u16 {
+    /// The protocol minor 1 feature a peer must have negotiated to receive
+    /// this command (§28.1, V19, r1-S3); none for minor-0 commands.
+    pub fn feature(&self) -> Option<&'static str> {
         match self {
-            Command::Refresh(_) | Command::RunChecks(_) | Command::ReleaseLineage(_) | Command::Finish(_) => 1,
-            Command::Prepare(p) if p.checkpoint.is_some() => 1,
-            _ => 0,
+            Command::Refresh(_) => Some("refresh.v1"),
+            Command::RunChecks(_) => Some("checks.v1"),
+            Command::ReleaseLineage(_) => Some("lineages.v1"),
+            Command::Finish(_) => Some("finish.v1"),
+            Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
+            _ => None,
         }
+    }
+
+    /// The minimum negotiated protocol minor a worker session must speak to
+    /// receive this command (§28.1).
+    pub fn min_minor(&self) -> u16 {
+        self.feature().map_or(0, feature_minor)
     }
 }
 
@@ -646,6 +655,21 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<ReasonCode>,
     },
+}
+
+impl EventBody {
+    /// The protocol minor 1 feature a control plane must have negotiated before
+    /// the worker sends this event (§28.1, r1-S3); none for minor-0 events.
+    pub fn feature(&self) -> Option<&'static str> {
+        match self {
+            EventBody::ResultReady { .. } => Some("results.v1"),
+            EventBody::CheckpointReady { .. } => Some("checkpoints.v1"),
+            EventBody::Prepared { tree: Some(_), .. } => Some("checkpoints.v1"),
+            EventBody::Refreshed { .. } => Some("refresh.v1"),
+            EventBody::ChecksReported { .. } => Some("checks.v1"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

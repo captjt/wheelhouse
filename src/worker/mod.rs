@@ -185,6 +185,8 @@ struct Memory {
     remote_gone: HashMap<(BindingId, u32), Instant>,
     /// Remote launches whose cancel closes their pane, not proven closed yet.
     remote_close: std::collections::HashSet<(BindingId, u32)>,
+    /// Negotiated protocol features per control plane from the last Welcome (§28.1, r1-S3).
+    features: HashMap<ControlId, std::collections::BTreeSet<String>>,
     draining: bool,
     revoked: bool,
 }

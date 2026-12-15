@@ -5596,7 +5596,12 @@ In M1 and M2, Review and Build open their panes themselves (`review::panes::open
 
 - **Placement.** Review and Build configs gain `placement` (`auto` by default; `pool:<name>`, or `pin:<label>`) and `requires`, per repo (`[repos.<owner/name>]`), so a repo whose tests need `xcode` says so once. Priority `normal`.
 - **Policy.** As M1's (`PolicyInput`, §7.1): `launch: Argv(…)` from `agentcli::reviewer` or Build's `wall::argv`, `deliver_after_ready: true` (the prompt goes through `then_deliver`, §8.5, never `panes::deliver`), the same session labels and pane labels.
-- **Features.** Each of these roles needs protocol minor 1's features (§28.1): `inputs.v1`, `results.v1`, and for Build `checkpoints.v1` and `checks.v1`. A worker without them isn't eligible (§18.3 row 6, `missing_feature`).
+- **Features (r1-S3).** Each of these roles needs protocol minor 1's features (§28.1) for every command and event it uses:
+  - every Review and Build role needs `inputs.v1`, `results.v1` and `finish.v1` (§26.3, §26.6, §27.3);
+  - Review's roles also need `refresh.v1` (§26.8: live reviewers receive `Refresh` on mid-round head moves);
+  - Build roles on a writable lineage (planner, builder and address round) also need `checkpoints.v1`, `lineages.v1` and `checks.v1` (§26.5, §26.7);
+  - Build's isolated checker and pre-review reviewers need `inputs.v1`, `results.v1` and `finish.v1`.
+  A worker without any required feature isn't eligible (§18.3 row 6, `missing_feature`).
 - **Supersede.** A controller ends its own run by `cancel` (A20, Controller) or replaces it with `RunRequest.supersede` (the same instance, §5.4 #1): a new round's reviewers, Review's checker-only refresh, Build's address round.
 - **Finish (M4r1-S15).** Controllers end interactive roles themselves (agents don't exit on their own), so a cancel would leave a reviewer with its draft `canceled`. `dispatch::finish(shared, by: Controller, run)` ends a run whose required results are all admitted (else 409 `invalid_state`), **without changing `desired`**: for an embedded attempt the control plane closes its pane after the commit and the tracker's release ends it (A19t); for a remote one it queues `Finish {attempt, generation}` (§28.1), the worker closes the pane and reports `Ended` (A19). Either way §27.3's rule makes it `completed`. `exec_runs.finish_requested_at` records the ask (a run change, so a revision).
 
@@ -5939,7 +5944,7 @@ An **uncounted** requeue passes whatever the count, and doesn't increment `exec_
 
 ### 28.1 Protocol minor 1 (M4)
 
-`PROTOCOL_MINOR` becomes 1. Everything in minor 1 travels only to a worker whose session negotiated it (§10.4), and only for a role that needs its feature (§18.3 row 6). A deckhand or `wh` worker at minor 0 keeps working for everything M1 to M3 send.
+`PROTOCOL_MINOR` becomes 1. Everything in minor 1 is gated by negotiated feature (`Command::feature()`, `EventBody::feature()`, r1-S3), never by minor alone, and only for a role that needs its feature (§18.3 row 6). Under **V19**, `outbox_push` queues a command only when the principal's negotiated features include it (typed refusal `OutboxError::UnsupportedFeature`), `Register` rewrites any pending row whose feature is no longer negotiated in place as a minor-0 no-op `ReleaseOffer` (keeping `cmd_seq`, `command_id` and `state = 'pending'`, V16, marked `superseded = 'feature'` so producers can re-queue when the feature returns), and `exchange` never filters `exec_outbox`. A worker sends a minor-1 event only to a control plane whose `Welcome.features` include it. A deckhand or `wh` worker at minor 0 keeps working for everything M1 to M3 send.
 
 | Feature | Adds |
 | --- | --- |
@@ -6284,6 +6289,7 @@ Decided in round 1 (X1 to X26), each marked **[decided here]** in its section; i
 | X73 | Row 0 doesn't apply to a pinned run, or to a sole candidate (§18.3). | r2-N6 (the verifier's S3 note). |
 | X74 | `exec_runs.queue_stage`; `execution.admission`'s JSON; `exec_worker_keys` is Local; `WorkerView.capacity` is an `Option`, from a `LinkSource` accessor (§18.12, §18.13, §23.2). | r2-A2 to A5. |
 | V18 | A3w withdraws an `Offered` attempt early when its `exec_outbox` Offer row is still `pending` and no new Register or Exchange request has arrived from its worker since the row was queued (or boot) for `execution.offer_unacked_after` (default 10 s, monotonic hub clock); replying to an already-held exchange refreshes row 2's staleness clock only and doesn't count as an arrival. A worker that loses an offer to V18 is marked `offer_silent` in row 2 until its next request arrival (another dark worker that hasn't been offered anything yet can still receive one until its own withdrawal or staleness); pins still wait (§18.3, §18.8, §18.13, §27.1, X8). | M3-Q P03 probes: an `auto` run offered to a newly silent worker (including one that went dark mid long-poll) before the 30 s staleness sweep otherwise waited 150 s; V18 bounds each dark-worker hop to ~10 s + one pass with V16 in-place `ReleaseOffer` and `Void` safety (including across hub restarts while workers back off). |
+| V19 | Commands and events are gated by negotiated feature (`Command::feature()`, `EventBody::feature()`), never by filtering in `exchange` (r1-B1, r1-S3): `outbox_push` queues a command only when the principal's negotiated features include it (typed refusal `OutboxError::UnsupportedFeature`); when a worker re-registers with features that no longer cover a pending row, `Register` rewrites that row in place as the minor-0 no-op `ReleaseOffer {offer: nil, attempt}`, keeping `cmd_seq`, `command_id` and `state = 'pending'` (V16), and marks `superseded = 'feature'` (keeping the original command body for producers via `outbox_superseded`); `exchange` never filters; workers send minor-1 events only when the control plane's `Welcome.features` include them (§28.1). | M4-A r1 probe P4: filtering a minor-1 command out of `exchange` while keeping it pending in `exec_outbox` left a `cmd_seq` hole that `commands_acked` could never cross, resending every later command forever. |
 
 ### Decided by Jordan
 

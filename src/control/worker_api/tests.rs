@@ -227,14 +227,20 @@ async fn negotiation_takes_the_overlap_and_an_incompatible_version_is_400() {
 /// §28.1, §29.4: a minor-0 worker is never sent a minor-1 command during
 /// exchange, while minor-0 commands still travel; once it registers at minor 1,
 /// the minor-1 command travels. A minor-0 worker is ineligible for roles that
-/// require a minor-1 feature (`missing_feature`).
+/// §28.1, V19, r1-S3, §29.4: `outbox_push` gates commands by negotiated feature
+/// (refusing unsupported ones with `OutboxError::UnsupportedFeature`), Register
+/// rewrites pending unsupported commands in place as minor-0 no-op
+/// `ReleaseOffer` rows so `ack_commands` never stalls on a hole (P4), `exchange`
+/// never filters, and a minor-0 worker is ineligible for roles requiring minor-1
+/// features (`missing_feature`).
 #[tokio::test]
 async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_roles() {
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
     let boot = BootId(cs::new_id());
+    let principal = cs::worker_principal(c.worker);
 
-    // Register at minor 0.
+    // 1. Register at minor 0.
     let mut r = c.register_body(boot, "host-mbp");
     r.minor_min = 0;
     r.minor_max = 0;
@@ -245,31 +251,26 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(w0.header.minor, 0);
 
-    // Queue a minor-1 command (ReleaseLineage) and a minor-0 command (Inspect).
+    // V19 + r1-S3: outbox_push refuses ReleaseLineage for a worker without `lineages.v1`.
     let at = crate::time::now_ms();
     {
         let core = shared.lock();
         let conn = core.store.conn();
-        cs::outbox_push(
-            conn,
-            &cs::worker_principal(c.worker),
-            Lane::Control,
-            None,
-            None,
-            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
-            &at,
-        )
-        .unwrap();
-        cs::outbox_push(conn, &cs::worker_principal(c.worker), Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+        let err = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap_err();
+        assert!(matches!(err, cs::OutboxError::UnsupportedFeature { feature: "lineages.v1", .. }), "expected UnsupportedFeature, got {err:?}");
+        // Minor-0 Inspect queues cleanly as seq 1.
+        let c1 = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+        assert_eq!(c1.cmd_seq, 1);
     }
 
-    // Exchange on minor 0: only Inspect arrives, never ReleaseLineage.
+    // Exchange on minor 0: Inspect (seq 1) arrives and is acked on the next exchange.
     let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp0: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(resp0.commands.len(), 1);
-    assert!(matches!(resp0.commands[0].body, Command::Inspect(_)), "minor-0 peer gets only minor-0 commands: {:?}", resp0.commands);
+    assert!(matches!(resp0.commands[0].body, Command::Inspect(_)));
 
     // Scheduler eligibility check: a role needing `inputs.v1` rejects the minor-0 worker with `missing_feature`.
     let spec: crate::execution::spec::RunSpec = serde_json::from_value(serde_json::json!({
@@ -330,22 +331,106 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     assert_eq!(planned.waits.len(), 1);
     assert_eq!(planned.waits[0].code, ReasonCode::MissingFeature);
 
-    // Re-register at minor 1 with the minor-1 features: now ReleaseLineage arrives on exchange.
+    // 2. r1-S3: register at minor 1 with `inputs.v1` only (NO `lineages.v1`):
+    // `ReleaseLineage` is still refused because gating is by feature, not minor.
     r.minor_min = 0;
     r.minor_max = 1;
+    r.cursors.commands_acked = 1;
+    caps.features.insert("inputs.v1".into());
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let w1_partial: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w1_partial.header.minor, 1);
+    assert!(!w1_partial.features.contains("lineages.v1"));
+    {
+        let core = shared.lock();
+        let err = cs::outbox_push(
+            core.store.conn(),
+            &principal,
+            Lane::Control,
+            None,
+            None,
+            Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }),
+            &at,
+        )
+        .unwrap_err();
+        assert!(matches!(err, cs::OutboxError::UnsupportedFeature { feature: "lineages.v1", .. }));
+    }
+
+    // 3. Register at minor 1 with all minor-1 features: ReleaseLineage (seq 2) and Inspect (seq 3) queue.
     for f in wire::MINOR_1_FEATURES {
         caps.features.insert(f.into());
     }
-    r.capabilities = Some(caps);
+    r.capabilities = Some(caps.clone());
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let w1: Welcome = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(w1.header.minor, 1);
-    let ex1 = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
-    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex1).unwrap())).await;
+    let rel_cmd = {
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let rel = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::ReleaseLineage(wire::ReleaseLineage { lineage: "build:D-40".into(), generation: 1 }), &at)
+            .unwrap();
+        let ins = cs::outbox_push(conn, &principal, Lane::Control, None, None, Command::Inspect(wire::Inspect { attempt: None }), &at).unwrap();
+        assert_eq!((rel.cmd_seq, ins.cmd_seq), (2, 3));
+        rel
+    };
+
+    // 4. V19 + P4: before acking seq 2 or 3, the worker rolls back to minor 0 and re-registers.
+    // Register rewrites seq 2 in place as minor-0 ReleaseOffer (same cmd_seq and command_id, still pending),
+    // marks it superseded = "feature" with original body queryable, and exchange sends BOTH seq 2 and seq 3.
+    r.minor_max = 0;
+    caps.features = ["activation.exec_gate".to_string()].into();
+    r.capabilities = Some(caps.clone());
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
-    let resp1: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
-    assert!(resp1.commands.iter().any(|cmd| matches!(cmd.body, Command::ReleaseLineage(_))), "minor-1 peer gets minor-1 commands: {:?}", resp1.commands);
+    let w_back: Welcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(w_back.header.minor, 0);
+
+    // Producer helper sees the superseded ReleaseLineage.
+    {
+        let core = shared.lock();
+        let sup = cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap();
+        assert_eq!(sup.len(), 1);
+        assert_eq!((sup[0].cmd_seq, sup[0].command), (2, rel_cmd.command));
+        assert!(matches!(sup[0].original.body, Command::ReleaseLineage(ref x) if x.lineage == "build:D-40" && x.generation == 1));
+    }
+
+    // Exchange on minor 0 delivers both seq 2 (ReleaseOffer no-op) and seq 3 (Inspect) with no hole.
+    let ex_back = ExchangeRequest { header: w_back.header.clone(), ack_commands: 1, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_back).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp_back: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp_back.commands.len(), 2);
+    assert_eq!((resp_back.commands[0].cmd_seq, resp_back.commands[0].command), (2, rel_cmd.command));
+    assert!(matches!(resp_back.commands[0].body, Command::ReleaseOffer(_)));
+    assert_eq!(resp_back.commands[1].cmd_seq, 3);
+    assert!(matches!(resp_back.commands[1].body, Command::Inspect(_)));
+
+    // P4 proof: a worker journal applying seq 1, 2 (rewritten ReleaseOffer), 3 advances ack_commands to 3 (no hole!).
+    let jdir = crate::worker::journal::temp_dir("v19-p4");
+    let (mut j, _) = crate::worker::journal::Journal::open(&jdir.0).unwrap();
+    j.tx(|t| {
+        t.put_command(w_back.header.control, &resp0.commands[0], "accepted")?;
+        t.put_command(w_back.header.control, &resp_back.commands[0], "accepted")?;
+        t.put_command(w_back.header.control, &resp_back.commands[1], "accepted")
+    })
+    .unwrap();
+    assert_eq!(j.commands_acked(w_back.header.control).unwrap(), 3, "V19: worker acks past rewritten row and later commands");
+
+    // Exchange with ack_commands = 3 clears exec_outbox pending rows.
+    let ex_ack = ExchangeRequest { header: w_back.header.clone(), ack_commands: 3, events: vec![], inventory: None, wait_ms: 0 };
+    let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_ack).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp_ack: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(resp_ack.commands.is_empty());
+    {
+        let core = shared.lock();
+        assert!(cs::outbox_pending(core.store.conn(), &principal).unwrap().is_empty());
+        assert!(cs::clear_superseded_outbox(core.store.conn(), &principal, 2).unwrap());
+        assert!(cs::outbox_superseded(core.store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
+    }
 }
 
 /// §10.2 (S4): Welcome is signed over its lines and every exchange reply
