@@ -37,7 +37,6 @@ use crate::execution::codes::ReasonCode;
 use crate::execution::effect::{ABSENCE_AFTER_MS, ABSENCE_GAP_MS, EffectKind, EffectState, Lookup, MAX_SENDS, Payload, PrRef, ProviderReceipt};
 use crate::execution::ids::{ControlId, EffectId, GitOid};
 use crate::hub::{Shared, Who};
-use crate::review::github;
 use crate::settings::registry;
 
 /// Meta key storing the publisher's monotonically increasing generation (§25.6).
@@ -115,6 +114,11 @@ pub trait Credential: Send + Sync {
     fn git_env(&self) -> push::GitEnv {
         push::GitEnv::default()
     }
+
+    /// Pre-send V21 check: verify `gh config get http_unix_socket` is empty before any send.
+    fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Parse `gh api --include` stdout (status line, headers, blank line, body).
@@ -150,10 +154,11 @@ pub fn parse_http_include(raw: &str) -> std::result::Result<HttpResponse, String
     }
 }
 
-/// Production [`Credential`] backed by Jordan's `gh` login (`review::github::gh_bin`).
+/// Production [`Credential`] backed by Jordan's `gh` login (V21: fixed absolute path,
+/// cleared `GH_*` and proxy env, and pre-send `http_unix_socket` check).
 #[derive(Default)]
 pub struct GhCredential {
-    /// Optional binary override (defaults to `github::gh_bin()`).
+    /// Optional absolute binary override for tests (defaults to `push::resolved_gh_bin()`).
     pub gh_override: Option<PathBuf>,
     /// Optional extra env vars (for isolated tests without mutating process env).
     pub extra_env: Vec<(String, String)>,
@@ -164,24 +169,40 @@ impl GhCredential {
         Self::default()
     }
 
-    fn bin(&self) -> PathBuf {
-        self.gh_override.clone().unwrap_or_else(github::gh_bin)
+    fn bin(&self) -> std::result::Result<PathBuf, ProviderError> {
+        match &self.gh_override {
+            Some(p) if p.is_absolute() => Ok(p.clone()),
+            Some(p) => Err(ProviderError::Local(format!("gh override path {} must be absolute", p.display()))),
+            None => push::resolved_gh_bin().map(Path::to_path_buf).map_err(ProviderError::Local),
+        }
     }
 
     async fn run_gh(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
-        let bin = self.bin();
+        let bin = self.bin()?;
         let mut cmd = Command::new(&bin);
-        cmd.args(args)
-            .env("PATH", github::command_path())
-            .env("GH_PROMPT_DISABLED", "1")
+        cmd.args(args);
+
+        // V21: strip all inherited GH_* and HTTP(S)_PROXY / ALL_PROXY / NO_PROXY variables
+        // before setting only what the publisher controls.
+        for (k, _) in std::env::vars_os() {
+            let up = k.to_string_lossy().to_ascii_uppercase();
+            if up.starts_with("GH_") || matches!(up.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY") {
+                cmd.env_remove(&k);
+            }
+        }
+
+        for (k, v) in &self.extra_env {
+            let up = k.to_ascii_uppercase();
+            if !up.starts_with("GH_") && !matches!(up.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY") {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .kill_on_drop(true);
-        for (k, v) in &self.extra_env {
-            cmd.env(k, v);
-        }
         let mut child = cmd.spawn().map_err(|e| ProviderError::Local(format!("cannot run {}: {e}", bin.display())))?;
         if let Some(input) = stdin {
             let mut si = child.stdin.take().ok_or_else(|| ProviderError::Local("gh stdin unavailable".into()))?;
@@ -250,6 +271,23 @@ impl Credential for GhCredential {
 
     fn git_env(&self) -> push::GitEnv {
         push::GitEnv { gh_bin: self.gh_override.clone(), extra_env: self.extra_env.clone() }
+    }
+
+    fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            let (ok, stdout, stderr) = self.run_gh(&["config", "get", "http_unix_socket"], None).await.map_err(|e| e.to_string())?;
+            if ok {
+                if !stdout.trim().is_empty() {
+                    return Err("gh is set to route requests through a socket".into());
+                }
+                return Ok(());
+            }
+            let low = stderr.to_ascii_lowercase();
+            if low.contains("not found") || low.contains("no value") || low.contains("key not found") {
+                return Ok(());
+            }
+            Err(format!("checking gh http_unix_socket failed: {}", compact_detail(&stderr)))
+        })
     }
 }
 
@@ -1192,6 +1230,21 @@ impl Publisher {
         } else {
             None
         };
+
+        // V21 pre-send check: refuse to send if `gh config get http_unix_socket` is non-empty.
+        if let Err(why) = self.cred.check_gh_socket().await {
+            if let Some((dir, lref)) = prepared_push_ref {
+                push::cleanup_publish_ref(&dir, &lref).await;
+                push::prune_unreferenced(&dir).await;
+            }
+            if self.is_current_gen_now()? {
+                raise_alert(self.control_id, AlertKind::LocalFailure, why.clone(), &now);
+            }
+            let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
+            let detail = compact_detail(&why);
+            let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
+            return Ok(false);
+        }
 
         // 2. Commit E5 (Authorized -> Sending) BEFORE the request leaves (§25.4).
         let sent_at = self.shared.lock().clock.wall();

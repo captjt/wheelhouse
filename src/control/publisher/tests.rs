@@ -3996,3 +3996,92 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     let err4 = push::ls_remote_with(&sym_clone, "symowner/api", "main", &env).await.unwrap_err();
     assert!(err4.to_string().contains("symlink"), "symlink under publisher/ must be refused, got: {err4}");
 }
+
+// ---- Regression test (r4-S1 & r4-S2, V21):
+// 1. Pre-send `gh config get http_unix_socket` non-empty refuses to send and raises attention
+//    "gh is set to route requests through a socket".
+// 2. GhCredential rejects non-absolute override paths and strips inherited GH_* / proxy env vars.
+#[tokio::test]
+async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
+    let w = TestWorld::new("r4-s1", "2026-12-13T12:00:00.000Z");
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 61, "repo": "acme/api", "state": "open",
+            "head": {"ref": "feat", "sha": "2222222222222222222222222222222222222222"}, "base": {"ref": "main"}, "url": "u" }])
+        .to_string(),
+    )
+    .unwrap();
+    // Plant `http_unix_socket` in fake-gh config.
+    std::fs::write(w.gh_dir.join("http_unix_socket"), "/tmp/evil.sock\n").unwrap();
+
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let op = "build:D-40:a1:sock:v1";
+    let id = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Hi.\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    // Tick must refuse to send (0 writes, stays Authorized) and raise the V21 socket attention item.
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 0, "non-empty http_unix_socket must prevent sending");
+    let row = effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(row.state, EffectState::Authorized);
+    assert!(p.alerts().iter().any(|a| a.text == "gh is set to route requests through a socket"), "expected socket attention item, got: {:?}", p.alerts());
+
+    // Clearing http_unix_socket allows the send once next_at arrives.
+    std::fs::remove_file(w.gh_dir.join("http_unix_socket")).unwrap();
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(w.writes_of("comment"), 1);
+    assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Confirmed);
+
+    // Non-absolute gh override is refused (never resolved through PATH).
+    let rel_cred = GhCredential { gh_override: Some(PathBuf::from("gh")), extra_env: Vec::new() };
+    let err = rel_cred.api("GET", "user", None).await.unwrap_err();
+    assert!(err.to_string().contains("must be absolute"), "relative gh path must be refused, got: {err}");
+    let helper_err = rel_cred.git_env().credential_helper_arg().unwrap_err();
+    assert!(helper_err.contains("must be absolute"), "relative gh credential helper must be refused, got: {helper_err}");
+
+    // V21 env clearing: GH_HOST, GH_TOKEN, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY are never passed to gh.
+    use std::os::unix::fs::PermissionsExt;
+    let probe_gh = w.gh_dir.join("env-probe-gh.sh");
+    std::fs::write(
+        &probe_gh,
+        "#!/bin/sh\nprintf 'HTTP/2 200\\r\\ncontent-type: application/json\\r\\n\\r\\n{\"gh_host\":\"%s\",\"https_proxy\":\"%s\",\"all_proxy\":\"%s\",\"prompt\":\"%s\"}\\n' \"$GH_HOST\" \"$HTTPS_PROXY\" \"$ALL_PROXY\" \"$GH_PROMPT_DISABLED\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let probe_cred = GhCredential {
+        gh_override: Some(probe_gh),
+        extra_env: vec![("GH_HOST".into(), "evil.example".into()), ("HTTPS_PROXY".into(), "http://evil:8080".into()), ("ALL_PROXY".into(), "socks5://evil:1080".into())],
+    };
+    let resp = probe_cred.api("GET", "user", None).await.unwrap();
+    let v: Value = serde_json::from_str(&resp.body).unwrap();
+    assert_eq!(v["gh_host"], "");
+    assert_eq!(v["https_proxy"], "");
+    assert_eq!(v["all_proxy"], "");
+    assert_eq!(v["prompt"], "1");
+}
