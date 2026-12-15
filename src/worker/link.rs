@@ -329,9 +329,10 @@ impl Worker {
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
-            // r1-S3: send a minor-1 event only to a control plane whose
-            // negotiated features include it.
-            let events = filter_events_by_features(events, &welcome.features);
+            // r2-SF2: a minor-1 event isn't journaled unless `control_supports`
+            // holds, but one already journaled before a control-plane rollback
+            // is sent as-is (never held, so no stream blocks); log once per stream.
+            note_unsupported_events(control, &events, &welcome.features, &mut out.unsupported_logged);
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
@@ -387,6 +388,9 @@ struct Outgoing {
     limit: Option<usize>,
     /// Streams with an event too large to ever send (refused here).
     refused: std::collections::BTreeSet<String>,
+    /// Streams already logged for sending a minor-1 event to a control plane
+    /// without its feature (r2-SF2: logged once per stream).
+    unsupported_logged: std::collections::BTreeSet<String>,
 }
 
 impl Worker {
@@ -465,24 +469,29 @@ impl Worker {
     }
 }
 
-/// Drop any minor-1 event whose required feature is not in `features`
-/// (§28.1, r1-S3). Stops the event's stream at the first unsupported event so
-/// no later event on that stream is sent across a hole.
-pub fn filter_events_by_features(events: Vec<crate::execution::wire::WireEvent>, features: &std::collections::BTreeSet<String>) -> Vec<crate::execution::wire::WireEvent> {
-    let mut stopped: Vec<crate::execution::wire::Stream> = Vec::new();
-    let mut out = Vec::with_capacity(events.len());
+/// Log once per stream when an already-journaled minor-1 event is sent to a
+/// control plane whose negotiated features do not include it (V19, r2-SF2).
+/// Never drops or holds events: the minor-0 control plane stores an undecodable
+/// body `refused` and moves the stream cursor on. Returns how many streams were
+/// logged on this call.
+pub fn note_unsupported_events(
+    control: ControlId,
+    events: &[crate::execution::wire::WireEvent],
+    features: &std::collections::BTreeSet<String>,
+    logged: &mut std::collections::BTreeSet<String>,
+) -> usize {
+    let mut newly = 0;
     for e in events {
-        if stopped.contains(&e.stream) {
-            continue;
+        let unsupported = serde_json::from_str::<crate::execution::wire::EventBody>(&e.bytes).ok().and_then(|b| b.feature()).filter(|f| !features.contains(*f));
+        if let Some(feat) = unsupported {
+            let name = super::journal::stream_name(&e.stream);
+            if logged.insert(name.clone()) {
+                say!("worker: {} didn't negotiate {feat}: sending already-journaled event on {name} so the stream moves on", control.short());
+                newly += 1;
+            }
         }
-        let unsupported = serde_json::from_str::<crate::execution::wire::EventBody>(&e.bytes).ok().and_then(|b| b.feature()).is_some_and(|f| !features.contains(f));
-        if unsupported {
-            stopped.push(e.stream);
-            continue;
-        }
-        out.push(e);
     }
-    out
+    newly
 }
 
 /// Events to §10.8's limits: at most `max_events`, each at most
@@ -660,24 +669,22 @@ mod caps_tests {
         assert!(disk_free_mb(&unmade) > 0);
     }
 
-    /// §28.1, r1-S3: minor-1 events are sent only to a control plane whose
-    /// negotiated features include `EventBody::feature()`, stopping a stream at
-    /// an unsupported event so no hole is sent across it.
-    #[test]
-    fn minor_1_events_are_gated_by_negotiated_features() {
-        use crate::execution::ids::{AttemptRef, Digest, EventId, GitOid, RunId};
-        use crate::execution::wire::{EventBody, Lane, Stream, WireEvent};
+    /// §28.1, V19, r2-SF2 (probe Q5): already-journaled minor-1 events are sent
+    /// as-is to a control plane without their feature (never held, so Principal
+    /// never blocks), logged once per stream, and an undecodable event on a
+    /// control plane is stored `refused` while the stream's cursor moves on.
+    #[tokio::test]
+    async fn r2_sf2_already_journaled_minor_1_events_are_sent_not_held_and_stream_moves_on() {
+        use crate::control::worker_api::tests::{Caller, hub, laptop_key, send};
+        use crate::execution::ids::{BootId, CommandId, Digest, EventId, GitOid};
+        use crate::execution::wire::{EventBody, ExchangeRequest, ExchangeResponse, Lane, Stream, Welcome, WireEvent};
         use crate::worker::journal::random_id;
-        let mk = |stream: Stream, seq: u64, body: &EventBody| {
-            let bytes = serde_json::to_string(body).unwrap();
+        let mk_raw = |seq: u64, bytes: String| {
             let digest = Digest::of(bytes.as_bytes());
-            WireEvent { stream, seq, event: EventId(random_id()), lane: Lane::Run, digest, bytes }
+            WireEvent { stream: Stream::Principal, seq, event: EventId(random_id()), lane: Lane::Control, digest, bytes }
         };
-        let a = AttemptRef { run: RunId(random_id()), n: 1 };
-        let s_a = Stream::Attempt { attempt: a };
-        let b_res = EventBody::ResultReady { name: "draft".into(), version: 1, marker: "READY".into(), files: vec![], bundle: None };
-        let b_fin = EventBody::Finishing;
-        let b_chk = EventBody::ChecksReported {
+        let mk = |seq: u64, body: &EventBody| mk_raw(seq, serde_json::to_string(body).unwrap());
+        let chk = EventBody::ChecksReported {
             lineage: "build:D-40".into(),
             generation: 1,
             head: GitOid::parse("1111111111111111111111111111111111111111").unwrap(),
@@ -685,28 +692,37 @@ mod caps_tests {
             reports: vec![],
             refused: None,
         };
-        let b_prep = EventBody::Prepared { cwd: "/tmp".into(), head: None, tree: Some(Digest::of(b"tree")) };
-        let events = vec![
-            mk(s_a.clone(), 1, &b_res),
-            mk(s_a.clone(), 2, &b_fin),
-            mk(Stream::Principal, 1, &b_chk),
-            mk(Stream::Attempt { attempt: AttemptRef { run: RunId(random_id()), n: 1 } }, 1, &b_prep),
-        ];
-
-        // Minor-0 control plane (only activation.exec_gate): every minor-1 event is held back,
-        // and seq 2 on stream `a` is held back too so seq 2 is never sent across a hole.
+        let drained = EventBody::Drained { active: vec![] };
+        let rej = EventBody::CommandRejected { command: CommandId(random_id()), reason: crate::execution::codes::ReasonCode::Other, detail: "x".into() };
+        let events = vec![mk(1, &chk), mk(2, &drained), mk(3, &rej)];
         let m0: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string()].into();
-        assert!(filter_events_by_features(events.clone(), &m0).is_empty());
 
-        // Control plane with `results.v1` only: stream `a` (seq 1 + seq 2) goes through,
-        // while `ChecksReported` (`checks.v1`) and `Prepared { tree: Some(..) }` (`checkpoints.v1`) stay held.
-        let only_results: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string(), "results.v1".to_string()].into();
-        let kept = filter_events_by_features(events.clone(), &only_results);
-        assert_eq!(kept.len(), 2);
-        assert_eq!((kept[0].seq, kept[1].seq), (1, 2));
+        // Q5: note_unsupported_events logs once per stream and holds back nothing.
+        let mut logged = std::collections::BTreeSet::new();
+        let control = ControlId(random_id());
+        assert_eq!(note_unsupported_events(control, &events, &m0, &mut logged), 1, "logs once for principal stream");
+        assert_eq!(note_unsupported_events(control, &events, &m0, &mut logged), 0, "does not repeat log for same stream");
+        assert_eq!(events.len(), 3, "all three events remain to be sent");
 
-        // Control plane with all three features: every event goes through.
-        let all: std::collections::BTreeSet<String> = ["results.v1", "checks.v1", "checkpoints.v1"].into_iter().map(str::to_string).collect();
-        assert_eq!(filter_events_by_features(events, &all).len(), 4);
+        // Control plane side: a minor-0 decoder sees an unknown variant body as undecodable,
+        // stores seq 1 as `refused`, admits seq 2 and 3, and moves the stream cursor to 3.
+        let shared = hub();
+        let c = Caller::new(&shared, "mbp", laptop_key());
+        let mut r = c.register_body(BootId(random_id()), "host-mbp");
+        r.minor_max = 0;
+        let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r).unwrap())).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        let w: Welcome = serde_json::from_slice(&b).unwrap();
+        let wire_events = vec![mk_raw(1, r#"{"type":"unknown_minor_event","x":1}"#.into()), mk(2, &drained), mk(3, &rej)];
+        let ex = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: wire_events, inventory: None, wait_ms: 0 };
+        let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex).unwrap())).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        let resp: ExchangeResponse = serde_json::from_slice(&b).unwrap();
+        assert!(resp.acks.iter().any(|a| a.stream == Stream::Principal && a.seq == 3), "principal cursor moves to 3: {:?}", resp.acks);
+        let core = shared.lock();
+        let conn = core.store.conn();
+        let mut st = conn.prepare("SELECT seq, disposition FROM exec_events WHERE stream = 'principal' ORDER BY seq").unwrap();
+        let rows: Vec<(i64, String)> = st.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, [(1, "refused".into()), (2, "admitted".into()), (3, "admitted".into())]);
     }
 }
