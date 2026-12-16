@@ -18,7 +18,6 @@ const START_BACKOFF: i64 = 120;
 const COOLDOWN: i64 = 180;
 
 pub async fn run(shared: Shared) {
-    super::register_hooks();
     let loaded = super::load(&mut shared.lock());
     if let Err(e) = loaded {
         say!("review: {e:#}");
