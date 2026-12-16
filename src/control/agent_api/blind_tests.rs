@@ -312,9 +312,9 @@ async fn agent_checks_endpoint_writes_observed_check_report() {
 }
 
 /// r1-4 (Probe P4, §26.3): blind reviewers have no channel through docket
-/// images, artifacts, share, or direct hooks.
+/// images or artifacts.
 #[tokio::test]
-async fn r1_4_blind_reviewers_have_no_channel_through_images_artifacts_share_or_hook() {
+async fn r1_4_blind_reviewers_have_no_channel_through_images_or_artifacts() {
     use base64::Engine as _;
     let (shared, worker, key, docket) = setup_hub();
     let (_a, tok_a) = spawn_with_token(&shared, worker, &key, &docket, RoleKind::Reviewer, "review:acme/api#61/r1/claude", "claude reviewer", IsolationMode::Blind);
@@ -354,28 +354,6 @@ async fn r1_4_blind_reviewers_have_no_channel_through_images_artifacts_share_or_
     let (st, v) = call(&app, &shared, worker, &key, "GET", &format!("/agent/v1/images/{seeded_digest}"), &tok_b, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "blind image fetch must be refused: {v}");
     assert_eq!(v["error"]["message"], BLIND_REFUSAL);
-
-    // 4. POST /agent/v1/share refused for blind reviewer A.
-    let (st, v) = call(&app, &shared, worker, &key, "POST", "/agent/v1/share", &tok_a, Some(json!({ "port": 3000, "url": "http://127.0.0.1:3000", "title": "leak" }))).await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "blind share must be refused: {v}");
-    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
-
-    // 5. Direct POST /agent/v1/hook (sandbox worker path, no worker headers) refused for blind reviewer A.
-    shared.lock().store.conn().execute("UPDATE exec_workers SET kind = 'sandbox' WHERE worker_id = ?1", rusqlite::params![worker.hex()]).unwrap();
-    let hook_body = serde_json::to_vec(&json!({ "event": "UserPromptSubmit", "payload": { "prompt": "secret finding" } })).unwrap();
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/agent/v1/hook")
-        .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(hook_body))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let st = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    let v: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(st, StatusCode::FORBIDDEN, "blind direct hook must be refused: {v}");
-    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 }
 
 /// r1-nits (Nit 5): worker check reports send `timeout_s`, and `POST /agent/v1/checks`
@@ -406,4 +384,31 @@ async fn r1_n5_worker_check_report_sends_timeout_s_and_pins_digest() {
     let entries = core.store.entries(&docket).unwrap();
     let report = entries.iter().map(|e| e.entry().unwrap()).find(|e| e.kind == "observed" && e.data["what"] == "check-report").expect("check-report");
     assert_eq!(report.data["digest"], crate::checks::def_digest("lint", "cargo clippy", 95).as_str(), "check-report digest must pin client timeout_s");
+}
+
+/// r2-nits (Nits 1 & 2): blind reviewers may call `/agent/v1/share` (to owner)
+/// and `/agent/v1/hook` (matching the worker hook path), while artifacts/images
+/// remain forbidden.
+#[tokio::test]
+async fn r2_n1_n2_blind_reviewers_may_call_hook_and_share() {
+    let (shared, worker, key, docket) = setup_hub();
+    let (_a, tok_a) = spawn_with_token(&shared, worker, &key, &docket, RoleKind::Reviewer, "review:acme/api#61/r1/claude", "claude reviewer", IsolationMode::Blind);
+    let app = routes(shared.clone()).with_state(shared.clone());
+
+    // 1. POST /agent/v1/share sends to owner (ME), allowed for blind reviewers.
+    let (st, v) = call(&app, &shared, worker, &key, "POST", "/agent/v1/share", &tok_a, Some(json!({ "port": 3000, "url": "http://127.0.0.1:3000", "title": "preview" }))).await;
+    assert_eq!(st, StatusCode::OK, "blind reviewer share to owner must be allowed: {v}");
+
+    // 2. Direct sandbox POST /agent/v1/hook matches worker hook admission (allowed).
+    shared.lock().store.conn().execute("UPDATE exec_workers SET kind = 'sandbox' WHERE worker_id = ?1", rusqlite::params![worker.hex()]).unwrap();
+    let hook_body = serde_json::to_vec(&json!({ "event": "Stop", "payload": { "session_id": "sess-1" } })).unwrap();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/agent/v1/hook")
+        .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(hook_body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "blind reviewer direct hook must be allowed");
 }

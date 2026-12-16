@@ -252,16 +252,24 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             *active += 1;
             set_doing(shared, Some(format!("Starting round {} of {}", e.round + 1, e.short())));
             let v2 = e.is_v2();
-            // `prep` (git fetch + `fetch_context`) runs outside `review::lock` so
-            // effect hooks taking `try_lock` never contend with slow I/O.
-            let prepped = if v2 { super::v2::prep(shared, &key).await } else { rounds::prep(shared, &key).await };
-            let started = match prepped {
-                Ok(()) => {
-                    let lock = super::lock(shared, &key);
-                    let _g = lock.lock().await;
-                    if v2 { super::v2::start(shared, &key).await } else { rounds::start(shared, &key).await }
+            let started = if v2 {
+                // `v2::prep` (git fetch + `fetch_context`) runs outside `review::lock`
+                // so effect hooks taking `try_lock` never contend with slow I/O.
+                match super::v2::prep(shared, &key).await {
+                    Ok(()) => {
+                        let lock = super::lock(shared, &key);
+                        let _g = lock.lock().await;
+                        super::v2::start(shared, &key).await
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
+            } else {
+                let lock = super::lock(shared, &key);
+                let _g = lock.lock().await;
+                match rounds::prep(shared, &key).await {
+                    Ok(()) => rounds::start(shared, &key).await,
+                    Err(err) => Err(err),
+                }
             };
             if let Err(err) = started {
                 let lock = super::lock(shared, &key);

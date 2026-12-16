@@ -381,6 +381,26 @@ JSON
   "$wh" verify "$(docket)" >/dev/null || fail "the docket's record doesn't verify"
   ok "publisher posted 1 review + 1 reply through fake-gh, review::on_effect marked round posted, record verified"
 
+  step "plain release binary smoke pass (Review off)"
+  kill "$hub" 2>/dev/null || true
+  wait "$hub" 2>/dev/null || true
+  hub=""
+  plain_wh="$root/target/release/wh"
+  if [ -z "${WH_E2E_BUILT:-}" ]; then
+    cargo build --release --quiet --manifest-path "$root/Cargo.toml"
+  fi
+  mkdir -p "$t/plain-home" "$t/plain-state"
+  HOME="$t/plain-home" WH_STATE="$t/plain-state" WH_SOCKET="$t/plain-wh.sock" \
+    WH_REVIEW_CONFIG="$t/none-review.lua" "$plain_wh" serve >"$t/plain-hub.log" 2>&1 &
+  hub=$!
+  for _ in $(seq 60); do api "$base/api/state" >/dev/null 2>&1 && break; sleep 0.25; done
+  api "$base/api/state" >/dev/null || fail "plain release hub didn't start"
+  api "$base/api/review" | jq -e '.enabled == false' >/dev/null || fail "plain release hub reported review enabled unexpectedly"
+  kill "$hub" 2>/dev/null || true
+  wait "$hub" 2>/dev/null || true
+  hub=""
+  ok "plain release binary served /api/state and /api/review cleanly"
+
   printf '\nReview end to end (rex v2), dispatcher + publisher: every step passed.\n'
   exit 0
 fi

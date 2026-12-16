@@ -2009,10 +2009,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
     for reason in [ReasonCode::StoodDown, ReasonCode::NewerVersion] {
         {
             let core = h.shared.lock();
-            core.store
-                .conn()
-                .execute("UPDATE exec_effects SET reason = ?2 WHERE effect_id = ?1", params![e1.hex(), cs::word(&reason)])
-                .unwrap();
+            core.store.conn().execute("UPDATE exec_effects SET reason = ?2 WHERE effect_id = ?1", params![e1.hex(), cs::word(&reason)]).unwrap();
         }
         let res = {
             let mut core = h.shared.lock();
@@ -2026,10 +2023,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
     // 3. Stale round (effect from round 1 while PR is on round 2) is refused.
     {
         let mut core = h.shared.lock();
-        core.store
-            .conn()
-            .execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused' WHERE effect_id = ?1", params![e1.hex()])
-            .unwrap();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused' WHERE effect_id = ?1", params![e1.hex()]).unwrap();
         let mut pr = crate::review::get(&core, key).unwrap().unwrap();
         pr.round = 2;
         crate::review::save(&mut core, &mut pr).unwrap();
@@ -2273,6 +2267,102 @@ async fn r2_s6_parent_failed_reply_never_overwrites_review_refusal() {
     on_effect(&h.shared, &rep_view).await.unwrap();
     let att = h.shared.lock().review.attention.get(key).cloned().unwrap();
     assert!(att.text.contains("GitHub refused the review"), "parent_failed reply overwrote review refusal: {}", att.text);
+}
+
+/// r2-nits (Nit 3): `on_review_post` takes blocking and non-blocking finding
+/// counts from the `ReviewPost` payload even after `stand_down` cleared `checker_run`.
+#[tokio::test]
+async fn r2_n3_on_review_post_counts_findings_from_payload_when_checker_run_cleared() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-n3-counts", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    let draft = json!({
+        "event": "REQUEST_CHANGES",
+        "verdict": "One blocking bug and one nit.",
+        "implementation": "Adds retry helper.",
+        "findings": [
+            { "severity": "blocking", "path": "src/app.rs", "line": 2, "bullet": "Retry loop overflows", "body": "Cap retries.", "found_by": ["claude"] },
+            { "severity": "non-blocking", "path": "src/app.rs", "line": 3, "bullet": "Rename helper", "body": "Clearer name.", "found_by": ["codex"] }
+        ],
+        "merge_risk": {
+            "alignment": { "verdict": "good" },
+            "impact": { "verdict": "small" },
+            "verification": { "verdict": "good" },
+            "rollback_cost": { "verdict": "low" },
+            "error_detection": { "verdict": "good" }
+        },
+        "replies": []
+    });
+    h.admit_verified(chk, h.w_hub, 1, 1, &draft.to_string());
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    // Simulate `stand_down` having cleared `checker_run` before Confirmation arrives.
+    {
+        let mut core = h.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.checker_run = None;
+        crate::review::save(&mut core, &mut pr).unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![eff.hex(), r#"{"kind":"review","id":91,"url":"https://x/91","state":"CHANGES_REQUESTED"}"#],
+            )
+            .unwrap();
+    }
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), eff).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let last = pr.history.last().unwrap();
+    assert_eq!(last["blocking"], json!(1), "blocking count must come from payload even with checker_run cleared: {last}");
+    assert_eq!(last["non_blocking"], json!(1), "non_blocking count must come from payload even with checker_run cleared: {last}");
+    assert_eq!(last["merge_risk"], json!("low"), "merge_risk must come from payload: {last}");
+}
+
+/// r2-nits (Nit 4): `stand_down` checks effect state (`Sending`/`Unknown`) and
+/// bails before canceling the checker run.
+#[tokio::test]
+async fn r2_n4_stand_down_checks_sending_effect_before_canceling_checker() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-n4-sd", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    // Keep checker run live (`Running`) and mark the review effect `Sending`.
+    {
+        let core = h.shared.lock();
+        core.store.conn().execute("UPDATE exec_runs SET status = 'running' WHERE run_id = ?1", params![chk.hex()]).unwrap();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'sending', revision = revision + 1 WHERE effect_id = ?1", params![eff.hex()]).unwrap();
+    }
+    let mut pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let res = stand_down(&h.shared, &mut pr, &h.head1);
+    assert!(res.is_err(), "stand_down must fail when effect is Sending");
+    let chk_run = cs::run(h.shared.lock().store.conn(), chk).unwrap().unwrap();
+    assert_eq!(chk_run.status, RunStatus::Running, "checker run must not be canceled when stand_down bails on Sending effect");
+}
+
+/// r2-nits (Nit 6): preview refuses while the PR is in its settle window
+/// (`e.head` moved via `saw_head`, `e.round_head` still holds the old head).
+#[tokio::test]
+async fn r2_n6_preview_refuses_while_settling() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-n6-settle", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    // Simulate a push seen during the settle window: `e.head` moved while
+    // `e.round_head` is still `head1` (and even before live `gh pr view` moves).
+    let head2 = "2222222222222222222222222222222222222222";
+    rounds::saw_head(&h.shared, key, head2).unwrap();
+    let res = rounds::post(&h.shared, key, true, Asker::Owner, None).await;
+    assert!(res.is_err(), "preview must refuse during settle window when e.head != e.round_head: {res:?}");
 }
 
 trait WorkspaceOidExt {

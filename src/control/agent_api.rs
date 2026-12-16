@@ -902,9 +902,6 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
     let mut core = shared.lock();
-    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
-        return error(e);
-    }
     let live = core.live.clone();
     let session = r.payload["session_id"].as_str().map(str::to_string);
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
@@ -949,9 +946,6 @@ async fn share(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axu
     }
     let (title, body, options) = crate::preview::words(r.port, &r.url, r.title, r.ask, r.options);
     let mut core = shared.lock();
-    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
-        return error(e);
-    }
     let from = ctx.agent.caller();
     let m = match crate::messages::send_on(&mut core, &from, Some(&ctx.agent.docket), crate::messages::ME, Some(title), &body, options, Value::Null) {
         Ok(m) => m,

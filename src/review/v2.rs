@@ -1001,10 +1001,15 @@ fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Resu
     Ok(())
 }
 
-/// Stand down the v2 checker when the head moves: cancel the live checker run,
-/// invalidate any un-sent review effect, and keep any admitted verified draft
-/// blob for the next checker to start from (§26.8).
+/// Stand down the v2 checker when the head moves: check and invalidate any
+/// un-sent review effect first (bailing before touching the checker if an
+/// effect is `Sending` or `Unknown`), then cancel the live checker run and keep
+/// any admitted verified draft blob for the next checker to start from (§26.8).
 fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
+    {
+        let mut core = shared.lock();
+        invalidate_open_effects(&mut core, e, ReasonCode::HeadMoved)?;
+    }
     if let Some(run_id) = e.checker_run.as_deref().and_then(|s| RunId::parse(s).ok()) {
         // Save any admitted verified result blob before standing down.
         let verified_dig = {
@@ -1016,10 +1021,6 @@ fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
             e.prior_check_blob = Some(dig);
         }
         cancel_run(shared, run_id, "head moved");
-    }
-    {
-        let mut core = shared.lock();
-        invalidate_open_effects(&mut core, e, ReasonCode::HeadMoved)?;
     }
     e.checker_run = None;
     e.checker_pane = None;
@@ -1776,6 +1777,12 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         if !matches!(e.phase(), "checking" | "awaiting") {
             bail!("{} round {} is in phase {}; wait for the checker before previewing", e.short(), e.round, e.phase());
         }
+        if let (Some(seen_head), Some(round_head)) = (e.head.as_deref(), e.round_head.as_deref())
+            && !seen_head.is_empty()
+            && seen_head != round_head
+        {
+            bail!("{} moved to {} after this review was checked at {}; wait for Wheelhouse to follow it before previewing", e.short(), short(seen_head), short(round_head));
+        }
         let (raw_text, draft, checker_run) = {
             let core = shared.lock();
             verified_draft(&core, &e)?.ok_or_else(|| anyhow!("no admitted checked review for {} round {}", e.short(), e.round))?
@@ -1811,8 +1818,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
     // Resolve the current review and reply effects from the ledger (r2-S5).
     let (row, reply_hexes) = {
         let core = shared.lock();
-        let row = current_review_effect(core.store.conn(), &e)?
-            .ok_or_else(|| anyhow!("preview the checked review first (wh review preview), then post it; nothing was posted"))?;
+        let row = current_review_effect(core.store.conn(), &e)?.ok_or_else(|| anyhow!("preview the checked review first (wh review preview), then post it; nothing was posted"))?;
         let replies: Vec<String> = current_reply_effects(core.store.conn(), &e, Some(row.effect_id))?.into_iter().map(|r| r.effect_id.hex()).collect();
         (row, replies)
     };
@@ -1846,7 +1852,14 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         EffectState::Proposed => {}
     }
 
-    // Check whether the PR head moved since this round was checked.
+    // Check whether the PR head moved since this round was checked (either
+    // already observed during the settle window or live on GitHub).
+    if let (Some(seen_head), Some(round_head)) = (e.head.as_deref(), e.round_head.as_deref())
+        && !seen_head.is_empty()
+        && seen_head != round_head
+    {
+        bail!("{} moved to {} after this review was checked at {}, so nothing was posted. Wheelhouse is following it now.", e.short(), short(seen_head), short(round_head));
+    }
     if let Some(head) = e.round_head.as_deref()
         && let Ok(live_head) = github::live_head(&e.repo, e.pr).await
         && !live_head.is_empty()
@@ -2072,6 +2085,37 @@ pub async fn on_effect(shared: &Shared, eff: &EffectView) -> Result<()> {
     }
 }
 
+/// Count `(blocking, non_blocking, merge_risk)` directly from a rendered
+/// `Payload::ReviewPost` review object, so `on_review_post` stays accurate
+/// even after `stand_down` has cleared `checker_run`.
+fn payload_counts(review: &Value) -> Option<(i64, i64, Option<String>)> {
+    let body = review["body"].as_str()?;
+    let (mut blocking, mut non_blocking) = (0i64, 0i64);
+    let mut risk: Option<String> = None;
+    let mut section: Option<&str> = None;
+    for line in body.lines() {
+        if line == "**Blocking**" {
+            section = Some("blocking");
+        } else if line == "**Non-blocking**" {
+            section = Some("non_blocking");
+        } else if let Some(rest) = line.strip_prefix("**Merge risk: ") {
+            section = None;
+            if let Some(lvl) = rest.strip_suffix("**") {
+                risk = Some(lvl.trim().to_string());
+            }
+        } else if line.starts_with("**") || line == "---" {
+            section = None;
+        } else if line.starts_with("- ") {
+            match section {
+                Some("blocking") => blocking += 1,
+                Some("non_blocking") => non_blocking += 1,
+                _ => {}
+            }
+        }
+    }
+    Some((blocking, non_blocking, risk))
+}
+
 fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) -> Result<()> {
     match eff.state {
         EffectState::Confirmed => {
@@ -2091,21 +2135,26 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
                     _ => (None, None, "COMMENTED".to_string()),
                 };
                 let draft_info = verified_draft(&core, &pr)?;
-                let (blocking, total, risk, implementation) = match &draft_info {
+                let (draft_blocking, draft_non_blocking, draft_risk, implementation) = match &draft_info {
                     Some((_, d, _)) => {
                         let b = post::blocking_count(d) as i64;
                         let t = d["findings"].as_array().map_or(0, Vec::len) as i64;
                         let r = if d["merge_risk"].is_object() { post::risk_level(&d["merge_risk"]).ok() } else { None };
                         let imp = d["implementation"].as_str().map(rounds::one_line);
-                        (b, t, r, imp)
+                        (b, t - b, r, imp)
                     }
                     None => (0, 0, None, None),
                 };
-                let (preview_text, payload_head) = match effects::payload_of(core.store.conn(), &eff.payload).ok() {
+                let (preview_text, payload_head, payload_stats) = match effects::payload_of(core.store.conn(), &eff.payload).ok() {
                     Some(Payload::ReviewPost { head, review, .. }) => {
-                        (Some(post::preview_text(&post::Rendered { payload: review, replies: Vec::new() })), Some(head.as_str().to_string()))
+                        let stats = payload_counts(&review);
+                        (Some(post::preview_text(&post::Rendered { payload: review, replies: Vec::new() })), Some(head.as_str().to_string()), stats)
                     }
-                    _ => (None, None),
+                    _ => (None, None, None),
+                };
+                let (blocking, non_blocking, risk) = match payload_stats {
+                    Some((b, nb, prisk)) => (b, nb, prisk.or(draft_risk)),
+                    None => (draft_blocking, draft_non_blocking, draft_risk),
                 };
                 let head = payload_head.or_else(|| pr.round_head.clone());
                 let by_who = match eff.basis.as_ref().map(|b| b.kind) {
@@ -2125,7 +2174,7 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
                         url: url.clone(),
                         by: None,
                         blocking: Some(blocking),
-                        non_blocking: Some(total - blocking),
+                        non_blocking: Some(non_blocking),
                         merge_risk: risk.clone(),
                         implementation,
                         tokens: None,
@@ -2136,7 +2185,7 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
                 );
                 pr.merge_risk = risk.clone();
                 super::save(&mut core, &mut pr)?;
-                let note = format!("{blocking} blocking, {} non-blocking{}", total - blocking, risk.as_deref().map(|r| format!(", merge risk {r}")).unwrap_or_default());
+                let note = format!("{blocking} blocking, {non_blocking} non-blocking{}", risk.as_deref().map(|r| format!(", merge risk {r}")).unwrap_or_default());
                 super::event(
                     &mut core,
                     &pr,
@@ -2354,11 +2403,7 @@ impl RetryHandler for ReviewRetryHandler {
         if let Some(reason) = old.reason
             && matches!(reason, ReasonCode::DraftChanged | ReasonCode::DocketClosed | ReasonCode::NewerVersion | ReasonCode::StoodDown)
         {
-            bail!(
-                "cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed",
-                old.effect.short(),
-                cs::word(&reason)
-            );
+            bail!("cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed", old.effect.short(), cs::word(&reason));
         }
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
         let pr_row = lookup_pr_conn(tx.conn(), &old.op_key, &old.docket)?;
@@ -2482,12 +2527,7 @@ impl RetryHandler for ReviewRetryHandler {
                 (n == *reply_to).then(|| body.clone())
             })
             .ok_or_else(|| anyhow!("cannot retry reply {}: the current checked review no longer has a reply to comment {reply_to}", old.effect.short()))?;
-        let new_payload = Payload::CommentReply {
-            repo: repo.clone(),
-            pr: *pr_num,
-            reply_to: *reply_to,
-            body: format!("{fresh_body}\n\n{}", effect_marker(next_op_key)),
-        };
+        let new_payload = Payload::CommentReply { repo: repo.clone(), pr: *pr_num, reply_to: *reply_to, body: format!("{fresh_body}\n\n{}", effect_marker(next_op_key)) };
         let new_id = effects::propose_at(
             tx,
             s,
