@@ -1465,14 +1465,21 @@ fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Optio
     Ok(best)
 }
 
-/// Resolve the newest `review_post` effect for `e`'s current round and head
-/// directly from `exec_effects` (r2-S5).
+/// Resolve the current `review_post` effect for `e`'s current round and head
+/// directly from `exec_effects` (r2-S5, r3-1), preferring any `Confirmed`
+/// review for the round over a newer `Proposed` one.
 pub(crate) fn current_review_effect(c: &rusqlite::Connection, e: &Pr) -> Result<Option<effects::EffectRow>> {
     if e.round <= 0 {
         return Ok(None);
     }
+    let repo_lower = e.repo.to_ascii_lowercase();
+    let round_pat = format!("review:{repo_lower}#{}:r{}:post:%", e.pr, e.round);
+    let round_rows = effects::list_where(c, "WHERE kind = 'review_post' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&round_pat])?;
+    if let Some(confirmed) = round_rows.iter().filter(|r| r.state == EffectState::Confirmed).max_by_key(|r| effects::parse_op_key(&r.op_key).map_or(0, |(_, v)| v)) {
+        return Ok(Some(confirmed.clone()));
+    }
     if let Some(head) = e.round_head.as_deref() {
-        let base = review_post_base(&e.repo.to_ascii_lowercase(), e.pr, e.round, head);
+        let base = review_post_base(&repo_lower, e.pr, e.round, head);
         if let Some((_, row)) = latest_version_for_base(c, &base)? {
             return Ok(Some(row));
         }
@@ -2408,6 +2415,16 @@ impl RetryHandler for ReviewRetryHandler {
                 format!("cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed", old.effect.short(), cs::word(&reason)),
             ));
         }
+        // r3-1(a): refuse retrying an effect that is not the newest version of its chain.
+        if let Some((base, ver)) = effects::parse_op_key(&old.op_key)
+            && let Some((latest_v, latest_row)) = latest_version_for_base(tx.conn(), base)?
+            && (latest_v > ver || latest_row.effect_id != old.effect)
+        {
+            return Err(effects::refused(
+                ErrorCode::InvalidState,
+                format!("cannot retry {}: version {} ({}) is already newer than v{ver}", old.effect.short(), latest_row.op_key, latest_row.effect_id.short()),
+            ));
+        }
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
         let pr_row = lookup_pr_conn(tx.conn(), &old.op_key, &old.docket)?;
         if let Some((_, _, ref pr)) = pr_row
@@ -2423,7 +2440,31 @@ impl RetryHandler for ReviewRetryHandler {
             if pr.state != "reviewing" {
                 return Err(effects::refused(ErrorCode::InvalidState, format!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short())));
             }
+            // r3-1(b): refuse when any review_post for this round is already Confirmed, Sending, or Unknown.
+            let round_post_pat = format!("review:{}#{}:r{}:post:%", pr.repo.to_ascii_lowercase(), pr.pr, pr.round);
+            for row in effects::list_where(tx.conn(), "WHERE kind = 'review_post' AND op_key LIKE ?1", &[&round_post_pat])? {
+                if matches!(row.state, EffectState::Confirmed | EffectState::Sending | EffectState::Unknown) {
+                    return Err(effects::refused(
+                        ErrorCode::InvalidState,
+                        format!("cannot retry {}: round {} already has a {:?} review post ({})", old.effect.short(), pr.round, row.state, row.effect_id.short()),
+                    ));
+                }
+            }
             let head = pr.round_head.clone().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no round head", pr.short())))?;
+            // r3-1(c): refuse when the old payload was rendered for a different head than the round's current head.
+            if let Payload::ReviewPost { head: old_head, .. } = &old_payload
+                && old_head.as_str() != head
+            {
+                return Err(effects::refused(
+                    ErrorCode::InvalidState,
+                    format!(
+                        "cannot retry {}: it was rendered for head {}, not current round head {}; preview the round again",
+                        old.effect.short(),
+                        short(old_head.as_str()),
+                        short(&head)
+                    ),
+                ));
+            }
             let head_oid = GitOid::parse(&head).map_err(|err| effects::refused(ErrorCode::InvalidState, format!("invalid round head {head:?}: {err}")))?;
             let (_, draft, checker_run) = verified_draft_conn(tx.conn(), &pr)?.ok_or_else(|| {
                 effects::refused(ErrorCode::InvalidState, format!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))

@@ -2392,6 +2392,132 @@ async fn r2_n6_preview_refuses_while_settling() {
     assert!(res.is_err(), "preview must refuse during settle window when e.head != e.round_head: {res:?}");
 }
 
+/// r3-1 (Probe P7): retrying a Failed v1 after v2 exists (or when any review_post
+/// for the round is Confirmed, Sending, or Unknown) must be refused with 409
+/// InvalidState, and `current_review_effect` must prefer Confirmed over a newer
+/// Proposed effect.
+#[tokio::test]
+async fn r3_1_retry_refuses_superseded_and_confirmed_sibling_and_current_prefers_confirmed() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r3-1-p7", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex()],
+            )
+            .unwrap();
+    }
+    let _retry_guard = effects::scoped_retry_handler("review", Arc::new(ReviewRetryHandler)).await;
+    let retry_cmd = |eid: EffectId| {
+        let rev = effects::get(h.shared.lock().store.conn(), eid).unwrap().unwrap().revision;
+        effects::EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: rev, resolve_as: None, receipt: None, reason: None, block: None }
+    };
+    let e2 = effects::apply_owner_command(&h.shared, e1, &retry_cmd(e1)).unwrap().proposed.unwrap();
+
+    // (a) Retrying superseded v1 while v2 is Proposed must be refused with InvalidState.
+    let err = effects::apply_owner_command(&h.shared, e1, &retry_cmd(e1)).err().expect("superseded v1 retry must fail");
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    // (b) Confirm v2 (hook deferred, PR still reviewing); retrying v1 again must be refused.
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e2.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"COMMENTED"}"#],
+            )
+            .unwrap();
+    }
+    let err = effects::apply_owner_command(&h.shared, e1, &retry_cmd(e1)).err().expect("retry after confirmed v2 must fail");
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    // Also test (b) directly when the newest version at another head in the same round is Confirmed:
+    // even if a stray v3 Proposed exists, `current_review_effect` must prefer the Confirmed v2.
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let v2_row = effects::get(core.store.conn(), e2).unwrap().unwrap();
+        let v2_payload = effects::payload_of(core.store.conn(), &v2_row.payload).unwrap();
+        let v3_key = v2_row.op_key.replace(":v2", ":v3");
+        let v3_payload = effects::bump_payload_version(&v2_row.op_key, &v3_key, &v2_payload).unwrap();
+        core.commit(&[Who::Hub], |tx, s| {
+            effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: v3_key,
+                    controller: "review",
+                    docket: v2_row.docket.clone(),
+                    run: v2_row.run_id,
+                    repo: v2_row.repo.clone(),
+                    target: v2_row.target.clone(),
+                    payload: v3_payload,
+                    parent: None,
+                },
+                &at,
+            )
+        })
+        .unwrap();
+    }
+    let cur = {
+        let core = h.shared.lock();
+        let pr = crate::review::get(&core, key).unwrap().unwrap();
+        current_review_effect(core.store.conn(), &pr).unwrap().unwrap()
+    };
+    assert_eq!(cur.effect_id, e2, "current_review_effect must prefer Confirmed v2 over a newer Proposed v3");
+    assert_eq!(cur.state, EffectState::Confirmed);
+}
+
+/// r3-1(c): retrying a Failed review_post whose payload head differs from the
+/// PR's current `round_head` must be refused with 409 InvalidState.
+#[tokio::test]
+async fn r3_1_retry_refuses_moved_head_payload() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r3-1-head", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex()],
+            )
+            .unwrap();
+        // Round moved to a new head (e.g., after follow_head).
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        let moved = "3333333333333333333333333333333333333333".to_string();
+        pr.round_head = Some(moved.clone());
+        pr.head = Some(moved.clone());
+        // Update checker run's workspace head so verified_draft would otherwise succeed.
+        let chk = pr.checker_run.clone().unwrap();
+        let spec_json: String = core.store.conn().query_row("SELECT spec FROM exec_runs WHERE run_id = ?1", [&chk], |r| r.get(0)).unwrap();
+        let updated_spec = spec_json.replace(&h.head1, &moved);
+        core.store.conn().execute("UPDATE exec_runs SET spec = ?2 WHERE run_id = ?1", params![chk, updated_spec]).unwrap();
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+    let _retry_guard = effects::scoped_retry_handler("review", Arc::new(ReviewRetryHandler)).await;
+    let rev = effects::get(h.shared.lock().store.conn(), e1).unwrap().unwrap().revision;
+    let cmd =
+        effects::EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: rev, resolve_as: None, receipt: None, reason: None, block: None };
+    let err = effects::apply_owner_command(&h.shared, e1, &cmd).err().expect("retry at moved head must be refused");
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert!(err.message.contains("head"), "refusal should mention moved head: {}", err.message);
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
