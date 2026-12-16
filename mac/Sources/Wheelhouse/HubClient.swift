@@ -144,13 +144,27 @@ final class HubClient: @unchecked Sendable {
     }
 
     func rawPost(_ path: String, _ body: [String: Any], timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "POST", path: path, body: body, timeout: timeout)
+    }
+
+    func rawPut(_ path: String, _ body: [String: Any], timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "PUT", path: path, body: body, timeout: timeout)
+    }
+
+    func rawDelete(_ path: String, _ body: [String: Any]? = nil, timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "DELETE", path: path, body: body, timeout: timeout)
+    }
+
+    private func rawWrite(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> RawResponse {
         var req = URLRequest(url: url(path))
-        req.httpMethod = "POST"
+        req.httpMethod = method
         req.timeoutInterval = timeout
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("mac", forHTTPHeaderField: "X-Wheelhouse")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
         let (data, res) = try await fresh.data(for: req)
         let h = res as? HTTPURLResponse
         return RawResponse(status: h?.statusCode ?? 0, data: data, etag: h?.value(forHTTPHeaderField: "ETag"))

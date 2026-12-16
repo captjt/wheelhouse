@@ -569,15 +569,18 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
     let createdAt: String
     let updatedAt: String
     var attempts: [AttemptState]
+    var results: [ResultView]
+    var finishRequestedAt: String?
     var permitted: [RunAction]?
 
     var id: String { run }
 
     enum CodingKeys: String, CodingKey {
-        case run, alias, docket, role, desired, status, revision, queue, current, outcome, project, priority, attempts, permitted
+        case run, alias, docket, role, desired, status, revision, queue, current, outcome, project, priority, attempts, results, permitted
         case specDigest = "spec_digest"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case finishRequestedAt = "finish_requested_at"
     }
 
     init(
@@ -597,6 +600,8 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         createdAt: String,
         updatedAt: String,
         attempts: [AttemptState] = [],
+        results: [ResultView] = [],
+        finishRequestedAt: String? = nil,
         permitted: [RunAction]? = nil
     ) {
         self.run = run
@@ -615,6 +620,8 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.attempts = attempts
+        self.results = results
+        self.finishRequestedAt = finishRequestedAt
         self.permitted = permitted
     }
 
@@ -636,6 +643,8 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         createdAt = try c.decode(String.self, forKey: .createdAt)
         updatedAt = try c.decode(String.self, forKey: .updatedAt)
         attempts = try c.decodeIfPresent([AttemptState].self, forKey: .attempts) ?? []
+        results = try c.decodeIfPresent([ResultView].self, forKey: .results) ?? []
+        finishRequestedAt = try c.decodeIfPresent(String.self, forKey: .finishRequestedAt)
         if let rawPermitted = try c.decodeIfPresent([String].self, forKey: .permitted) {
             // Keep only known actions in server order; ignore future actions gracefully.
             permitted = rawPermitted.compactMap(RunAction.init(rawValue:))
@@ -1818,9 +1827,11 @@ enum FeedSubject: Hashable, Sendable, Codable {
     case provider(String)
     case pool(String)
     case docket(String)
+    case effect(String)
+    case lineage(String)
     case other(String)
 
-    enum CodingKeys: String, CodingKey { case kind, run, worker, provider, pool, docket }
+    enum CodingKeys: String, CodingKey { case kind, run, worker, provider, pool, docket, effect, lineage }
 
     var key: String? {
         switch self {
@@ -1829,6 +1840,8 @@ enum FeedSubject: Hashable, Sendable, Codable {
         case let .provider(id): "provider:\(id)"
         case let .pool(name): "pool:\(name)"
         case let .docket(id): "docket:\(id)"
+        case let .effect(id): "effect:\(id)"
+        case let .lineage(name): "lineage:\(name)"
         case .other: nil
         }
     }
@@ -1842,6 +1855,8 @@ enum FeedSubject: Hashable, Sendable, Codable {
         case "provider": self = .provider(try c.decode(String.self, forKey: .provider))
         case "pool": self = .pool(try c.decode(String.self, forKey: .pool))
         case "docket": self = .docket(try c.decode(String.self, forKey: .docket))
+        case "effect": self = .effect(try c.decode(String.self, forKey: .effect))
+        case "lineage": self = .lineage(try c.decode(String.self, forKey: .lineage))
         default: self = .other(kind)
         }
     }
@@ -1864,6 +1879,12 @@ enum FeedSubject: Hashable, Sendable, Codable {
         case let .docket(id):
             try c.encode("docket", forKey: .kind)
             try c.encode(id, forKey: .docket)
+        case let .effect(id):
+            try c.encode("effect", forKey: .kind)
+            try c.encode(id, forKey: .effect)
+        case let .lineage(name):
+            try c.encode("lineage", forKey: .kind)
+            try c.encode(name, forKey: .lineage)
         case let .other(kind):
             try c.encode(kind, forKey: .kind)
         }
@@ -1904,6 +1925,8 @@ enum FeedObject: Hashable, Sendable {
     case worker(WorkerView)
     case pool(PoolView)
     case docket(DocketHint)
+    case effect(EffectView)
+    case lineage(LineageView)
     case ignored
 }
 
@@ -1943,6 +1966,10 @@ struct FeedChange: Hashable, Sendable, Decodable {
             object = .pool(try c.decode(PoolView.self, forKey: .object))
         case .docket:
             object = .docket(try c.decode(DocketHint.self, forKey: .object))
+        case .effect:
+            object = .effect(try c.decode(EffectView.self, forKey: .object))
+        case .lineage:
+            object = .lineage(try c.decode(LineageView.self, forKey: .object))
         case .provider, .other:
             object = .ignored
         }

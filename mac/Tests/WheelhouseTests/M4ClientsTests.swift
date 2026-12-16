@@ -1,0 +1,383 @@
+import Foundation
+import Testing
+@testable import Wheelhouse
+
+// M4 Mac client tests: M4 fixture decoding, effect & lineage feed sync in RunBook,
+// effect guidance & commands, lineage preview/move/accept_loss/restore, round grouping,
+// M3 parity (pools, grants, placement targets/preview), and Concern IDs.
+
+private func m4FixtureRoot() -> URL {
+    URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../tests/fixtures/execution/v1/m4")
+        .standardized
+}
+
+private func loadM4Fixture(_ name: String) throws -> [String: Any] {
+    let data = try Data(contentsOf: m4FixtureRoot().appendingPathComponent(name))
+    let obj = try JSONSerialization.jsonObject(with: data)
+    return try #require(obj as? [String: Any], "expected JSON object in m4/\(name)")
+}
+
+private func decodeValue<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
+    let value = try #require(any, "missing JSON value for \(T.self)")
+    let data = try JSONSerialization.data(withJSONObject: value)
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
+private actor M4MockTransport: RunFeedTransport {
+    var requests: [(method: String, path: String, body: [String: Any]?)] = []
+    private var handler: @Sendable (String, String, [String: Any]?) async throws -> HubClient.RawResponse
+
+    init(handler: @escaping @Sendable (String, String, [String: Any]?) async throws -> HubClient.RawResponse) {
+        self.handler = handler
+    }
+
+    func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse {
+        requests.append(("GET", path, nil))
+        return try await handler("GET", path, nil)
+    }
+
+    func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        requests.append(("POST", path, body))
+        return try await handler("POST", path, body)
+    }
+
+    func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        requests.append(("PUT", path, body))
+        return try await handler("PUT", path, body)
+    }
+
+    func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        requests.append(("DELETE", path, body))
+        return try await handler("DELETE", path, body)
+    }
+}
+
+private func jsonResponse(_ status: Int, _ obj: Any) throws -> HubClient.RawResponse {
+    let data = try JSONSerialization.data(withJSONObject: obj)
+    return HubClient.RawResponse(status: status, data: data, etag: nil)
+}
+
+private func sampleEffectDict(
+    effect: String = "5f2af97c7f55e80de20289756831369b",
+    kind: String = "pr_create",
+    state: String = "unknown",
+    sends: Int = 1,
+    revision: Int = 3,
+    permitted: [String] = ["resolve", "lookup"]
+) -> [String: Any] {
+    [
+        "effect": effect,
+        "op_key": "build:D-40:open:pr:wh/D-40:v1",
+        "kind": kind,
+        "controller": "build",
+        "docket": "D-40",
+        "run": "f94c9a505f809e136adb174d89c121f0",
+        "repo": "acme/api",
+        "target": "acme/api wh/D-40",
+        "payload": "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986",
+        "state": state,
+        "sends": sends,
+        "reason": "publisher_restarted",
+        "revision": revision,
+        "permitted": permitted,
+        "created_at": "2026-12-13T11:30:00.000Z",
+        "updated_at": "2026-12-13T11:31:00.000Z",
+    ]
+}
+
+private func sampleLineageDict(
+    state: String = "live",
+    generation: Int = 1,
+    revision: Int = 4,
+    worker: String? = "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+    label: String? = "mbp"
+) -> [String: Any] {
+    var d: [String: Any] = [
+        "lineage": "build:D-40",
+        "repo": "acme/api",
+        "docket": "D-40",
+        "generation": generation,
+        "state": state,
+        "last_writer": ["run": "f94c9a505f809e136adb174d89c121f0", "n": 1],
+        "checkpoint": [
+            "digest": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+            "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+            "tree": "sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92",
+            "excluded": [
+                ["path": ".env", "why": "ignored"],
+                ["path": "vendor/model.bin", "why": "oversized"],
+            ],
+            "creator": ["run": "f94c9a505f809e136adb174d89c121f0", "n": 1],
+            "at": "2026-12-13T11:20:00.000Z",
+        ],
+        "revision": revision,
+    ]
+    if let worker { d["worker"] = worker }
+    if let label { d["label"] = label }
+    return d
+}
+
+@Test func decodesM4FixturesIntoTypedSwiftModels() throws {
+    // effects.json
+    let effects = try loadM4Fixture("effects.json")
+    let t15 = try #require(effects["t15"] as? [[String: Any]])
+    let e9 = try #require(t15.first { ($0["step"] as? String) == "E9" })
+    let receipt = try decodeValue(ProviderReceipt.self, from: (e9["lookup"] as? [String: Any])?["receipt"])
+    #expect(receipt == .pr(number: 88, url: "https://github.com/acme/api/pull/88", reused: false))
+    #expect(receipt.summaryText == "PR #88")
+
+    let e2 = try #require(t15.first { ($0["step"] as? String) == "E2 ×3" })
+    let basis = try decodeValue(EffectBasis.self, from: e2["basis"])
+    #expect(basis.kind == "approval")
+    #expect(basis.detail.contains("4a5b6c7"))
+
+    // checkpoint.json
+    let cp = try loadM4Fixture("checkpoint.json")
+    let previewResp = ((cp["preview"] as? [String: Any])?["response"] as? [String: Any])?["body"]
+    let preview = try decodeValue(PreviewMove.self, from: previewResp)
+    #expect(preview.checkpoint == cp["checkpoint_digest"] as? String)
+    #expect(preview.excluded.count == 2)
+    #expect(preview.excluded[0].isNonIgnored == false)
+    #expect(preview.excluded[1].isNonIgnored == true)
+    #expect(preview.excluded[1].whyLabel == "over 25 MiB limit")
+
+    // results.json
+    let results = try loadM4Fixture("results.json")
+    let rows = try #require(results["exec_results"] as? [[String: Any]])
+    let files = try decodeValue([FileRef].self, from: rows[1]["files"])
+    #expect(files.count == 2)
+    #expect(files[0].formattedBytes == "34 B")
+}
+
+@MainActor
+@Test func runBookFollowsM4EffectAndLineageSubjectsAndResnapshotsOn410() async throws {
+    let eff1 = sampleEffectDict(state: "unknown", revision: 3)
+    let eff1Confirmed = sampleEffectDict(state: "confirmed", revision: 4, permitted: [])
+    let lin1 = sampleLineageDict(state: "live", generation: 1, revision: 4)
+    let lin1Moving = sampleLineageDict(state: "moving", generation: 2, revision: 5, worker: nil, label: nil)
+
+    actor StepBox {
+        var step = 0
+        func next() -> Int {
+            let cur = step
+            step += 1
+            return cur
+        }
+    }
+    let steps = StepBox()
+
+    let transport = M4MockTransport { _, path, _ in
+        if path.hasPrefix("/api/v1/snapshot") {
+            let s = await steps.next()
+            if s == 0 {
+                return try jsonResponse(200, [
+                    "cursor": "c1.aaaa000011112222.10",
+                    "items": [
+                        ["seq": 10, "subject": ["kind": "effect", "effect": "5f2af97c7f55e80de20289756831369b"], "op": "upsert", "revision": 3, "object": eff1],
+                        ["seq": 10, "subject": ["kind": "lineage", "lineage": "build:D-40"], "op": "upsert", "revision": 4, "object": lin1],
+                    ],
+                ])
+            }
+            return try jsonResponse(200, [
+                "cursor": "c1.bbbb000011112222.2",
+                "items": [
+                    ["seq": 2, "subject": ["kind": "effect", "effect": "5f2af97c7f55e80de20289756831369b"], "op": "upsert", "revision": 4, "object": eff1Confirmed],
+                ],
+            ])
+        }
+        if path.hasPrefix("/api/v1/changes") {
+            let s = await steps.next()
+            if s == 1 {
+                return try jsonResponse(200, [
+                    "changes": [
+                        ["seq": 10, "subject": ["kind": "effect", "effect": "5f2af97c7f55e80de20289756831369b"], "op": "upsert", "revision": 99, "object": sampleEffectDict(state: "denied", revision: 99)],
+                        ["seq": 11, "subject": ["kind": "effect", "effect": "5f2af97c7f55e80de20289756831369b"], "op": "upsert", "revision": 4, "object": eff1Confirmed],
+                        ["seq": 12, "subject": ["kind": "lineage", "lineage": "build:D-40"], "op": "upsert", "revision": 5, "object": lin1Moving],
+                    ],
+                    "next": "c1.aaaa000011112222.12",
+                    "more": false,
+                ])
+            }
+            return try jsonResponse(410, ["error": ["code": "cursor_expired", "message": "Cursor expired"]])
+        }
+        return try jsonResponse(404, ["error": ["code": "not_found", "message": "Not found"]])
+    }
+
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+    try await book.syncStep()
+    let reqs = await transport.requests
+    #expect(reqs[0].path.contains("kinds=run,worker,pool,effect,lineage"))
+    #expect(book.effect("5f2af97c7f55e80de20289756831369b")?.state == .unknown)
+    #expect(book.lineage("build:D-40")?.state == .live)
+
+    // Changes update effect + lineage while ignoring repeated seq 10
+    try await book.syncStep()
+    #expect(book.effect("5f2af97c7f55e80de20289756831369b")?.state == .confirmed)
+    #expect(book.lineage("build:D-40")?.state == .moving)
+    #expect(book.lineage("build:D-40")?.generation == 2)
+
+    // 410 drops stale lineage and resnapshots
+    try await book.syncStep()
+    #expect(book.cursor == "c1.bbbb000011112222.2")
+    #expect(book.lineage("build:D-40") == nil)
+    #expect(book.effect("5f2af97c7f55e80de20289756831369b")?.state == .confirmed)
+}
+
+@MainActor
+@Test func effectAndLineageCommandsAndLostAttemptOwnerDescription() async throws {
+    let eff = try decodeValue(EffectView.self, from: sampleEffectDict(state: "unknown", sends: 3, revision: 3, permitted: ["resolve", "lookup", "retry"]))
+    #expect(eff.guidance?.headline == "Outcome unknown")
+    #expect(eff.guidance?.next.contains("Retry") == true)
+
+    var resolveDraft = EffectCommandDraft(action: .resolve)
+    #expect(!resolveDraft.isReady)
+    resolveDraft.resolveAs = .confirmed
+    resolveDraft.reason = "Confirmed PR on GitHub"
+    resolveDraft.prNumber = "88"
+    #expect(resolveDraft.isReady)
+
+    let lin = try decodeValue(LineageView.self, from: sampleLineageDict(state: "parked"))
+    let run = RunState(
+        run: "f94c9a505f809e136adb174d89c121f0",
+        alias: "D-40/r1",
+        docket: "D-40",
+        role: RoleSpec(kind: "builder", instance: nil, label: "builder", round: nil),
+        desired: .run,
+        status: .ended,
+        revision: 4,
+        outcome: .exited,
+        createdAt: "2026-12-13T11:00:00.000Z",
+        updatedAt: "2026-12-13T11:20:00.000Z",
+        attempts: [
+            AttemptState(
+                attempt: AttemptRef(run: "f94c9a505f809e136adb174d89c121f0", n: 1),
+                alias: "D-40/r1.1",
+                worker: "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                provider: nil,
+                workerLabel: "mbp",
+                activation: .required,
+                phase: .ended,
+                priorPhase: nil,
+                observation: .unreachable(since: "2026-12-13T11:25:00.000Z"),
+                revision: 2,
+                reason: nil,
+                placement: nil,
+                binding: nil,
+                end: nil,
+                createdAt: "2026-12-13T11:00:00.000Z"
+            ),
+        ]
+    )
+    let lost = LostAttemptInfo.describe(AttemptRef(run: run.run, n: 1), lineage: lin, runs: [run])
+    #expect(lost.alias == "D-40/r1.1")
+    #expect(lost.owner == "builder on mbp")
+    #expect(lost.summary == "Attempt D-40/r1.1 (builder on mbp)")
+
+    let transport = M4MockTransport { method, path, body in
+        if method == "POST", path.hasSuffix("/commands"), path.contains("/effects/") {
+            return try jsonResponse(200, sampleEffectDict(state: "confirmed", revision: 4, permitted: []))
+        }
+        if method == "POST", path.contains("/lineages/"), (body?["action"] as? String) == "preview_move" {
+            #expect(body?["to"] == nil)
+            return try jsonResponse(200, [
+                "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+                "tip": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+                "excluded": [["path": "vendor/model.bin", "why": "oversized"]],
+                "lost_attempt": ["run": run.run, "n": 1],
+                "expected_checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
+            ])
+        }
+        if method == "POST", path.contains("/lineages/") {
+            return try jsonResponse(200, sampleLineageDict(state: "moving", generation: 2, revision: 5, worker: nil, label: nil))
+        }
+        return try jsonResponse(404, ["error": ["code": "not_found", "message": "Not found"]])
+    }
+
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+    let effOut = await book.sendEffectCommand(effect: eff, draft: resolveDraft, commandId: String(repeating: "a", count: 32))
+    if case let .done(updated) = effOut {
+        #expect(updated.state == .confirmed)
+    } else {
+        Issue.record("expected .done, got \(effOut)")
+    }
+
+    let prev = await book.previewLineageMove(lineage: lin, commandId: String(repeating: "b", count: 32))
+    if case let .ok(p) = prev {
+        #expect(p.lostAttempt == AttemptRef(run: run.run, n: 1))
+        let moved = await book.sendLineageMove(
+            lineage: lin,
+            expectedCheckpoint: p.expectedCheckpoint,
+            acceptLoss: AcceptLoss(checkpoint: p.checkpoint, lostAttempt: AttemptRef(run: run.run, n: 1)),
+            reason: "mbp offline",
+            commandId: String(repeating: "c", count: 32)
+        )
+        if case let .done(movedLin) = moved {
+            #expect(movedLin.state == .moving)
+            #expect(movedLin.generation == 2)
+        } else {
+            Issue.record("expected .done, got \(moved)")
+        }
+    } else {
+        Issue.record("expected preview .ok, got \(prev)")
+    }
+}
+
+@Test func roundGroupingAndM4ConcernIdsAndPoolGrantValidation() throws {
+    let r1 = RunState(
+        run: "r1",
+        alias: "D-42/r1",
+        docket: "D-42",
+        role: RoleSpec(kind: "reviewer", instance: nil, label: "claude reviewer", round: 1),
+        desired: .run,
+        status: .ended,
+        revision: 1,
+        createdAt: "2026-12-13T11:00:00.000Z",
+        updatedAt: "2026-12-13T11:05:00.000Z"
+    )
+    let r2 = RunState(
+        run: "r2",
+        alias: "D-42/r2",
+        docket: "D-42",
+        role: RoleSpec(kind: "checker", instance: nil, label: "checker", round: 2),
+        desired: .run,
+        status: .running,
+        revision: 1,
+        createdAt: "2026-12-13T12:00:00.000Z",
+        updatedAt: "2026-12-13T12:05:00.000Z"
+    )
+    let r3 = RunState(
+        run: "r3",
+        alias: "D-42/r3",
+        docket: "D-42",
+        role: RoleSpec(kind: "reviewer", instance: nil, label: "codex reviewer", round: 2),
+        desired: .run,
+        status: .ended,
+        revision: 1,
+        createdAt: "2026-12-13T12:00:00.000Z",
+        updatedAt: "2026-12-13T12:04:00.000Z"
+    )
+    let groups = RunState.groupedByRound([r1, r2, r3])
+    #expect(groups.map(\.label) == ["Round 2", "Round 1"])
+    #expect(groups[0].runs.map(\.alias) == ["D-42/r3", "D-42/r2"])
+
+    // Distinct Concern IDs for M4 effect alerts, effects, and lineages
+    let c1 = Concern(j: try JSON.parse(Data(#"{"kind":"effect","alert":"auth_expired","title":"Publisher","text":"Sign-in expired"}"#.utf8)))
+    let c2 = Concern(j: try JSON.parse(Data(#"{"kind":"effect","docket":"D-40","effect":"eff1","title":"D-40","text":"PR unknown","permitted":["lookup","resolve"]}"#.utf8)))
+    let c3 = Concern(j: try JSON.parse(Data(#"{"kind":"effect","docket":"D-40","effect":"eff2","title":"D-40","text":"Reply failed","permitted":["retry"]}"#.utf8)))
+    let c4 = Concern(j: try JSON.parse(Data(#"{"kind":"lineage","docket":"D-40","lineage":"build:D-40","state":"parked","title":"D-40","text":"Lineage parked"}"#.utf8)))
+    #expect(Set([c1.id, c2.id, c3.id, c4.id]).count == 4)
+    #expect(c2.permitted == [.lookup, .resolve])
+
+    // PoolDraft & GrantDraft validation
+    var badPool = PoolDraft(name: "Bad Name")
+    #expect(badPool.problem(editing: false) != nil)
+    badPool.name = "mac-studio"
+    #expect(badPool.problem(editing: false) == nil)
+
+    var badGrant = GrantDraft(maxSlots: "-1")
+    #expect(badGrant.problem != nil)
+    badGrant.maxSlots = "4"
+    #expect(badGrant.problem == nil)
+}

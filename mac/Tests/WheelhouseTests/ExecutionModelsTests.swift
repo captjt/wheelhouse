@@ -296,7 +296,7 @@ private func decode<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
     let futureChange = Data("""
     {
       "seq": 99,
-      "subject": { "kind": "effect", "effect": "abcd" },
+      "subject": { "kind": "sandbox_policy", "sandbox_policy": "abcd" },
       "op": "upsert",
       "revision": 1,
       "object": { "anything": true },
@@ -304,7 +304,7 @@ private func decode<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
     }
     """.utf8)
     let change = try JSONDecoder().decode(FeedChange.self, from: futureChange)
-    #expect(change.subject == .other("effect"))
+    #expect(change.subject == .other("sandbox_policy"))
     #expect(change.subject.key == nil)
     #expect(change.object == .ignored)
 

@@ -1,0 +1,964 @@
+import Foundation
+
+// M4 typed Swift models for Effects (§25), Lineages & Checkpoints (§26.5),
+// Results (§26.6), and M3 Pools/Grants/Invites parity (§19, §24).
+// All enums carry `.other(String)` fallbacks so newer hubs never fail decoding.
+
+// MARK: - Role results (§26.6, §28.2)
+
+struct FileRef: Hashable, Sendable, Codable, Identifiable {
+    let path: String
+    let digest: String
+    let bytes: UInt64
+
+    var id: String { "\(path):\(digest)" }
+
+    var formattedBytes: String {
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 {
+            let kb = Double(bytes) / 1024.0
+            let s = String(format: "%.1f", kb)
+            return "\(s.hasSuffix(".0") ? String(s.dropLast(2)) : s) KB"
+        }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        let s = String(format: "%.1f", mb)
+        return "\(s.hasSuffix(".0") ? String(s.dropLast(2)) : s) MB"
+    }
+}
+
+struct ResultView: Hashable, Sendable, Codable, Identifiable {
+    let attempt: AttemptRef
+    let name: String
+    let version: UInt32
+    let marker: String
+    var files: [FileRef]
+    let at: String
+
+    var id: String { "\(attempt.run):\(attempt.n):\(name):\(version)" }
+
+    enum CodingKeys: String, CodingKey { case attempt, name, version, marker, files, at }
+
+    init(attempt: AttemptRef, name: String, version: UInt32, marker: String, files: [FileRef], at: String) {
+        self.attempt = attempt
+        self.name = name
+        self.version = version
+        self.marker = marker
+        self.files = files
+        self.at = at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        attempt = try c.decode(AttemptRef.self, forKey: .attempt)
+        name = try c.decode(String.self, forKey: .name)
+        version = try c.decode(UInt32.self, forKey: .version)
+        marker = try c.decode(String.self, forKey: .marker)
+        files = try c.decodeIfPresent([FileRef].self, forKey: .files) ?? []
+        at = try c.decode(String.self, forKey: .at)
+    }
+}
+
+/// Grouping of runs on a docket by round (Review / Build address rounds).
+struct RunGroup: Hashable, Sendable, Identifiable {
+    let key: String
+    let label: String?
+    let round: Int?
+    let runs: [RunState]
+
+    var id: String { key }
+}
+
+extension RunState {
+    /// Group runs by `role.round` when any run has a round (newest round first, reviewers before checker).
+    static func groupedByRound(_ runs: [RunState]) -> [RunGroup] {
+        let ordered = RunState.order(runs)
+        guard ordered.contains(where: { $0.role.round != nil }) else {
+            return ordered.isEmpty ? [] : [RunGroup(key: "all", label: nil, round: nil, runs: ordered)]
+        }
+        var byRound: [Int: [RunState]] = [:]
+        var other: [RunState] = []
+        for r in ordered {
+            if let round = r.role.round {
+                byRound[round, default: []].append(r)
+            } else {
+                other.append(r)
+            }
+        }
+        func roleRank(_ kind: String) -> Int {
+            switch kind {
+            case "builder": 0
+            case "reviewer": 1
+            case "checker": 2
+            default: 3
+            }
+        }
+        var groups: [RunGroup] = byRound.keys.sorted(by: >).map { round in
+            let list = (byRound[round] ?? []).sorted { a, b in
+                let ra = roleRank(a.role.kind)
+                let rb = roleRank(b.role.kind)
+                if ra != rb { return ra < rb }
+                return a.alias < b.alias
+            }
+            return RunGroup(key: "r\(round)", label: "Round \(round)", round: round, runs: list)
+        }
+        if !other.isEmpty {
+            groups.append(RunGroup(key: "other", label: "Other runs", round: nil, runs: other))
+        }
+        return groups
+    }
+}
+
+// MARK: - Effect ledger (§25.3, §25.4, §25.9, §28.4)
+
+enum EffectKind: Hashable, Sendable, Codable {
+    case push, prCreate, reviewPost, commentReply, issueComment, reviewersRequest
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .push: "push"
+        case .prCreate: "pr_create"
+        case .reviewPost: "review_post"
+        case .commentReply: "comment_reply"
+        case .issueComment: "issue_comment"
+        case .reviewersRequest: "reviewers_request"
+        case let .other(s): s
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .push: "Push branch"
+        case .prCreate: "Open pull request"
+        case .reviewPost: "Post review"
+        case .commentReply: "Reply to comment"
+        case .issueComment: "Post comment"
+        case .reviewersRequest: "Request reviewers"
+        case let .other(s): s.replacingOccurrences(of: "_", with: " ")
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "push": self = .push
+        case "pr_create": self = .prCreate
+        case "review_post": self = .reviewPost
+        case "comment_reply": self = .commentReply
+        case "issue_comment": self = .issueComment
+        case "reviewers_request": self = .reviewersRequest
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum EffectState: Hashable, Sendable, Codable {
+    case proposed, authorized, sending, confirmed, unknown, denied, invalidated, failed
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .proposed: "proposed"
+        case .authorized: "authorized"
+        case .sending: "sending"
+        case .confirmed: "confirmed"
+        case .unknown: "unknown"
+        case .denied: "denied"
+        case .invalidated: "invalidated"
+        case .failed: "failed"
+        case let .other(s): s
+        }
+    }
+
+    var isTerminal: Bool {
+        switch self {
+        case .confirmed, .denied, .invalidated, .failed: true
+        default: false
+        }
+    }
+
+    var tone: ExecutionTone {
+        switch self {
+        case .confirmed: .working
+        case .sending, .authorized: .progress
+        case .proposed, .unknown: .warn
+        case .failed: .error
+        case .denied, .invalidated, .other: .idle
+        }
+    }
+
+    var sortRank: Int {
+        switch self {
+        case .unknown: 0
+        case .failed: 1
+        case .proposed: 2
+        case .sending: 3
+        case .authorized: 4
+        case .invalidated: 5
+        case .denied: 6
+        case .confirmed: 7
+        case .other: 8
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "proposed": self = .proposed
+        case "authorized": self = .authorized
+        case "sending": self = .sending
+        case "confirmed": self = .confirmed
+        case "unknown": self = .unknown
+        case "denied": self = .denied
+        case "invalidated": self = .invalidated
+        case "failed": self = .failed
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+enum EffectAction: String, Hashable, Sendable, Codable, Identifiable {
+    case authorize, deny, resolve, lookup, retry
+    var id: String { rawValue }
+}
+
+enum EffectFilter: String, CaseIterable, Identifiable {
+    case all, attention, pending, settled
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: "All"
+        case .attention: "Needs attention"
+        case .pending: "Pending"
+        case .settled: "Settled"
+        }
+    }
+}
+
+struct EffectBasis: Hashable, Sendable, Codable {
+    let kind: String
+    var entry: String?
+    let detail: String
+}
+
+enum ProviderReceipt: Hashable, Sendable, Codable {
+    case pushed(branch: String, sha: String)
+    case pr(number: UInt64, url: String, reused: Bool)
+    case review(id: UInt64, url: String, state: String)
+    case comment(id: UInt64, url: String)
+    case requested(reviewers: [String])
+    case other(kind: String)
+
+    enum CodingKeys: String, CodingKey { case kind, branch, sha, number, url, reused, id, state, reviewers }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "pushed":
+            self = .pushed(branch: try c.decode(String.self, forKey: .branch), sha: try c.decode(String.self, forKey: .sha))
+        case "pr":
+            self = .pr(
+                number: try c.decode(UInt64.self, forKey: .number),
+                url: try c.decode(String.self, forKey: .url),
+                reused: try c.decodeIfPresent(Bool.self, forKey: .reused) ?? false
+            )
+        case "review":
+            self = .review(
+                id: try c.decode(UInt64.self, forKey: .id),
+                url: try c.decode(String.self, forKey: .url),
+                state: try c.decode(String.self, forKey: .state)
+            )
+        case "comment":
+            self = .comment(id: try c.decode(UInt64.self, forKey: .id), url: try c.decode(String.self, forKey: .url))
+        case "requested":
+            self = .requested(reviewers: try c.decodeIfPresent([String].self, forKey: .reviewers) ?? [])
+        default:
+            self = .other(kind: kind)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .pushed(branch, sha):
+            try c.encode("pushed", forKey: .kind)
+            try c.encode(branch, forKey: .branch)
+            try c.encode(sha, forKey: .sha)
+        case let .pr(number, url, reused):
+            try c.encode("pr", forKey: .kind)
+            try c.encode(number, forKey: .number)
+            try c.encode(url, forKey: .url)
+            try c.encode(reused, forKey: .reused)
+        case let .review(id, url, state):
+            try c.encode("review", forKey: .kind)
+            try c.encode(id, forKey: .id)
+            try c.encode(url, forKey: .url)
+            try c.encode(state, forKey: .state)
+        case let .comment(id, url):
+            try c.encode("comment", forKey: .kind)
+            try c.encode(id, forKey: .id)
+            try c.encode(url, forKey: .url)
+        case let .requested(reviewers):
+            try c.encode("requested", forKey: .kind)
+            try c.encode(reviewers, forKey: .reviewers)
+        case let .other(kind):
+            try c.encode(kind, forKey: .kind)
+        }
+    }
+
+    var summaryText: String {
+        switch self {
+        case let .pushed(branch, sha): "Pushed \(branch) at \(sha.prefix(7))"
+        case let .pr(number, _, reused): reused ? "PR #\(number) (reused)" : "PR #\(number)"
+        case let .review(id, _, state): "Review #\(id) (\(state))"
+        case let .comment(id, _): "Comment #\(id)"
+        case let .requested(reviewers): "Requested \(reviewers.joined(separator: ", "))"
+        case let .other(kind): kind
+        }
+    }
+
+    var linkURL: URL? {
+        switch self {
+        case let .pr(_, url, _), let .review(_, url, _), let .comment(_, url):
+            URL(string: url)
+        default:
+            nil
+        }
+    }
+}
+
+struct LookupRecord: Hashable, Sendable, Codable, Identifiable {
+    let at: String
+    let found: String
+    var detail: String?
+
+    var id: String { "\(at):\(found):\(detail ?? "")" }
+}
+
+struct EffectGuidance: Hashable, Sendable {
+    let tone: ExecutionTone
+    let headline: String
+    let body: String
+    let next: String
+}
+
+struct EffectView: Hashable, Sendable, Codable, Identifiable {
+    let effect: String
+    let opKey: String
+    let kind: EffectKind
+    let controller: String
+    let docket: String
+    var run: String?
+    let repo: String
+    let target: String
+    let payload: String
+    let state: EffectState
+    var basis: EffectBasis?
+    let sends: UInt32
+    var receipt: ProviderReceipt?
+    var reason: String?
+    var detail: String?
+    var resolvedBy: String?
+    var parent: String?
+    var handledAt: String?
+    let revision: UInt64
+    var permitted: [EffectAction]
+    let createdAt: String
+    let updatedAt: String
+
+    var id: String { effect }
+
+    enum CodingKeys: String, CodingKey {
+        case effect, kind, controller, docket, run, repo, target, payload, state, basis, sends, receipt, reason, detail, parent, revision, permitted
+        case opKey = "op_key"
+        case resolvedBy = "resolved_by"
+        case handledAt = "handled_at"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    init(
+        effect: String,
+        opKey: String,
+        kind: EffectKind,
+        controller: String,
+        docket: String,
+        run: String? = nil,
+        repo: String,
+        target: String,
+        payload: String,
+        state: EffectState,
+        basis: EffectBasis? = nil,
+        sends: UInt32 = 0,
+        receipt: ProviderReceipt? = nil,
+        reason: String? = nil,
+        detail: String? = nil,
+        resolvedBy: String? = nil,
+        parent: String? = nil,
+        handledAt: String? = nil,
+        revision: UInt64 = 1,
+        permitted: [EffectAction] = [],
+        createdAt: String,
+        updatedAt: String
+    ) {
+        self.effect = effect
+        self.opKey = opKey
+        self.kind = kind
+        self.controller = controller
+        self.docket = docket
+        self.run = run
+        self.repo = repo
+        self.target = target
+        self.payload = payload
+        self.state = state
+        self.basis = basis
+        self.sends = sends
+        self.receipt = receipt
+        self.reason = reason
+        self.detail = detail
+        self.resolvedBy = resolvedBy
+        self.parent = parent
+        self.handledAt = handledAt
+        self.revision = revision
+        self.permitted = permitted
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        effect = try c.decode(String.self, forKey: .effect)
+        opKey = try c.decode(String.self, forKey: .opKey)
+        kind = try c.decode(EffectKind.self, forKey: .kind)
+        controller = try c.decode(String.self, forKey: .controller)
+        docket = try c.decode(String.self, forKey: .docket)
+        run = try c.decodeIfPresent(String.self, forKey: .run)
+        repo = try c.decode(String.self, forKey: .repo)
+        target = try c.decode(String.self, forKey: .target)
+        payload = try c.decode(String.self, forKey: .payload)
+        state = try c.decode(EffectState.self, forKey: .state)
+        basis = try c.decodeIfPresent(EffectBasis.self, forKey: .basis)
+        sends = try c.decodeIfPresent(UInt32.self, forKey: .sends) ?? 0
+        receipt = try c.decodeIfPresent(ProviderReceipt.self, forKey: .receipt)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        resolvedBy = try c.decodeIfPresent(String.self, forKey: .resolvedBy)
+        parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        handledAt = try c.decodeIfPresent(String.self, forKey: .handledAt)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        let rawPermitted = try c.decodeIfPresent([String].self, forKey: .permitted) ?? []
+        permitted = rawPermitted.compactMap(EffectAction.init(rawValue:))
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        updatedAt = try c.decode(String.self, forKey: .updatedAt)
+    }
+
+    var needsAttention: Bool {
+        if state == .unknown || state == .failed || state == .proposed { return true }
+        if state == .invalidated && permitted.contains(.retry) { return true }
+        return false
+    }
+
+    func matches(_ filter: EffectFilter) -> Bool {
+        switch filter {
+        case .all: true
+        case .attention: needsAttention
+        case .pending: state == .proposed || state == .authorized || state == .sending || state == .unknown
+        case .settled: state.isTerminal
+        }
+    }
+
+    var guidance: EffectGuidance? {
+        let what = kind.label.lowercased()
+        let reasonWords = reason?.replacingOccurrences(of: "_", with: " ")
+        switch state {
+        case .unknown:
+            let mayHave: String = switch kind {
+            case .prCreate: "The pull request for \(target) may have opened on GitHub."
+            case .push: "The push to \(target) may have reached GitHub."
+            case .reviewPost: "The review on \(target) may have posted to GitHub."
+            default: "The \(what) on \(target) may have reached GitHub."
+            }
+            let why: String = switch reason {
+            case "publisher_restarted": "The publisher restarted while this request was in flight."
+            case "restored": "This store was restored from backup, so Wheelhouse must check GitHub before sending again."
+            default: "GitHub did not answer in time or the connection dropped."
+            }
+            let next = permitted.contains(.retry)
+                ? "Absence was proved after \(sends) sends. Check GitHub, then Retry to propose a fresh version, Look again, or Resolve with what you see."
+                : "Look on GitHub first. Run Look again to re-check GitHub now, or Resolve as confirmed or failed once you know what landed."
+            return EffectGuidance(tone: .warn, headline: "Outcome unknown", body: "\(mayHave) \(why)", next: next)
+        case .failed:
+            let why = detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? (reasonWords.map { "Refused (\($0))." } ?? "GitHub refused this write.")
+            let next = permitted.contains(.retry)
+                ? (kind == .push
+                    ? "Nothing was overwritten. Check the remote branch, rebase if needed, then Retry to propose a new version."
+                    : "Nothing was written. Review the refusal above, then Retry to propose a fresh version.")
+                : "Nothing was written. Check the docket for the next step."
+            return EffectGuidance(tone: .error, headline: "Failed", body: why, next: next)
+        case .proposed:
+            return EffectGuidance(
+                tone: .progress,
+                headline: "Waiting for your approval",
+                body: "Ready to \(what) on \(target). Nothing goes to GitHub until you authorize it.",
+                next: "Review the target and payload digest, then Authorize to send or Deny to cancel."
+            )
+        case .invalidated:
+            let why = detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? (reasonWords.map { "Invalidated: \($0)." } ?? "Preconditions changed before sending.")
+            let next = permitted.contains(.retry)
+                ? "Retry to re-render and propose a new version against the current state."
+                : "This version was superseded or is no longer needed."
+            return EffectGuidance(tone: .idle, headline: "Invalidated", body: why, next: next)
+        default:
+            return nil
+        }
+    }
+
+    static func order(_ list: [EffectView]) -> [EffectView] {
+        list.sorted { a, b in
+            if a.state.sortRank != b.state.sortRank { return a.state.sortRank < b.state.sortRank }
+            if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+            return a.effect > b.effect
+        }
+    }
+
+    func actionLabel(_ action: EffectAction) -> String {
+        switch action {
+        case .authorize: "Authorize"
+        case .deny: "Deny"
+        case .lookup: "Look again"
+        case .resolve: "Resolve"
+        case .retry: "Retry"
+        }
+    }
+}
+
+struct EffectDetailResponse: Hashable, Sendable, Decodable {
+    let effect: EffectView
+    let lookups: [LookupRecord]
+
+    enum CodingKeys: String, CodingKey { case lookups }
+
+    init(effect: EffectView, lookups: [LookupRecord] = []) {
+        self.effect = effect
+        self.lookups = lookups
+    }
+
+    init(from decoder: Decoder) throws {
+        effect = try EffectView(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lookups = try c.decodeIfPresent([LookupRecord].self, forKey: .lookups) ?? []
+    }
+}
+
+struct EffectsListResponse: Hashable, Sendable, Decodable {
+    let effects: [EffectView]
+    var next: String?
+}
+
+enum EffectResolveAs: String, Hashable, Sendable, CaseIterable, Identifiable {
+    case confirmed, failed
+    var id: String { rawValue }
+    var label: String { "As \(rawValue)" }
+}
+
+struct EffectCommandDraft: Hashable, Sendable {
+    let action: EffectAction
+    var resolveAs: EffectResolveAs?
+    var reason = ""
+    var prNumber = ""
+    var prUrl = ""
+
+    var isReady: Bool {
+        guard action == .resolve else { return true }
+        guard let resolveAs else { return false }
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if resolveAs == .confirmed {
+            let numStr = prNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !numStr.isEmpty {
+                guard let n = UInt64(numStr), n > 0 else { return false }
+            }
+        }
+        return true
+    }
+
+    func requestBody(for effect: EffectView, commandId: String) -> [String: Any] {
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "action": action.rawValue,
+            "expected_revision": effect.revision,
+        ]
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if action == .authorize, !trimmedReason.isEmpty {
+            body["reason"] = trimmedReason
+        }
+        if action == .resolve, let resolveAs {
+            body["as"] = resolveAs.rawValue
+            body["reason"] = trimmedReason
+            if resolveAs == .confirmed, effect.kind == .prCreate {
+                let numStr = prNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let n = UInt64(numStr), n > 0 {
+                    let urlStr = prUrl.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                        ?? "https://github.com/\(effect.repo)/pull/\(n)"
+                    body["receipt"] = [
+                        "kind": "pr",
+                        "number": n,
+                        "url": urlStr,
+                        "reused": false,
+                    ] as [String: Any]
+                }
+            }
+        }
+        return body
+    }
+}
+
+enum EffectCommandOutcome: Equatable, Sendable {
+    case done(EffectView)
+    case stale(message: String, detail: EffectDetailResponse?, again: Bool)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+// MARK: - Lineages & Checkpoints (§26.5, §28.4)
+
+enum LineageState: Hashable, Sendable, Codable {
+    case live, moving, parked, ended
+    case other(String)
+
+    var rawValue: String {
+        switch self {
+        case .live: "live"
+        case .moving: "moving"
+        case .parked: "parked"
+        case .ended: "ended"
+        case let .other(s): s
+        }
+    }
+
+    var tone: ExecutionTone {
+        switch self {
+        case .live: .working
+        case .moving: .progress
+        case .parked: .warn
+        case .ended, .other: .idle
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let s = try decoder.singleValueContainer().decode(String.self)
+        switch s {
+        case "live": self = .live
+        case "moving": self = .moving
+        case "parked": self = .parked
+        case "ended": self = .ended
+        default: self = .other(s)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+struct ExcludedFile: Hashable, Sendable, Codable, Identifiable {
+    let path: String
+    let why: String
+
+    var id: String { "\(path):\(why)" }
+    var isNonIgnored: Bool { why != "ignored" }
+
+    var whyLabel: String {
+        switch why {
+        case "ignored": "ignored by git"
+        case "oversized": "over 25 MiB limit"
+        case "symlink_outside": "symlink outside workspace"
+        case "lfs": "Git LFS object"
+        case "submodule": "submodule"
+        case "hard_link": "hard link"
+        case "special_file": "special file"
+        case "unsafe_path": "unsafe path"
+        default: why.replacingOccurrences(of: "_", with: " ")
+        }
+    }
+}
+
+struct LineageCheckpoint: Hashable, Sendable, Codable {
+    let digest: String
+    let tip: String
+    let tree: String
+    var excluded: [ExcludedFile]
+    let creator: AttemptRef
+    let at: String
+
+    enum CodingKeys: String, CodingKey { case digest, tip, tree, excluded, creator, at }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        digest = try c.decode(String.self, forKey: .digest)
+        tip = try c.decode(String.self, forKey: .tip)
+        tree = try c.decode(String.self, forKey: .tree)
+        excluded = try c.decodeIfPresent([ExcludedFile].self, forKey: .excluded) ?? []
+        creator = try c.decode(AttemptRef.self, forKey: .creator)
+        at = try c.decode(String.self, forKey: .at)
+    }
+}
+
+struct LineageView: Hashable, Sendable, Codable, Identifiable {
+    let lineage: String
+    let repo: String
+    let docket: String
+    var worker: String?
+    var label: String?
+    let generation: UInt32
+    let state: LineageState
+    var reason: String?
+    var lastWriter: AttemptRef?
+    var checkpoint: LineageCheckpoint?
+    let revision: UInt64
+
+    var id: String { lineage }
+
+    enum CodingKeys: String, CodingKey {
+        case lineage, repo, docket, worker, label, generation, state, reason, checkpoint, revision
+        case lastWriter = "last_writer"
+    }
+
+    var canMove: Bool { state == .live || state == .parked }
+    var canRestoreFromBranch: Bool { state == .parked }
+}
+
+struct PreviewMove: Hashable, Sendable, Codable {
+    let checkpoint: String
+    let tip: String
+    var excluded: [ExcludedFile]
+    var lostAttempt: AttemptRef?
+    let expectedCheckpoint: String
+
+    enum CodingKeys: String, CodingKey {
+        case checkpoint, tip, excluded
+        case lostAttempt = "lost_attempt"
+        case expectedCheckpoint = "expected_checkpoint"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        checkpoint = try c.decode(String.self, forKey: .checkpoint)
+        tip = try c.decode(String.self, forKey: .tip)
+        excluded = try c.decodeIfPresent([ExcludedFile].self, forKey: .excluded) ?? []
+        lostAttempt = try c.decodeIfPresent(AttemptRef.self, forKey: .lostAttempt)
+        expectedCheckpoint = try c.decode(String.self, forKey: .expectedCheckpoint)
+    }
+}
+
+struct AcceptLoss: Hashable, Sendable, Codable {
+    var checkpoint: String?
+    let lostAttempt: AttemptRef
+
+    enum CodingKeys: String, CodingKey {
+        case checkpoint
+        case lostAttempt = "lost_attempt"
+    }
+
+    var jsonObject: [String: Any] {
+        var obj: [String: Any] = [
+            "lost_attempt": ["run": lostAttempt.run, "n": lostAttempt.n],
+        ]
+        if let checkpoint { obj["checkpoint"] = checkpoint }
+        return obj
+    }
+}
+
+struct LostAttemptInfo: Hashable, Sendable {
+    let attempt: AttemptRef
+    let alias: String
+    let owner: String
+    let summary: String
+
+    static func describe(_ attempt: AttemptRef, lineage: LineageView, runs: [RunState]) -> LostAttemptInfo {
+        let run = runs.first { $0.run == attempt.run }
+        let att = run?.attempts.first { $0.attempt.n == attempt.n }
+        let alias = att?.alias ?? (run.map { "\($0.alias).\(attempt.n)" } ?? "\(attempt.run.prefix(8)).\(attempt.n)")
+        let role = run?.role.displayText
+        let worker = att?.workerLabel.nilIfEmpty ?? lineage.label?.nilIfEmpty ?? lineage.worker.map { String($0.prefix(8)) }
+        let parts = [role, worker.map { "on \($0)" }].compactMap { $0 }
+        let owner = parts.isEmpty ? "run \(attempt.run.prefix(8))" : parts.joined(separator: " ")
+        return LostAttemptInfo(attempt: attempt, alias: alias, owner: owner, summary: "Attempt \(alias) (\(owner))")
+    }
+}
+
+enum PreviewMoveOutcome: Equatable, Sendable {
+    case ok(PreviewMove)
+    case refused(code: String, message: String)
+}
+
+enum LineageCommandOutcome: Equatable, Sendable {
+    case done(LineageView)
+    case stale(message: String, lineage: LineageView?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+// MARK: - M3 Parity: Pools, Grants, Invites & Placement submission (§18, §19, §24)
+
+struct PoolsListResponse: Hashable, Sendable, Decodable {
+    let pools: [PoolView]
+}
+
+struct PoolDraft: Hashable, Sendable {
+    var name = ""
+    var description = ""
+    var projects = ""
+    var roles: Set<String> = []
+
+    static let allRoles = ["agent", "reviewer", "checker", "builder"]
+
+    static func from(_ pool: PoolView) -> PoolDraft {
+        PoolDraft(
+            name: pool.name,
+            description: pool.description ?? "",
+            projects: pool.projects.joined(separator: ", "),
+            roles: Set(pool.roles)
+        )
+    }
+
+    func problem(editing: Bool) -> String? {
+        if !editing {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return "Enter a pool name." }
+            let ok = trimmed.unicodeScalars.allSatisfy {
+                ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "-" || $0 == "_"
+            }
+            if !ok || trimmed.hasPrefix("-") {
+                return "Pool names use lowercase letters, digits, dashes, or underscores."
+            }
+        }
+        return nil
+    }
+
+    var parsedProjects: [String] {
+        projects
+            .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    func requestBody(commandId: String, expectedRevision: UInt64?, editing: Bool) -> [String: Any] {
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "projects": parsedProjects,
+            "roles": Self.allRoles.filter { roles.contains($0) },
+        ]
+        let desc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if editing {
+            body["description"] = desc
+        } else if !desc.isEmpty {
+            body["description"] = desc
+        }
+        if let expectedRevision {
+            body["expected_revision"] = expectedRevision
+        }
+        return body
+    }
+}
+
+enum PoolCommandOutcome: Equatable, Sendable {
+    case done(PoolView?)
+    case stale(message: String)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+struct GrantDraft: Hashable, Sendable {
+    var projects = ""
+    var roles: Set<String> = []
+    var pools: Set<String> = []
+    var labels = ""
+    var maxSlots = ""
+
+    static func from(_ grant: WorkerGrant) -> GrantDraft {
+        GrantDraft(
+            projects: grant.projects.joined(separator: ", "),
+            roles: Set(grant.roles),
+            pools: Set(grant.pools),
+            labels: grant.labels.joined(separator: ", "),
+            maxSlots: grant.maxSlots == 0 ? "0" : "\(grant.maxSlots)"
+        )
+    }
+
+    var problem: String? {
+        let trimmed = maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            guard let n = Int(trimmed), n >= 0, n <= 256 else {
+                return "Slot limit must be a whole number from 0 to 256 (0 for no limit)."
+            }
+        }
+        return nil
+    }
+
+    private static func splitList(_ s: String) -> [String] {
+        var seen = Set<String>()
+        return s
+            .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func requestBody(worker: WorkerView, commandId: String) -> [String: Any] {
+        let parsedSlots = UInt32(maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)) ?? worker.grant.maxSlots
+        let grantObj: [String: Any] = [
+            "projects": Self.splitList(projects),
+            "roles": PoolDraft.allRoles.filter { roles.contains($0) },
+            "pools": pools.sorted(),
+            "labels": Self.splitList(labels),
+            "max_slots": parsedSlots,
+            "trust": worker.grant.trust,
+        ]
+        return [
+            "command_id": commandId,
+            "action": "grant",
+            "expected_enrollment": worker.enrollment,
+            "grant": grantObj,
+        ]
+    }
+}
+
+struct WorkerInviteResponse: Hashable, Sendable, Codable {
+    let invite: String
+    let code: String
+    let expiresAt: String
+    var controlUrl: String?
+    var controlFingerprint: String?
+    var rotates: String?
+
+    enum CodingKeys: String, CodingKey {
+        case invite, code, rotates
+        case expiresAt = "expires_at"
+        case controlUrl = "control_url"
+        case controlFingerprint = "control_fingerprint"
+    }
+}
+
+struct RunAcceptedResponse: Hashable, Sendable, Codable {
+    let run: RunState
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

@@ -6,6 +6,18 @@ import os
 protocol RunFeedTransport: Sendable {
     func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse
     func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
+    func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
+    func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse
+}
+
+extension RunFeedTransport {
+    func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        HubClient.RawResponse(status: 501, data: Data(), etag: nil)
+    }
+
+    func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        HubClient.RawResponse(status: 501, data: Data(), etag: nil)
+    }
 }
 
 extension HubClient: RunFeedTransport {
@@ -15,6 +27,14 @@ extension HubClient: RunFeedTransport {
 
     func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
         try await rawPost(path, body, timeout: timeout)
+    }
+
+    func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        try await rawPut(path, body, timeout: timeout)
+    }
+
+    func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        try await rawDelete(path, body, timeout: timeout)
     }
 }
 
@@ -45,9 +65,14 @@ final class RunBook {
     private let transport: any RunFeedTransport
     private let longPollWaitMs: Int
 
+    static let feedKinds = "run,worker,pool,effect,lineage"
+
     private(set) var runs: [String: RunState] = [:]
     private(set) var workers: [String: WorkerView] = [:]
     private(set) var pools: [String: PoolView] = [:]
+    private(set) var providerPoolsList: [PoolView] = []
+    private(set) var effects: [String: EffectView] = [:]
+    private(set) var lineages: [String: LineageView] = [:]
 
     private(set) var cursor: String?
     private(set) var lastSeq: UInt64 = 0
@@ -66,6 +91,8 @@ final class RunBook {
     @ObservationIgnored private var runVersions: [String: Int] = [:]
     /// Per-run version bump strictly when the change feed (snapshot or changes) updates that run.
     @ObservationIgnored private var feedRunVersions: [String: Int] = [:]
+    /// Per-effect version bump when the change feed updates that effect.
+    @ObservationIgnored private var feedEffectVersions: [String: Int] = [:]
     /// Whether `GET /api/v1/runs?docket=<d>&status=all&limit=200` returned a `next` cursor.
     @ObservationIgnored private var docketHasMore: [String: Bool] = [:]
     @ObservationIgnored private var loopTask: Task<Void, Never>?
@@ -125,6 +152,55 @@ final class RunBook {
 
     func worker(_ id: String) -> WorkerView? {
         workers[id]
+    }
+
+    var orderedPools: [PoolView] {
+        var merged = pools
+        for p in providerPoolsList where merged[p.name] == nil {
+            merged[p.name] = p
+        }
+        return merged.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    var hostPools: [PoolView] {
+        orderedPools.filter { $0.kind == "host" }
+    }
+
+    var providerPools: [PoolView] {
+        orderedPools.filter { $0.kind == "provider" }
+    }
+
+    var orderedEffects: [EffectView] {
+        EffectView.order(Array(effects.values))
+    }
+
+    func effects(for docket: String) -> [EffectView] {
+        EffectView.order(effects.values.filter { $0.docket == docket })
+    }
+
+    func effect(_ id: String) -> EffectView? {
+        effects[id]
+    }
+
+    func feedEffectVersion(_ id: String) -> Int {
+        _ = version
+        return feedEffectVersions[id] ?? 0
+    }
+
+    var effectAttentionCount: Int {
+        effects.values.filter(\.needsAttention).count
+    }
+
+    var orderedLineages: [LineageView] {
+        lineages.values.sorted { $0.lineage < $1.lineage }
+    }
+
+    func lineages(for docket: String) -> [LineageView] {
+        lineages.values.filter { $0.docket == docket }.sorted { $0.lineage < $1.lineage }
+    }
+
+    func lineage(_ name: String) -> LineageView? {
+        lineages[name]
     }
 
     // MARK: - Feed lifecycle (§21.8)
@@ -281,9 +357,13 @@ final class RunBook {
         runs.removeAll()
         workers.removeAll()
         pools.removeAll()
+        providerPoolsList.removeAll()
+        effects.removeAll()
+        lineages.removeAll()
         subjectSeq.removeAll()
         runVersions.removeAll()
         feedRunVersions.removeAll()
+        feedEffectVersions.removeAll()
         docketHasMore.removeAll()
         cursor = nil
         lastSeq = 0
@@ -300,12 +380,15 @@ final class RunBook {
         var stagedRuns: [String: RunState] = [:]
         var stagedWorkers: [String: WorkerView] = [:]
         var stagedPools: [String: PoolView] = [:]
+        var stagedEffects: [String: EffectView] = [:]
+        var stagedLineages: [String: LineageView] = [:]
         var stagedSeq: [String: UInt64] = [:]
         var stagedRunVersions: [String: Int] = [:]
         var stagedFeedRunVersions: [String: Int] = [:]
+        var stagedFeedEffectVersions: [String: Int] = [:]
 
         repeat {
-            var path = "/api/v1/snapshot?kinds=run,worker,pool&limit=200"
+            var path = "/api/v1/snapshot?kinds=\(Self.feedKinds)&limit=200"
             if let token = nextPageToken {
                 path += "&page=\(Self.queryEncode(token))"
             }
@@ -336,6 +419,11 @@ final class RunBook {
                         stagedWorkers[w.worker] = w
                     case let .pool(p):
                         stagedPools[p.name] = p
+                    case let .effect(e):
+                        stagedEffects[e.effect] = e
+                        stagedFeedEffectVersions[e.effect] = (feedEffectVersions[e.effect] ?? 0) + 1
+                    case let .lineage(l):
+                        stagedLineages[l.lineage] = l
                     case .docket, .ignored, nil:
                         break
                     }
@@ -344,6 +432,8 @@ final class RunBook {
                     case let .run(id): stagedRuns.removeValue(forKey: id)
                     case let .worker(id): stagedWorkers.removeValue(forKey: id)
                     case let .pool(name): stagedPools.removeValue(forKey: name)
+                    case let .effect(id): stagedEffects.removeValue(forKey: id)
+                    case let .lineage(name): stagedLineages.removeValue(forKey: name)
                     case .docket, .provider, .other: break
                     }
                 case .other:
@@ -360,6 +450,8 @@ final class RunBook {
                         case let .run(id): stagedRuns.removeValue(forKey: id)
                         case let .worker(id): stagedWorkers.removeValue(forKey: id)
                         case let .pool(name): stagedPools.removeValue(forKey: name)
+                        case let .effect(id): stagedEffects.removeValue(forKey: id)
+                        case let .lineage(name): stagedLineages.removeValue(forKey: name)
                         case .docket, .provider, .other: break
                         }
                     }
@@ -371,9 +463,12 @@ final class RunBook {
         runs = stagedRuns
         workers = stagedWorkers
         pools = stagedPools
+        effects = stagedEffects
+        lineages = stagedLineages
         subjectSeq = stagedSeq
         runVersions = stagedRunVersions
         feedRunVersions = stagedFeedRunVersions
+        feedEffectVersions = stagedFeedEffectVersions
         docketHasMore.removeAll()
         cursor = snapCursor
         lastSeq = snapCursor.flatMap(Self.cursorSeq) ?? 0
@@ -395,7 +490,7 @@ final class RunBook {
         guard let currentCursor = cursor else {
             throw FeedSyncError.cursorExpired
         }
-        var path = "/api/v1/changes?cursor=\(Self.queryEncode(currentCursor))&limit=500&kinds=run,worker,pool"
+        var path = "/api/v1/changes?cursor=\(Self.queryEncode(currentCursor))&limit=500&kinds=\(Self.feedKinds)"
         if waitMs > 0 {
             path += "&wait_ms=\(min(waitMs, 25_000))"
         }
@@ -459,6 +554,15 @@ final class RunBook {
             case let .pool(p):
                 pools[p.name] = p
                 return true
+            case let .effect(e):
+                let changed = effects[e.effect] != e
+                effects[e.effect] = e
+                if changed { feedEffectVersions[e.effect, default: 0] += 1 }
+                return changed
+            case let .lineage(l):
+                let changed = lineages[l.lineage] != l
+                lineages[l.lineage] = l
+                return changed
             case .docket, .ignored, nil:
                 return false
             }
@@ -477,6 +581,12 @@ final class RunBook {
             case let .pool(name):
                 pools.removeValue(forKey: name)
                 return true
+            case let .effect(id):
+                let removed = effects.removeValue(forKey: id) != nil
+                if removed { feedEffectVersions[id, default: 0] += 1 }
+                return removed
+            case let .lineage(name):
+                return lineages.removeValue(forKey: name) != nil
             case .docket, .provider, .other:
                 return false
             }
@@ -503,6 +613,12 @@ final class RunBook {
             return workers.removeValue(forKey: id) != nil
         case let .pool(name):
             return pools.removeValue(forKey: name) != nil
+        case let .effect(id):
+            let had = effects.removeValue(forKey: id) != nil
+            feedEffectVersions[id, default: 0] += 1
+            return had || true
+        case let .lineage(name):
+            return lineages.removeValue(forKey: name) != nil
         case .docket, .provider, .other:
             return false
         }
@@ -727,6 +843,401 @@ final class RunBook {
             return .stale(message: err.message, worker: fresh)
         }
         return .stale(message: err.message, worker: nil)
+    }
+
+    // MARK: - M4 Effects & Lineages (§25, §26.5, §28.4)
+
+    func mergeEffect(_ effect: EffectView, fromCommand: Bool = false) {
+        if let existing = effects[effect.effect] {
+            if existing == effect { return }
+            if existing.revision > effect.revision { return }
+            if !fromCommand, subjectSeq["effect:\(effect.effect)"] != nil, existing.revision == effect.revision { return }
+        }
+        effects[effect.effect] = effect
+        bumpVersion()
+    }
+
+    func mergeLineage(_ lineage: LineageView, fromCommand: Bool = false) {
+        if let existing = lineages[lineage.lineage] {
+            if existing == lineage { return }
+            if existing.revision > lineage.revision { return }
+            if !fromCommand, subjectSeq["lineage:\(lineage.lineage)"] != nil, existing.revision == lineage.revision { return }
+        }
+        lineages[lineage.lineage] = lineage
+        bumpVersion()
+    }
+
+    /// Load effects from `GET /api/v1/effects` without clobbering feed-owned rows.
+    func loadEffects(docket: String? = nil) async {
+        let gen = generation
+        let seqsBefore = subjectSeq
+        var path = "/api/v1/effects?limit=200"
+        if let docket { path += "&docket=\(Self.queryEncode(docket))" }
+        guard let res = try? await transport.get(path, longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let page = try? await Self.decodeOffMain(EffectsListResponse.self, from: res.data),
+              gen == generation
+        else { return }
+        var changed = false
+        for e in page.effects {
+            let key = "effect:\(e.effect)"
+            if subjectSeq[key] != nil || (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) { continue }
+            if let existing = effects[e.effect], existing == e || existing.revision > e.revision { continue }
+            effects[e.effect] = e
+            changed = true
+        }
+        if changed { bumpVersion() }
+    }
+
+    /// Read one effect in full with its last 10 lookups (`GET /api/v1/effects/{id}`).
+    func fetchEffectDetail(_ id: String) async throws -> EffectDetailResponse {
+        let gen = generation
+        let seqBefore = subjectSeq["effect:\(id)"] ?? 0
+        let path = "/api/v1/effects/\(Self.pathEncode(id))"
+        let res = try await transport.get(path, longPoll: false)
+        guard (200 ..< 300).contains(res.status) else {
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
+        }
+        let detail = try await Self.decodeOffMain(EffectDetailResponse.self, from: res.data)
+        if gen == generation, (subjectSeq["effect:\(id)"] ?? 0) == seqBefore {
+            mergeEffect(detail.effect, fromCommand: false)
+        }
+        return detail
+    }
+
+    /// Send an owner command on an effect (`POST /api/v1/effects/{id}/commands`).
+    func sendEffectCommand(
+        effect: EffectView,
+        draft: EffectCommandDraft,
+        commandId: String
+    ) async -> EffectCommandOutcome {
+        let path = "/api/v1/effects/\(Self.pathEncode(effect.effect))/commands"
+        let body = draft.requestBody(for: effect, commandId: commandId)
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: look at effect \(effect.effect.prefix(8)) again.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let updated = try? JSONDecoder().decode(EffectView.self, from: res.data)
+        {
+            mergeEffect(updated, fromCommand: true)
+            return .done(updated)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        if let fresh = try? await fetchEffectDetail(effect.effect) {
+            let again = fresh.effect.permitted.contains(draft.action)
+            return .stale(message: err.message, detail: fresh, again: again)
+        }
+        return .stale(message: err.message, detail: nil, again: false)
+    }
+
+    /// Read one lineage (`GET /api/v1/lineages/{name}`).
+    func fetchLineage(_ name: String) async -> LineageView? {
+        let gen = generation
+        let seqBefore = subjectSeq["lineage:\(name)"] ?? 0
+        let path = "/api/v1/lineages/\(Self.pathEncode(name))"
+        guard let res = try? await transport.get(path, longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let view = try? await Self.decodeOffMain(LineageView.self, from: res.data),
+              gen == generation
+        else { return nil }
+        if (subjectSeq["lineage:\(name)"] ?? 0) == seqBefore {
+            mergeLineage(view, fromCommand: false)
+        }
+        return view
+    }
+
+    /// Preview moving a lineage (`action: "preview_move"`, writes nothing; omits `to` per `control/lineages.rs`).
+    func previewLineageMove(lineage: LineageView, commandId: String) async -> PreviewMoveOutcome {
+        let path = "/api/v1/lineages/\(Self.pathEncode(lineage.lineage))/commands"
+        let body: [String: Any] = [
+            "command_id": commandId,
+            "action": "preview_move",
+            "expected_revision": lineage.revision,
+            "reason": "",
+        ]
+        do {
+            let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let preview = try? JSONDecoder().decode(PreviewMove.self, from: res.data)
+            {
+                return .ok(preview)
+            }
+            let err = Self.decodeApiError(res)
+            return .refused(code: err.code, message: err.message)
+        } catch {
+            return .refused(code: "unavailable", message: Self.errorMessage(error))
+        }
+    }
+
+    /// Commit moving a lineage (`action: "move"`).
+    func sendLineageMove(
+        lineage: LineageView,
+        expectedCheckpoint: String,
+        acceptLoss: AcceptLoss?,
+        reason: String,
+        commandId: String
+    ) async -> LineageCommandOutcome {
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "action": "move",
+            "expected_checkpoint": expectedCheckpoint,
+            "expected_revision": lineage.revision,
+            "reason": reason.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let acceptLoss {
+            body["accept_loss"] = acceptLoss.jsonObject
+        }
+        return await sendLineageWrite(lineageName: lineage.lineage, body: body)
+    }
+
+    /// Restore a parked lineage from a remote branch (`action: "restore_from_branch"`).
+    func sendRestoreFromBranch(
+        lineage: LineageView,
+        branch: String?,
+        acceptLoss: AcceptLoss,
+        reason: String,
+        commandId: String
+    ) async -> LineageCommandOutcome {
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "action": "restore_from_branch",
+            "accept_loss": acceptLoss.jsonObject,
+            "expected_revision": lineage.revision,
+            "reason": reason.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let b = branch?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            body["branch"] = b
+        }
+        return await sendLineageWrite(lineageName: lineage.lineage, body: body)
+    }
+
+    private func sendLineageWrite(lineageName: String, body: [String: Any]) async -> LineageCommandOutcome {
+        let path = "/api/v1/lineages/\(Self.pathEncode(lineageName))/commands"
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: look at \(lineageName) again.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let view = try? JSONDecoder().decode(LineageView.self, from: res.data)
+        {
+            mergeLineage(view, fromCommand: true)
+            return .done(view)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        let fresh = await fetchLineage(lineageName)
+        return .stale(message: err.message, lineage: fresh)
+    }
+
+    // MARK: - M3 Parity: Pools, Grants, Invites & Placement (§18, §19, §24)
+
+    func refreshPools() async {
+        guard !resnapshotting else { return }
+        let gen = generation
+        guard let res = try? await transport.get("/api/v1/pools", longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(PoolsListResponse.self, from: res.data),
+              gen == generation
+        else { return }
+        var changed = false
+        let prov = list.pools.filter { $0.kind == "provider" }
+        if providerPoolsList != prov {
+            providerPoolsList = prov
+            changed = true
+        }
+        for p in list.pools where p.kind == "host" {
+            if subjectSeq["pool:\(p.name)"] != nil { continue }
+            if let existing = pools[p.name], existing.revision > p.revision { continue }
+            if pools[p.name] != p {
+                pools[p.name] = p
+                changed = true
+            }
+        }
+        if changed { bumpVersion() }
+    }
+
+    func putPool(draft: PoolDraft, expectedRevision: UInt64?, editing: Bool, commandId: String) async -> PoolCommandOutcome {
+        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = "/api/v1/pools/\(Self.pathEncode(name))"
+        let body = draft.requestBody(commandId: commandId, expectedRevision: expectedRevision, editing: editing)
+        do {
+            let res = try await transport.put(path, body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let pool = try? JSONDecoder().decode(PoolView.self, from: res.data)
+            {
+                pools[pool.name] = pool
+                bumpVersion()
+                return .done(pool)
+            }
+            let err = Self.decodeApiError(res)
+            if err.code == "stale_revision" {
+                await refreshPools()
+                return .stale(message: err.message)
+            }
+            return .refused(code: err.code, message: err.message)
+        } catch {
+            return .unknown(message: Self.errorMessage(error))
+        }
+    }
+
+    func deletePool(name: String, expectedRevision: UInt64, commandId: String) async -> PoolCommandOutcome {
+        let path = "/api/v1/pools/\(Self.pathEncode(name))"
+        let body: [String: Any] = ["command_id": commandId, "expected_revision": expectedRevision]
+        do {
+            let res = try await transport.delete(path, body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status) {
+                pools.removeValue(forKey: name)
+                bumpVersion()
+                return .done(nil)
+            }
+            let err = Self.decodeApiError(res)
+            if err.code == "stale_revision" {
+                await refreshPools()
+                return .stale(message: err.message)
+            }
+            return .refused(code: err.code, message: err.message)
+        } catch {
+            return .unknown(message: Self.errorMessage(error))
+        }
+    }
+
+    func sendGrantCommand(worker: WorkerView, draft: GrantDraft, commandId: String) async -> WorkerCommandOutcome {
+        let path = "/api/v1/workers/\(Self.pathEncode(worker.worker))/commands"
+        let body = draft.requestBody(worker: worker, commandId: commandId)
+        do {
+            let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let updated = try? JSONDecoder().decode(WorkerView.self, from: res.data)
+            {
+                mergeWorker(updated)
+                return .done(updated)
+            }
+            let err = Self.decodeApiError(res)
+            if err.code != "stale_revision" {
+                return .refused(code: err.code, message: err.message)
+            }
+            let rereadPath = "/api/v1/workers/\(Self.pathEncode(worker.worker))"
+            if let reread = try? await transport.get(rereadPath, longPoll: false),
+               (200 ..< 300).contains(reread.status),
+               let fresh = try? JSONDecoder().decode(WorkerView.self, from: reread.data)
+            {
+                mergeWorker(fresh)
+                return .stale(message: err.message, worker: fresh)
+            }
+            return .stale(message: err.message, worker: nil)
+        } catch {
+            return .unknown(message: Self.errorMessage(error))
+        }
+    }
+
+    func createInvite(
+        label: String,
+        projects: [String],
+        roles: [String],
+        pools: [String],
+        labels: [String],
+        maxSlots: UInt32?,
+        ttlSeconds: Int,
+        rotateWorkerId: String? = nil
+    ) async -> Result<WorkerInviteResponse, FeedSyncError> {
+        var body: [String: Any] = [
+            "label": label,
+            "ttl_s": ttlSeconds,
+        ]
+        if let rotateWorkerId {
+            body["rotate"] = rotateWorkerId
+        } else {
+            var grant: [String: Any] = [
+                "projects": projects,
+                "roles": roles,
+                "pools": pools,
+                "labels": labels,
+            ]
+            if let maxSlots { grant["max_slots"] = maxSlots }
+            body["grant"] = grant
+        }
+        do {
+            let res = try await transport.post("/api/v1/workers/invites", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let invited = try? JSONDecoder().decode(WorkerInviteResponse.self, from: res.data)
+            {
+                return .success(invited)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    func fetchPlacementTargets(docket: String?) async -> PlacementTargets? {
+        var path = "/api/v1/placement/targets"
+        if let docket, !docket.isEmpty {
+            path += "?docket=\(Self.queryEncode(docket))"
+        }
+        guard let res = try? await transport.get(path, longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let targets = try? await Self.decodeOffMain(PlacementTargets.self, from: res.data)
+        else { return nil }
+        return targets
+    }
+
+    func previewPlacement(spec: [String: Any]) async -> Result<Explanation, FeedSyncError> {
+        do {
+            let res = try await transport.post("/api/v1/placement/preview", body: ["spec": spec], timeout: 10)
+            if (200 ..< 300).contains(res.status),
+               let exp = try? await Self.decodeOffMain(Explanation.self, from: res.data)
+            {
+                return .success(exp)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    func submitRun(spec: [String: Any], requestId: String) async -> Result<RunState, FeedSyncError> {
+        let body: [String: Any] = [
+            "v": 1,
+            "request_id": requestId,
+            "spec": spec,
+        ]
+        do {
+            let res = try await transport.post("/api/v1/runs", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let accepted = try? JSONDecoder().decode(RunAcceptedResponse.self, from: res.data)
+            {
+                mergeRun(accepted.run, fromCommand: true)
+                return .success(accepted.run)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
     }
 
     // MARK: - Helpers

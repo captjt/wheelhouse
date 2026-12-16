@@ -1141,12 +1141,15 @@ struct Concern: Hashable, Identifiable {
     var id: String {
         if let run, !run.isEmpty { return "at:run:\(run):\(kind)" }
         if let worker, !worker.isEmpty { return "at:worker:\(worker):\(kind)" }
+        if let effect, !effect.isEmpty { return "at:effect:\(effect):\(kind)" }
+        if let alert, !alert.isEmpty { return "at:alert:\(alert):\(kind)" }
+        if let lineage, !lineage.isEmpty { return "at:lineage:\(lineage):\(kind)" }
         if kind == "fleet" { return "at:fleet:\(check ?? title):\(subject ?? title)" }
         return "at:\(docket ?? title):\(kind)"
     }
     var docket: String? { j["docket"].text }
     var title: String { j["title"].str ?? "" }
-    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet.
+    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet, effect, lineage.
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
@@ -1160,6 +1163,16 @@ struct Concern: Hashable, Identifiable {
     var check: String? { j["check"].text }
     /// Fleet item subject (`worker:<id>`, etc.).
     var subject: String? { j["subject"].text }
+    /// M4 effect attention item fields (M4-G).
+    var effect: String? { j["effect"].text }
+    var alert: String? { j["alert"].text }
+    var state: String? { j["state"].text }
+    var effectKind: String? { j["effect_kind"].text }
+    var target: String? { j["target"].text }
+    var permitted: [EffectAction] { j["permitted"].strings.compactMap(EffectAction.init(rawValue:)) }
+    /// M4 lineage attention item fields (M4-G).
+    var lineage: String? { j["lineage"].text }
+    var reason: String? { j["reason"].text }
     /// Suggested CLI actions from the hub.
     var actions: [String] { j["actions"].strings }
     /// Another Mac's, said by it (a build that stopped there): read only here.
