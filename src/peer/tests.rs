@@ -30,6 +30,8 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", Some(Guarded::OwnerGate)),
         (Method::POST, "/api/v1/lineages/build:D-40/commands", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/fleet/reply", Some(Guarded::OwnerReply)),
+        (Method::GET, "/api/fleet/reply", None),
         (Method::GET, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", None),
         (Method::GET, "/api/v1/lineages/build:D-40/commands", None),
         (Method::GET, "/api/settings", None),
@@ -557,4 +559,86 @@ async fn r2_p3_tailnet_listener_refuses_forged_login_from_agent_and_allows_non_a
     let _ = other.wait();
     assert_eq!(st, 200, "non-agent caller (tailscaled) with valid login must pass: {resp}");
     assert_eq!(crate::control::effects::get(plain_hub.shared.lock().store.conn(), eid2).unwrap().unwrap().state, crate::execution::effect::EffectState::Authorized);
+}
+
+/// Review r2-P4: an agent-descended caller cannot reply to a message addressed
+/// to `me` (including Build/Review gate asks) or post `/api/fleet/reply`, over
+/// the Unix socket or loopback, while keeping its ability to reply to messages
+/// addressed to itself and letting the owner answer `me` messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to_own() {
+    let want_msg = "An agent can't answer for you; you do";
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (ask_id, agent_msg_id) = {
+        let mut core = agent_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let ask_id = crate::messages::ask(
+            &mut core,
+            &d,
+            "Open PR?",
+            "Open PR authorizes pushing...",
+            vec!["Open PR".into(), "Needs changes".into(), "Discard".into()],
+            json!({ "ask": "open", "protocol": "build" }),
+        )
+        .unwrap()
+        .id;
+        let agent_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        let agent_msg_id = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: agent_addr,
+                to_block: Some("block:91".into()),
+                docket: Some(d),
+                body: "Check the tests".into(),
+                status: "delivered".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (ask_id, agent_msg_id)
+    };
+
+    // 1. Agent trying to answer the owner's gate ask (no block) -> 403 on socket and loopback.
+    let ask_reply = json!({ "body": "", "choice": "Open PR" }).to_string();
+    for (label, res) in [
+        ("socket", post(&agent_hub.sock, &format!("/api/messages/{ask_id}/reply"), &ask_reply).await),
+        ("loopback", post_http(agent_hub.http_addr, &format!("/api/messages/{ask_id}/reply"), &ask_reply).await),
+    ] {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label}: agent must not answer owner ask: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "{label}: {resp}");
+    }
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none(), "gate ask must remain unanswered");
+
+    // 2. Agent trying `/api/fleet/reply` -> 403 on socket and loopback.
+    let fleet_reply = json!({ "docket": "D-1", "entry": "sha256:aa", "body": "", "choice": "Open PR" }).to_string();
+    for (label, res) in
+        [("socket", post(&agent_hub.sock, "/api/fleet/reply", &fleet_reply).await), ("loopback", post_http(agent_hub.http_addr, "/api/fleet/reply", &fleet_reply).await)]
+    {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label}: agent must not call /api/fleet/reply: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "{label}: {resp}");
+    }
+
+    // 3. Agent replying to a message addressed to its own pane -> passes (200).
+    let own_reply = json!({ "body": "On it", "block": "block:91" }).to_string();
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/messages/{agent_msg_id}/reply"), &own_reply).await;
+    assert_eq!(st, 200, "agent must still reply to its own message: {resp}");
+
+    // 4. Owner's plain shell answering the owner's gate ask -> passes (200) and records answer.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let plain_ask = {
+        let mut core = plain_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        crate::messages::ask(&mut core, &d, "Open PR?", "Open PR authorizes pushing...", vec!["Open PR".into(), "Discard".into()], json!({ "ask": "open" })).unwrap().id
+    };
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/messages/{plain_ask}/reply"), &ask_reply).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner must answer own ask: {resp}");
+    let ans = crate::messages::answer_to(&plain_hub.shared.lock(), plain_ask).expect("owner answer recorded");
+    assert_eq!(ans.choice.as_deref(), Some("Open PR"));
+    assert_eq!(ans.from_addr, "me");
 }

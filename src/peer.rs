@@ -103,6 +103,7 @@ pub enum Guarded {
     Prompt,
     Settings,
     OwnerGate,
+    OwnerReply,
 }
 
 impl Guarded {
@@ -111,6 +112,7 @@ impl Guarded {
             Guarded::Prompt => AGENT_ANSWER,
             Guarded::Settings => AGENT_SETTINGS,
             Guarded::OwnerGate => AGENT_OWNER_GATE,
+            Guarded::OwnerReply => AGENT_OWNER_REPLY,
         }
     }
 
@@ -119,6 +121,7 @@ impl Guarded {
             Guarded::Prompt => "answer",
             Guarded::Settings => "Settings change",
             Guarded::OwnerGate => "effect or workspace command",
+            Guarded::OwnerReply => "reply to your message",
         }
     }
 }
@@ -162,6 +165,28 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
     matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"])
 }
 
+/// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
+pub fn replies_via_fleet(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["", "api", "fleet", "reply"])
+}
+
+/// If a request is `POST /api/messages/{n}/reply`, return message id `n` so
+/// `no_agent_answers` can guard replies to messages addressed to `me` (r2-P4).
+pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
+    if method != Method::POST {
+        return None;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match parts.as_slice() {
+        ["", "api", "messages", n, "reply"] => n.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 /// Whether a request must not come from an agent.
 pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
     if answers_a_prompt(method, path) {
@@ -170,6 +195,8 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
         Some(Guarded::Settings)
     } else if acts_on_owner_gate(method, path) {
         Some(Guarded::OwnerGate)
+    } else if replies_via_fleet(method, path) {
+        Some(Guarded::OwnerReply)
     } else {
         None
     }
@@ -488,6 +515,8 @@ pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you d
 pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 /// The words for an agent's effect or lineage command.
 pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
+/// The words for an agent answering a message addressed to the owner (r2-P4).
+pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 
 /// The middleware on every listener: guarded routes called from a process
 /// descending from an agent pane are refused on the Unix socket (fail closed
@@ -496,7 +525,19 @@ pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or work
 /// local agent forging `tailscale-user-login` is refused; allow and log once
 /// if port-to-pid mapping fails).
 pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: Next) -> Response {
-    let Some(kind) = guarded(req.method(), req.uri().path()) else {
+    let kind = if let Some(k) = guarded(req.method(), req.uri().path()) {
+        k
+    } else if let Some(msg_id) = message_reply_id(req.method(), req.uri().path()) {
+        let to_owner = {
+            let core = shared.lock();
+            core.store.message(msg_id).ok().flatten().is_some_and(|m| m.to_addr == crate::messages::ME)
+        };
+        if to_owner {
+            Guarded::OwnerReply
+        } else {
+            return next.run(req).await;
+        }
+    } else {
         return next.run(req).await;
     };
     let path = req.uri().path().to_string();
