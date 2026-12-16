@@ -150,6 +150,7 @@ struct DocketWindow: View {
     @Environment(Store.self) private var store
 
     var body: some View {
+        @Bindable var nav = nav
         DocketView(id: id, standalone: true)
             .modifier(AddCallSheets(nav: nav))
             .environment(nav)
@@ -162,8 +163,9 @@ struct DocketWindow: View {
             .sheet(item: Binding(get: { nav.holding.map(IdBox.init) }, set: { nav.holding = $0?.id })) { b in HoldSheet(id: b.id) }
             .modifier(PenAskAlert(nav: nav))
             .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
-            .sheet(item: Binding(get: { nav.closing }, set: { nav.closing = $0 })) { c in CloseOnWordSheet(closing: c) }
-            .sheet(item: Binding(get: { nav.inspectingRun }, set: { nav.inspectingRun = $0 })) { target in RunDetailSheet(target: target) }
+            .sheet(item: $nav.closing) { c in CloseOnWordSheet(closing: c) }
+            .sheet(item: $nav.inspectingRun) { target in RunDetailSheet(target: target) }
+            .sheet(item: $nav.inspectingEffect) { target in EffectDetailSheet(target: target) }
             .background(WindowReader { Windows.register($0, nav) })
             .navigationTitle(store.docket(id).map { "\($0.id) · \($0.title)" } ?? id)
     }
@@ -542,8 +544,10 @@ struct DocketBody: View {
             ForEach(activeMessages) { m in MessageCard(m: m) }
             ReviewPanel(d: d)
             BuildPanel(d: d)
+            LineagesSection(d: d)
             SubagentsSection(d: d)
             RunsSection(d: d)
+            EffectsSection(d: d)
             if !d.isCall { AgentsSection(d: d) }
 
             // Segmented tab strip for secondary sections, synced to ui.desktop.docket_tabs.

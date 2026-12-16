@@ -140,6 +140,7 @@ struct PaletteOverlay: View {
                 out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
             }
         }
+        out.append(Command(id: "go-effects", group: "Go to", label: "Effects", symbol: Place.effects.symbol, keywords: "effects github push pr review publish unknown failed") { reveal(); nav.go(.effects) })
         out.append(Command(id: "go-s", group: "Go to", label: "Settings", symbol: "gearshape", hint: "⌘,", keywords: "settings preferences config options") { openSettingsTab("orders") })
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
