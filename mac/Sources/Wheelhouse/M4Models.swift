@@ -463,16 +463,59 @@ struct EffectView: Hashable, Sendable, Codable, Identifiable {
         updatedAt = try c.decode(String.self, forKey: .updatedAt)
     }
 
-    var needsAttention: Bool {
-        if state == .unknown || state == .failed || state == .proposed { return true }
-        if state == .invalidated && permitted.contains(.retry) { return true }
-        return false
+    static let suppressedReasons: Set<String> = [
+        "retried",
+        "newer_version",
+        "draft_changed",
+        "docket_closed",
+        "head_moved",
+        "parent_failed",
+    ]
+
+    /// Parse a versioned `op_key` (`<base>:v<n>` with canonical positive integer `n`).
+    static func parseOpKey(_ opKey: String) -> (base: String, version: Int)? {
+        guard let range = opKey.range(of: ":v", options: .backwards) else { return nil }
+        let base = String(opKey[..<range.lowerBound])
+        let ver = String(opKey[range.upperBound...])
+        guard !base.isEmpty, !ver.isEmpty, let n = Int(ver), n >= 1, String(n) == ver else { return nil }
+        return (base, n)
     }
 
-    func matches(_ filter: EffectFilter) -> Bool {
+    func isSuperseded(in all: [EffectView]) -> Bool {
+        guard let parsed = Self.parseOpKey(opKey), !all.isEmpty else { return false }
+        return all.contains { other in
+            guard other.effect != effect, let o = Self.parseOpKey(other.opKey) else { return false }
+            return o.base == parsed.base && o.version > parsed.version
+        }
+    }
+
+    func hasChildren(in all: [EffectView]) -> Bool {
+        all.contains { $0.parent == effect }
+    }
+
+    private var isSuppressedReason: Bool {
+        (state == .failed || state == .invalidated) && reason.map { Self.suppressedReasons.contains($0) } == true
+    }
+
+    func effectivePermitted(in all: [EffectView] = []) -> [EffectAction] {
+        let suppressRetry = isSuperseded(in: all) || isSuppressedReason
+        return permitted.filter { !($0 == .retry && suppressRetry) }
+    }
+
+    func needsAttention(in all: [EffectView]) -> Bool {
+        if isSuperseded(in: all) || isSuppressedReason { return false }
+        if state == .invalidated { return permitted.contains(.retry) }
+        return state == .unknown || state == .failed || state == .proposed
+    }
+
+    var needsAttention: Bool {
+        needsAttention(in: [])
+    }
+
+    func matches(_ filter: EffectFilter, in all: [EffectView] = []) -> Bool {
         switch filter {
         case .all: true
-        case .attention: needsAttention
+        case .attention: needsAttention(in: all)
         case .pending: state == .proposed || state == .authorized || state == .sending || state == .unknown
         case .settled: state.isTerminal
         }
@@ -582,12 +625,21 @@ struct EffectCommandDraft: Hashable, Sendable {
     var prUrl = ""
 
     var isReady: Bool {
+        isReady(requirePrReceipt: false)
+    }
+
+    func isReady(for effect: EffectView, hasChildren: Bool) -> Bool {
+        isReady(requirePrReceipt: effect.kind == .prCreate && hasChildren)
+    }
+
+    func isReady(requirePrReceipt: Bool) -> Bool {
         guard action == .resolve else { return true }
         guard let resolveAs else { return false }
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if resolveAs == .confirmed {
             let numStr = prNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            if requirePrReceipt, numStr.isEmpty { return false }
             if !numStr.isEmpty {
                 guard let n = UInt64(numStr), n > 0 else { return false }
             }
@@ -811,6 +863,106 @@ enum LineageCommandOutcome: Equatable, Sendable {
     case stale(message: String, lineage: LineageView?)
     case refused(code: String, message: String)
     case unknown(message: String)
+}
+
+struct LineageMoveState: Equatable, Sendable {
+    static let refreshedNotice = "The lineage changed; the preview is refreshed."
+
+    var preview: PreviewMove?
+    var previewedRevision: UInt64?
+    var acceptLossChecked = false
+    var reason = ""
+    var notice: String?
+
+    var needsLossAck: Bool { preview?.lostAttempt != nil }
+    var trimmedReason: String { reason.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    mutating func recordPreview(_ preview: PreviewMove, forRevision revision: UInt64, keepNotice: Bool) {
+        self.preview = preview
+        previewedRevision = revision
+        acceptLossChecked = false
+        if !keepNotice { notice = nil }
+    }
+
+    mutating func clearPreview(keepNotice: Bool) {
+        preview = nil
+        previewedRevision = nil
+        acceptLossChecked = false
+        if !keepNotice { notice = nil }
+    }
+
+    /// Returns true when a held preview became stale and should be re-fetched.
+    @discardableResult
+    mutating func handleRevisionChange(to newRevision: UInt64) -> Bool {
+        if let held = previewedRevision, held != newRevision {
+            preview = nil
+            previewedRevision = nil
+            acceptLossChecked = false
+            notice = Self.refreshedNotice
+            return true
+        }
+        if previewedRevision == nil, acceptLossChecked {
+            acceptLossChecked = false
+        }
+        return false
+    }
+
+    mutating func handleStaleMove() {
+        preview = nil
+        previewedRevision = nil
+        acceptLossChecked = false
+        notice = Self.refreshedNotice
+    }
+
+    func canSubmit(currentRevision: UInt64, loadingPreview: Bool, submitting: Bool) -> Bool {
+        guard preview != nil,
+              previewedRevision == currentRevision,
+              !loadingPreview,
+              !submitting,
+              !trimmedReason.isEmpty
+        else { return false }
+        return !needsLossAck || acceptLossChecked
+    }
+}
+
+struct LineageRestoreState: Equatable, Sendable {
+    var branch = ""
+    var reason = ""
+    var acceptLossChecked = false
+    var trackedRevision: UInt64
+    var trackedLastWriter: AttemptRef?
+
+    init(lineage: LineageView) {
+        trackedRevision = lineage.revision
+        trackedLastWriter = lineage.lastWriter
+    }
+
+    /// Only the lineage's recorded `last_writer` may be named as the lost attempt.
+    static func lostAttempt(for lineage: LineageView) -> AttemptRef? {
+        lineage.lastWriter
+    }
+
+    var trimmedReason: String { reason.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Reset loss acceptance whenever revision or last writer changes.
+    mutating func sync(with lineage: LineageView) {
+        if lineage.revision != trackedRevision || lineage.lastWriter != trackedLastWriter {
+            trackedRevision = lineage.revision
+            trackedLastWriter = lineage.lastWriter
+            acceptLossChecked = false
+        }
+    }
+
+    func canSubmit(for lineage: LineageView, submitting: Bool) -> Bool {
+        guard lineage.lastWriter != nil,
+              lineage.revision == trackedRevision,
+              lineage.lastWriter == trackedLastWriter,
+              acceptLossChecked,
+              !trimmedReason.isEmpty,
+              !submitting
+        else { return false }
+        return true
+    }
 }
 
 // MARK: - M3 Parity: Pools, Grants, Invites & Placement submission (§18, §19, §24)

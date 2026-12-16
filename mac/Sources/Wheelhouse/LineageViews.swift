@@ -173,25 +173,22 @@ struct LineageMoveSheet: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var preview: PreviewMove?
+    @State private var moveState = LineageMoveState()
     @State private var previewError: (code: String, message: String)?
     @State private var loadingPreview = false
-    @State private var acceptLossChecked = false
-    @State private var reason = ""
     @State private var submitting = false
     @State private var submitError: String?
-    @State private var staleLineage: LineageView?
     @State private var commandIds = StableCommandId()
 
     private var activeLineage: LineageView {
-        staleLineage ?? store.runBook.lineages[lineage.lineage] ?? lineage
+        store.runBook.lineages[lineage.lineage] ?? lineage
     }
 
     var body: some View {
         let current = activeLineage
-        let lostInfo = preview?.lostAttempt.map { LostAttemptInfo.describe($0, lineage: current, runs: runs) }
-        let needsLossAck = lostInfo != nil
-        let canSubmit = preview != nil && !loadingPreview && !submitting && (!needsLossAck || acceptLossChecked)
+        let lostInfo = moveState.preview?.lostAttempt.map { LostAttemptInfo.describe($0, lineage: current, runs: runs) }
+        let needsLossAck = moveState.needsLossAck
+        let canSubmit = moveState.canSubmit(currentRevision: current.revision, loadingPreview: loadingPreview, submitting: submitting)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -215,6 +212,15 @@ struct LineageMoveSheet: View {
                         .foregroundStyle(K.muted)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if let notice = moveState.notice {
+                        Callout(tone: .blocked) {
+                            Text(notice)
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     if loadingPreview {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -231,7 +237,7 @@ struct LineageMoveSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                 HStack(spacing: 8) {
                                     Button("Try preview again") {
-                                        Task { await loadPreview() }
+                                        Task { await loadPreview(keepNotice: false) }
                                     }
                                     .controlSize(.small)
                                     if err.code == "checkpoint_incomplete" && current.canRestoreFromBranch, let onSwitchToRestore {
@@ -245,7 +251,7 @@ struct LineageMoveSheet: View {
                                 }
                             }
                         }
-                    } else if let preview {
+                    } else if let preview = moveState.preview {
                         Panel {
                             Text("Checkpoint preview").sectionLabel()
                             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
@@ -304,7 +310,7 @@ struct LineageMoveSheet: View {
                                         .font(.system(size: 12))
                                         .foregroundStyle(K.text2)
                                         .fixedSize(horizontal: false, vertical: true)
-                                    Toggle(isOn: $acceptLossChecked) {
+                                    Toggle(isOn: $moveState.acceptLossChecked) {
                                         Text("Accept loss of \(lostInfo.alias) (\(lostInfo.owner))")
                                             .font(.system(size: 12, weight: .medium))
                                             .foregroundStyle(K.text)
@@ -315,10 +321,10 @@ struct LineageMoveSheet: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Reason (optional)")
+                            Text("Reason (required)")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(K.muted)
-                            TextField("Why this lineage is moving", text: $reason)
+                            TextField("Why this lineage is moving", text: $moveState.reason)
                                 .textFieldStyle(.roundedBorder)
                         }
                     }
@@ -336,7 +342,7 @@ struct LineageMoveSheet: View {
             Divider()
             HStack(spacing: 8) {
                 Button("Refresh preview") {
-                    Task { await loadPreview() }
+                    Task { await loadPreview(keepNotice: false) }
                 }
                 .controlSize(.small)
                 .disabled(loadingPreview || submitting)
@@ -359,44 +365,64 @@ struct LineageMoveSheet: View {
         .frame(minHeight: 380, idealHeight: 520, maxHeight: 680)
         .background(K.main)
         .task {
-            await loadPreview()
+            await loadPreview(keepNotice: false)
+        }
+        .onChange(of: current.revision) { _, newRev in
+            if moveState.handleRevisionChange(to: newRev) {
+                Task { await loadPreview(keepNotice: true) }
+            }
         }
     }
 
-    private func loadPreview() async {
+    private func loadPreview(keepNotice: Bool) async {
         guard !loadingPreview else { return }
         loadingPreview = true
         previewError = nil
         submitError = nil
-        acceptLossChecked = false
+        moveState.clearPreview(keepNotice: keepNotice)
         let current = activeLineage
+        let requestedRevision = current.revision
         let cmdId = Store.pressNonce()
         let res = await store.runBook.previewLineageMove(lineage: current, commandId: cmdId)
         loadingPreview = false
         switch res {
         case let .ok(got):
-            preview = got
+            moveState.recordPreview(got, forRevision: requestedRevision, keepNotice: keepNotice)
+            let latestRev = activeLineage.revision
+            if moveState.handleRevisionChange(to: latestRev) {
+                await loadPreview(keepNotice: true)
+            }
         case let .refused(code, msg):
-            preview = nil
+            moveState.clearPreview(keepNotice: keepNotice)
             previewError = (code, msg)
         }
     }
 
     private func commitMove() async {
-        guard let preview, !submitting else { return }
+        guard let preview = moveState.preview,
+              let previewedRevision = moveState.previewedRevision,
+              !submitting
+        else { return }
+        let current = activeLineage
+        if previewedRevision != current.revision {
+            moveState.handleRevisionChange(to: current.revision)
+            await loadPreview(keepNotice: true)
+            return
+        }
         submitting = true
         submitError = nil
-        let current = activeLineage
         let acceptLoss: AcceptLoss? = preview.lostAttempt.map {
             AcceptLoss(checkpoint: preview.checkpoint, lostAttempt: $0)
         }
-        let key = "move|\(current.lineage)|\(current.revision)|\(preview.expectedCheckpoint)|\(preview.lostAttempt?.run ?? "-")|\(preview.lostAttempt?.n ?? 0)|\(reason.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let trimmedReason = moveState.trimmedReason
+        let key = "move|\(current.lineage)|\(previewedRevision)|\(preview.expectedCheckpoint)|\(preview.lostAttempt?.run ?? "-")|\(preview.lostAttempt?.n ?? 0)|\(trimmedReason)"
         let cmdId = commandIds.id(for: key)
         let res = await store.runBook.sendLineageMove(
             lineage: current,
             expectedCheckpoint: preview.expectedCheckpoint,
+            expectedRevision: previewedRevision,
             acceptLoss: acceptLoss,
-            reason: reason,
+            reason: trimmedReason,
             commandId: cmdId
         )
         submitting = false
@@ -405,10 +431,9 @@ struct LineageMoveSheet: View {
             store.reload()
             store.toast("\(updated.lineage) moving (gen \(updated.generation))")
             dismiss()
-        case let .stale(msg, fresh):
-            if let fresh { staleLineage = fresh }
-            submitError = "\(msg) Refresh the preview to check the latest state."
-            self.preview = nil
+        case .stale:
+            moveState.handleStaleMove()
+            await loadPreview(keepNotice: true)
         case let .refused(_, msg):
             submitError = msg
         case let .unknown(msg):
@@ -426,33 +451,25 @@ struct LineageRestoreSheet: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var branch = ""
-    @State private var reason = ""
-    @State private var acceptLossChecked = false
+    @State private var restoreState: LineageRestoreState
     @State private var submitting = false
     @State private var error: String?
-    @State private var staleLineage: LineageView?
     @State private var commandIds = StableCommandId()
 
-    private var activeLineage: LineageView {
-        staleLineage ?? store.runBook.lineages[lineage.lineage] ?? lineage
+    init(lineage: LineageView, runs: [RunState]) {
+        self.lineage = lineage
+        self.runs = runs
+        _restoreState = State(initialValue: LineageRestoreState(lineage: lineage))
     }
 
-    /// Resolve which attempt's local changes are being discarded.
-    private var lostAttemptRef: AttemptRef? {
-        if let w = activeLineage.lastWriter { return w }
-        for r in runs where r.role.kind == "builder" {
-            if let a = r.currentAttempt { return a.attempt }
-            if let a = r.attempts.last { return a.attempt }
-        }
-        return runs.first?.currentAttempt?.attempt
+    private var activeLineage: LineageView {
+        store.runBook.lineages[lineage.lineage] ?? lineage
     }
 
     var body: some View {
         let current = activeLineage
-        let lostInfo = lostAttemptRef.map { LostAttemptInfo.describe($0, lineage: current, runs: runs) }
-        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSubmit = lostInfo != nil && acceptLossChecked && !trimmedReason.isEmpty && !submitting
+        let lostInfo = LineageRestoreState.lostAttempt(for: current).map { LostAttemptInfo.describe($0, lineage: current, runs: runs) }
+        let canSubmit = restoreState.canSubmit(for: current, submitting: submitting)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -479,7 +496,7 @@ struct LineageRestoreSheet: View {
                         Text("Remote branch (optional, defaults to the docket's branch)")
                             .font(.system(size: 11.5))
                             .foregroundStyle(K.muted)
-                        TextField("wh/\(current.docket)", text: $branch)
+                        TextField("wh/\(current.docket)", text: $restoreState.branch)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
                     }
@@ -494,7 +511,7 @@ struct LineageRestoreSheet: View {
                                     .font(.system(size: 12))
                                     .foregroundStyle(K.text2)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Toggle(isOn: $acceptLossChecked) {
+                                Toggle(isOn: $restoreState.acceptLossChecked) {
                                     Text("Accept loss of \(lostInfo.alias) (\(lostInfo.owner))")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(K.text)
@@ -514,7 +531,7 @@ struct LineageRestoreSheet: View {
                         Text("Reason (required)")
                             .font(.system(size: 11.5))
                             .foregroundStyle(K.muted)
-                        TextField("Why restoring from the branch is safe", text: $reason)
+                        TextField("Why restoring from the branch is safe", text: $restoreState.reason)
                             .textFieldStyle(.roundedBorder)
                     }
 
@@ -548,21 +565,31 @@ struct LineageRestoreSheet: View {
         .frame(width: 540)
         .frame(minHeight: 340, idealHeight: 430, maxHeight: 560)
         .background(K.main)
+        .onChange(of: current.revision) { _, _ in
+            restoreState.sync(with: activeLineage)
+        }
+        .onChange(of: current.lastWriter) { _, _ in
+            restoreState.sync(with: activeLineage)
+        }
     }
 
     private func submitRestore() async {
-        guard let lost = lostAttemptRef, !submitting else { return }
+        let current = activeLineage
+        guard let lost = LineageRestoreState.lostAttempt(for: current),
+              restoreState.canSubmit(for: current, submitting: submitting)
+        else { return }
         submitting = true
         error = nil
-        let current = activeLineage
         let acceptLoss = AcceptLoss(checkpoint: current.checkpoint?.digest, lostAttempt: lost)
-        let key = "restore|\(current.lineage)|\(current.revision)|\(branch.trimmingCharacters(in: .whitespacesAndNewlines))|\(lost.run)|\(lost.n)|\(reason.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let trimmedBranch = restoreState.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedReason = restoreState.trimmedReason
+        let key = "restore|\(current.lineage)|\(current.revision)|\(trimmedBranch)|\(lost.run)|\(lost.n)|\(trimmedReason)"
         let cmdId = commandIds.id(for: key)
         let res = await store.runBook.sendRestoreFromBranch(
             lineage: current,
-            branch: branch,
+            branch: trimmedBranch,
             acceptLoss: acceptLoss,
-            reason: reason,
+            reason: trimmedReason,
             commandId: cmdId
         )
         submitting = false
@@ -572,7 +599,7 @@ struct LineageRestoreSheet: View {
             store.toast("\(updated.lineage) restored (gen \(updated.generation))")
             dismiss()
         case let .stale(msg, fresh):
-            if let fresh { staleLineage = fresh }
+            if let fresh { restoreState.sync(with: fresh) } else { restoreState.acceptLossChecked = false }
             error = "\(msg) Review the updated lineage and try again."
         case let .refused(_, msg):
             error = msg

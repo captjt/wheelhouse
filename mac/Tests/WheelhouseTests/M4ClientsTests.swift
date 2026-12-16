@@ -583,3 +583,182 @@ private func sampleLineageDict(
         Issue.record("expected .success for submitRun, got \(subRes)")
     }
 }
+
+@Test func r1_6_suppressedInvalidatedEffectsDoNotNeedAttention() throws {
+    for reason in ["retried", "newer_version", "draft_changed", "docket_closed", "head_moved", "parent_failed"] {
+        var d = sampleEffectDict(state: "invalidated", revision: 2, permitted: ["retry"])
+        d["effect"] = "eff-\(reason)"
+        d["reason"] = reason
+        let eff = try decodeValue(EffectView.self, from: d)
+        #expect(!eff.needsAttention, "invalidated reason=\(reason) must not need attention")
+        #expect(!eff.effectivePermitted().contains(.retry), "suppressed invalidated effect must not offer retry")
+    }
+
+    var retriedFailedDict = sampleEffectDict(effect: "eff-failed-retried", state: "failed", revision: 2, permitted: ["retry"])
+    retriedFailedDict["reason"] = "retried"
+    let retriedFailed = try decodeValue(EffectView.self, from: retriedFailedDict)
+    #expect(!retriedFailed.needsAttention, "failed effect with reason=retried must not need attention")
+    #expect(!retriedFailed.effectivePermitted().contains(.retry), "failed effect with reason=retried must not offer retry")
+
+    var olderDict = sampleEffectDict(effect: "eff-v1", state: "failed", revision: 2, permitted: ["retry"])
+    olderDict["op_key"] = "pr_create:D-40:v1"
+    var newerDict = sampleEffectDict(effect: "eff-v2", state: "confirmed", revision: 3, permitted: [])
+    newerDict["op_key"] = "pr_create:D-40:v2"
+    let older = try decodeValue(EffectView.self, from: olderDict)
+    let newer = try decodeValue(EffectView.self, from: newerDict)
+    #expect(older.isSuperseded(in: [older, newer]))
+    #expect(!older.needsAttention(in: [older, newer]))
+    #expect(!older.effectivePermitted(in: [older, newer]).contains(.retry))
+    #expect(older.needsAttention(in: [older]))
+}
+
+@Test func r1_7_prCreateConfirmWithChildrenRequiresPrNumber() throws {
+    let parent = try decodeValue(EffectView.self, from: sampleEffectDict(effect: "eff-pr", kind: "pr_create", state: "unknown"))
+    var childDict = sampleEffectDict(effect: "eff-rev", kind: "reviewers_request", state: "proposed")
+    childDict["parent"] = "eff-pr"
+    let child = try decodeValue(EffectView.self, from: childDict)
+
+    #expect(parent.hasChildren(in: [parent, child]))
+    #expect(!child.hasChildren(in: [parent, child]))
+
+    var draft = EffectCommandDraft(action: .resolve, resolveAs: .confirmed, reason: "Verified PR on GitHub", prNumber: "", prUrl: "")
+    #expect(!draft.isReady(for: parent, hasChildren: true))
+    #expect(draft.isReady(for: parent, hasChildren: false))
+
+    draft.prNumber = "88"
+    #expect(draft.isReady(for: parent, hasChildren: true))
+
+    draft.prNumber = ""
+    draft.resolveAs = .failed
+    #expect(draft.isReady(for: parent, hasChildren: true))
+}
+
+@MainActor
+@Test func feedRemoveTombstoneBlocksLateMergeEffectAndMergeLineage() async throws {
+    let transport = M4MockTransport { _, _, _ in
+        try jsonResponse(404, ["error": ["code": "not_found", "message": "Not found"]])
+    }
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+    let eff = try decodeValue(EffectView.self, from: sampleEffectDict(effect: "eff-rm", revision: 2))
+    let lin = try decodeValue(LineageView.self, from: sampleLineageDict(revision: 3))
+
+    book.apply(FeedChange(seq: 1, subject: .effect("eff-rm"), op: .upsert, revision: 2, object: .effect(eff)))
+    book.apply(FeedChange(seq: 2, subject: .lineage("build:D-40"), op: .upsert, revision: 3, object: .lineage(lin)))
+    book.apply(FeedChange(seq: 3, subject: .effect("eff-rm"), op: .remove, revision: 2, object: nil))
+    book.apply(FeedChange(seq: 4, subject: .lineage("build:D-40"), op: .remove, revision: 3, object: nil))
+
+    let effNext = try decodeValue(EffectView.self, from: sampleEffectDict(effect: "eff-rm", revision: 3))
+    let linNext = try decodeValue(LineageView.self, from: sampleLineageDict(revision: 4))
+    book.mergeEffect(effNext, fromCommand: true)
+    book.mergeLineage(linNext, fromCommand: true)
+
+    #expect(book.effect("eff-rm") == nil)
+    #expect(book.lineage("build:D-40") == nil)
+
+    book.apply(FeedChange(seq: 5, subject: .effect("eff-rm"), op: .upsert, revision: 4, object: .effect(effNext)))
+    #expect(book.effect("eff-rm")?.revision == 3)
+}
+
+@MainActor
+@Test func loadEffectsFollowsNextCursorPagination() async throws {
+    let e1 = sampleEffectDict(effect: "eff-p1", revision: 1)
+    let e2 = sampleEffectDict(effect: "eff-p2", revision: 1)
+    let transport = M4MockTransport { _, path, _ in
+        if path.contains("cursor=tok-2") {
+            return try jsonResponse(200, ["effects": [e2], "next": NSNull()])
+        }
+        return try jsonResponse(200, ["effects": [e1], "next": "tok-2"])
+    }
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+    await book.loadEffects(docket: "D-40")
+    let reqs = await transport.requests
+    #expect(reqs.count == 2)
+    #expect(reqs.last?.path.contains("cursor=tok-2") == true)
+    #expect(book.effect("eff-p1") != nil)
+    #expect(book.effect("eff-p2") != nil)
+}
+
+@Test func r1_2_encodeJSONBodyIsDeterministicAcrossRebuiltDictionaries() throws {
+    var distinct = Set<Data>()
+    for i in 0 ..< 200 {
+        var d: [String: Any] = [:]
+        if i % 2 == 0 {
+            d["command_id"] = String(repeating: "a", count: 32)
+            d["action"] = "move"
+            d["expected_checkpoint"] = "sha256:150c"
+            d["expected_revision"] = UInt64(4)
+            d["reason"] = "mbp offline"
+            d["accept_loss"] = ["checkpoint": "sha256:150c", "lost_attempt": ["run": "r1", "n": 1]]
+        } else {
+            d["reason"] = "mbp offline"
+            d["accept_loss"] = ["lost_attempt": ["n": 1, "run": "r1"], "checkpoint": "sha256:150c"]
+            d["expected_revision"] = UInt64(4)
+            d["expected_checkpoint"] = "sha256:150c"
+            d["action"] = "move"
+            d["command_id"] = String(repeating: "a", count: 32)
+        }
+        distinct.insert(try HubClient.encodeJSONBody(d))
+    }
+    #expect(distinct.count == 1, "JSON body bytes must be identical across resends; got \(distinct.count) variants")
+}
+
+@Test func r1_1_r1_4_r1_5_lineageMoveStatePinsRevisionRequiresReasonAndResetsAcceptance() throws {
+    let previewData = Data(#"{"checkpoint":"sha256:150c","tip":"4a5b6c7","excluded":[],"lost_attempt":{"run":"r1","n":1},"expected_checkpoint":"sha256:150c"}"#.utf8)
+    let preview = try JSONDecoder().decode(PreviewMove.self, from: previewData)
+
+    var state = LineageMoveState()
+    state.recordPreview(preview, forRevision: 4, keepNotice: false)
+
+    // r1-5: blank reason cannot submit even after accepting loss
+    state.acceptLossChecked = true
+    state.reason = "   "
+    #expect(!state.canSubmit(currentRevision: 4, loadingPreview: false, submitting: false))
+
+    state.reason = "mbp offline"
+    #expect(state.canSubmit(currentRevision: 4, loadingPreview: false, submitting: false))
+
+    // r1-1: mismatch between current revision and previewedRevision blocks submit
+    #expect(!state.canSubmit(currentRevision: 5, loadingPreview: false, submitting: false))
+
+    // r1-1 & r1-4: revision change clears preview, resets acceptance, and sets refreshed notice
+    let shouldRefresh = state.handleRevisionChange(to: 5)
+    #expect(shouldRefresh)
+    #expect(state.preview == nil)
+    #expect(state.previewedRevision == nil)
+    #expect(!state.acceptLossChecked)
+    #expect(state.notice == LineageMoveState.refreshedNotice)
+
+    // Recording refreshed preview keeps notice when keepNotice is true
+    state.recordPreview(preview, forRevision: 5, keepNotice: true)
+    #expect(state.notice == LineageMoveState.refreshedNotice)
+    #expect(!state.acceptLossChecked)
+}
+
+@Test func r1_3_r1_4_lineageRestoreStateNeverGuessesLostAttemptAndResetsAcceptance() throws {
+    var noWriterDict = sampleLineageDict(state: "parked", revision: 4)
+    noWriterDict.removeValue(forKey: "last_writer")
+    let noWriter = try decodeValue(LineageView.self, from: noWriterDict)
+
+    // r1-3: nil last_writer returns nil and refuses submit
+    #expect(LineageRestoreState.lostAttempt(for: noWriter) == nil)
+    var restoreNoWriter = LineageRestoreState(lineage: noWriter)
+    restoreNoWriter.reason = "rebuild"
+    restoreNoWriter.acceptLossChecked = true
+    #expect(!restoreNoWriter.canSubmit(for: noWriter, submitting: false))
+
+    // r1-4: revision or last_writer change resets acceptance
+    let linRev4 = try decodeValue(LineageView.self, from: sampleLineageDict(state: "parked", revision: 4))
+    var restore = LineageRestoreState(lineage: linRev4)
+    restore.reason = "rebuild from pushed tip"
+    restore.acceptLossChecked = true
+    #expect(restore.canSubmit(for: linRev4, submitting: false))
+
+    var linRev5Dict = sampleLineageDict(state: "parked", revision: 5)
+    linRev5Dict["last_writer"] = ["run": "f94c9a505f809e136adb174d89c121f0", "n": 2]
+    let linRev5 = try decodeValue(LineageView.self, from: linRev5Dict)
+    #expect(!restore.canSubmit(for: linRev5, submitting: false))
+    restore.sync(with: linRev5)
+    #expect(!restore.acceptLossChecked)
+    #expect(restore.trackedRevision == 5)
+    #expect(restore.trackedLastWriter == AttemptRef(run: "f94c9a505f809e136adb174d89c121f0", n: 2))
+}

@@ -12,8 +12,8 @@ struct EffectsScreen: View {
 
     var body: some View {
         let all = store.runBook.orderedEffects
-        let shown = all.filter { $0.matches(filter) }
-        let attentionCount = all.filter(\.needsAttention).count
+        let shown = all.filter { $0.matches(filter, in: all) }
+        let attentionCount = all.filter { $0.needsAttention(in: all) }.count
         let sel = nav.selected(.effects)
         let current = shown.first { $0.effect == sel } ?? shown.first
         let selectedId = current?.effect
@@ -174,8 +174,9 @@ struct EffectsSection: View {
     @Environment(Nav.self) private var nav
 
     var body: some View {
+        let allEffects = store.runBook.orderedEffects
         let effects = store.runBook.effects(for: d.id)
-        let attention = effects.filter(\.needsAttention).count
+        let attention = effects.filter { $0.needsAttention(in: allEffects) }.count
 
         Group {
             if !effects.isEmpty {
@@ -575,7 +576,7 @@ struct EffectDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Recent lookups").sectionLabel()
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(lookups) { rec in
+                ForEach(Array(lookups.reversed())) { rec in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Chip(
                             text: rec.found.replacingOccurrences(of: "_", with: " "),
@@ -614,6 +615,10 @@ struct EffectDetailView: View {
 
     @ViewBuilder
     private func actionsSection(effect: EffectView) -> some View {
+        let allEffects = store.runBook.orderedEffects
+        let permittedActions = effect.effectivePermitted(in: allEffects)
+        let hasChildren = effect.hasChildren(in: allEffects)
+
         VStack(alignment: .leading, spacing: 8) {
             Text("Actions").sectionLabel()
             if store.runBook.resnapshotting {
@@ -624,6 +629,8 @@ struct EffectDetailView: View {
                 EffectCommandForm(
                     effect: effect,
                     action: action,
+                    permitted: permittedActions.contains(action),
+                    hasChildren: hasChildren,
                     onDone: { updated in
                         asking = nil
                         if let updated, updated.effect != effect.effect, let onSelectEffect {
@@ -635,13 +642,13 @@ struct EffectDetailView: View {
                     onCancel: { asking = nil }
                 )
                 .id("\(effect.effect):\(action.rawValue)")
-            } else if effect.permitted.isEmpty {
+            } else if permittedActions.isEmpty {
                 Text("No actions available in state \(effect.state.rawValue).")
                     .font(.system(size: 12))
                     .foregroundStyle(K.muted)
             } else {
                 HStack(spacing: 8) {
-                    ForEach(effect.permitted) { action in
+                    ForEach(permittedActions) { action in
                         if action == .authorize || action == .retry {
                             Button(effect.actionLabel(action)) { asking = action }
                                 .buttonStyle(.borderedProminent)
@@ -682,6 +689,8 @@ struct EffectDetailView: View {
 private struct EffectCommandForm: View {
     let effect: EffectView
     let action: EffectAction
+    let permitted: Bool
+    let hasChildren: Bool
     let onDone: (EffectView?) -> Void
     let onCancel: () -> Void
 
@@ -694,11 +703,15 @@ private struct EffectCommandForm: View {
     init(
         effect: EffectView,
         action: EffectAction,
+        permitted: Bool,
+        hasChildren: Bool,
         onDone: @escaping (EffectView?) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.effect = effect
         self.action = action
+        self.permitted = permitted
+        self.hasChildren = hasChildren
         self.onDone = onDone
         self.onCancel = onCancel
         _draft = State(initialValue: EffectCommandDraft(action: action))
@@ -721,8 +734,8 @@ private struct EffectCommandForm: View {
 
     var body: some View {
         let copy = promptCopy
-        let permitted = effect.permitted.contains(action)
-        let ready = draft.isReady && permitted && !busy
+        let requirePrReceipt = effect.kind == .prCreate && hasChildren
+        let ready = draft.isReady(for: effect, hasChildren: hasChildren) && permitted && !busy
 
         VStack(alignment: .leading, spacing: 10) {
             if case let .stale(msg, detail, again) = outcome {
@@ -780,17 +793,24 @@ private struct EffectCommandForm: View {
                 }
 
                 if effect.kind == .prCreate && draft.resolveAs == .confirmed {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("PR number (optional)").font(.system(size: 11.5)).foregroundStyle(K.muted)
-                            TextField("e.g. 42", text: $draft.prNumber)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 120)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("PR number (\(requirePrReceipt ? "required" : "optional"))").font(.system(size: 11.5)).foregroundStyle(K.muted)
+                                TextField("e.g. 42", text: $draft.prNumber)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 120)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("PR URL (optional)").font(.system(size: 11.5)).foregroundStyle(K.muted)
+                                TextField("https://github.com/\(effect.repo)/pull/42", text: $draft.prUrl)
+                                    .textFieldStyle(.roundedBorder)
+                            }
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("PR URL (optional)").font(.system(size: 11.5)).foregroundStyle(K.muted)
-                            TextField("https://github.com/\(effect.repo)/pull/42", text: $draft.prUrl)
-                                .textFieldStyle(.roundedBorder)
+                        if requirePrReceipt {
+                            Text("Dependent effects need this PR number before they can proceed.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(K.muted)
                         }
                     }
                 }

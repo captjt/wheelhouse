@@ -102,6 +102,8 @@ final class RunBook {
     @ObservationIgnored private var generation: UInt64 = 0
     /// Highest `seq` announced by a `{"type": "changes", "seq": N}` hint.
     @ObservationIgnored private(set) var lastHintSeq: UInt64 = 0
+    @ObservationIgnored private var removedEffects: Set<String> = []
+    @ObservationIgnored private var removedLineages: Set<String> = []
 
     static let commandTimeoutSeconds: TimeInterval = 30
     private static let logger = Logger(subsystem: "dev.wheelhouse.app", category: "RunBook")
@@ -188,7 +190,8 @@ final class RunBook {
     }
 
     var effectAttentionCount: Int {
-        effects.values.filter(\.needsAttention).count
+        let all = Array(effects.values)
+        return all.filter { $0.needsAttention(in: all) }.count
     }
 
     var orderedLineages: [LineageView] {
@@ -360,6 +363,8 @@ final class RunBook {
         providerPoolsList.removeAll()
         effects.removeAll()
         lineages.removeAll()
+        removedEffects.removeAll()
+        removedLineages.removeAll()
         subjectSeq.removeAll()
         runVersions.removeAll()
         feedRunVersions.removeAll()
@@ -465,6 +470,8 @@ final class RunBook {
         pools = stagedPools
         effects = stagedEffects
         lineages = stagedLineages
+        removedEffects.removeAll()
+        removedLineages.removeAll()
         subjectSeq = stagedSeq
         runVersions = stagedRunVersions
         feedRunVersions = stagedFeedRunVersions
@@ -555,11 +562,13 @@ final class RunBook {
                 pools[p.name] = p
                 return true
             case let .effect(e):
+                removedEffects.remove(e.effect)
                 let changed = effects[e.effect] != e
                 effects[e.effect] = e
                 if changed { feedEffectVersions[e.effect, default: 0] += 1 }
                 return changed
             case let .lineage(l):
+                removedLineages.remove(l.lineage)
                 let changed = lineages[l.lineage] != l
                 lineages[l.lineage] = l
                 return changed
@@ -582,10 +591,12 @@ final class RunBook {
                 pools.removeValue(forKey: name)
                 return true
             case let .effect(id):
+                removedEffects.insert(id)
                 let removed = effects.removeValue(forKey: id) != nil
                 if removed { feedEffectVersions[id, default: 0] += 1 }
                 return removed
             case let .lineage(name):
+                removedLineages.insert(name)
                 return lineages.removeValue(forKey: name) != nil
             case .docket, .provider, .other:
                 return false
@@ -848,6 +859,7 @@ final class RunBook {
     // MARK: - M4 Effects & Lineages (§25, §26.5, §28.4)
 
     func mergeEffect(_ effect: EffectView, fromCommand: Bool = false) {
+        if removedEffects.contains(effect.effect) { return }
         if let existing = effects[effect.effect] {
             if existing == effect { return }
             if existing.revision > effect.revision { return }
@@ -858,6 +870,7 @@ final class RunBook {
     }
 
     func mergeLineage(_ lineage: LineageView, fromCommand: Bool = false) {
+        if removedLineages.contains(lineage.lineage) { return }
         if let existing = lineages[lineage.lineage] {
             if existing == lineage { return }
             if existing.revision > lineage.revision { return }
@@ -867,25 +880,35 @@ final class RunBook {
         bumpVersion()
     }
 
-    /// Load effects from `GET /api/v1/effects` without clobbering feed-owned rows.
+    /// Load effects from `GET /api/v1/effects` following `next` cursors, without clobbering feed-owned rows.
     func loadEffects(docket: String? = nil) async {
         let gen = generation
         let seqsBefore = subjectSeq
-        var path = "/api/v1/effects?limit=200"
-        if let docket { path += "&docket=\(Self.queryEncode(docket))" }
-        guard let res = try? await transport.get(path, longPoll: false),
-              gen == generation,
-              (200 ..< 300).contains(res.status),
-              let page = try? await Self.decodeOffMain(EffectsListResponse.self, from: res.data),
-              gen == generation
-        else { return }
+        var basePath = "/api/v1/effects?limit=200"
+        if let docket { basePath += "&docket=\(Self.queryEncode(docket))" }
+        var cursorToken: String?
+        var seenCursors: Set<String> = []
         var changed = false
-        for e in page.effects {
-            let key = "effect:\(e.effect)"
-            if subjectSeq[key] != nil || (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) { continue }
-            if let existing = effects[e.effect], existing == e || existing.revision > e.revision { continue }
-            effects[e.effect] = e
-            changed = true
+        for _ in 0 ..< 20 {
+            var path = basePath
+            if let cursorToken { path += "&cursor=\(Self.queryEncode(cursorToken))" }
+            guard let res = try? await transport.get(path, longPoll: false),
+                  gen == generation,
+                  (200 ..< 300).contains(res.status),
+                  let page = try? await Self.decodeOffMain(EffectsListResponse.self, from: res.data),
+                  gen == generation
+            else { break }
+            for e in page.effects {
+                if removedEffects.contains(e.effect) { continue }
+                let key = "effect:\(e.effect)"
+                if subjectSeq[key] != nil || (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) { continue }
+                if let existing = effects[e.effect], existing == e || existing.revision > e.revision { continue }
+                effects[e.effect] = e
+                changed = true
+            }
+            guard let next = page.next, !next.isEmpty, !seenCursors.contains(next) else { break }
+            seenCursors.insert(next)
+            cursorToken = next
         }
         if changed { bumpVersion() }
     }
@@ -986,6 +1009,7 @@ final class RunBook {
     func sendLineageMove(
         lineage: LineageView,
         expectedCheckpoint: String,
+        expectedRevision: UInt64? = nil,
         acceptLoss: AcceptLoss?,
         reason: String,
         commandId: String
@@ -994,7 +1018,7 @@ final class RunBook {
             "command_id": commandId,
             "action": "move",
             "expected_checkpoint": expectedCheckpoint,
-            "expected_revision": lineage.revision,
+            "expected_revision": expectedRevision ?? lineage.revision,
             "reason": reason.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
         if let acceptLoss {

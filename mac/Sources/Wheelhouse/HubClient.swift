@@ -113,7 +113,7 @@ final class HubClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // Writes must carry this header; it's how the hub refuses other sites.
         req.setValue("mac", forHTTPHeaderField: "X-Wheelhouse")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try Self.encodeJSONBody(body)
         let (data, res) = try await (slow ? patient : session).data(for: req)
         try check(res, data)
         return (try? JSON.parse(data)) ?? .null
@@ -163,11 +163,15 @@ final class HubClient: @unchecked Sendable {
         req.setValue("mac", forHTTPHeaderField: "X-Wheelhouse")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.httpBody = try Self.encodeJSONBody(body)
         }
         let (data, res) = try await fresh.data(for: req)
         let h = res as? HTTPURLResponse
         return RawResponse(status: h?.statusCode ?? 0, data: data, etag: h?.value(forHTTPHeaderField: "ETag"))
+    }
+
+    nonisolated static func encodeJSONBody(_ body: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     /// What changes, as it happens: the hub's server-sent events, one JSON
