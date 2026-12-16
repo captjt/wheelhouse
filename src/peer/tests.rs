@@ -788,6 +788,7 @@ esac
             head: Some("532aff7".into()),
             worktree: Some(wt.display().to_string()),
             checker_block: Some("block:other".into()),
+            engine: Some("legacy".into()),
             ..Default::default()
         };
         crate::review::save(&mut core, &mut pr).unwrap();
