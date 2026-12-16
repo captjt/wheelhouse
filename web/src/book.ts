@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ago, useChanges } from "./live";
-import { COMMAND_TIMEOUT_MS, RunBook, type Fetcher, type PoolView, type RunState, type WorkerView } from "./runs";
+import {
+  COMMAND_TIMEOUT_MS,
+  RunBook,
+  type EffectDetailResponse,
+  type EffectView,
+  type Fetcher,
+  type LineageView,
+  type PoolView,
+  type RunState,
+  type WorkerView,
+} from "./runs";
 
 // The owner API from the browser, and the one book every view of runs,
 // workers and pools reads through (docs/fleet-v2.md §9, §21.8): a snapshot
@@ -142,4 +152,134 @@ export function usePools(): { pools: PoolView[] | undefined; resyncing: boolean;
     return () => window.clearInterval(timer);
   }, []);
   return { pools: runBook.pools(), resyncing: runBook.resyncing, error, reload };
+}
+
+/** Effects from the change feed, plus an initial `/api/v1/effects` read for older settled history. */
+export function useEffects(docket?: string | null): {
+  effects: EffectView[] | undefined;
+  resyncing: boolean;
+  error: string | null;
+  reload: () => void;
+} {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const resyncing = runBook.resyncing;
+  const reload = () => {
+    void runBook
+      .sync()
+      .then(() => {
+        if (runBook.resyncing) return;
+        return runBook.readEffects({ docket: docket ?? undefined });
+      })
+      .then(
+        () => setError(null),
+        (e: Error) => setError(e.message),
+      );
+  };
+  useEffect(() => {
+    if (resyncing) return;
+    reload();
+  }, [docket, resyncing]);
+  const effects = docket ? runBook.effectsForDocket(docket) : runBook.effects();
+  return { effects, resyncing, error, reload };
+}
+
+/** One effect in full, including its last 10 lookups (`GET /api/v1/effects/{id}`), re-read when the feed updates it. */
+export function useEffectDetail(id: string | null): {
+  effect: EffectView | undefined;
+  lookups: EffectDetailResponse["lookups"];
+  resyncing: boolean;
+  error: string | null;
+  reload: () => void;
+} {
+  useBook();
+  const [lookups, setLookups] = useState<EffectDetailResponse["lookups"]>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  const resyncing = runBook.resyncing;
+  const effect = id ? runBook.effect(id) : undefined;
+  const seq = id ? runBook.effectSeq(id) : 0;
+  const rev = effect?.revision;
+  const [tick, setTick] = useState(0);
+  const reload = () => setTick((t) => t + 1);
+  useEffect(() => {
+    if (!id || resyncing) return;
+    let live = true;
+    void runBook.readEffect(id).then(
+      (detail) => {
+        if (!live) return;
+        setLookups(detail.lookups ?? []);
+        setError(null);
+      },
+      (e: Error) => {
+        if (!live) return;
+        setError(e.message);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [id, seq, rev, resyncing, tick]);
+  return { effect, lookups, resyncing, error, reload };
+}
+
+/** Lineages for a docket from the change feed, plus a fallback read for `build:<docket>` if none is in the feed yet. */
+export function useDocketLineages(docket: string | null, probeBuildLineage = false): {
+  lineages: LineageView[] | undefined;
+  resyncing: boolean;
+  error: string | null;
+  reload: () => void;
+} {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const resyncing = runBook.resyncing;
+  const reload = () => {
+    if (!docket) return;
+    void runBook
+      .sync()
+      .then(() => {
+        if (runBook.resyncing || !probeBuildLineage) return;
+        return runBook.readLineage(`build:${docket}`);
+      })
+      .then(
+        () => setError(null),
+        (e: Error) => setError(e.message),
+      );
+  };
+  useEffect(() => {
+    if (!docket || resyncing) return;
+    reload();
+  }, [docket, probeBuildLineage, resyncing]);
+  if (!docket) return { lineages: undefined, resyncing: false, error: null, reload };
+  return { lineages: runBook.lineagesForDocket(docket), resyncing, error, reload };
+}
+
+/** One lineage from the change feed or `GET /api/v1/lineages/{name}`. */
+export function useLineage(name: string | null): {
+  lineage: LineageView | undefined;
+  resyncing: boolean;
+  error: string | null;
+  reload: () => void;
+} {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const resyncing = runBook.resyncing;
+  const lineage = name ? runBook.lineage(name) : undefined;
+  const [tick, setTick] = useState(0);
+  const reload = () => setTick((t) => t + 1);
+  useEffect(() => {
+    if (!name || resyncing) return;
+    let live = true;
+    void runBook.readLineage(name).then(
+      () => {
+        if (live) setError(null);
+      },
+      (e: Error) => {
+        if (live) setError(e.message);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [name, resyncing, tick]);
+  return { lineage, resyncing, error, reload };
 }

@@ -18,7 +18,7 @@ import {
 } from "./api";
 import { atName, composeToast, type ComposeResult } from "./compose";
 import { AttentionIcon } from "./Verify";
-import { attentionKey, attentionShown, fleetAttentionTarget } from "./evidence";
+import { attentionKey, attentionShown, fleetAttentionTarget, m4AttentionTarget } from "./evidence";
 import {
   ReviewActions,
   RiskChip,
@@ -76,6 +76,9 @@ import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
 import { AwayMacs } from "./Away";
 import { RunDetail } from "./RunViews";
+import { EffectDetail } from "./EffectViews";
+import { effectActionView } from "./effects";
+import type { EffectAction } from "./runs";
 import { PromptCard } from "./Remote";
 import { promptOf } from "./bindings";
 import { docketFrom } from "./hubs";
@@ -636,6 +639,8 @@ export function InboxView() {
   const [sheetKey, setSheetKey] = useState<string | null>(null);
   // A quarantined run's Inspect, Retry or Mark lost (§4.6): its detail, over the Inbox.
   const [runAsk, setRunAsk] = useState<{ id: string; action?: Action } | null>(null);
+  // An M4 effect attention item's Inspect / Resolve / Look again / Retry / Authorize modal (§25.6).
+  const [effectAsk, setEffectAsk] = useState<{ id: string; action?: EffectAction } | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const changeGroupBy = (g: "priority" | "docket") => {
@@ -1295,7 +1300,8 @@ export function InboxView() {
     const k = attKey(a);
     const d = a.docket ? hub.byId.get(a.docket) : undefined;
     const fleetTarget = fleetAttentionTarget(a);
-    const fallbackHref = fleetTarget?.href ?? a.href ?? "/reviews";
+    const m4Target = m4AttentionTarget(a);
+    const fallbackHref = fleetTarget?.href ?? m4Target?.href ?? a.href ?? "/reviews";
     return (
       <a
         key={k}
@@ -1423,6 +1429,74 @@ export function InboxView() {
                     Open worker
                   </button>
                 )}
+              </span>
+            )}
+            {a.kind === "effect" && a.effect && (
+              <span className="inbox-actions att-run-actions">
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setEffectAsk({ id: a.effect! });
+                  }}
+                >
+                  Look
+                </button>
+                {(a.permitted ?? [])
+                  .filter((act): act is EffectAction => act === "lookup" || act === "resolve" || act === "retry" || act === "authorize" || act === "deny")
+                  .slice(0, 3)
+                  .map((act) => {
+                    const v = effectActionView(
+                      { kind: a.effect_kind ?? "effect", state: a.state ?? "unknown", target: a.target ?? a.title, sends: 0 },
+                      act,
+                    );
+                    return (
+                      <button
+                        key={act}
+                        type="button"
+                        className={`btn btn-small${v.primary ? " btn-primary" : ""}`}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEffectAsk({ id: a.effect!, action: act });
+                        }}
+                      >
+                        {v.label}
+                      </button>
+                    );
+                  })}
+              </span>
+            )}
+            {a.kind === "effect" && !a.effect && (
+              <span className="inbox-actions att-run-actions">
+                <button
+                  type="button"
+                  className="btn btn-small btn-primary"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    go("/effects");
+                  }}
+                >
+                  Open effects
+                </button>
+              </span>
+            )}
+            {a.kind === "lineage" && a.docket && (
+              <span className="inbox-actions att-run-actions">
+                <button
+                  type="button"
+                  className="btn btn-small btn-primary"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    go(`/d/${a.docket}`);
+                  }}
+                >
+                  Inspect lineage
+                </button>
               </span>
             )}
         </span>
@@ -1745,6 +1819,14 @@ export function InboxView() {
           id={runAsk.id}
           action={runAsk.action}
           onClose={() => setRunAsk(null)}
+        />
+      )}
+      {effectAsk && (
+        <EffectDetail
+          key={`${effectAsk.id}:${effectAsk.action ?? ""}`}
+          id={effectAsk.id}
+          initialAction={effectAsk.action}
+          onClose={() => setEffectAsk(null)}
         />
       )}
       {sheetItem && (

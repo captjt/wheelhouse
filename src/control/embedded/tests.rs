@@ -342,7 +342,12 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:91".into() }]);
     let act = commands(&core).into_iter().find_map(|c| if let Command::Activate(a) = c.body { Some(a) } else { None }).expect("activated at its registration");
     // Rex named it after its program first: the Bind's name is kept.
-    let mut p = crate::mirror::Pane::new("session:wheelhouse", "block:91");
+    // A session name of its own, pinned to this Mac: tests of remote Rex
+    // hosts remember fake-rex's `session:wheelhouse` as theirs in the
+    // process-wide host map, and a pane on another host isn't filled in.
+    crate::runtime::rex::remember("session:emb-here", None);
+    crate::runtime::rex::remember("block:91", None);
+    let mut p = crate::mirror::Pane::new("session:emb-here", "block:91");
     p.label = "claude".into();
     p.window_id = Some("window:7".into());
     core.mirror.panes.insert("block:91".into(), p);
@@ -359,7 +364,7 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Admitted);
     let core = shared.lock();
     let b = cs::binding_of(core.store.conn(), me).unwrap().unwrap();
-    assert_eq!((b.session.as_deref(), b.window.as_deref(), b.label.as_str()), (Some("session:wheelhouse"), Some("window:7"), acc.docket.as_str()));
+    assert_eq!((b.session.as_deref(), b.window.as_deref(), b.label.as_str()), (Some("session:emb-here"), Some("window:7"), acc.docket.as_str()));
     assert!(matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })));
 }
 
@@ -403,18 +408,23 @@ async fn an_exec_before_the_mirror_shows_the_pane_still_binds() {
     let waited = crate::control::dispatch::until_bound(&shared, acc.run, std::time::Duration::from_millis(200)).await;
     assert!(matches!(waited, crate::control::dispatch::Bound::Waiting { .. }), "{waited:?}");
     // Then the mirror reads the pane, and the route answers with it.
-    let mut p = crate::mirror::Pane::new("session:wheelhouse", "block:91");
+    // A session name of its own, pinned to this Mac: tests of remote Rex
+    // hosts remember fake-rex's `session:wheelhouse` as theirs in the
+    // process-wide host map, and a pane on another host isn't filled in.
+    crate::runtime::rex::remember("session:emb-here", None);
+    crate::runtime::rex::remember("block:91", None);
+    let mut p = crate::mirror::Pane::new("session:emb-here", "block:91");
     p.window_id = Some("window:7".into());
     shared.lock().mirror.panes.insert("block:91".into(), p);
     let got = crate::control::dispatch::until_bound(&shared, acc.run, std::time::Duration::from_secs(3)).await;
     let b = cs::binding_of(shared.lock().store.conn(), me).unwrap().unwrap();
     match got {
         crate::control::dispatch::Bound::Running { created, .. } => {
-            assert_eq!((created.session_id.as_str(), created.window_id.as_deref(), created.block_id.as_str()), ("session:wheelhouse", Some("window:7"), "block:91"));
+            assert_eq!((created.session_id.as_str(), created.window_id.as_deref(), created.block_id.as_str()), ("session:emb-here", Some("window:7"), "block:91"));
         }
         other => panic!("the attempt runs, but its binding has no session ({:?}), so the start route never answers: {other:?}", b.session),
     }
-    assert_eq!(b.session.as_deref(), Some("session:wheelhouse"), "kept on the binding");
+    assert_eq!(b.session.as_deref(), Some("session:emb-here"), "kept on the binding");
 }
 
 /// R2-8 (review m1-d1 r2): a wrapper registered with no `Bound` after it

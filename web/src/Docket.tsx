@@ -97,6 +97,8 @@ import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLive
 import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
+import { DocketEffectsPanel } from "./EffectViews";
+import { DocketLineagesPanel } from "./LineageViews";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
 import {
@@ -174,19 +176,23 @@ export function docketTabCounts(
   const intent = !!page?.docket?.intent?.body?.trim();
   const artifacts = entries.filter((e) => e.kind === "artifact").length;
   const checks = ev?.checks ?? [];
+  const verifiedChecks = checks.filter((c) => c.mark !== "said");
   const verdicts = ev?.verdicts ?? [];
   const evidence = ev?.evidence ?? [];
-  const verify = checks.length + verdicts.length || evidence.length;
+  const verified = evidence.filter(
+    (e) => e.how === "witnessed" || e.how === "checkable",
+  );
+  const verify = verifiedChecks.length + verdicts.length || verified.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
   if (ev?.running) verifyStatus = "running";
   else if (
-    checks.some((c) => c.required && !c.ok) ||
+    verifiedChecks.some((c) => c.required && !c.ok) ||
     verdicts.some((v) => v.verdict === "fail")
   )
     verifyStatus = "fail";
   else if (
-    (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
-    evidence.length > 0 ||
+    (verifiedChecks.length > 0 && verifiedChecks.every((c) => !c.required || c.ok)) ||
+    verified.length > 0 ||
     (!!ev?.closed_on && page?.docket?.status === "done")
   )
     verifyStatus = "pass";
@@ -1188,7 +1194,9 @@ export function DocketScreen({
                 ))}
               <ReviewPanel d={d} />
               <BuildPanel d={d} />
+              <DocketLineagesPanel d={d} />
               <RunsPanel d={d} />
+              <DocketEffectsPanel d={d} />
               <SubagentsSection d={d} />
 
               {(() => {
