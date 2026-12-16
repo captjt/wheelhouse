@@ -478,12 +478,17 @@ pub fn status(shared: &Shared) -> Value {
         let core = shared.lock();
         let rows = core.store.review_parsed().unwrap_or_default();
         // As before: one that doesn't read leaves the list empty.
-        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>, Value)> = rows
+        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>, Value, Option<String>)> = rows
             .into_iter()
             .map(|r| {
                 r.pr.map(|p| {
-                    let draft = if p.is_v2() { super::v2::draft_summary(&core, &p) } else { Value::Null };
-                    (p, r.docket, draft)
+                    let (draft, review_effect) = if p.is_v2() {
+                        let eff = super::v2::current_review_effect(core.store.conn(), &p).ok().flatten().map(|row| row.effect_id.hex());
+                        (super::v2::draft_summary(&core, &p), eff)
+                    } else {
+                        (Value::Null, p.review_effect.clone())
+                    };
+                    (p, r.docket, draft, review_effect)
                 })
             })
             .collect::<Result<_, _>>()
@@ -504,9 +509,9 @@ pub fn status(shared: &Shared) -> Value {
     let rule = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|(p, _, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|(p, _, _)| p.state != "cleaned" || p.history.last().is_some())
-        .map(|(p, docket, v2_draft)| {
+        .filter(|(p, _, _, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|(p, _, _, _)| p.state != "cleaned" || p.history.last().is_some())
+        .map(|(p, docket, v2_draft, review_effect)| {
             let p = &**p;
             let mut v = super::summary(p);
             let docket = docket.clone();
@@ -519,7 +524,7 @@ pub fn status(shared: &Shared) -> Value {
             v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort, "run": r.run })).collect::<Vec<_>>());
             v["checker_effort"] = json!(p.checker_effort);
             v["checker_run"] = json!(p.checker_run);
-            v["review_effect"] = json!(p.review_effect);
+            v["review_effect"] = json!(review_effect);
             v["start_error"] = json!(p.start_error);
             v["attention"] = json!(attention.get(&p.key()));
             v["posted_at"] = json!(p.posted_at);

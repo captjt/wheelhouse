@@ -10,7 +10,7 @@
 //! and `control::publisher`.
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -986,10 +986,9 @@ fn push_note_v2(e: &Pr, rs: &[Reviewer], head: &str, v: &Vars) -> Option<String>
 /// Invalidate any still-open (`Proposed` or `Authorized`) review/reply effect for `e`.
 /// Propagates commit errors and refuses if the effect already moved to `Sending` or `Unknown`.
 fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Result<()> {
-    let Some(eid_str) = e.review_effect.clone() else { return Ok(()) };
-    let Ok(eid) = EffectId::parse(&eid_str) else { return Ok(()) };
+    let Some(row) = current_review_effect(core.store.conn(), e)? else { return Ok(()) };
+    let eid = row.effect_id;
     let at = core.clock.wall();
-    let Some(row) = effects::get(core.store.conn(), eid)? else { return Ok(()) };
     match row.state {
         EffectState::Proposed | EffectState::Authorized => {
             core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, eid, why, &at))?;
@@ -1427,12 +1426,10 @@ pub fn draft_summary(core: &Core, p: &Pr) -> Value {
     let total = d["findings"].as_array().map_or(0, Vec::len);
     let blocking = post::blocking_count(&d);
     let risk = if d["merge_risk"].is_object() { post::risk_level(&d["merge_risk"]).ok() } else { None };
-    // Prefer the proposed review_post payload digest (exact `seen` digest, M4r1-S7).
-    let digest = p
-        .review_effect
-        .as_deref()
-        .and_then(|id| EffectId::parse(id).ok())
-        .and_then(|id| effects::get(core.store.conn(), id).ok().flatten())
+    // Prefer the current proposed/open review_post payload digest from the ledger (M4r1-S7, r2-S5).
+    let digest = current_review_effect(core.store.conn(), p)
+        .ok()
+        .flatten()
         .filter(|row| matches!(row.state, EffectState::Proposed | EffectState::Authorized | EffectState::Sending | EffectState::Unknown))
         .map(|row| row.payload.as_str().to_string())
         .unwrap_or_else(|| rounds::draft_digest(&text));
@@ -1462,6 +1459,53 @@ fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Optio
         }
     }
     Ok(best)
+}
+
+/// Resolve the newest `review_post` effect for `e`'s current round and head
+/// directly from `exec_effects` (r2-S5).
+pub(crate) fn current_review_effect(c: &rusqlite::Connection, e: &Pr) -> Result<Option<effects::EffectRow>> {
+    if e.round <= 0 {
+        return Ok(None);
+    }
+    if let Some(head) = e.round_head.as_deref() {
+        let base = review_post_base(&e.repo.to_ascii_lowercase(), e.pr, e.round, head);
+        if let Some((_, row)) = latest_version_for_base(c, &base)? {
+            return Ok(Some(row));
+        }
+    }
+    if let Some(id) = e.review_effect.as_deref().and_then(|s| EffectId::parse(s).ok())
+        && let Some(row) = effects::get(c, id)?
+        && parse_review_op_key(&row.op_key).is_none_or(|(_, r)| r == e.round)
+    {
+        return Ok(Some(row));
+    }
+    Ok(None)
+}
+
+/// Resolve the newest `comment_reply` effect per comment ID for `e`'s current
+/// round from `exec_effects`, scoped to `parent_review` when provided (r2-S5).
+pub(crate) fn current_reply_effects(c: &rusqlite::Connection, e: &Pr, parent_review: Option<EffectId>) -> Result<Vec<effects::EffectRow>> {
+    if e.round <= 0 {
+        return Ok(Vec::new());
+    }
+    let prefix = format!("review:{}#{}:r{}:reply:", e.repo.to_ascii_lowercase(), e.pr, e.round);
+    let pat = format!("{prefix}%");
+    let rows = effects::list_where(c, "WHERE op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])?;
+    let mut by_base: std::collections::BTreeMap<String, (u32, effects::EffectRow)> = std::collections::BTreeMap::new();
+    for row in rows {
+        if let Some(pid) = parent_review
+            && row.parent != Some(pid)
+        {
+            continue;
+        }
+        if let Some((base, ver)) = effects::parse_op_key(&row.op_key)
+            && base.starts_with(&prefix)
+            && by_base.get(base).is_none_or(|(bv, _)| ver >= *bv)
+        {
+            by_base.insert(base.to_string(), (ver, row));
+        }
+    }
+    Ok(by_base.into_values().map(|(_, r)| r).collect())
 }
 
 fn byline_names_for(e: &Pr, fallback_reviewer: &str) -> (String, Option<String>) {
@@ -1732,41 +1776,42 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         bail!("{} round {} isn't waiting for you (posting is {mode} and its phase is {}); nothing was posted", e.short(), e.round, e.phase());
     }
 
-    let review_id = e
-        .review_effect
-        .as_deref()
-        .and_then(|s| EffectId::parse(s).ok())
-        .ok_or_else(|| anyhow!("preview the checked review first (wh review preview), then post it; nothing was posted"))?;
+    // Resolve the current review and reply effects from the ledger (r2-S5).
+    let (row, reply_hexes) = {
+        let core = shared.lock();
+        let row = current_review_effect(core.store.conn(), &e)?
+            .ok_or_else(|| anyhow!("preview the checked review first (wh review preview), then post it; nothing was posted"))?;
+        let replies: Vec<String> = current_reply_effects(core.store.conn(), &e, Some(row.effect_id))?.into_iter().map(|r| r.effect_id.hex()).collect();
+        (row, replies)
+    };
+    let review_id = row.effect_id;
 
     // Check current effect state before asking GitHub or re-authorizing.
-    let eff_row = effects::get(shared.lock().store.conn(), review_id)?;
-    if let Some(row) = &eff_row {
-        match row.state {
-            EffectState::Confirmed => {
-                let url = row.receipt.as_ref().and_then(|r| match r {
-                    ProviderReceipt::Review { url, .. } => Some(url.clone()),
-                    _ => None,
-                });
-                effects::wake_publisher();
-                return Ok(json!({ "already": true, "message": "already posted", "effect": review_id.hex(), "state": "confirmed", "url": url, "replies": e.reply_effects }));
-            }
-            EffectState::Authorized | EffectState::Sending => {
-                return Ok(json!({
-                    "already": true,
-                    "effect": review_id.hex(),
-                    "state": cs::word(&row.state),
-                    "digest": row.payload.as_str(),
-                    "replies": e.reply_effects,
-                }));
-            }
-            EffectState::Invalidated | EffectState::Denied | EffectState::Failed => {
-                bail!("the previewed review ({}) is {:?}; run `wh review preview` again before posting", review_id.short(), row.state);
-            }
-            EffectState::Unknown => {
-                bail!("the review post ({}) is unknown; inspect or resolve it before posting again", review_id.short());
-            }
-            EffectState::Proposed => {}
+    match row.state {
+        EffectState::Confirmed => {
+            let url = row.receipt.as_ref().and_then(|r| match r {
+                ProviderReceipt::Review { url, .. } => Some(url.clone()),
+                _ => None,
+            });
+            effects::wake_publisher();
+            return Ok(json!({ "already": true, "message": "already posted", "effect": review_id.hex(), "state": "confirmed", "url": url, "replies": reply_hexes }));
         }
+        EffectState::Authorized | EffectState::Sending => {
+            return Ok(json!({
+                "already": true,
+                "effect": review_id.hex(),
+                "state": cs::word(&row.state),
+                "digest": row.payload.as_str(),
+                "replies": reply_hexes,
+            }));
+        }
+        EffectState::Invalidated | EffectState::Denied | EffectState::Failed => {
+            bail!("the previewed review ({}) is {:?}; run `wh review preview` again before posting", review_id.short(), row.state);
+        }
+        EffectState::Unknown => {
+            bail!("the review post ({}) is unknown; inspect or resolve it before posting again", review_id.short());
+        }
+        EffectState::Proposed => {}
     }
 
     // Check whether the PR head moved since this round was checked.
@@ -1836,7 +1881,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         "effect": review_id.hex(),
         "state": "authorized",
         "digest": expected_digest.as_str(),
-        "replies": e.reply_effects,
+        "replies": reply_hexes,
     }))
 }
 
@@ -1855,11 +1900,10 @@ pub async fn auto_or_rule(shared: &Shared, key: &str) -> Result<Decided> {
         return Ok(Decided::NotRule);
     }
     // If an effect is already authorized/sending/unknown/confirmed for this round, wait for it.
-    if let Some(eid) = e.review_effect.as_deref().and_then(|s| EffectId::parse(s).ok()) {
-        let state = effects::get(shared.lock().store.conn(), eid)?.map(|r| r.state);
-        if matches!(state, Some(EffectState::Authorized | EffectState::Sending | EffectState::Unknown | EffectState::Confirmed)) {
-            return Ok(Decided::Posted);
-        }
+    if let Some(row) = current_review_effect(shared.lock().store.conn(), &e)?
+        && matches!(row.state, EffectState::Authorized | EffectState::Sending | EffectState::Unknown | EffectState::Confirmed)
+    {
+        return Ok(Decided::Posted);
     }
     let post_kind = e.checker_post.as_deref().unwrap_or_else(|| rule.kind());
     if post_kind == "ask" {
@@ -2135,8 +2179,13 @@ fn on_comment_reply(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView
         }
         EffectState::Invalidated => {
             let mut core = shared.lock();
-            let eff_hex = eff.effect.hex();
-            let is_current = super::get(&core, key)?.is_some_and(|pr| pr.round == eff_round && pr.reply_effects.iter().any(|id| id == &eff_hex));
+            let is_current = super::get(&core, key)?.is_some_and(|pr| {
+                if pr.round != eff_round {
+                    return false;
+                }
+                let parent = current_review_effect(core.store.conn(), &pr).ok().flatten().map(|r| r.effect_id);
+                current_reply_effects(core.store.conn(), &pr, parent).ok().is_some_and(|rs| rs.iter().any(|r| r.effect_id == eff.effect))
+            });
             let intentional = matches!(eff.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown));
             let parent_stood_down = eff
                 .parent
@@ -2289,7 +2338,7 @@ impl RetryHandler for ReviewRetryHandler {
         }
 
         if old.kind == EffectKind::ReviewPost {
-            let (actual_key, docket, mut pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for review effect {}", old.effect.short()))?;
+            let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for review effect {}", old.effect.short()))?;
             if pr.state != "reviewing" {
                 bail!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short());
             }
@@ -2337,7 +2386,9 @@ impl RetryHandler for ReviewRetryHandler {
             )?;
 
             // Propose fresh comment_reply children from the newly rendered draft.
-            let mut new_reply_ids = Vec::with_capacity(rendered.replies.len());
+            // Effect pointers are resolved from the ledger (r2-S5), so
+            // ReviewRetryHandler never mutates `review_prs` behind `review::lock`
+            // or `Store`'s parsed-PR cache.
             for (id_val, body) in &rendered.replies {
                 let Some(reply_to) = id_val.as_u64().or_else(|| id_val.as_str().and_then(|x| x.parse().ok())) else {
                     continue;
@@ -2348,7 +2399,7 @@ impl RetryHandler for ReviewRetryHandler {
                 let rop_key = format!("{rbase}:v{rver}");
                 let rbody = format!("{body}\n\n{}", effect_marker(&rop_key));
                 let rpayload = Payload::CommentReply { repo: repo_lower.clone(), pr: pr.pr as u64, reply_to, body: rbody };
-                let cid = effects::propose_at(
+                effects::propose_at(
                     tx,
                     s,
                     &Proposal {
@@ -2363,13 +2414,8 @@ impl RetryHandler for ReviewRetryHandler {
                     },
                     at,
                 )?;
-                new_reply_ids.push(cid.hex());
             }
 
-            pr.review_effect = Some(new_id.hex());
-            pr.reply_effects = new_reply_ids;
-            let updated = serde_json::to_string(&pr)?;
-            tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
             return Ok(new_id);
         }
 
@@ -2380,7 +2426,7 @@ impl RetryHandler for ReviewRetryHandler {
         // S4: a reply retry renders fresh from the current verified draft or
         // refuses; requires matching round (checked above), a Confirmed parent
         // review, and that comment_id still present in the current draft.
-        let (actual_key, docket, mut pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for reply effect {}", old.effect.short()))?;
+        let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for reply effect {}", old.effect.short()))?;
         let parent_id = old.parent.ok_or_else(|| anyhow!("cannot retry reply {}: it has no parent review effect", old.effect.short()))?;
         let parent_row = effects::get(tx.conn(), parent_id)?.ok_or_else(|| anyhow!("cannot retry reply {}: parent review {} not found", old.effect.short(), parent_id.short()))?;
         if parent_row.state != EffectState::Confirmed {
@@ -2425,14 +2471,6 @@ impl RetryHandler for ReviewRetryHandler {
             },
             at,
         )?;
-        let old_hex = old.effect.hex();
-        if let Some(slot) = pr.reply_effects.iter_mut().find(|x| **x == old_hex) {
-            *slot = new_id.hex();
-        } else {
-            pr.reply_effects.push(new_id.hex());
-        }
-        let updated = serde_json::to_string(&pr)?;
-        tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
         Ok(new_id)
     }
 }
@@ -2449,9 +2487,8 @@ pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
     // cannot record DISMISSED while GitHub gets the review.
     let already = {
         let mut core = shared.lock();
-        if let Some(eid) = e.review_effect.as_deref().and_then(|s| EffectId::parse(s).ok())
-            && let Some(row) = effects::get(core.store.conn(), eid)?
-        {
+        if let Some(row) = current_review_effect(core.store.conn(), &e)? {
+            let eid = row.effect_id;
             match row.state {
                 EffectState::Confirmed => {
                     let url = row.receipt.as_ref().and_then(|r| match r {

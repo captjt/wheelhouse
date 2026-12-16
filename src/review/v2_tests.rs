@@ -1831,7 +1831,11 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
         new_id
     };
     let updated = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
-    assert_eq!(updated.review_effect.as_deref(), Some(e2.hex().as_str()), "mixed-case review_prs row must be updated on retry");
+    let current = current_review_effect(h.shared.lock().store.conn(), &updated).unwrap().unwrap();
+    assert_eq!(current.effect_id, e2, "mixed-case PR resolves retried review_effect from ledger");
+    let status = watch::status(&h.shared);
+    let pr_status = status["prs"].as_array().unwrap().iter().find(|p| p["full_key"] == key).unwrap();
+    assert_eq!(pr_status["review_effect"].as_str(), Some(e2.hex().as_str()), "watch::status reports retried effect for mixed-case slug");
 }
 
 /// r1-nits (Nit 1): `invalidate_open_effects` never discards errors and refuses
@@ -2116,6 +2120,62 @@ async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
         core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res_missing.is_err(), "reply retry must refuse when current draft no longer has that reply");
+}
+
+/// r2-S5 (Probe Q5): after a retry, `review::get`, `review::all`, and
+/// `watch::status` agree on the current effect, and a concurrent `save` of a
+/// stale `Pr` does not clobber the retried effect resolved from the ledger.
+#[tokio::test]
+async fn r2_s5_retry_resolves_current_effect_from_ledger_without_stale_cache() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s5-q5", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    let stale_pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    // Warm `Store`'s parsed-PR cache the way `watch::status` does.
+    let _ = crate::review::all(&h.shared.lock()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, _s| {
+            tx.conn().execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422', settled_at = ?2, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex(), at],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let e2 = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap().0
+    };
+
+    // 1. `get` and `all` (cached) must never disagree after retry (Probe Q5).
+    let via_get = crate::review::get(&h.shared.lock(), key).unwrap().unwrap().review_effect;
+    let via_all = crate::review::all(&h.shared.lock()).unwrap().into_iter().find(|p| p.key() == key).unwrap().review_effect;
+    assert_eq!(via_all, via_get, "cached PR view must not disagree with review_prs after retry");
+
+    // 2. `watch::status` and ledger resolution report the retried effect `e2`.
+    let status = watch::status(&h.shared);
+    let pr_status = status["prs"].as_array().unwrap().iter().find(|p| p["full_key"] == key).unwrap();
+    assert_eq!(pr_status["review_effect"].as_str(), Some(e2.hex().as_str()), "watch::status must report retried effect e2");
+
+    // 3. Even if a concurrent `save` writes a stale `Pr` holding `e1`, `watch::status`
+    //    and `post` still resolve `e2` from the ledger.
+    {
+        let mut core = h.shared.lock();
+        let mut stale = stale_pr;
+        crate::review::save(&mut core, &mut stale).unwrap();
+    }
+    let status_after_stale = watch::status(&h.shared);
+    let pr_after = status_after_stale["prs"].as_array().unwrap().iter().find(|p| p["full_key"] == key).unwrap();
+    assert_eq!(pr_after["review_effect"].as_str(), Some(e2.hex().as_str()), "stale save must not clobber retried effect");
 }
 
 trait WorkspaceOidExt {
