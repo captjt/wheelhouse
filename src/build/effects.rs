@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::address;
@@ -26,8 +27,9 @@ use super::steps::{self, att, short};
 use super::{Attention, Task, plan, prereview, v2};
 use crate::control::effects::{self, Proposal, RetryHandler};
 use crate::control::hooks::{self, BoxFuture, EffectHook};
+use crate::control::publisher::{self, Credential as _};
 use crate::control::store as cs;
-use crate::execution::codes::ReasonCode;
+use crate::execution::codes::{ErrorCode, ReasonCode};
 use crate::execution::effect::{Basis, BasisKind, EffectKind, EffectState, EffectView, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
 use crate::execution::ids::{Digest, EffectId, GitOid, RunId};
 use crate::hub::{Shared, Signer, Who};
@@ -1183,6 +1185,45 @@ impl EffectHook for BuildEffectHook {
 
 // ---- `RetryHandler` for `"build"` (§25.4 E14, §25.9) ----
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RETRY_GIT_ENV: std::cell::RefCell<Option<publisher::push::GitEnv>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_retry_git_env<R>(env: publisher::push::GitEnv, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_RETRY_GIT_ENV.with(|c| c.borrow_mut().replace(env));
+    let out = f();
+    TEST_RETRY_GIT_ENV.with(|c| *c.borrow_mut() = prev);
+    out
+}
+
+/// Query the live remote tip of `repo`/`branch` through the publisher's hardened
+/// `ls-remote` path (`publisher::push::ls_remote_with`, V20, V21).
+fn ls_remote_lease(state_dir: &Path, repo: &str, branch: &str) -> Result<Option<GitOid>> {
+    let clone_dir = publisher::push::bare_clone_path(state_dir, repo).map_err(|e| effects::refused(ErrorCode::InvalidSpec, e))?;
+    let env = {
+        #[cfg(test)]
+        let test_env = TEST_RETRY_GIT_ENV.with(|c| c.borrow().clone());
+        #[cfg(not(test))]
+        let test_env: Option<publisher::push::GitEnv> = None;
+        test_env.unwrap_or_else(|| {
+            let mut e = publisher::GhCredential::new().git_env();
+            e.gh_config_dir = Some(publisher::push::gh_config_dir(state_dir));
+            e
+        })
+    };
+    let repo_s = repo.to_string();
+    let branch_s = branch.to_string();
+    let res = std::thread::spawn(move || -> std::result::Result<Option<GitOid>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(publisher::push::ls_remote_with(&clone_dir, &repo_s, &branch_s, &env)).map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| effects::refused(ErrorCode::Unavailable, "ls-remote helper panicked"))?;
+    res.map_err(|e| effects::refused(ErrorCode::Unavailable, format!("Could not read remote tip of {repo} {branch}: {e}")))
+}
+
 /// Re-propose `v<n+1>` for a failed, invalidated, or E14-retried Build effect
 /// inside `effects::retry_in`'s transaction.
 pub struct BuildRetryHandler;
@@ -1193,16 +1234,31 @@ impl RetryHandler for BuildRetryHandler {
         let mut task: Option<Task> =
             tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&old.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok());
 
+        let mut fresh_push_head: Option<GitOid> = None;
         let (new_payload, new_parent, new_target) = match &old_payload {
-            Payload::Push { repo, branch, new, bundle, lease, rewrite } => {
-                // Use an updated lease if the Build recorded a newer remote tip.
-                let fresh_lease = task
-                    .as_ref()
-                    .and_then(|t| t.extra.get("v2_retry_lease").and_then(Value::as_str).or(t.pushed_head.as_deref()))
-                    .and_then(|s| GitOid::parse(s).ok())
-                    .or_else(|| lease.clone());
+            Payload::Push { repo, branch, rewrite, .. } => {
+                // §25.9: a push invalidated because the draft changed or the docket closed needs a fresh proposal.
+                if old.state == EffectState::Invalidated && matches!(old.reason, Some(ReasonCode::DraftChanged | ReasonCode::DocketClosed)) {
+                    return Err(effects::refused(
+                        ErrorCode::InvalidState,
+                        "That push was invalidated because the draft changed or the docket closed; propose a new chain instead.",
+                    ));
+                }
+                let t = task.as_ref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("No Build task found for {}.", old.docket)))?;
+                let head_str = t.checked_head.as_deref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no checked head to push.", t.docket)))?;
+                let fresh_new = GitOid::parse(head_str).map_err(|e| effects::refused(ErrorCode::InvalidState, format!("Invalid checked head {head_str:?}: {e}")))?;
+                let rb = v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
+                if !rb.refs.values().any(|oid| oid == &fresh_new) {
+                    return Err(effects::refused(
+                        ErrorCode::InvalidState,
+                        format!("{}'s verified bundle does not match checked head {}.", t.docket, short(head_str)),
+                    ));
+                }
+                let state_dir: PathBuf = tx.conn().path().and_then(|p| Path::new(p).parent().map(Path::to_path_buf)).unwrap_or_else(crate::paths::state_dir);
+                let fresh_lease = ls_remote_lease(&state_dir, repo, branch)?;
+                fresh_push_head = Some(fresh_new.clone());
                 (
-                    Payload::Push { repo: repo.clone(), branch: branch.clone(), new: new.clone(), bundle: bundle.clone(), lease: fresh_lease, rewrite: *rewrite },
+                    Payload::Push { repo: repo.clone(), branch: branch.clone(), new: fresh_new, bundle: rb.digest, lease: fresh_lease, rewrite: *rewrite },
                     None,
                     format!("{} refs/heads/{branch}", repo.to_ascii_lowercase()),
                 )
@@ -1264,13 +1320,20 @@ impl RetryHandler for BuildRetryHandler {
                 if oc.push == old.effect {
                     oc.push = new_id;
                     oc.push_digest = new_digest.clone();
+                    if let Some(ref h) = fresh_push_head {
+                        oc.head = h.as_str().to_string();
+                    }
                     oc.version = effects::parse_op_key(next_op_key).map(|(_, v)| v).unwrap_or(oc.version + 1);
                     // Re-propose invalidated pr_create (and reviewers_request) children under the retried push.
                     if let Ok(Some(old_pr)) = effects::get(tx.conn(), oc.pr_create)
                         && old_pr.state == EffectState::Invalidated
                         && let Some(next_pr_key) = effects::next_op_key(&old_pr.op_key)
-                        && let Ok(pr_p) = effects::payload_of(tx.conn(), &old_pr.payload)
-                        && let Ok(new_pr) = effects::propose_at(
+                        && let Ok(mut pr_p) = effects::payload_of(tx.conn(), &old_pr.payload)
+                    {
+                        if let (Some(h), Payload::PrCreate { head, .. }) = (&fresh_push_head, &mut pr_p) {
+                            *head = h.clone();
+                        }
+                        if let Ok(new_pr) = effects::propose_at(
                             tx,
                             s,
                             &Proposal {
@@ -1284,31 +1347,31 @@ impl RetryHandler for BuildRetryHandler {
                                 parent: Some(new_id),
                             },
                             at,
-                        )
-                    {
-                        oc.pr_create = new_pr;
-                        if let Some(old_rr_id) = oc.reviewers_request
-                            && let Ok(Some(old_rr)) = effects::get(tx.conn(), old_rr_id)
-                            && old_rr.state == EffectState::Invalidated
-                            && let Some(next_rr_key) = effects::next_op_key(&old_rr.op_key)
-                            && let Ok(rr_p) = effects::payload_of(tx.conn(), &old_rr.payload)
-                            && let Ok(new_rr) = effects::propose_at(
-                                tx,
-                                s,
-                                &Proposal {
-                                    op_key: next_rr_key,
-                                    controller: "build",
-                                    docket: t.docket.clone(),
-                                    run: old_rr.run_id,
-                                    repo: old_rr.repo.clone(),
-                                    target: String::new(),
-                                    payload: rr_p,
-                                    parent: Some(new_pr),
-                                },
-                                at,
-                            )
-                        {
-                            oc.reviewers_request = Some(new_rr);
+                        ) {
+                            oc.pr_create = new_pr;
+                            if let Some(old_rr_id) = oc.reviewers_request
+                                && let Ok(Some(old_rr)) = effects::get(tx.conn(), old_rr_id)
+                                && old_rr.state == EffectState::Invalidated
+                                && let Some(next_rr_key) = effects::next_op_key(&old_rr.op_key)
+                                && let Ok(rr_p) = effects::payload_of(tx.conn(), &old_rr.payload)
+                                && let Ok(new_rr) = effects::propose_at(
+                                    tx,
+                                    s,
+                                    &Proposal {
+                                        op_key: next_rr_key,
+                                        controller: "build",
+                                        docket: t.docket.clone(),
+                                        run: old_rr.run_id,
+                                        repo: old_rr.repo.clone(),
+                                        target: String::new(),
+                                        payload: rr_p,
+                                        parent: Some(new_pr),
+                                    },
+                                    at,
+                                )
+                            {
+                                oc.reviewers_request = Some(new_rr);
+                            }
                         }
                     }
                     set_open_chain(t, Some(&oc));
@@ -1333,6 +1396,9 @@ impl RetryHandler for BuildRetryHandler {
                 }
                 if ac.push == Some(old.effect) {
                     ac.push = Some(new_id);
+                    if let Some(ref h) = fresh_push_head {
+                        ac.head = h.as_str().to_string();
+                    }
                     ac.confirmed.remove(&old.effect.hex());
                     // Re-propose invalidated children hung off the address push (§25.9).
                     for rid in &mut ac.replies {

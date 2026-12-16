@@ -240,6 +240,15 @@ fn run_build_retry(shared: &Shared, old_id: EffectId) -> cefx::EffectRow {
     cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
 }
 
+fn run_build_retry_with_repo(shared: &Shared, repo: &TestRepo, old_id: EffectId) -> cefx::EffectRow {
+    let git_env = crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), repo._dir.0.join("git").display().to_string())],
+    };
+    befx::with_retry_git_env(git_env, || run_build_retry(shared, old_id))
+}
+
 #[test]
 fn engine_defaults_to_v2_for_rex_legacy_for_herdr_and_keeps_existing_legacy() {
     assert_eq!(cs::effective_engine(None, false), "v2");
@@ -921,7 +930,7 @@ async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
     drop(core_after);
 
     // 2. BuildRetryHandler proposes v2 for push AND re-proposes its pr_create child in one transaction!
-    let v2_push = run_build_retry(&shared, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
     assert_ne!(v2_push.effect_id, push_id);
     assert!(v2_push.op_key.ends_with(":v2"), "expected :v2 op_key, got {}", v2_push.op_key);
     assert_eq!(v2_push.state, EffectState::Proposed);
@@ -1638,7 +1647,7 @@ async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
     assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
 
     // Owner retries the push: must re-propose invalidated reply, issue_comment, and reviewers_request under v2_push.
-    let v2_push = run_build_retry(&shared, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
     let children: Vec<_> = {
         let core = shared.lock();
         let (all, _) = cefx::list_effects(core.store.conn(), Some(&d), None, 50, None).unwrap();
@@ -1755,4 +1764,119 @@ async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
     assert_eq!(cefx::get(c, r2).unwrap().unwrap().state, EffectState::Authorized, "sibling reply must stay Authorized");
     assert_eq!(cefx::get(c, ic).unwrap().unwrap().state, EffectState::Authorized, "issue_comment must stay Authorized");
     assert_eq!(cefx::get(c, rr).unwrap().unwrap().state, EffectState::Authorized, "reviewers_request must stay Authorized");
+}
+
+/// r1-5: retrying a push invalidated by `draft_changed` or `docket_closed`
+/// must be refused (those require a new proposal).
+#[tokio::test]
+async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-5-refuse");
+    let repo = TestRepo::new("r1-5-refuse");
+    let cfg = test_cfg(&repo.clone);
+    for (i, reason) in [(1, "draft_changed"), (2, "docket_closed")] {
+        let d = open_build_docket(&shared, &format!("Build R1-5 {i}"));
+        let (tip, rb, rb_bytes) = repo.make_bundle(&format!("wh/D-r15-{i}"), "f.txt", "hi\n", "feat: f");
+        let mut t = make_task(&d, &repo.base);
+        t.built_head = Some(tip.as_str().to_string());
+        t.checked_head = Some(tip.as_str().to_string());
+        t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+        t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add f", "body": "Adds f." })).unwrap()));
+        {
+            let mut core = shared.lock();
+            put_blob(&mut core, &rb_bytes);
+            save(&mut core, &mut t).unwrap();
+        }
+        befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+        save(&mut shared.lock(), &mut t).unwrap();
+        let push_id = EffectId::parse(t.extra["v2_open_chain"]["push"].as_str().unwrap()).unwrap();
+        let _ = set_effect_state(&shared, push_id, "invalidated", Some(reason), None);
+
+        let h = cefx::retry_handler("build").unwrap();
+        let res = {
+            let mut core = shared.lock();
+            let at = core.clock.wall();
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
+        };
+        assert!(res.is_err(), "retry must be refused for push invalidated by {reason}");
+    }
+}
+
+/// r1-5: retrying a failed push renders fresh `new` and `bundle` from `t.checked_head`
+/// and `v2_built_bundle`, and reads the live remote lease via `ls-remote` through
+/// the publisher's hardened path (no `v2_retry_lease`).
+#[tokio::test]
+async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-5-fresh");
+    let repo = TestRepo::new("r1-5-fresh");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-5 Fresh");
+    let branch = format!("wh/{d}-retry");
+    let (tip1, rb1, rb1_bytes) = repo.make_bundle(&branch, "f.txt", "v1\n", "feat: v1");
+    let mut t = make_task(&d, &repo.base);
+    t.branch = Some(branch.clone());
+    t.built_head = Some(tip1.as_str().to_string());
+    t.checked_head = Some(tip1.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb1).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add f", "body": "Adds f." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb1_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let push_id = EffectId::parse(t.extra["v2_open_chain"]["push"].as_str().unwrap()).unwrap();
+    let pr_id = EffectId::parse(t.extra["v2_open_chain"]["pr_create"].as_str().unwrap()).unwrap();
+
+    // Push fails and cascades parent_failed to pr_create.
+    let _ = set_effect_state(&shared, push_id, "failed", Some("branch_moved"), None);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| cefx::cascade_parent_failed(tx, s, push_id, &at).map(|_| ())).unwrap();
+    }
+    assert_eq!(cefx::get(shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Invalidated);
+
+    // Meanwhile: remote branch advances to `remote_tip` on origin, AND Build produces a newer checked tip2 + rb2.
+    let origin = repo._dir.0.join("git/acme/api.git");
+    let wt = repo._dir.0.join("wt-remote-advance");
+    git_cmd(&repo.clone, &repo.env, &["worktree", "add", "-b", "remote-adv", wt.to_str().unwrap(), repo.base.as_str()]);
+    std::fs::write(wt.join("other.txt"), "remote\n").unwrap();
+    git_cmd(&wt, &repo.env, &["add", "other.txt"]);
+    git_cmd(&wt, &repo.env, &["commit", "-m", "chore: remote commit"]);
+    let remote_tip = GitOid::parse(&git_cmd(&wt, &repo.env, &["rev-parse", "HEAD"])).unwrap();
+    git_cmd(&origin, &repo.env, &["fetch", wt.to_str().unwrap(), &format!("HEAD:refs/heads/{branch}")]);
+    let _ = git_cmd(&repo.clone, &repo.env, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+
+    let (tip2, rb2, rb2_bytes) = repo.make_bundle(&format!("{branch}-v2"), "f.txt", "v2\n", "feat: v2");
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb2_bytes);
+        let mut t = get(&core, &d).unwrap().unwrap();
+        t.built_head = Some(tip2.as_str().to_string());
+        t.checked_head = Some(tip2.as_str().to_string());
+        t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb2).unwrap());
+        save(&mut core, &mut t).unwrap();
+    }
+
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+    let p = cefx::payload_of(shared.lock().store.conn(), &v2_push.payload).unwrap();
+    match p {
+        Payload::Push { new, bundle, lease, .. } => {
+            assert_eq!(new, tip2, "retry must use fresh t.checked_head");
+            assert_eq!(bundle, rb2.digest, "retry must use fresh built bundle digest");
+            assert_eq!(lease, Some(remote_tip), "retry must read live lease from ls-remote");
+        }
+        other => panic!("expected Push payload, got {other:?}"),
+    }
+    // Re-proposed pr_create must also carry the fresh checked head tip2.
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    let v2_pr_id = EffectId::parse(after.extra["v2_open_chain"]["pr_create"].as_str().unwrap()).unwrap();
+    let v2_pr_row = cefx::get(shared.lock().store.conn(), v2_pr_id).unwrap().unwrap();
+    match cefx::payload_of(shared.lock().store.conn(), &v2_pr_row.payload).unwrap() {
+        Payload::PrCreate { head, .. } => assert_eq!(head, tip2, "re-proposed pr_create must use fresh tip2"),
+        other => panic!("expected PrCreate payload, got {other:?}"),
+    }
 }
