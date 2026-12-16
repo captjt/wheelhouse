@@ -12,7 +12,7 @@
 use anyhow::{Context, Result, anyhow};
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get as route_get, post};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -830,6 +830,8 @@ struct LineageCommandBody {
     expected_revision: Option<u64>,
     #[serde(default)]
     reason: String,
+    #[serde(default)]
+    block: Option<String>,
 }
 
 async fn get_route(State(shared): State<Shared>, Path(lineage): Path<String>) -> Response {
@@ -846,17 +848,28 @@ async fn get_route(State(shared): State<Shared>, Path(lineage): Path<String>) ->
     }
 }
 
-async fn command_route(State(shared): State<Shared>, Path(lineage): Path<String>, body: axum::body::Bytes) -> Response {
+async fn command_route(State(shared): State<Shared>, Path(lineage): Path<String>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let settings = bundles::current_settings();
-    handle_command_with(&shared, &settings, &lineage, &body).await
+    handle_command_with_headers(&shared, &settings, &lineage, &headers, &body).await
 }
 
 /// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings.
 pub async fn handle_command_with(shared: &Shared, settings: &BundleSettings, lineage: &str, body: &[u8]) -> Response {
+    handle_command_with_headers(shared, settings, lineage, &HeaderMap::new(), body).await
+}
+
+/// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings and request headers.
+pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSettings, lineage: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+    if super::effects::caller_is_agent_or_token(shared, headers, None) {
+        return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
+    }
     let cmd: LineageCommandBody = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => return api_err_resp(api_error(ErrorCode::Malformed, format!("That isn't a lineage command: {e}."))),
     };
+    if super::effects::caller_is_agent_or_token(shared, headers, cmd.block.as_deref()) {
+        return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
+    }
     let subject = format!("lineage:{lineage}");
     let body_digest = Digest::of(body);
 

@@ -99,6 +99,7 @@ pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::
 pub enum Guarded {
     Prompt,
     Settings,
+    OwnerGate,
 }
 
 impl Guarded {
@@ -106,6 +107,7 @@ impl Guarded {
         match self {
             Guarded::Prompt => AGENT_ANSWER,
             Guarded::Settings => AGENT_SETTINGS,
+            Guarded::OwnerGate => AGENT_OWNER_GATE,
         }
     }
 
@@ -113,6 +115,7 @@ impl Guarded {
         match self {
             Guarded::Prompt => "answer",
             Guarded::Settings => "Settings change",
+            Guarded::OwnerGate => "effect or workspace command",
         }
     }
 }
@@ -146,12 +149,24 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
     )
 }
 
+/// Whether a request acts on an outward effect or a workspace lineage:
+/// `POST` to `/api/v1/effects/{effect}/commands` or `/api/v1/lineages/{lineage}/commands`.
+pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"])
+}
+
 /// Whether a request must not come from an agent.
 pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
     if answers_a_prompt(method, path) {
         Some(Guarded::Prompt)
     } else if writes_settings(method, path) {
         Some(Guarded::Settings)
+    } else if acts_on_owner_gate(method, path) {
+        Some(Guarded::OwnerGate)
     } else {
         None
     }
@@ -468,6 +483,8 @@ fn refuse(path: &str, message: &str) -> Response {
 pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you do.";
 /// The words for an agent's Settings change.
 pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
+/// The words for an agent's effect or lineage command.
+pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
 
 /// The middleware on every listener: a prompt answer or Settings write from a
 /// process descending from an agent pane is refused on both the Unix socket

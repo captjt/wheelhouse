@@ -367,6 +367,147 @@ pub enum WorkerCmd {
     },
 }
 
+/// `wh effect` (docs/fleet-v2.md §25, §28.4): outward GitHub effects.
+#[derive(Subcommand)]
+pub enum EffectCmd {
+    /// Outward effects, newest first.
+    Ls {
+        #[arg(long, add = complete::dockets())]
+        docket: Option<String>,
+        #[arg(long, value_parser = ["proposed", "authorized", "sending", "confirmed", "unknown", "denied", "invalidated", "failed"])]
+        state: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One effect and its last 10 lookups. EFFECT is its ID or a unique hex prefix.
+    Show {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Authorize a proposed effect (and any waiting children in its chain).
+    Authorize {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deny a proposed effect (or an authorized one that hasn't been sent yet).
+    Deny {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry a failed or invalidated effect, or an unknown one at MAX_SENDS with absence proved.
+    Retry {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve an unknown effect on your word, as confirmed or failed.
+    Resolve {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long = "as", value_parser = ["confirmed", "failed"])]
+        as_: String,
+        #[arg(long)]
+        reason: String,
+        /// For a confirmed pr_create effect, the PR number on GitHub.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Optional GitHub URL for `--pr` (defaults to https://github.com/<repo>/pull/<pr>).
+        #[arg(long, requires = "pr")]
+        url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the publisher to look up an unknown effect on GitHub now.
+    Lookup {
+        #[arg(add = complete::effects())]
+        effect: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `wh lineage` (docs/fleet-v2.md §26.5, §28.4): writable workspace lineages.
+#[derive(Subcommand)]
+pub enum LineageCmd {
+    /// One lineage, its home worker, state, last writer and verified checkpoint.
+    Show {
+        #[arg(add = complete::lineages())]
+        lineage: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview moving a lineage without writing anything.
+    Preview {
+        #[arg(add = complete::lineages())]
+        lineage: String,
+        #[arg(long, add = complete::workers())]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a lineage to a new home: previews first and asks at a terminal.
+    Move {
+        #[arg(add = complete::lineages())]
+        lineage: String,
+        #[arg(long, add = complete::workers())]
+        to: Option<String>,
+        /// Show the preview only and move nothing.
+        #[arg(long)]
+        preview: bool,
+        /// Accept losing the last writer's uncheckpointed work when moving from an older verified checkpoint.
+        #[arg(long)]
+        accept_loss: bool,
+        /// The attempt whose work is lost (`<run_id>.<n>`), used with `--accept-loss`.
+        #[arg(long)]
+        lost_attempt: Option<String>,
+        /// Explicit verified checkpoint digest to restore with `--accept-loss`.
+        #[arg(long)]
+        checkpoint: Option<String>,
+        /// Skip the confirmation prompt at a terminal.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, required_unless_present = "preview")]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a parked lineage from a remote branch tip on GitHub.
+    Restore {
+        #[arg(add = complete::lineages())]
+        lineage: String,
+        /// The remote branch name (defaults to `wh/<docket>` when given with no value).
+        #[arg(long = "from-branch", required = true, num_args = 0..=1, default_missing_value = "")]
+        from_branch: String,
+        /// The attempt whose unpushed work is lost (`<run_id>.<n>`); defaults to the lineage's last writer.
+        #[arg(long)]
+        lost_attempt: Option<String>,
+        /// Skip the confirmation prompt at a terminal.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// How `wh run` and `wh workers` end: their exit code, and what's said on
 /// stderr (nothing with `--json`, which said it on stdout).
 #[derive(Debug)]
@@ -772,6 +913,11 @@ pub fn show_text(r: &Value) -> String {
     if r["desired"] == "cancel" && r["status"] != "ended" {
         out.push_str("    canceling\n");
     }
+    if let Some(at) = r["finish_requested_at"].as_str()
+        && r["status"] != "ended"
+    {
+        out.push_str(&format!("    finish requested {}\n", at.replace('T', " ")));
+    }
     // §23.1: the placement's one line and its stage (M3-B's `placement`);
     // a run that has none says what its queue says.
     match (r["placement"]["text"].as_str(), r["queue"]["text"].as_str()) {
@@ -806,6 +952,17 @@ pub fn show_text(r: &Value) -> String {
                 e.get("reason").and_then(Value::as_str).unwrap_or("?").replace('_', " "),
                 e.get("at").and_then(Value::as_str).unwrap_or("").replace('T', " ")
             ));
+        }
+    }
+    if let Some(results) = r["results"].as_array().filter(|rs| !rs.is_empty()) {
+        for res in results {
+            let n = res["attempt"]["n"].as_u64().unwrap_or(0);
+            let name = res["name"].as_str().unwrap_or("?");
+            let version = res["version"].as_u64().unwrap_or(1);
+            let marker = res["marker"].as_str().unwrap_or("?");
+            let files = res["files"].as_array().map_or(0, Vec::len);
+            let at = res["at"].as_str().unwrap_or("").replace('T', " ");
+            out.push_str(&format!("  result {name} v{version} (attempt {n}, marker {marker} · {files} file{} · {at})\n", if files == 1 { "" } else { "s" }));
         }
     }
     let can: Vec<String> = r["permitted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|p| p.replace('_', "-")).collect();
@@ -1647,6 +1804,730 @@ fn alias_of(run: &str) -> Option<String> {
     v["alias"].as_str().map(str::to_string)
 }
 
+// ---- `wh effect` (docs/fleet-v2.md §25, §28.4) -----------------------------------------
+
+/// Run a `wh effect` subcommand with complete JSON and §9.5 exit codes.
+pub fn effect(cmd: EffectCmd) -> Result<()> {
+    match cmd {
+        EffectCmd::Ls { docket, state, limit, after, json: json_out } => effect_ls(docket.as_deref(), state.as_deref(), limit, after.as_deref(), json_out),
+        EffectCmd::Show { effect, json: json_out } => {
+            let id = resolve_effect_id(&effect, json_out)?;
+            let a = ask("GET", &format!("/api/v1/effects/{}", seg(&id)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", effect_text(&a.body));
+            }
+            Ok(())
+        }
+        EffectCmd::Authorize { effect, reason, json: json_out } => effect_command(&effect, "authorize", None, reason, None, None, "Authorize it now?", json_out),
+        EffectCmd::Deny { effect, reason, json: json_out } => effect_command(&effect, "deny", None, reason, None, None, "Deny it now?", json_out),
+        EffectCmd::Retry { effect, reason, json: json_out } => effect_command(&effect, "retry", None, reason, None, None, "Retry it now?", json_out),
+        EffectCmd::Lookup { effect, json: json_out } => effect_command(&effect, "lookup", None, None, None, None, "Look it up now?", json_out),
+        EffectCmd::Resolve { effect, as_, reason, pr, url, json: json_out } => {
+            if pr.is_some() && as_ != "confirmed" {
+                let msg = "--pr only goes with --as confirmed.";
+                if json_out {
+                    println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                }
+                return Err(exit(2, (!json_out).then(|| msg.to_string())));
+            }
+            effect_command(&effect, "resolve", Some(&as_), Some(reason), pr, url.as_deref(), "Resolve it now?", json_out)
+        }
+    }
+}
+
+/// Collect up to `max_pages` pages of `/api/v1/effects`, preserving the server's
+/// `next` cursor truthfully whenever more pages remain (r1-N5).
+fn collect_effect_pages<E>(
+    mut after: Option<String>,
+    max_pages: usize,
+    mut fetch_page: impl FnMut(Option<&str>) -> std::result::Result<(Vec<Value>, Option<String>), E>,
+) -> std::result::Result<(Vec<Value>, Option<String>), E> {
+    let mut effects = Vec::new();
+    let mut next_cursor = None;
+    for _ in 0..max_pages.max(1) {
+        let (page, next) = fetch_page(after.as_deref())?;
+        effects.extend(page);
+        next_cursor = next;
+        match &next_cursor {
+            Some(n) => after = Some(n.clone()),
+            None => break,
+        }
+    }
+    Ok((effects, next_cursor))
+}
+
+fn effect_ls(docket: Option<&str>, state: Option<&str>, limit: Option<u32>, after: Option<&str>, json_out: bool) -> Result<()> {
+    let single_page = limit.is_some() || after.is_some();
+    let page_limit = limit.unwrap_or(200);
+    let mut q = format!("limit={page_limit}");
+    if let Some(d) = docket {
+        q.push_str(&format!("&docket={}", seg(&crate::normalize(d))));
+    }
+    if let Some(s) = state {
+        q.push_str(&format!("&state={}", seg(s)));
+    }
+    let max_pages = if single_page { 1 } else { 20 };
+    let (effects, next_cursor) = collect_effect_pages(after.map(str::to_string), max_pages, |cursor| {
+        let path = match cursor {
+            Some(a) => format!("/api/v1/effects?{q}&after={}", seg(a)),
+            None => format!("/api/v1/effects?{q}"),
+        };
+        let a = ask("GET", &path, &[], None, json_out, "")?;
+        if !a.ok() {
+            return Err(refused(&a, json_out));
+        }
+        let page = a.body["effects"].as_array().cloned().unwrap_or_default();
+        let next = a.body["next"].as_str().map(str::to_string);
+        Ok((page, next))
+    })?;
+    if json_out {
+        println!("{}", json!({ "effects": effects, "next": next_cursor }));
+        return Ok(());
+    }
+    if effects.is_empty() {
+        println!("No effects.");
+        return Ok(());
+    }
+    println!("{}", effect_header());
+    for e in &effects {
+        println!("{}", effect_line(e));
+    }
+    if let Some(n) = next_cursor {
+        println!("… more effects available: wh effect ls --after {n}");
+    }
+    Ok(())
+}
+
+/// Resolve an effect argument (full 32-hex ID, or a unique hex prefix) to its
+/// full 32-hex `EffectId`. Non-hex inputs pass through so the API answers 400
+/// `malformed`.
+fn resolve_effect_id(raw: &str, json_out: bool) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(trimmed);
+    }
+    if trimmed.len() < 4 || trimmed.len() > 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(trimmed);
+    }
+    let mut matches: Vec<String> = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..20 {
+        let path = match &after {
+            Some(a) => format!("/api/v1/effects?limit=200&after={}", seg(a)),
+            None => "/api/v1/effects?limit=200".to_string(),
+        };
+        let a = ask("GET", &path, &[], None, json_out, "")?;
+        if !a.ok() {
+            return Err(refused(&a, json_out));
+        }
+        for e in a.body["effects"].as_array().into_iter().flatten() {
+            if let Some(id) = e["effect"].as_str()
+                && id.starts_with(&trimmed)
+            {
+                matches.push(id.to_string());
+            }
+        }
+        match a.body["next"].as_str() {
+            Some(n) => after = Some(n.to_string()),
+            None => break,
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => {
+            let msg = format!("There is no effect {trimmed}.");
+            if json_out {
+                println!("{}", json!({ "error": { "code": "not_found", "message": msg, "retry": "never", "correlation": "local" } }));
+            }
+            Err(exit(2, (!json_out).then_some(msg)))
+        }
+        n => {
+            let msg = format!("{trimmed} matches {n} effects: give more characters of the ID.");
+            if json_out {
+                println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+            }
+            Err(exit(2, (!json_out).then_some(msg)))
+        }
+    }
+}
+
+/// Caller tags (`block` from the pane environment and any run token) forwarded
+/// so the server refuses agent panes and run tokens with 403 `forbidden` while
+/// allowing the owner's plain shell pane (§28.4, §29.4, r1-S2).
+fn effect_caller_tags() -> (Option<String>, Option<String>) {
+    let block = crate::runtime::pane_from_env();
+    let token = client::run_token()
+        .or_else(|| (std::env::var_os("WH_RUN").is_some_and(|v| !v.is_empty()) || std::env::var_os("WH_RUN_TOKEN_FILE").is_some_and(|v| !v.is_empty())).then(|| "env".to_string()));
+    (block, token)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_command(effect: &str, action: &str, resolve_as: Option<&str>, reason: Option<String>, pr: Option<u64>, url: Option<&str>, again: &str, json_out: bool) -> Result<()> {
+    let id = resolve_effect_id(effect, json_out)?;
+    let path = format!("/api/v1/effects/{}", seg(&id));
+    let mut read = ask("GET", &path, &[], None, json_out, "")?;
+    let (block_tag, token_tag) = effect_caller_tags();
+    loop {
+        if !read.ok() {
+            return Err(refused(&read, json_out));
+        }
+        let full_id = read.body["effect"].as_str().unwrap_or(&id).to_string();
+        let short = &full_id[..full_id.len().min(8)];
+        let mut body = json!({
+            "command_id": new_id(),
+            "action": action,
+            "expected_revision": read.body["revision"],
+        });
+        if let Some(as_) = resolve_as {
+            body["as"] = json!(as_);
+        }
+        if let Some(ref r) = reason {
+            body["reason"] = json!(r);
+        }
+        if let Some(pr_num) = pr {
+            let repo = read.body["repo"].as_str().unwrap_or("");
+            let pr_url = url.map(str::to_string).unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr_num}"));
+            body["receipt"] = json!({ "kind": "pr", "number": pr_num, "url": pr_url, "reused": false });
+        }
+        if let Some(ref b) = block_tag {
+            body["block"] = json!(b);
+        }
+        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref b) = block_tag {
+            hdrs.push(("x-wh-block", b.as_str()));
+        }
+        if let Some(ref t) = token_tag {
+            hdrs.push(("x-wh-run-token", t.as_str()));
+        }
+        let a = ask("POST", &format!("/api/v1/effects/{}/commands", seg(&full_id)), &hdrs, Some(&body), json_out, &format!("wh effect show {short}"))?;
+        if a.ok() {
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                let state = a.body["state"].as_str().unwrap_or("?");
+                let target = a.body["target"].as_str().unwrap_or("");
+                if action == "lookup" {
+                    println!("{short} lookup requested ({state} · {target})");
+                } else {
+                    println!("{short} {state} ({target})");
+                }
+            }
+            return Ok(());
+        }
+        if a.code() != "stale_revision" {
+            return Err(refused(&a, json_out));
+        }
+        read = ask("GET", &path, &[], None, json_out, "")?;
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
+        if !tty || !read.ok() {
+            if !json_out && read.ok() {
+                eprint!("{}", effect_text(&read.body));
+            }
+            return Err(refused(&a, json_out));
+        }
+        eprintln!("{}", a.message());
+        eprint!("{}", effect_text(&read.body));
+        eprint!("{again} [y/N] ");
+        let mut yes = String::new();
+        std::io::stdin().read_line(&mut yes)?;
+        if !matches!(yes.trim(), "y" | "Y" | "yes") {
+            return Err(exit(1, Some("left as it is".into())));
+        }
+    }
+}
+
+pub fn effect_header() -> String {
+    format!("{:<10} {:<12} {:<18} {:<8} {:<6} {:<16} {}", "EFFECT", "STATE", "KIND", "DOCKET", "SENDS", "UPDATED", "TARGET")
+}
+
+/// One row of `wh effect ls`.
+pub fn effect_line(e: &Value) -> String {
+    let id = e["effect"].as_str().unwrap_or("?");
+    let short = id.get(..8).unwrap_or(id);
+    let state = e["state"].as_str().unwrap_or("?");
+    let kind = e["kind"].as_str().unwrap_or("?").replace('_', " ");
+    let docket = e["docket"].as_str().unwrap_or("-");
+    let sends = e["sends"].as_u64().unwrap_or(0);
+    let updated = e["updated_at"].as_str().and_then(|t| t.get(..16)).map(|t| t.replace('T', " ")).unwrap_or_default();
+    let target = e["target"].as_str().unwrap_or("");
+    format!("{short:<10} {state:<12} {kind:<18} {docket:<8} {sends:<6} {updated:<16} {target}")
+}
+
+/// `wh effect show`'s human-readable output.
+pub fn effect_text(e: &Value) -> String {
+    let id = e["effect"].as_str().unwrap_or("?");
+    let short = id.get(..8).unwrap_or(id);
+    let state = e["state"].as_str().unwrap_or("?");
+    let kind = e["kind"].as_str().unwrap_or("?").replace('_', " ");
+    let rev = e["revision"].as_u64().unwrap_or(0);
+    let mut out = format!("{short}  {state}  ({kind}, revision {rev})\n");
+    out.push_str(&format!(
+        "    {} on {} ({}) · controller {} · sends {}\n",
+        e["target"].as_str().unwrap_or("?"),
+        e["docket"].as_str().unwrap_or("?"),
+        e["repo"].as_str().unwrap_or("?"),
+        e["controller"].as_str().unwrap_or("?"),
+        e["sends"].as_u64().unwrap_or(0),
+    ));
+    out.push_str(&format!("    op_key: {}\n", e["op_key"].as_str().unwrap_or("?")));
+    if let Some(p) = e["parent"].as_str() {
+        out.push_str(&format!("    parent: {}\n", p.get(..8).unwrap_or(p)));
+    }
+    if let Some(b) = e["basis"].as_object() {
+        let bk = b.get("kind").and_then(Value::as_str).unwrap_or("?");
+        let bd = b.get("detail").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("    basis: {bk}: {bd}\n"));
+    }
+    if let Some(r) = e["receipt"].as_object() {
+        let summary = match r.get("kind").and_then(Value::as_str) {
+            Some("pr") => format!("PR #{} {}", r.get("number").and_then(Value::as_u64).unwrap_or(0), r.get("url").and_then(Value::as_str).unwrap_or("")),
+            Some("pushed") => {
+                let sha = r.get("sha").and_then(Value::as_str).unwrap_or("?");
+                format!("pushed {} @ {}", r.get("branch").and_then(Value::as_str).unwrap_or("?"), sha.get(..7).unwrap_or(sha))
+            }
+            Some("review") => format!(
+                "review #{} ({}) {}",
+                r.get("id").and_then(Value::as_u64).unwrap_or(0),
+                r.get("state").and_then(Value::as_str).unwrap_or(""),
+                r.get("url").and_then(Value::as_str).unwrap_or("")
+            ),
+            Some("comment") => format!("comment #{} {}", r.get("id").and_then(Value::as_u64).unwrap_or(0), r.get("url").and_then(Value::as_str).unwrap_or("")),
+            Some("requested") => {
+                let revs: Vec<&str> = r.get("reviewers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                format!("requested {}", revs.join(", "))
+            }
+            _ => serde_json::to_string(r).unwrap_or_default(),
+        };
+        out.push_str(&format!("    receipt: {}\n", summary.trim()));
+    }
+    if let Some(why) = e["reason"].as_str() {
+        let by = e["resolved_by"].as_str().map(|b| format!(" by {b}")).unwrap_or_default();
+        out.push_str(&format!("    reason: {}{by}\n", why.replace('_', " ")));
+    }
+    if let Some(detail) = e["detail"].as_str().filter(|d| !d.trim().is_empty()) {
+        out.push_str(&format!("    detail: {detail}\n"));
+    }
+    if let Some(lookups) = e["lookups"].as_array().filter(|ls| !ls.is_empty()) {
+        out.push_str("  lookups:\n");
+        for l in lookups {
+            let at = l["at"].as_str().unwrap_or("").replace('T', " ");
+            let found = l["found"].as_str().unwrap_or("?");
+            let detail = l["detail"].as_str().map(|d| format!(" · {d}")).unwrap_or_default();
+            out.push_str(&format!("    {at}  {found}{detail}\n"));
+        }
+    }
+    let can: Vec<&str> = e["permitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !can.is_empty() {
+        out.push_str(&format!("  can: {}\n", can.join(", ")));
+    }
+    out
+}
+
+// ---- `wh lineage` (docs/fleet-v2.md §26.5, §28.4) --------------------------------------
+
+/// Parse `<run_id>.<n>` into `{"run": ..., "n": ...}`.
+pub fn parse_attempt_ref(raw: &str) -> Option<Value> {
+    let (run, n_str) = raw.trim().rsplit_once('.')?;
+    let rid = crate::execution::ids::RunId::parse(run).ok()?;
+    let n: u32 = n_str.parse().ok()?;
+    (n >= 1).then(|| json!({ "run": rid.hex(), "n": n }))
+}
+
+/// Run a `wh lineage` subcommand with complete JSON and §9.5 exit codes.
+pub fn lineage(cmd: LineageCmd) -> Result<()> {
+    match cmd {
+        LineageCmd::Show { lineage, json: json_out } => {
+            let a = ask("GET", &format!("/api/v1/lineages/{}", seg(&lineage)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", lineage_text(&a.body));
+            }
+            Ok(())
+        }
+        LineageCmd::Preview { lineage, to, json: json_out } => {
+            let to_id = match &to {
+                Some(w) => Some(worker_id(w, json_out)?),
+                None => None,
+            };
+            let (block_tag, token_tag) = effect_caller_tags();
+            let mut body = json!({ "command_id": new_id(), "action": "preview_move" });
+            if let Some(w) = to_id {
+                body["to"] = json!(w);
+            }
+            if let Some(ref b) = block_tag {
+                body["block"] = json!(b);
+            }
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
+            let a = ask("POST", &format!("/api/v1/lineages/{}/commands", seg(&lineage)), &hdrs, Some(&body), json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", lineage_preview_text(&lineage, &a.body));
+            }
+            Ok(())
+        }
+        LineageCmd::Move { lineage, to, preview: preview_only, accept_loss, lost_attempt, checkpoint, yes, reason, json: json_out } => {
+            let to_id = match &to {
+                Some(w) => Some(worker_id(w, json_out)?),
+                None => None,
+            };
+            let path = format!("/api/v1/lineages/{}", seg(&lineage));
+            let cmd_path = format!("/api/v1/lineages/{}/commands", seg(&lineage));
+
+            // Always preview first (§26.5 step 3, §28.4).
+            let (block_tag, token_tag) = effect_caller_tags();
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
+            let mut preview_body = json!({ "command_id": new_id(), "action": "preview_move" });
+            if let Some(ref w) = to_id {
+                preview_body["to"] = json!(w);
+            }
+            if let Some(ref b) = block_tag {
+                preview_body["block"] = json!(b);
+            }
+            let prev = ask("POST", &cmd_path, &hdrs, Some(&preview_body), json_out, "")?;
+            if !prev.ok() {
+                return Err(refused(&prev, json_out));
+            }
+            if preview_only {
+                if json_out {
+                    println!("{}", prev.body);
+                } else {
+                    print!("{}", lineage_preview_text(&lineage, &prev.body));
+                }
+                return Ok(());
+            }
+
+            let cur = ask("GET", &path, &[], None, json_out, "")?;
+            if !cur.ok() {
+                return Err(refused(&cur, json_out));
+            }
+
+            let explicit_lost = match &lost_attempt {
+                Some(raw) => match parse_attempt_ref(raw) {
+                    Some(a) => Some(a),
+                    None => {
+                        let msg = format!("{raw:?} isn't an attempt ref (expected <32-hex-run-id>.<n>).");
+                        if json_out {
+                            println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                        }
+                        return Err(exit(2, (!json_out).then_some(msg)));
+                    }
+                },
+                None => None,
+            };
+            let accept_loss_obj = if accept_loss || explicit_lost.is_some() {
+                let lost = explicit_lost
+                    .or_else(|| (!prev.body["lost_attempt"].is_null()).then(|| prev.body["lost_attempt"].clone()))
+                    .or_else(|| (!cur.body["last_writer"].is_null()).then(|| cur.body["last_writer"].clone()));
+                let Some(lost) = lost else {
+                    let msg = format!("{lineage} has no lost attempt to accept loss for.");
+                    if json_out {
+                        println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                    }
+                    return Err(exit(2, (!json_out).then_some(msg)));
+                };
+                let mut al = json!({ "lost_attempt": lost });
+                if let Some(cp) = checkpoint.as_deref().or_else(|| prev.body["checkpoint"].as_str()) {
+                    al["checkpoint"] = json!(cp);
+                }
+                Some(al)
+            } else {
+                None
+            };
+
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
+            if let Some(ref al) = accept_loss_obj {
+                let run_info = al["lost_attempt"]["run"].as_str().and_then(fetch_run_object);
+                if !tty && !yes {
+                    let who = lost_attempt_desc(&al["lost_attempt"], &cur.body, run_info.as_ref());
+                    let msg = format!("Moving {lineage} with --accept-loss (loses {who}) requires --yes without a terminal.");
+                    if json_out {
+                        println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                    }
+                    return Err(exit(2, (!json_out).then_some(msg)));
+                }
+                if tty && !yes {
+                    eprint!("{}", lineage_preview_text(&lineage, &prev.body));
+                    eprint!("{}", lineage_move_prompt(&lineage, Some(al), &cur.body, run_info.as_ref()));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                        return Err(exit(1, Some("left as it is".into())));
+                    }
+                }
+            } else if tty && !yes {
+                eprint!("{}", lineage_preview_text(&lineage, &prev.body));
+                eprint!("{}", lineage_move_prompt(&lineage, None, &cur.body, None));
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    return Err(exit(1, Some("left as it is".into())));
+                }
+            }
+
+            let mut move_body = json!({
+                "command_id": new_id(),
+                "action": "move",
+                "expected_checkpoint": prev.body["expected_checkpoint"],
+                "expected_revision": cur.body["revision"],
+                "reason": reason.unwrap_or_default(),
+            });
+            if let Some(ref w) = to_id {
+                move_body["to"] = json!(w);
+            }
+            if let Some(ref al) = accept_loss_obj {
+                move_body["accept_loss"] = al.clone();
+            }
+            if let Some(ref b) = block_tag {
+                move_body["block"] = json!(b);
+            }
+            let a = ask("POST", &cmd_path, &hdrs, Some(&move_body), json_out, &format!("wh lineage show {lineage}"))?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                println!("{}", lineage_moved_text(&a.body, accept_loss_obj.as_ref()));
+            }
+            Ok(())
+        }
+        LineageCmd::Restore { lineage, from_branch, lost_attempt, yes, reason, json: json_out } => {
+            let path = format!("/api/v1/lineages/{}", seg(&lineage));
+            let cmd_path = format!("/api/v1/lineages/{}/commands", seg(&lineage));
+            let cur = ask("GET", &path, &[], None, json_out, "")?;
+            if !cur.ok() {
+                return Err(refused(&cur, json_out));
+            }
+            let lost = match &lost_attempt {
+                Some(raw) => match parse_attempt_ref(raw) {
+                    Some(a) => Some(a),
+                    None => {
+                        let msg = format!("{raw:?} isn't an attempt ref (expected <32-hex-run-id>.<n>).");
+                        if json_out {
+                            println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                        }
+                        return Err(exit(2, (!json_out).then_some(msg)));
+                    }
+                },
+                None => (!cur.body["last_writer"].is_null()).then(|| cur.body["last_writer"].clone()),
+            };
+            let branch = (!from_branch.trim().is_empty()).then(|| from_branch.trim().to_string());
+            let shown_branch = branch.clone().unwrap_or_else(|| format!("wh/{}", cur.body["docket"].as_str().unwrap_or("?")));
+            let run_info = lost.as_ref().and_then(|l| l["run"].as_str()).and_then(fetch_run_object);
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
+            if !tty && !yes {
+                let msg = match lost.as_ref() {
+                    Some(l) => {
+                        let who = lost_attempt_desc(l, &cur.body, run_info.as_ref());
+                        format!("Restoring {lineage} from branch {shown_branch} (loses {who}) requires --yes without a terminal.")
+                    }
+                    None => format!("Restoring {lineage} from branch {shown_branch} requires --yes without a terminal."),
+                };
+                if json_out {
+                    println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                }
+                return Err(exit(2, (!json_out).then_some(msg)));
+            }
+            if tty && !yes {
+                eprint!("{}", lineage_restore_prompt(&lineage, &shown_branch, lost.as_ref(), &cur.body, run_info.as_ref()));
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    return Err(exit(1, Some("left as it is".into())));
+                }
+            }
+            let (block_tag, token_tag) = effect_caller_tags();
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
+            let mut body = json!({
+                "command_id": new_id(),
+                "action": "restore_from_branch",
+                "expected_revision": cur.body["revision"],
+                "reason": reason,
+            });
+            if let Some(ref b) = branch {
+                body["branch"] = json!(b);
+            }
+            if let Some(ref l) = lost {
+                body["accept_loss"] = json!({ "lost_attempt": l });
+            }
+            if let Some(ref b) = block_tag {
+                body["block"] = json!(b);
+            }
+            let a = ask("POST", &cmd_path, &hdrs, Some(&body), json_out, &format!("wh lineage show {lineage}"))?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                let shown_branch = branch.unwrap_or_else(|| format!("wh/{}", a.body["docket"].as_str().unwrap_or("?")));
+                println!("{} moving (generation {}, restored from {shown_branch})", a.body["lineage"].as_str().unwrap_or(&lineage), a.body["generation"].as_u64().unwrap_or(0));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn short_attempt(a: &Value) -> String {
+    let run = a["run"].as_str().unwrap_or("?");
+    let n = a["n"].as_u64().unwrap_or(0);
+    format!("{}.{n}", run.get(..8).unwrap_or(run))
+}
+
+fn fetch_run_object(run_id: &str) -> Option<Value> {
+    let (status, bytes) = client::call("GET", &format!("/api/v1/runs/{}", seg(run_id)), None, Duration::from_secs(5)).ok()?;
+    (status == 200).then(|| serde_json::from_slice(&bytes).ok())?
+}
+
+/// Describe a lost attempt and whose it was (alias, role, worker/docket) for
+/// `wh lineage move --accept-loss` and `wh lineage restore` prompts (r1-N4).
+pub fn lost_attempt_desc(lost: &Value, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    let short = short_attempt(lost);
+    let n = lost["n"].as_u64();
+    let run = run_obj.and_then(|v| v.get("run").or(Some(v)));
+    let attempt_row = run.and_then(|r| r["attempts"].as_array()).and_then(|arr| arr.iter().find(|a| a["attempt"]["n"].as_u64() == n));
+    let alias = attempt_row
+        .and_then(|a| a["alias"].as_str())
+        .map(str::to_string)
+        .or_else(|| run.and_then(|r| r["alias"].as_str()).map(|al| n.map_or_else(|| al.to_string(), |n| format!("{al}.{n}"))));
+    let role = run.and_then(|r| r["role"]["label"].as_str().or_else(|| r["role"]["kind"].as_str())).map(str::trim).filter(|s| !s.is_empty());
+    let worker = attempt_row.and_then(|a| a["worker_label"].as_str()).or_else(|| lineage_view["label"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let docket = run.and_then(|r| r["docket"].as_str()).or_else(|| lineage_view["docket"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+
+    let mut owner_parts: Vec<String> = Vec::new();
+    if let Some(al) = alias {
+        owner_parts.push(al);
+    } else if let Some(d) = docket {
+        owner_parts.push(d.to_string());
+    }
+    match (role, worker) {
+        (Some(r), Some(w)) => owner_parts.push(format!("{r} on {w}")),
+        (Some(r), None) => owner_parts.push(r.to_string()),
+        (None, Some(w)) => owner_parts.push(format!("on {w}")),
+        (None, None) => {}
+    }
+    if owner_parts.is_empty() { format!("attempt {short}") } else { format!("attempt {short} ({})", owner_parts.join(", ")) }
+}
+
+/// Interactive confirmation prompt for `wh lineage move` (r1-N4).
+pub fn lineage_move_prompt(lineage: &str, accept_loss: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    match accept_loss.filter(|al| al["lost_attempt"].is_object()) {
+        Some(al) => format!("Move {lineage} and lose {}'s uncheckpointed work? [y/N] ", lost_attempt_desc(&al["lost_attempt"], lineage_view, run_obj)),
+        None => format!("Move {lineage}? [y/N] "),
+    }
+}
+
+/// Interactive confirmation prompt for `wh lineage restore` (r1-N4).
+pub fn lineage_restore_prompt(lineage: &str, branch: &str, lost: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    match lost {
+        Some(l) => format!("Restore {lineage} from branch {branch} and lose {}'s unpushed work? [y/N] ", lost_attempt_desc(l, lineage_view, run_obj)),
+        None => format!("Restore {lineage} from branch {branch}? [y/N] "),
+    }
+}
+
+fn short_digest(s: &str) -> &str {
+    let hex = s.strip_prefix("sha256:").unwrap_or(s);
+    hex.get(..8).unwrap_or(hex)
+}
+
+/// `wh lineage show`'s human-readable output.
+pub fn lineage_text(v: &Value) -> String {
+    let name = v["lineage"].as_str().unwrap_or("?");
+    let state = v["state"].as_str().unwrap_or("?");
+    let generation = v["generation"].as_u64().unwrap_or(0);
+    let rev = v["revision"].as_u64().unwrap_or(0);
+    let repo = v["repo"].as_str().unwrap_or("?");
+    let docket = v["docket"].as_str().unwrap_or("?");
+    let home = v["label"].as_str().or_else(|| v["worker"].as_str().and_then(|w| w.get(..8))).unwrap_or("-");
+    let mut out = format!("{name}  {state}  (generation {generation}, revision {rev})\n");
+    out.push_str(&format!("    {repo} on {docket} · home {home}\n"));
+    if let Some(why) = v["reason"].as_str() {
+        out.push_str(&format!("    reason: {}\n", why.replace('_', " ")));
+    }
+    if v["last_writer"].is_object() {
+        out.push_str(&format!("    last writer: {}\n", short_attempt(&v["last_writer"])));
+    }
+    if let Some(cp) = v["checkpoint"].as_object() {
+        let dig = short_digest(cp.get("digest").and_then(Value::as_str).unwrap_or("?"));
+        let tip = cp.get("tip").and_then(Value::as_str).unwrap_or("?");
+        let tip_s = tip.get(..7).unwrap_or(tip);
+        let at = cp.get("at").and_then(Value::as_str).unwrap_or("").replace('T', " ");
+        out.push_str(&format!("    checkpoint: {dig} @ {tip_s} (by {}, {at})\n", short_attempt(&cp["creator"])));
+        if let Some(ex) = cp.get("excluded").and_then(Value::as_array).filter(|x| !x.is_empty()) {
+            out.push_str("    excluded:\n");
+            for item in ex {
+                let p = item["path"].as_str().unwrap_or("?");
+                let why = item["why"].as_str().unwrap_or("?").replace('_', " ");
+                out.push_str(&format!("      {p} ({why})\n"));
+            }
+        }
+    }
+    out
+}
+
+/// `wh lineage preview` / `move --preview`'s human-readable output.
+pub fn lineage_preview_text(lineage: &str, p: &Value) -> String {
+    let cp = short_digest(p["checkpoint"].as_str().unwrap_or("?"));
+    let tip = p["tip"].as_str().unwrap_or("?");
+    let tip_s = tip.get(..7).unwrap_or(tip);
+    let mut out = format!("Preview move of {lineage}: checkpoint {cp} @ {tip_s}\n");
+    if p["lost_attempt"].is_object() {
+        out.push_str(&format!("  loses attempt {}'s uncheckpointed work (requires --accept-loss)\n", short_attempt(&p["lost_attempt"])));
+    }
+    if let Some(ex) = p["excluded"].as_array().filter(|x| !x.is_empty()) {
+        out.push_str("  excluded (won't be carried):\n");
+        for item in ex {
+            let path = item["path"].as_str().unwrap_or("?");
+            let why = item["why"].as_str().unwrap_or("?").replace('_', " ");
+            out.push_str(&format!("    {path} ({why})\n"));
+        }
+    } else {
+        out.push_str("  excluded: none\n");
+    }
+    out
+}
+
+fn lineage_moved_text(v: &Value, accept_loss: Option<&Value>) -> String {
+    let name = v["lineage"].as_str().unwrap_or("?");
+    let generation = v["generation"].as_u64().unwrap_or(0);
+    let cp = v["checkpoint"]["digest"].as_str().map(short_digest).unwrap_or("?");
+    match accept_loss.filter(|al| al["lost_attempt"].is_object()) {
+        Some(al) => format!("{name} moving (generation {generation}): restores {cp}, losing attempt {}'s work", short_attempt(&al["lost_attempt"])),
+        None => format!("{name} moving (generation {generation}, checkpoint {cp})"),
+    }
+}
+
 #[cfg(test)]
 mod t16;
 
@@ -1867,5 +2748,137 @@ mod tests {
         // With M3's placement: its line and stage.
         r["placement"] = m3("placement")["explanation"].clone();
         assert!(show_text(&r).contains("\n    Waiting · other runs took the free slots first this pass (queue)\n"), "{}", show_text(&r));
+        // With M4's admitted results and finish_requested_at: both shown.
+        r["finish_requested_at"] = json!("2026-12-13T11:20:00.000Z");
+        r["results"] = json!([{
+            "attempt": { "run": "6f8a0c2e000000000000000000000000", "n": 1 },
+            "name": "draft",
+            "version": 2,
+            "marker": "READY_TO_POST",
+            "files": [{ "path": ".tmp/review.json", "digest": "sha256:aa", "bytes": 42 }],
+            "at": "2026-12-13T11:19:50.000Z",
+        }]);
+        let with_res = show_text(&r);
+        assert!(with_res.contains("    finish requested 2026-12-13 11:20:00.000Z\n"), "{with_res}");
+        assert!(with_res.contains("  result draft v2 (attempt 1, marker READY_TO_POST · 1 file · 2026-12-13 11:19:50.000Z)\n"), "{with_res}");
+    }
+
+    #[test]
+    fn effect_and_lineage_formatting_and_attempt_ref_parsing() {
+        let e = json!({
+            "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+            "op_key": "build:D-40:open:pr:wh/D-40:v1",
+            "kind": "pr_create",
+            "controller": "build",
+            "docket": "D-40",
+            "repo": "acme/api",
+            "target": "acme/api#88",
+            "state": "unknown",
+            "sends": 1,
+            "revision": 3,
+            "updated_at": "2026-12-13T11:30:00.000Z",
+            "permitted": ["lookup", "resolve"],
+            "lookups": [{ "at": "2026-12-13T11:32:00.000Z", "found": "failed", "detail": "HTTP 502" }],
+        });
+        assert_eq!(effect_line(&e), "5ff69b3a   unknown      pr create          D-40     1      2026-12-13 11:30 acme/api#88");
+        let text = effect_text(&e);
+        assert!(text.contains("5ff69b3a  unknown  (pr create, revision 3)\n"), "{text}");
+        assert!(text.contains("  lookups:\n    2026-12-13 11:32:00.000Z  failed · HTTP 502\n"), "{text}");
+        assert!(text.contains("  can: lookup, resolve\n"), "{text}");
+
+        let lin = json!({
+            "lineage": "build:D-40",
+            "repo": "acme/api",
+            "docket": "D-40",
+            "label": "mbp",
+            "generation": 2,
+            "state": "parked",
+            "reason": "checkpoint_mismatch",
+            "last_writer": { "run": "6f8a0c2e000000000000000000000000", "n": 1 },
+            "checkpoint": {
+                "digest": "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+                "tip": "4a5b6c7890123456789012345678901234567890",
+                "tree": "sha256:aa",
+                "excluded": [{ "path": "target/debug", "why": "ignored" }],
+                "creator": { "run": "6f8a0c2e000000000000000000000000", "n": 1 },
+                "at": "2026-12-13T11:00:00.000Z",
+            },
+            "revision": 4,
+        });
+        let lt = lineage_text(&lin);
+        assert!(lt.contains("build:D-40  parked  (generation 2, revision 4)\n"), "{lt}");
+        assert!(lt.contains("    checkpoint: 12345678 @ 4a5b6c7 (by 6f8a0c2e.1, 2026-12-13 11:00:00.000Z)\n"), "{lt}");
+        assert!(lt.contains("      target/debug (ignored)\n"), "{lt}");
+
+        let prev = json!({
+            "checkpoint": "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+            "tip": "4a5b6c7890123456789012345678901234567890",
+            "excluded": [{ "path": "big.bin", "why": "oversized" }],
+            "lost_attempt": { "run": "6f8a0c2e000000000000000000000000", "n": 2 },
+        });
+        let pt = lineage_preview_text("build:D-40", &prev);
+        assert!(pt.contains("loses attempt 6f8a0c2e.2's uncheckpointed work (requires --accept-loss)"), "{pt}");
+        assert!(pt.contains("    big.bin (oversized)\n"), "{pt}");
+
+        assert_eq!(parse_attempt_ref("6f8a0c2e000000000000000000000000.2"), Some(json!({ "run": "6f8a0c2e000000000000000000000000", "n": 2 })));
+        assert_eq!(parse_attempt_ref("6f8a0c2e000000000000000000000000.0"), None);
+        assert_eq!(parse_attempt_ref("not-an-id.1"), None);
+    }
+
+    /// Review r1-N4: `wh lineage move --accept-loss` and `wh lineage restore`
+    /// prompts name both the lost attempt and whose it was (alias, role, worker).
+    #[test]
+    fn r1_n4_lineage_loss_prompts_name_attempt_and_owner() {
+        let lost = json!({ "run": "6f8a0c2e000000000000000000000000", "n": 2 });
+        let lineage_view = json!({ "lineage": "build:D-40", "docket": "D-40", "label": "mbp" });
+        let run_obj = json!({
+            "run": {
+                "alias": "D-40/r3",
+                "docket": "D-40",
+                "role": { "kind": "builder", "label": "Build builder" },
+                "attempts": [{
+                    "attempt": { "run": "6f8a0c2e000000000000000000000000", "n": 2 },
+                    "alias": "D-40/r3.2",
+                    "worker_label": "mbp"
+                }]
+            }
+        });
+        let al = json!({ "lost_attempt": lost });
+        let mp = lineage_move_prompt("build:D-40", Some(&al), &lineage_view, Some(&run_obj));
+        assert!(mp.contains("6f8a0c2e.2") && mp.contains("D-40/r3.2") && mp.contains("Build builder") && mp.contains("mbp"), "{mp}");
+
+        let rp = lineage_restore_prompt("build:D-40", "wh/D-40", Some(&lost), &lineage_view, Some(&run_obj));
+        assert!(rp.contains("wh/D-40") && rp.contains("6f8a0c2e.2") && rp.contains("D-40/r3.2") && rp.contains("Build builder") && rp.contains("mbp"), "{rp}");
+
+        // Fallback when run lookup is unavailable still names attempt, docket, and worker.
+        let rp_fallback = lineage_restore_prompt("build:D-40", "wh/D-40", Some(&lost), &lineage_view, None);
+        assert!(rp_fallback.contains("6f8a0c2e.2") && rp_fallback.contains("D-40") && rp_fallback.contains("mbp"), "{rp_fallback}");
+    }
+
+    /// Review r1-N5: `collect_effect_pages` keeps the real `next` cursor when
+    /// the page cap stops early instead of falsely reporting `null`.
+    #[test]
+    fn r1_n5_effect_ls_pages_truthfully_keeps_next() {
+        let pages: [(&str, Option<&str>); 3] = [("e1", Some("e1")), ("e2", Some("e2")), ("e3", None)];
+        let mut idx = 0usize;
+        let (items, next) = collect_effect_pages::<()>(None, 2, |_| {
+            let (id, n) = pages[idx];
+            idx += 1;
+            Ok((vec![json!({ "effect": id })], n.map(str::to_string)))
+        })
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(next.as_deref(), Some("e2"), "stopped at page cap: must return truthful next cursor");
+
+        // Resuming from `next` drains the final page and returns `None`.
+        let (rest, end_next) = collect_effect_pages::<()>(next, 2, |cursor| {
+            assert_eq!(cursor, Some("e2"));
+            let (id, n) = pages[idx];
+            idx += 1;
+            Ok((vec![json!({ "effect": id })], n.map(str::to_string)))
+        })
+        .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(end_next, None);
     }
 }

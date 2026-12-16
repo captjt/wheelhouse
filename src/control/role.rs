@@ -113,11 +113,11 @@ pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The full §25.1 intake gate: `role::intake && controllers::on && controllers::may_run`.
+/// The full §25.1 intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
 pub async fn may_intake(shared: &Shared, ctl: Ctl) -> bool {
     let local_ok = {
         let core = shared.lock();
-        intake(&core) && controllers::on(&core, ctl)
+        intake(&core) && !super::publisher::boot_pending(core.store.conn()) && controllers::on(&core, ctl)
     };
     if !local_ok {
         return false;

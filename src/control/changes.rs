@@ -57,9 +57,8 @@ pub const MAX_WAIT_MS: u64 = 25_000;
 /// How long an ended run stays in a snapshot (§21.3): 7 days.
 const ENDED_SHOWN_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// The snapshot's kinds, in its order (§21.3). M4-G adds `effect` and
-/// `lineage` after `docket`.
-const KINDS: [&str; 4] = ["run", "worker", "pool", "docket"];
+/// The snapshot's kinds, in its order (§21.3).
+const KINDS: [&str; 6] = ["run", "worker", "pool", "docket", "effect", "lineage"];
 
 /// The `changes` hint comes at most this often (§21.4).
 const HINT_GAP: Duration = Duration::from_millis(250);
@@ -197,7 +196,7 @@ impl Bounds {
 pub struct Filter {
     /// None: every kind. A kind this build doesn't serve matches nothing.
     pub kinds: Option<BTreeSet<String>>,
-    /// Only that docket's runs and its hint: workers and pools have none.
+    /// Only that docket's runs, hint, effects and lineages: workers and pools have none.
     pub docket: Option<String>,
 }
 
@@ -270,12 +269,7 @@ impl Token {
 /// (busy, full, broken) fails the page, to be asked again.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
     let Some(subject) = Subject::from_key(key) else { return Ok(None) };
-    // Effects and lineages on the feed are M4-G's (§15.4, r2-N3, r1-S1): skip
-    // them here until M4-G wires their views into `object()`, so they aren't
-    // served as removals.
-    if matches!(&subject, Subject::Provider { .. } | Subject::Effect { .. } | Subject::Lineage { .. } | Subject::Other)
-        || matches!(&subject, Subject::Pool { pool } if pool.contains(':'))
-    {
+    if matches!(&subject, Subject::Provider { .. } | Subject::Other) || matches!(&subject, Subject::Pool { pool } if pool.contains(':')) {
         return Ok(None);
     }
     // A removal needs no object.
@@ -319,8 +313,15 @@ fn object(c: &Connection, subject: &Subject, key: &str, links: &dyn LinkSource, 
             let head = h["head"].as_u64().unwrap_or(0);
             (h, head, false)
         }),
-        // Effects and lineages on the feed are M4-G's (§15.4, r2-N3).
-        Subject::Provider { .. } | Subject::Effect { .. } | Subject::Lineage { .. } | Subject::Other => None,
+        Subject::Effect { effect } => match views::effect_view(c, *effect)? {
+            Some(e) => Some((value(serde_json::to_value(&e))?, e.revision, false)),
+            None => None,
+        },
+        Subject::Lineage { lineage } => match views::lineage_view(c, lineage)? {
+            Some(l) => Some((value(serde_json::to_value(&l))?, l.revision, false)),
+            None => None,
+        },
+        Subject::Provider { .. } | Subject::Other => None,
     })
 }
 
@@ -437,6 +438,16 @@ fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, no
              AND id > ?1 ORDER BY id LIMIT ?2",
             params![after, n],
         ),
+        ("effect", Some(d)) => rows("SELECT effect_id FROM exec_effects WHERE docket = ?1 AND effect_id > ?2 ORDER BY effect_id LIMIT ?3", params![d, after, n]),
+        ("effect", None) => {
+            let since = crate::time::parse(now).map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64 - ENDED_SHOWN_MS).and_then(crate::time::from_unix_ms).unwrap_or_default();
+            rows(
+                "SELECT effect_id FROM exec_effects WHERE (state NOT IN ('confirmed', 'denied', 'invalidated', 'failed') OR COALESCE(settled_at, updated_at) >= ?1) AND effect_id > ?2 ORDER BY effect_id LIMIT ?3",
+                params![since, after, n],
+            )
+        }
+        ("lineage", Some(d)) => rows("SELECT lineage FROM exec_lineages WHERE docket = ?1 AND state <> 'ended' AND lineage > ?2 ORDER BY lineage LIMIT ?3", params![d, after, n]),
+        ("lineage", None) => rows("SELECT lineage FROM exec_lineages WHERE state <> 'ended' AND lineage > ?1 ORDER BY lineage LIMIT ?2", params![after, n]),
         _ => Ok(Vec::new()),
     }
 }

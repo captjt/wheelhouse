@@ -45,6 +45,20 @@ fn hub(dir: &Path) -> PathBuf {
                         {"key": "runtime", "label": "New agents open in", "access": "edit", "value": "herdr", "source": "default"}]}"#,
                 ),
                 "/api/settings/history" => (200, r#"[{"id": "settings.json.2026-12-06T12-00-00-000Z", "file": "settings.json", "at": "2026-12-06T12:00:00.000Z", "bytes": 42}]"#),
+                "/api/v1/effects" => {
+                    if path.contains("after=5ff69b3ad5bb7e468bc7b922752f60d2") {
+                        (200, r#"{"effects": [{"effect": "7aa11b3ad5bb7e468bc7b922752f60d2", "state": "proposed", "kind": "push", "target": "acme/api (wh/D-40)"}], "next": null}"#)
+                    } else {
+                        (
+                            200,
+                            r#"{"effects": [{"effect": "5ff69b3ad5bb7e468bc7b922752f60d2", "state": "unknown", "kind": "pr_create", "target": "acme/api#88"}], "next": "5ff69b3ad5bb7e468bc7b922752f60d2"}"#,
+                        )
+                    }
+                }
+                "/api/v1/snapshot" => (
+                    200,
+                    r#"{"cursor": "c1.0000000000000001.1", "items": [{"seq": 1, "subject": {"kind": "lineage", "lineage": "build:D-40"}, "op": "upsert", "revision": 1, "object": {"lineage": "build:D-40", "state": "parked", "repo": "acme/api", "generation": 2}}]}"#,
+                ),
                 _ => (404, r#"{"error": "not here"}"#),
             };
             let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -149,6 +163,13 @@ fn zsh_and_bash_complete_from_the_hub() {
         );
         assert_eq!(words(&["wh", "settings", "get", ""]), [d("review.max_rounds", "Most review rounds"), d("runtime", "New agents open in")], "{sh}");
         assert_eq!(words(&["wh", "settings", "restore", ""]), [d("settings.json.2026-12-06T12-00-00-000Z", "2026-12-06T12:00:00.000Z")], "{sh}");
+        assert_eq!(
+            words(&["wh", "effect", "show", ""]),
+            [d("5ff69b3a", "unknown · pr create · acme/api#88"), d("7aa11b3a", "proposed · push · acme/api (wh/D-40)")],
+            "{sh}: effect completion must page through next"
+        );
+        let lin = if zsh { r"build\:D-40" } else { "build:D-40" };
+        assert_eq!(words(&["wh", "lineage", "show", ""]), [d(lin, "parked · acme/api · gen 2")], "{sh}");
 
         // No hub: what's fixed still completes, and nothing is printed.
         let (got, err) = tab(sh, &down, &["wh", "show", ""]);
