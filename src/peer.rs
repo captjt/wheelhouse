@@ -1,6 +1,6 @@
 //! Who's calling on the hub's local listeners, and the rule that follows
-//! from it: an agent can't answer a permission prompt or change Settings
-//! (S-30's security follow-up, the lead's decision in M3-F).
+//! from it: an agent never acts as the owner (S-30's security follow-up, the
+//! lead's decision in M3-F, and M4-G).
 //!
 //! - On the Unix socket, the kernel gives each connection's peer
 //!   (`LOCAL_PEERPID` and `getpeereid` on macOS, `SO_PEERCRED` on Linux),
@@ -13,10 +13,27 @@
 //!   the same way. If that mapping fails, the request is allowed and the
 //!   failure is logged once, so browsers and the Mac app are never locked
 //!   out.
-//! - Checked routes: prompt answers (a docket's approve, deny and pick,
-//!   and an answer by binding) and Settings writes (`/api/settings*`,
-//!   `/api/build/settings`, `/api/review/settings`). Any caller descending
-//!   from one of this Mac's agent panes is refused with 403.
+//! - Checked routes:
+//!   - Guarded (refused with 403 in middleware for any caller descending from
+//!     one of this Mac's agent panes): prompt answers (a docket's approve, deny
+//!     and pick, and an answer by binding), Settings writes (`/api/settings*`,
+//!     `/api/build/settings`, `/api/review/settings`), owner-gated actions
+//!     (`POST` to `/api/v1/effects/{effect}/commands`,
+//!     `/api/v1/lineages/{lineage}/commands`, `/api/v1/workers/invites`,
+//!     `/api/v1/workers/{worker}/commands`,
+//!     `/api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
+//!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), and owner
+//!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
+//!     `POST /api/fleet/reply`, and `POST /api/dockets/{id}/proposals/{n}`).
+//!   - Classified (middleware attaches [`AgentCaller`] so handlers refuse
+//!     owner-only actions or attribute the caller strictly to its verified
+//!     pane, never `me`): `POST /api/dockets/{id}/compose` (refuses `/decide`,
+//!     `/task`, `@agent`; attributes notes and `/ask`), `POST /api/dockets/{id}/send`
+//!     (refused for agents), `POST /api/dockets/{id}/note`, `POST /api/messages`,
+//!     `POST /api/messages/{n}/reply` (non-owner threads), and
+//!     `POST /api/review/post` (allows only the PR's checker under `auto`).
+//!   - `POST /api/v1/runs/{run}/commands` stays open so agents can cancel their
+//!     own runs.
 //! - Agent panes are the mirror's on this Mac: those the tracker follows,
 //!   those this Mac's worker holds, and any where an agent runs; each one's
 //!   foreground process and its status records' reporters (checking the
