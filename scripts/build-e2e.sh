@@ -56,8 +56,12 @@ fail() {
   exit 1
 }
 
-[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
-wh="$root/target/release/wh"
+wh="$root/target/release/faults/wh"
+if [ -z "${WH_E2E_BUILT:-}" ] || [ ! -x "$wh" ]; then
+  cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
+  mkdir -p "${wh%/wh}"
+  cp "$root/target/release/wh" "$wh"
+fi
 
 # --- The origin, the checkout, the world -------------------------------------
 

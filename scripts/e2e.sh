@@ -118,14 +118,15 @@ fi
 logs=$(mktemp -d "${TMPDIR:-/tmp}"/wh-e2e.XXXXXX)
 logs=${logs//\/\//\/}
 # Built once, here; the suites skip their own build when WH_E2E_BUILT is set.
-# The kill matrix (t05) also takes a build with fault points, kept as
-# target/release/faults/wh; then the plain build is put back (cargo keeps
-# both, so that's only a copy).
+# The kill matrix (t05) and publisher-backed e2e suites (build-rex, review-rex)
+# also take a build with the `faults` feature, kept as target/release/faults/wh;
+# then the plain build is put back (cargo keeps both, so that's only a copy).
 for s in "${chosen[@]}"; do
-  [ "$(field "$s" 1)" = t05 ] || continue
+  case $(field "$s" 1) in t05 | build-rex | review-rex) ;; *) continue ;; esac
   cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
   mkdir -p "$root/target/release/faults"
   cp "$root/target/release/wh" "$root/target/release/faults/wh"
+  break
 done
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 export WH_E2E_BUILT=1

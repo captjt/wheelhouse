@@ -1923,3 +1923,37 @@ async fn r1_6_hook_returns_busy_without_stalling_publisher_tick() {
     assert!(marked, "next pass after lock release must mark effect handled");
     assert_eq!(get(&shared.lock(), &d).unwrap().unwrap().pushed_head.as_deref(), Some(tip.as_str()));
 }
+
+/// r1-7: `WH_GH` and `WH_GIT_BASE` must never be honored based on `is_test_hub()`;
+/// `GhCredential::new()` reads `WH_GH` only when compiled with `--features faults`.
+#[tokio::test]
+async fn r1_7_publisher_env_overrides_require_faults_feature() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let prev_state = std::env::var_os("WH_STATE");
+    let prev_gh = std::env::var_os("WH_GH");
+    unsafe {
+        std::env::set_var("WH_STATE", "/tmp/wh-r1-7-test-hub");
+        std::env::set_var("WH_GH", "/usr/bin/true");
+    }
+    let cred = crate::control::publisher::GhCredential::new();
+    match prev_state {
+        Some(v) => unsafe { std::env::set_var("WH_STATE", v) },
+        None => unsafe { std::env::remove_var("WH_STATE") },
+    }
+    match prev_gh {
+        Some(v) => unsafe { std::env::set_var("WH_GH", v) },
+        None => unsafe { std::env::remove_var("WH_GH") },
+    }
+
+    if cfg!(feature = "faults") {
+        assert_eq!(cred.gh_override, Some(PathBuf::from("/usr/bin/true")));
+    } else {
+        assert_eq!(cred.gh_override, None, "non-faults build must ignore WH_GH even on a test hub");
+    }
+
+    // Verify neither publisher/mod.rs nor publisher/push.rs gates overrides on is_test_hub().
+    let pub_mod = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/control/publisher/mod.rs")).unwrap();
+    let pub_push = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/control/publisher/push.rs")).unwrap();
+    assert!(!pub_mod.contains("is_test_hub"), "publisher/mod.rs must gate WH_GH on cfg!(feature = \"faults\"), not is_test_hub()");
+    assert!(!pub_push.contains("is_test_hub"), "publisher/push.rs must gate WH_GIT_BASE on faults/test, not is_test_hub()");
+}

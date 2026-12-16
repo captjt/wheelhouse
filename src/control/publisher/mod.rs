@@ -177,15 +177,16 @@ pub struct GhCredential {
 
 impl GhCredential {
     pub fn new() -> Self {
-        let mut gh_override = None;
-        if crate::setup::is_test_hub()
-            && let Some(p) = std::env::var_os("WH_GH").filter(|v| !v.is_empty())
-        {
-            let pb = PathBuf::from(p);
-            if pb.is_absolute() {
-                gh_override = Some(pb);
+        let gh_override = {
+            #[cfg(feature = "faults")]
+            {
+                std::env::var_os("WH_GH").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute())
             }
-        }
+            #[cfg(not(feature = "faults"))]
+            {
+                None
+            }
+        };
         Self { gh_override, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
     }
 

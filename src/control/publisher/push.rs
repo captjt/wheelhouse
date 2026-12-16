@@ -113,11 +113,11 @@ pub struct GitEnv {
 }
 
 impl GitEnv {
-    /// Canonical git remote URL for `repo`. Outside test/fault builds and test hubs, always GitHub HTTPS.
+    /// Canonical git remote URL for `repo`. Outside test and fault builds, always GitHub HTTPS.
     pub fn remote_url(&self, repo: &str) -> String {
         let lower = repo.trim().to_ascii_lowercase();
-        let allow_override = cfg!(any(test, feature = "faults")) || crate::setup::is_test_hub();
-        if allow_override {
+        #[cfg(any(test, feature = "faults"))]
+        {
             if let Some((_, base)) = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_BASE") {
                 return if base.ends_with(".git") { base.clone() } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
             }
