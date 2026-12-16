@@ -331,6 +331,7 @@ pub enum AlertKind {
     AuthExpired,
     RateLimit,
     LocalFailure,
+    GhSocket,
     BootFailed,
 }
 
@@ -1220,7 +1221,7 @@ impl Publisher {
             }
             Lookup::Failed { why } => {
                 if why.contains("gh is set to route requests through a socket") && self.is_current_gen_now()? {
-                    raise_alert(self.control_id, AlertKind::LocalFailure, "gh is set to route requests through a socket".into(), &now);
+                    raise_alert(self.control_id, AlertKind::GhSocket, "gh is set to route requests through a socket".into(), &now);
                 }
                 let n = bump_failed_lookup(row.effect_id);
                 let backoff = lookup::failed_lookup_backoff_ms(n);
@@ -1345,7 +1346,7 @@ impl Publisher {
             }
             Lookup::Failed { why } => {
                 if why.contains("gh is set to route requests through a socket") && self.is_current_gen_now()? {
-                    raise_alert(self.control_id, AlertKind::LocalFailure, "gh is set to route requests through a socket".into(), &now);
+                    raise_alert(self.control_id, AlertKind::GhSocket, "gh is set to route requests through a socket".into(), &now);
                 }
                 let n = bump_failed_lookup(row.effect_id);
                 let next = lookup::add_ms(&now, lookup::failed_lookup_backoff_ms(n));
@@ -1481,7 +1482,7 @@ impl Publisher {
                 push::prune_unreferenced(&dir).await;
             }
             if self.is_current_gen_now()? {
-                raise_alert(self.control_id, AlertKind::LocalFailure, why.clone(), &now);
+                raise_alert(self.control_id, AlertKind::GhSocket, why.clone(), &now);
             }
             let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
             let detail = compact_detail(&why);

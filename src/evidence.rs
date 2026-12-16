@@ -442,7 +442,10 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
             let (rank, alert_key, actions) = match alert.kind {
                 AlertKind::AuthExpired => (0u8, "auth_expired", vec!["gh auth login".to_string()]),
                 AlertKind::RateLimit => (1u8, "rate_limit", vec!["wh effect ls".to_string()]),
-                AlertKind::LocalFailure if alert.text.contains("socket") => (0u8, "local_failure", vec!["gh config set http_unix_socket ''".to_string()]),
+                AlertKind::GhSocket => {
+                    let dir = crate::paths::tilde(&crate::control::publisher::push::gh_config_dir(&crate::paths::state_dir()).to_string_lossy());
+                    (0u8, "gh_socket", vec!["wh up".to_string(), format!("inspect {dir}")])
+                }
                 AlertKind::LocalFailure => (0u8, "local_failure", vec!["wh logs".to_string()]),
                 AlertKind::BootFailed => (0u8, "boot_failed", vec!["wh logs".to_string(), "wh up".to_string()]),
             };
@@ -1195,8 +1198,8 @@ mod tests {
             id
         };
 
-        // Mode 0 -> 401 AuthExpired; Mode 1 -> 429 RateLimit; Mode 2 -> gh socket refusal (LocalFailure).
-        for (mode, want_alert, want_substr) in [(0u8, "auth_expired", "sign-in"), (1, "rate_limit", "rate"), (2, "local_failure", "socket")] {
+        // Mode 0 -> 401 AuthExpired; Mode 1 -> 429 RateLimit; Mode 2 -> gh socket refusal (GhSocket).
+        for (mode, want_alert, want_substr) in [(0u8, "auth_expired", "sign-in"), (1, "rate_limit", "rate"), (2, "gh_socket", "socket")] {
             cred.mode.store(mode, Ordering::SeqCst);
             // Reset deferral / send timestamps so each mode runs E5 immediately.
             shared
@@ -1212,15 +1215,21 @@ mod tests {
                 let states = c.store.states().unwrap();
                 attention(&c, &states)
             };
-            assert!(
-                items.iter().any(|i| i["kind"] == "effect" && i["alert"] == want_alert && i["text"].as_str().unwrap_or("").to_ascii_lowercase().contains(want_substr)),
-                "mode {mode} missing {want_alert} in attention: {items:?}"
-            );
+            let matched = items
+                .iter()
+                .find(|i| i["kind"] == "effect" && i["alert"] == want_alert && i["text"].as_str().unwrap_or("").to_ascii_lowercase().contains(want_substr))
+                .unwrap_or_else(|| panic!("mode {mode} missing {want_alert} in attention: {items:?}"));
             let doctor_checks = crate::control::health::all(&shared).unwrap();
-            assert!(
-                doctor_checks.iter().any(|ch| ch.check == "effects" && ch.text.to_ascii_lowercase().contains(want_substr)),
-                "mode {mode} missing {want_substr} in doctor: {doctor_checks:?}"
-            );
+            let doc = doctor_checks
+                .iter()
+                .find(|ch| ch.check == "effects" && ch.text.to_ascii_lowercase().contains(want_substr))
+                .unwrap_or_else(|| panic!("mode {mode} missing {want_substr} in doctor: {doctor_checks:?}"));
+            if mode == 2 {
+                let acts = matched["actions"].to_string();
+                assert!(!acts.contains("gh config set") && acts.contains("publisher/gh") && acts.contains("wh up"), "gh_socket advice: {acts}");
+                let fix = doc.fix.as_deref().unwrap_or("");
+                assert!(!fix.contains("gh config set") && fix.contains("publisher/gh") && fix.contains("wh up"), "gh_socket doctor fix: {fix}");
+            }
         }
     }
 

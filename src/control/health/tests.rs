@@ -472,14 +472,17 @@ fn effects_and_lineages_doctor_checks() {
     f.publisher_alerts = vec![
         PublisherAlert { kind: AlertKind::AuthExpired, text: "GitHub's sign-in on studio expired: run `gh auth login` there".into(), since: NOW.into() },
         PublisherAlert { kind: AlertKind::RateLimit, text: "GitHub rate-limited publishing until 12:10".into(), since: NOW.into() },
-        PublisherAlert { kind: AlertKind::LocalFailure, text: "gh is set to route requests through a socket".into(), since: NOW.into() },
+        PublisherAlert { kind: AlertKind::GhSocket, text: "gh is set to route requests through a socket".into(), since: NOW.into() },
     ];
     let found = run(&c, &f);
     let fx = of(&found, "effects");
     assert_eq!(fx.len(), 6, "3 alerts + kill switch + 1 unknown >10m + 1 stuck sending: {fx:?}");
     assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("sign-in") && x.fix.as_deref() == Some("gh auth login")));
     assert!(fx.iter().any(|x| x.level == Level::Warn && x.text.contains("rate-limited")));
-    assert!(fx.iter().any(|x| x.level == Level::Bad && x.text.contains("socket") && x.fix.as_deref().unwrap().contains("http_unix_socket")));
+    assert!(fx.iter().any(|x| {
+        let fix = x.fix.as_deref().unwrap_or("");
+        x.level == Level::Bad && x.text.contains("socket") && fix.contains("wh up") && fix.contains("publisher/gh") && !fix.contains("gh config set")
+    }));
     assert!(fx.iter().any(|x| x.level == Level::Note && x.text.contains("execution.publisher = hold")));
     assert!(
         fx.iter().any(|x| x.level == Level::Bad && x.text.contains("5ff69b3a") && x.text.contains("unknown for 15 min") && x.fix.as_deref().unwrap().contains("wh effect resolve"))
@@ -492,4 +495,32 @@ fn effects_and_lineages_doctor_checks() {
     assert!(lin.iter().any(|x| x.level == Level::Warn && x.text.contains("build:D-40") && x.text.contains("parked")));
     assert!(lin.iter().any(|x| x.level == Level::Warn && x.text.contains("build:D-41") && x.text.contains("moving for 15 min")));
     assert!(!lin.iter().any(|x| x.text.contains("build:D-42")), "2 min moving must not fire");
+}
+
+/// Review r1-N3: `LocalFailure` mentioning `"socket"` must NOT be misclassified
+/// as a gh-socket refusal, and the real gh-socket refusal advises restarting
+/// the hub or inspecting `<state>/publisher/gh`, never `gh config set`.
+#[test]
+fn r1_n3_gh_socket_advice_matches_alert_kind_not_substring() {
+    use crate::control::publisher::{AlertKind, PublisherAlert};
+
+    let c = core();
+    let mut f = facts(&c);
+    f.publisher_alerts = vec![PublisherAlert { kind: AlertKind::LocalFailure, text: "Publisher local failure for over 10 min: unix socket error".into(), since: NOW.into() }];
+    let found = run(&c, &f);
+    let fx = of(&found, "effects");
+    assert_eq!(fx.len(), 1);
+    let fix = fx[0].fix.as_deref().unwrap_or("");
+    assert!(
+        !fix.contains("gh config set") && !fix.contains("http_unix_socket") && !fix.contains("publisher/gh"),
+        "LocalFailure mentioning 'socket' must not get gh-socket advice: {fix}"
+    );
+    assert!(fix.contains("wh logs"), "LocalFailure should point to wh logs: {fix}");
+
+    f.publisher_alerts = vec![PublisherAlert { kind: AlertKind::GhSocket, text: "gh is set to route requests through a socket".into(), since: NOW.into() }];
+    let found = run(&c, &f);
+    let fx = of(&found, "effects");
+    assert_eq!(fx.len(), 1);
+    let fix = fx[0].fix.as_deref().unwrap_or("");
+    assert!(fix.contains("wh up") && fix.contains("publisher/gh") && !fix.contains("gh config set"), "GhSocket must advise hub restart or publisher/gh dir: {fix}");
 }
