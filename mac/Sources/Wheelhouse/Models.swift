@@ -1104,6 +1104,8 @@ struct CheckRun: Hashable, Identifiable {
     var why: String? { j["why"].text }
     var seq: Int { j["seq"].int ?? 0 }
     var at: String? { j["at"].text }
+    var mark: String? { j["mark"].text }
+    var isVerified: Bool { mark != "said" }
 
     /// How it went, in a few words: passed, failed (exit 1), timed out.
     var outcome: String {

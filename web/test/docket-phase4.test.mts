@@ -228,4 +228,20 @@ test("docketTabCounts computes accurate badges and Verify status", () => {
   });
   assert.equal(saidOnly.verify, 0);
   assert.equal(saidOnly.verifyStatus, "pending");
+
+  // r1-8: worker-reported (`mark: "said"`) passing check never turns Verify badge to "pass"
+  const saidCheck = docketTabCounts({
+    docket: { status: "in_progress" },
+    entries: [],
+    evidence: {
+      needs: true,
+      running: false,
+      checks: [{ name: "test", required: true, ok: true, exit: 0, mark: "said", head: "abc", seq: 3, at: "t", command: "cargo test", ms: 100 }],
+      verdicts: [],
+      evidence: [{ how: "said", what: "`test` passed on mbp" }],
+      configured: [],
+    },
+  });
+  assert.notEqual(saidCheck.verifyStatus, "pass");
+  assert.equal(saidCheck.verifyStatus, "pending");
 });

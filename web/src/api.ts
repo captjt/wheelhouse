@@ -409,6 +409,7 @@ export type CheckRun = {
   seq: number;
   at: string;
   repo?: string | null;
+  mark?: "witnessed" | "checkable" | "said" | string;
 };
 
 /** A checker's judgment, said by the checker. */

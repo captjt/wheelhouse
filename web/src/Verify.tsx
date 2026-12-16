@@ -215,13 +215,19 @@ function CheckIcon({ state }: { state: ReturnType<typeof checkState> }) {
 
 function CheckRow({ c, onOpen }: { c: CheckRun; onOpen: () => void }) {
   const st = checkState(c);
+  const reported = c.mark === "said";
   return (
-    <div className={`vf-check st-${st}`} title={`${c.name}: ${checkWord(c)} at ${shortSha(c.head)}${c.dirty ? ", with uncommitted changes" : ""}\nRan because ${whyWord(c.why)} · ${stamp(c.at)} · entry #${c.seq}, witnessed`}>
+    <div className={`vf-check st-${st}`} title={`${c.name}: ${checkWord(c)} at ${shortSha(c.head)}${c.dirty ? ", with uncommitted changes" : ""}\nRan because ${whyWord(c.why)} · ${stamp(c.at)} · entry #${c.seq}, ${reported ? "reported" : "witnessed"}`}>
       <span className="vf-icon">
         <CheckIcon state={st} />
       </span>
       <span className="vf-name">{c.name}</span>
       <span className="vf-result">{checkWord(c)}</span>
+      {reported && (
+        <span className="vf-mark mark-said" title="Reported by a worker; not witnessed by the hub">
+          reported
+        </span>
+      )}
       {!c.required && (
         <span className="vf-opt" title="An optional check only informs: it doesn't hold a PR, a push, or a close">
           optional

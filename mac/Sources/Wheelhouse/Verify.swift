@@ -92,7 +92,6 @@ struct VerifySection: View {
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
         if ev.needs, verified.isEmpty {
-            if !verified.isEmpty { Divider().opacity(0.6) }
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Image(systemName: "text.bubble").font(.system(size: 12)).foregroundStyle(K.faint).frame(width: 16)
                 VStack(alignment: .leading, spacing: 3) {
@@ -191,7 +190,7 @@ struct CheckRow: View {
                     if !c.required { Chip(text: "optional", color: K.muted).help("An optional check only informs: it doesn't hold a PR or a push") }
                     Text(c.outcome).font(.system(size: 12.5)).foregroundStyle(c.ok ? K.text2 : tint)
                     Spacer(minLength: 6)
-                    Mark(mark: "witnessed")
+                    Mark(mark: c.isVerified ? "witnessed" : "reported")
                     if let at = c.at { Text(ago(at)).font(.system(size: 11.5)).foregroundStyle(K.faint).help(stamp(at)) }
                 }
                 (Text(c.command).font(.system(size: 11.5, design: .monospaced))

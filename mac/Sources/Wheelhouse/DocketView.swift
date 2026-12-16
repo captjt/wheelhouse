@@ -41,9 +41,10 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
     let decisionsCount = page.decisions.count
     let artifactsCount = page.entries.filter { $0.kind == "artifact" }.count
     let ev = page.evidence
+    let verifiedChecks = ev.checks.filter(\.isVerified)
     let verifyBadge: String? = {
-        if ev.checks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
-        if !ev.checks.isEmpty { return "\(ev.checks.count)" }
+        if verifiedChecks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
+        if !verifiedChecks.isEmpty { return "\(verifiedChecks.count)" }
         if ev.needs && ev.verifiedLines.isEmpty { return "Needs" }
         return nil
     }()
@@ -52,7 +53,7 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
         .activity: DocketTabInfo(tab: .activity, label: DocketSectionTab.activity.label, count: page.entries.count, dot: false, badge: nil),
         .calls: DocketTabInfo(tab: .calls, label: DocketSectionTab.calls.label, count: callsCount, dot: false, badge: callsCount > 0 ? "\(callsCount)" : nil),
         .decisions: DocketTabInfo(tab: .decisions, label: DocketSectionTab.decisions.label, count: decisionsCount, dot: false, badge: decisionsCount > 0 ? "\(decisionsCount)" : nil),
-        .verify: DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: ev.checks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge),
+        .verify: DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: verifiedChecks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge),
         .artifacts: DocketTabInfo(tab: .artifacts, label: DocketSectionTab.artifacts.label, count: artifactsCount, dot: false, badge: artifactsCount > 0 ? "\(artifactsCount)" : nil),
     ]
     if !d.isCall {

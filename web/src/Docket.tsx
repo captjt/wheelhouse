@@ -176,21 +176,22 @@ export function docketTabCounts(
   const intent = !!page?.docket?.intent?.body?.trim();
   const artifacts = entries.filter((e) => e.kind === "artifact").length;
   const checks = ev?.checks ?? [];
+  const verifiedChecks = checks.filter((c) => c.mark !== "said");
   const verdicts = ev?.verdicts ?? [];
   const evidence = ev?.evidence ?? [];
   const verified = evidence.filter(
     (e) => e.how === "witnessed" || e.how === "checkable",
   );
-  const verify = checks.length + verdicts.length || verified.length;
+  const verify = verifiedChecks.length + verdicts.length || verified.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
   if (ev?.running) verifyStatus = "running";
   else if (
-    checks.some((c) => c.required && !c.ok) ||
+    verifiedChecks.some((c) => c.required && !c.ok) ||
     verdicts.some((v) => v.verdict === "fail")
   )
     verifyStatus = "fail";
   else if (
-    (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
+    (verifiedChecks.length > 0 && verifiedChecks.every((c) => !c.required || c.ok)) ||
     verified.length > 0 ||
     (!!ev?.closed_on && page?.docket?.status === "done")
   )

@@ -324,6 +324,32 @@ private func waitUntil(
     #expect(VerifySection.subtitle(page.evidence) == "done needs evidence")
 }
 
+@Test func r1_8_saidCheckRunKeepsNeedsBadge() throws {
+    let page = DocketPage(try JSON.parse(Data("""
+    {
+      "docket": {
+        "id": "D-41",
+        "title": "Reported check run only",
+        "status": "in_progress",
+        "protocol": "build"
+      },
+      "entries": [],
+      "decisions": [],
+      "evidence": {
+        "needs": true,
+        "evidence": [],
+        "checks": [
+          {"name": "test", "ok": true, "required": true, "mark": "said"}
+        ],
+        "verdicts": []
+      }
+    }
+    """.utf8)))
+
+    let tabs = docketTabs(for: page)
+    #expect(tabs.first(where: { $0.tab == .verify })?.badge == "Needs")
+}
+
 @MainActor
 @Test func notifierCountsAndReconcilesAgainstSingleNeedsYouCount() throws {
     let suite = "dev.wheelhouse.tests.notifier.\(UUID().uuidString)"
