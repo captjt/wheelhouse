@@ -201,6 +201,7 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
     let mut clear_review_cache = false;
     let mut clear_build_cache = false;
     let mut broken_event: Option<Value> = None;
+    let mut control_transition: Option<(Value, Value)> = None;
 
     // 1. settings.json (uses parse guard; retries once on broken JSON; reports read errors)
     let sp = settings_path();
@@ -211,6 +212,9 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
                 Ok(parsed) => {
                     let was_broken = st.reported_broken.is_some() || st.reported_read_err.is_some();
                     let diff = diff_settings_keys(&st.settings_parsed, &parsed);
+                    if crate::settings::registry::control_from(&st.settings_parsed) != crate::settings::registry::control_from(&parsed) {
+                        control_transition = Some((st.settings_parsed.clone(), parsed.clone()));
+                    }
                     if !diff.is_empty() || was_broken {
                         if diff.is_empty() {
                             changed.push("file:settings.json".into());
@@ -247,6 +251,9 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
                 let empty = json!({});
                 let diff = diff_settings_keys(&st.settings_parsed, &empty);
                 let was_broken = st.reported_broken.is_some() || st.reported_read_err.is_some();
+                if crate::settings::registry::control_from(&st.settings_parsed) != crate::settings::registry::control_from(&empty) {
+                    control_transition = Some((st.settings_parsed.clone(), empty.clone()));
+                }
                 if !diff.is_empty() || was_broken {
                     if diff.is_empty() {
                         changed.push("file:settings.json".into());
@@ -339,16 +346,26 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
 
     if !changed.is_empty() {
         // Lock order: `settings_lock` is already held; take `Core` briefly (< 1 ms).
-        let mut core = shared.lock();
-        if clear_review_cache {
-            core.review.config = None;
-            core.review.check_now.notify_one();
+        let hand_edit_warn = {
+            let mut core = shared.lock();
+            let warn = control_transition.as_ref().and_then(|(before, after)| crate::control::role::control_change_hand_edit_warning(&core, before, after));
+            if clear_review_cache {
+                core.review.config = None;
+                core.review.check_now.notify_one();
+            }
+            if clear_build_cache {
+                core.build.config = None;
+                core.build.check_now.notify_one();
+            }
+            core.settings_changed_with_broken(&changed, broken_event);
+            warn
+        };
+        if let Some(warn) = hand_edit_warn {
+            say!("{warn}");
         }
-        if clear_build_cache {
-            core.build.config = None;
-            core.build.check_now.notify_one();
+        if control_transition.is_some() {
+            crate::control::effects::wake_publisher();
         }
-        core.settings_changed_with_broken(&changed, broken_event);
     }
 
     changed
@@ -635,5 +652,35 @@ mod tests {
         let changed = poll_once(&shared);
         assert!(changed.contains(&"doc:guide/doc-b.md".to_string()), "doc B hand edit must still be reported: {changed:?}");
         assert!(!changed.contains(&"doc:guide/doc-a.md".to_string()), "doc A api save must stay quiet: {changed:?}");
+    }
+
+    #[test]
+    fn r3_3_watcher_warns_when_hand_edit_changes_execution_control_with_live_v2_rounds() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = setup("v22-hand-edit");
+        init(&shared);
+
+        // Seed a live v2 Review round.
+        shared
+            .lock()
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#91', 'acme/api', 91, 'D-91', ?1, '2026-12-16T12:00:00Z')",
+                [json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+
+        let before = json!({});
+        let after = json!({ "execution": { "control": "https://studio.ts.net" } });
+        let warn = crate::control::role::control_change_hand_edit_warning(&shared.lock(), &before, &after).expect("hand edit with live v2 rounds must warn");
+        assert!(warn.contains("acme/api#91") && warn.contains("execution.control"), "{warn}");
+        assert!(crate::control::role::control_change_hand_edit_warning(&shared.lock(), &after, &after).is_none());
+
+        // Hand-edit settings.json on disk and run poll_once: watcher detects execution.control.
+        std::thread::sleep(Duration::from_millis(220));
+        std::fs::write(settings_path(), serde_json::to_string_pretty(&after).unwrap()).unwrap();
+        let changed = poll_once(&shared);
+        assert!(changed.contains(&"execution.control".to_string()), "watcher must detect hand-edited execution.control: {changed:?}");
     }
 }

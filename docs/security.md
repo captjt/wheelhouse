@@ -37,20 +37,49 @@ Inbox row), Approve is offered only for one short line; anything longer
 opens where it's shown whole. The Mac's banner buttons work only on an
 unlocked Mac.
 
-**An agent can't answer a permission prompt or change Settings.** On the
-hub's Unix socket, the kernel says which process is calling. On the loopback
-HTTP listener (`127.0.0.1`), the hub maps the connection's TCP port to its
-owning process (`lsof` on macOS, `/proc/net/tcp` on Linux). Any approve,
-deny or pick (or answer by binding) for any permission prompt, and any
-Settings write (`/api/settings*`, `/api/build/settings`, `/api/review/settings`),
-from a process running under one of this Mac's agent panes is refused with
-403: "An agent can't answer a permission prompt; you do." or "An agent can't
-change Settings; you do." That covers an agent's own `wh`, `curl` and the
-tools it starts. On the Unix socket, an unknown or already-exited peer
-process fails closed. On loopback, if the port-to-process lookup fails, the
-request is allowed and logged once so browsers and the Mac app are never
-locked out. The tailnet listener can't tell which remote process is calling,
-so it answers as before.
+**An agent never acts as you on local listeners.** On the hub's Unix socket,
+the kernel says which process is calling. On the loopback HTTP listener
+(`127.0.0.1`) and the tailnet listener (`127.0.0.1:7501` behind `tailscale
+serve`), the hub maps the connection's TCP port to its owning process (`lsof`
+on macOS, `/proc/net/tcp` on Linux). Any process running under one of this
+Mac's agent panes is classified as an agent and refused with 403 on owner
+routes:
+
+- **Permission prompts:** any approve, deny or pick, or answer by binding
+  ("An agent can't answer a permission prompt; you do.").
+- **Settings:** any Settings write (`/api/settings*`, `/api/build/settings`,
+  `/api/review/settings`) ("An agent can't change Settings; you do.").
+- **Owner gate:** outward GitHub effects (`/api/v1/effects/{effect}/commands`),
+  workspace lineages (`/api/v1/lineages/{lineage}/commands`), host pools
+  (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites and commands
+  (`POST /api/v1/workers/invites`, `POST /api/v1/workers/{worker}/commands`),
+  typing into a remote agent's pane (`POST /api/v1/bindings/{binding}/deliveries`),
+  delivery resolution (`POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`),
+  and Review retry (`POST /api/review/retry`) ("An agent can't do this; it's
+  yours to do …"). `POST /api/v1/runs/{run}/commands` stays
+  open so agents can cancel their own runs, and `POST /api/review/post` checks
+  the caller's verified pane so a PR's checker can still post under `post =
+  "auto"` while other agents are refused.
+- **Owner replies and decisions:** replying to a message addressed to `me`
+  (`POST /api/messages/{n}/reply`), forwarding an owner reply (`POST
+  /api/fleet/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
+  with `/decide`), and applying a call proposal (`POST /api/dockets/{id}/proposals/{n}`)
+  ("An agent can't answer for you; you do.").
+- **Agent attribution on messages, notes, send and compose:** on `POST
+  /api/messages`, `POST /api/messages/{n}/reply`, `POST /api/dockets/{id}/note`,
+  and composer notes or `/ask`, a caller classified as an agent is always
+  attributed to its verified pane, never `me` (or refused with 403 if it has no
+  live agent pane). Owner-only typing and task prompts (`POST /api/dockets/{id}/send`,
+  composer `@agent` and `/task`) are refused with 403 for agents.
+
+That covers an agent's own `wh`, `curl` and the tools it starts, including a
+local agent that tries to forge `tailscale-user-login` against the tailnet
+listener. On the Unix socket, an unknown or already-exited peer process fails
+closed. On loopback and the tailnet listener, if the port-to-process lookup
+fails, the request is allowed and logged once so browsers and the Mac app are
+never locked out. On the tailnet, `tailscaled` is not an agent process, so
+remote requests pass through and the `tailscale-user-login` header is what
+grants owner.
 
 **What agents and PRs write can't run in the app.** Agent turns, messages,
 PR descriptions, review drafts and Linear text are Markdown. Wheelhouse
@@ -175,13 +204,19 @@ reviews. Running as you, an agent can:
   `security` tool can read without asking;
 - undo the environment the wall sets up, and push with your credentials;
 - call the hub's API on 127.0.0.1 or its socket, the way the app and `wh`
-  do. A caller that doesn't say which pane it's in counts as you, so it
-  can post reviews or start agents. The process-tree check stops an agent's
-  direct tools from answering prompts or writing Settings over the socket
-  or 127.0.0.1, but gaps remain:
-  - a process an agent detached from its tree (a daemon, a launchd job);
+  do. The process-tree check stops an agent's direct tools from acting as you
+  on the socket, 127.0.0.1, or the tailnet listener, and stops a classified
+  agent from passing as `me` by omitting `block` on the classified routes
+  (messages, notes, compose, send, Review post), but gaps remain:
+  - older routes still trust a self-reported `block`, and take a call with
+    none as yours: a docket's intent, its pen, attaching an artifact, and
+    `wh share`; and any caller can close any message (`/api/messages/{n}/done`);
+  - an agent process not traced to a pane (a detached daemon, or a `launchd` job);
+  - on the tailnet, the `tailscale-user-login` header is what grants owner, so
+    a worker Mac or remote caller with that login passes as the owner;
+  - on loopback and the tailnet listener, a failed port-to-process lookup logs
+    once and lets the request through;
   - an agent running a command in a fresh pane through `rex` or `hc`;
-  - a worker Mac calling the Studio's tailnet listener as the owner;
   - Herdr terminals (Herdr records carry no pid; Herdr is being dropped).
   When a Settings write does get through (docs/settings.md), Settings
   still refuses what reaches outside the wall: agents'
