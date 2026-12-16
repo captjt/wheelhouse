@@ -236,6 +236,25 @@ struct InboxScreen: View {
                     onOpenDocket: c.docket.flatMap { id in store.docket(id) != nil ? { nav.show($0, store: store) } : nil }
                 )
                 .id("run:\(runId)")
+            } else if c.kind == "effect", let effectId = c.effect {
+                EffectDetailView(
+                    effectId: effectId,
+                    onOpenDocket: c.docket.flatMap { id in store.docket(id) != nil ? { nav.show($0, store: store) } : nil },
+                    onOpenRun: { nav.openRun($0) },
+                    onSelectEffect: { nav.openEffect($0) }
+                )
+                .id("effect:\(effectId)")
+            } else if c.kind == "effect" {
+                ContentUnavailableView {
+                    Label(c.title, systemImage: c.symbol)
+                } description: {
+                    Text(inlineMarkdown(c.text))
+                } actions: {
+                    Button("Open Effects") { nav.go(.effects) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(K.accent)
+                }
+                .id(c.id)
             } else if c.kind == "worker" || c.kind == "fleet" {
                 FleetConcernDetail(concern: c).id(c.id)
             } else if let id = c.docket, store.docket(id) != nil {
@@ -813,7 +832,7 @@ struct ConcernRow: View {
     static func tint(_ kind: String) -> Color {
         switch kind {
         case "failing", "quarantined", "worker", "fleet": K.error
-        case "held", "build", "review": K.blocked
+        case "held", "build", "review", "effect", "lineage": K.blocked
         case "long": K.progress
         case "word": K.accent
         default: K.faint
@@ -869,6 +888,31 @@ struct ConcernRow: View {
                         .buttonStyle(.bordered)
                         .padding(.top, 2)
                     }
+                } else if c.kind == "effect" {
+                    HStack(spacing: 6) {
+                        if let effectId = c.effect {
+                            Button("Inspect") { nav.openEffect(effectId) }
+                            if c.permitted.contains(.authorize) {
+                                Button("Authorize") { nav.openEffect(effectId, action: .authorize) }
+                            } else if c.permitted.contains(.lookup) {
+                                Button("Look again") { nav.openEffect(effectId, action: .lookup) }
+                            } else if c.permitted.contains(.retry) {
+                                Button("Retry") { nav.openEffect(effectId, action: .retry) }
+                            }
+                        } else {
+                            Button("Open Effects") { nav.go(.effects) }
+                        }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
+                } else if c.kind == "lineage", let docketId = c.docket, store.docket(docketId) != nil {
+                    HStack(spacing: 6) {
+                        Button("Open \(docketId)") { nav.show(docketId, store: store) }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
                 } else if c.kind == "worker" || c.kind == "fleet" {
                     HStack(spacing: 6) {
                         if let workerId = c.targetWorkerId {

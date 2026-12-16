@@ -386,6 +386,7 @@ struct Mark: View {
         "witnessed": "Wheelhouse saw it happen and wrote it down.",
         "checkable": "Read from a source anyone can read again (GitHub, Linear).",
         "said": "A person or an agent said it: true if you trust them.",
+        "reported": "Reported by a worker or agent; not witnessed here yet.",
     ]
     var body: some View {
         Text(mark)

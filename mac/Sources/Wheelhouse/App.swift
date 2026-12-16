@@ -48,7 +48,7 @@ struct WheelhouseApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView().environment(store)
+            SettingsView().environment(store).environment(nav)
         }
     }
 }

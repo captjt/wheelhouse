@@ -418,6 +418,14 @@ export function Palette({
         run: () => go("/traffic"),
       },
       {
+        id: "effects",
+        group: "Go to",
+        label: "Effects",
+        icon: <IconPR size={15} />,
+        keywords: "effects publisher github push pr review reply unknown failed ledger",
+        run: () => go("/effects"),
+      },
+      {
         id: "memory",
         group: "Go to",
         label: "Memory",

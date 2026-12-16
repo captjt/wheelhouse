@@ -28,7 +28,7 @@ struct VerifySection: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text("Verify").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
-                    Text(subtitle(ev)).font(.system(size: 12)).foregroundStyle(K.muted).lineLimit(1)
+                    Text(Self.subtitle(ev)).font(.system(size: 12)).foregroundStyle(K.muted).lineLimit(1)
                     Spacer()
                     if ev.running || starting {
                         HStack(spacing: 6) {
@@ -59,10 +59,13 @@ struct VerifySection: View {
         }
     }
 
-    private func subtitle(_ ev: Evidence) -> String {
+    static func subtitle(_ ev: Evidence) -> String {
         var parts: [String] = []
         if let r = ev.repo { parts.append(r) }
-        if ev.needs { parts.append(ev.lines.isEmpty ? "done needs evidence" : "done rests on \(plural(ev.lines.count, "thing"))") }
+        if ev.needs {
+            let verified = ev.verifiedLines
+            parts.append(verified.isEmpty ? "done needs evidence" : "done rests on \(plural(verified.count, "thing"))")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -70,8 +73,10 @@ struct VerifySection: View {
     private func rows(_ d: Docket, _ ev: Evidence) -> some View {
         let checks = ev.checks
         let unrun = ev.configured.filter { c in !checks.contains { $0.name == c.name } }
-        // What done rests on: each line with its mark.
-        ForEach(Array(ev.lines.enumerated()), id: \.offset) { i, l in
+        let verified = ev.verifiedLines
+        let reported = ev.reportedLines
+        // What done rests on: each witnessed or checkable line with its mark.
+        ForEach(Array(verified.enumerated()), id: \.offset) { i, l in
             if i > 0 { Divider().opacity(0.6) }
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Image(systemName: l.how == "witnessed" ? "checkmark.seal.fill" : "checkmark.circle")
@@ -86,7 +91,7 @@ struct VerifySection: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
-        if ev.needs, ev.lines.isEmpty {
+        if ev.needs, verified.isEmpty {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Image(systemName: "text.bubble").font(.system(size: 12)).foregroundStyle(K.faint).frame(width: 16)
                 VStack(alignment: .leading, spacing: 3) {
@@ -102,7 +107,23 @@ struct VerifySection: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
-        let lead = !ev.lines.isEmpty || (ev.needs && ev.lines.isEmpty)
+        // Reported lines (`said`): shown plainly as reported, never as verified evidence.
+        ForEach(Array(reported.enumerated()), id: \.offset) { i, l in
+            if !verified.isEmpty || (ev.needs && verified.isEmpty) || i > 0 { Divider().opacity(0.6) }
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 12)).foregroundStyle(K.faint)
+                    .frame(width: 16)
+                (Text("Reported: ").foregroundColor(K.muted) + Text(inlineMarkdown(l.what)).foregroundColor(K.text))
+                    .font(.system(size: 12.5))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Mark(mark: "reported")
+                if let at = l.at { Text(ago(at)).font(.system(size: 11.5)).foregroundStyle(K.faint).help(stamp(at)) }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+        }
+        let lead = !verified.isEmpty || !reported.isEmpty || (ev.needs && verified.isEmpty)
         // The checks: the latest run of each, then the ones not run yet.
         ForEach(Array(checks.enumerated()), id: \.element.id) { i, c in
             if lead || i > 0 { Divider().opacity(0.6) }
@@ -169,7 +190,7 @@ struct CheckRow: View {
                     if !c.required { Chip(text: "optional", color: K.muted).help("An optional check only informs: it doesn't hold a PR or a push") }
                     Text(c.outcome).font(.system(size: 12.5)).foregroundStyle(c.ok ? K.text2 : tint)
                     Spacer(minLength: 6)
-                    Mark(mark: "witnessed")
+                    Mark(mark: c.isVerified ? "witnessed" : "reported")
                     if let at = c.at { Text(ago(at)).font(.system(size: 11.5)).foregroundStyle(K.faint).help(stamp(at)) }
                 }
                 (Text(c.command).font(.system(size: 11.5, design: .monospaced))

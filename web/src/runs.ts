@@ -132,6 +132,23 @@ export type Action = "cancel" | "retry" | "resolve" | "mark_lost";
 
 export type RunAllocation = { attempt: number; class: string; amount: number; state: string };
 
+/** One file handed back in a role's result (§26.6, §28.1). */
+export type FileRef = {
+  path: string;
+  digest: string;
+  bytes: number;
+};
+
+/** One admitted role result on `RunState.results` (§26.6, §28.2). */
+export type ResultView = {
+  attempt: AttemptRef;
+  name: string;
+  version: number;
+  marker: string;
+  files: FileRef[];
+  at: string;
+};
+
 export type RunState = {
   run: string;
   alias: string;
@@ -150,6 +167,10 @@ export type RunState = {
   updated_at: string;
   attempts?: AttemptState[];
   allocations?: RunAllocation[];
+  /** Admitted role results (§26.6, §28.2). */
+  results?: ResultView[];
+  /** Timestamp when a controller requested `finish` (§26.2, §28.2). */
+  finish_requested_at?: string | null;
   /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
   /** A live remote binding's status, waiting permission prompt, and observation (`control::live`, B6, r1-S1). */
@@ -329,6 +350,124 @@ export type PoolView = {
   revision: number;
 };
 
+/** M4 effect ledger kinds (§25.3). */
+export type EffectKind = "push" | "pr_create" | "review_post" | "comment_reply" | "issue_comment" | "reviewers_request" | string;
+
+/** M4 effect ledger states (§25.3). */
+export type EffectState = "proposed" | "authorized" | "sending" | "confirmed" | "unknown" | "denied" | "invalidated" | "failed" | string;
+
+/** Owner actions permitted on an effect (§25.3, §28.4). */
+export type EffectAction = "authorize" | "deny" | "resolve" | "lookup" | "retry";
+
+export type BasisKind = "approval" | "policy" | "rule" | string;
+
+export type Basis = {
+  kind: BasisKind;
+  entry?: string | null;
+  detail: string;
+};
+
+/** Provider receipt returned when an effect is confirmed (§25.3). */
+export type ProviderReceipt =
+  | { kind: "pushed"; branch: string; sha: string }
+  | { kind: "pr"; number: number; url: string; reused: boolean }
+  | { kind: "review"; id: number; url: string; state: string }
+  | { kind: "comment"; id: number; url: string }
+  | { kind: "requested"; reviewers: string[] }
+  | { kind: string; [key: string]: unknown };
+
+/** One lookup attempt record on `GET /api/v1/effects/{effect}` (§28.4). */
+export type LookupRecord = {
+  at: string;
+  found: "found" | "absent" | "failed" | string;
+  detail?: string | null;
+};
+
+/** Effect view served by `/api/v1/effects*` and the `effect:` feed subject (§25.3, §28.4). */
+export type EffectView = {
+  effect: string;
+  op_key: string;
+  kind: EffectKind;
+  controller: string;
+  docket: string;
+  run?: string | null;
+  repo: string;
+  target: string;
+  payload: string;
+  state: EffectState;
+  basis?: Basis | null;
+  sends: number;
+  receipt?: ProviderReceipt | null;
+  reason?: string | null;
+  detail?: string | null;
+  resolved_by?: string | null;
+  parent?: string | null;
+  handled_at?: string | null;
+  revision: number;
+  permitted: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+/** `GET /api/v1/effects/{effect}` response: `EffectView` plus the last 10 lookups (§28.4). */
+export type EffectDetailResponse = EffectView & {
+  lookups?: LookupRecord[];
+};
+
+export type EffectsListResponse = {
+  effects: EffectView[];
+  next?: string | null;
+};
+
+/** Writable workspace lineage state (§26.5, §28.4). */
+export type LineageState = "live" | "moving" | "parked" | "ended" | string;
+
+export type ExcludeWhy = "ignored" | "oversized" | "symlink_outside" | "lfs" | "submodule" | "hard_link" | "special_file" | "unsafe_path" | string;
+
+export type Excluded = {
+  path: string;
+  why: ExcludeWhy;
+};
+
+export type LineageCheckpoint = {
+  digest: string;
+  tip: string;
+  tree: string;
+  excluded: Excluded[];
+  creator: AttemptRef;
+  at: string;
+};
+
+/** Lineage view served by `/api/v1/lineages/{lineage}` and the `lineage:` feed subject (§28.4). */
+export type LineageView = {
+  lineage: string;
+  repo: string;
+  docket: string;
+  worker?: string | null;
+  label?: string | null;
+  generation: number;
+  state: LineageState;
+  reason?: string | null;
+  last_writer?: AttemptRef | null;
+  checkpoint?: LineageCheckpoint | null;
+  revision: number;
+};
+
+/** Reply body of `preview_move` (§26.5 step 3, §28.4). */
+export type PreviewMove = {
+  checkpoint: string;
+  tip: string;
+  excluded: Excluded[];
+  lost_attempt?: AttemptRef | null;
+  expected_checkpoint: string;
+};
+
+/** Explicit loss acknowledgement for `move` or `restore_from_branch` (§26.5, §28.4). */
+export type AcceptLoss = {
+  checkpoint?: string | null;
+  lost_attempt: AttemptRef;
+};
+
 /** One subject in the change feed (§21.2). Unknown kinds are skipped safely. */
 export type FeedSubject =
   | { kind: "run"; run: string }
@@ -336,6 +475,8 @@ export type FeedSubject =
   | { kind: "pool"; pool: string }
   | { kind: "provider"; provider: string }
   | { kind: "docket"; docket: string }
+  | { kind: "effect"; effect: string }
+  | { kind: "lineage"; lineage: string }
   | { kind: string; [key: string]: unknown };
 
 /** One item in a snapshot page or changes page (§21.2). */
@@ -413,11 +554,12 @@ export function seenNote(a: Pick<AttemptState, "phase" | "observation">): string
   return q === "stale" || q === "unreachable" || q === "suspended" ? seenWords(a) : null;
 }
 
-/** How an attempt ended: `canceled: canceled by owner, exit 0`. */
+/** How an attempt ended: `canceled: canceled by owner, exit 0`, or `completed`. */
 export function endWords(a: AttemptState): string | null {
   const e = a.end;
   if (!e) return null;
-  return `${said(e.outcome)}: ${said(e.reason)}${e.exit != null ? `, exit ${e.exit}` : ""}`;
+  const why = said(e.reason).trim();
+  return `${said(e.outcome)}${why ? `: ${why}` : ""}${e.exit != null ? `, exit ${e.exit}` : ""}`;
 }
 
 /** The color a run's word takes, from the app's own tokens (runs.css). */
@@ -683,16 +825,25 @@ class FeedError extends Error {
  * events). Also retains M2 readList/readRun compatibility when the feed
  * hasn't been started or isn't served by an older hub.
  */
+/** Default kinds subscribed on `/api/v1/snapshot` and `/api/v1/changes` (§21.3, M4). */
+export const FEED_KINDS = "run,worker,pool,effect,lineage";
+
 export class RunBook {
   private runs = new Map<string, Held>();
   private lists = new Map<string, { ids: string[]; more: boolean }>();
   private workersMap = new Map<string, WorkerView>();
   private poolsMap = new Map<string, PoolView>();
+  private effectsMap = new Map<string, EffectView>();
+  private lineagesMap = new Map<string, LineageView>();
   /** Highest change-feed seq seen per subject (including removals), for §21.8 ordering. */
   private runSeqs = new Map<string, number>();
   private workerSeqs = new Map<string, number>();
   private poolSeqs = new Map<string, number>();
+  private effectSeqs = new Map<string, number>();
+  private lineageSeqs = new Map<string, number>();
   private maxPoolSeq = 0;
+  private maxEffectSeq = 0;
+  private maxLineageSeq = 0;
   /** How many views show each docket's list, and each run on its own. */
   private shownLists = new Map<string, number>();
   private shownRuns = new Map<string, number>();
@@ -712,6 +863,8 @@ export class RunBook {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryToken = 0;
   private stopped = false;
+  private removedEffects = new Set<string>();
+  private removedLineages = new Set<string>();
   /** Bumped on every change, so a view can tell it moved on. */
   version = 0;
   private gap: number;
@@ -846,6 +999,26 @@ export class RunBook {
     return this.maxPoolSeq;
   }
 
+  /** Highest change-feed sequence applied for an effect. */
+  effectSeq(id: string): number {
+    return this.effectSeqs.get(id) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for any effect. */
+  effectsSeq(): number {
+    return this.maxEffectSeq;
+  }
+
+  /** Highest change-feed sequence applied for a lineage. */
+  lineageSeq(name: string): number {
+    return this.lineageSeqs.get(name) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for any lineage. */
+  lineagesSeq(): number {
+    return this.maxLineageSeq;
+  }
+
   /** All workers currently held from the feed, sorted by label (undefined while unsynced or resyncing). */
   workers(): WorkerView[] | undefined {
     if (!this.feedActive || this.resyncing) return undefined;
@@ -868,6 +1041,68 @@ export class RunBook {
   pool(name: string): PoolView | undefined {
     if (this.resyncing) return undefined;
     return this.poolsMap.get(name);
+  }
+
+  /** All effects currently held (newest first; undefined while resyncing or before any read/feed). */
+  effects(): EffectView[] | undefined {
+    if (this.resyncing) return undefined;
+    if (!this.feedActive && this.effectsMap.size === 0) return undefined;
+    return [...this.effectsMap.values()].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.effect.localeCompare(a.effect));
+  }
+
+  /** Effects belonging to a docket (newest first). */
+  effectsForDocket(docket: string): EffectView[] | undefined {
+    if (this.resyncing) return undefined;
+    if (!this.feedActive && this.effectsMap.size === 0) return undefined;
+    return [...this.effectsMap.values()]
+      .filter((e) => e.docket === docket)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.effect.localeCompare(a.effect));
+  }
+
+  /** One effect from the book. */
+  effect(id: string): EffectView | undefined {
+    if (this.resyncing) return undefined;
+    return this.effectsMap.get(id);
+  }
+
+  /** Store an effect from a direct read or command response without clobbering a newer revision or resurrecting a feed removal. */
+  putEffect(effect: EffectView) {
+    if (this.removedEffects.has(effect.effect)) return;
+    const had = this.effectsMap.get(effect.effect);
+    if (had && had.revision > effect.revision) return;
+    if (this.feedActive && this.effectSeqs.has(effect.effect) && had && had.revision === effect.revision) return;
+    this.effectsMap.set(effect.effect, effect);
+    this.changed();
+  }
+
+  /** All lineages currently held (sorted by name; undefined while resyncing or before any read/feed). */
+  lineages(): LineageView[] | undefined {
+    if (this.resyncing) return undefined;
+    if (!this.feedActive && this.lineagesMap.size === 0) return undefined;
+    return [...this.lineagesMap.values()].sort((a, b) => a.lineage.localeCompare(b.lineage));
+  }
+
+  /** Lineages belonging to a docket. */
+  lineagesForDocket(docket: string): LineageView[] | undefined {
+    if (this.resyncing) return undefined;
+    if (!this.feedActive && this.lineagesMap.size === 0) return undefined;
+    return [...this.lineagesMap.values()].filter((l) => l.docket === docket).sort((a, b) => a.lineage.localeCompare(b.lineage));
+  }
+
+  /** One lineage from the book. */
+  lineage(name: string): LineageView | undefined {
+    if (this.resyncing) return undefined;
+    return this.lineagesMap.get(name);
+  }
+
+  /** Store a lineage from a direct read or command response without clobbering a newer revision or resurrecting a feed removal. */
+  putLineage(lineage: LineageView) {
+    if (this.removedLineages.has(lineage.lineage)) return;
+    const had = this.lineagesMap.get(lineage.lineage);
+    if (had && had.revision > lineage.revision) return;
+    if (this.feedActive && this.lineageSeqs.has(lineage.lineage) && had && had.revision === lineage.revision) return;
+    this.lineagesMap.set(lineage.lineage, lineage);
+    this.changed();
   }
 
   /** A docket's runs in the page's order, or undefined until read. */
@@ -966,8 +1201,44 @@ export class RunBook {
         }
         return false;
       }
+      case "effect": {
+        const id = typeof ch.subject.effect === "string" ? ch.subject.effect : "";
+        if (!id) return false;
+        const prev = this.effectSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.effectSeqs.set(id, ch.seq);
+        if (ch.seq > this.maxEffectSeq) this.maxEffectSeq = ch.seq;
+        if (ch.op === "remove") {
+          this.removedEffects.add(id);
+          return this.effectsMap.delete(id);
+        }
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.removedEffects.delete(id);
+          this.effectsMap.set(id, ch.object as EffectView);
+          return true;
+        }
+        return false;
+      }
+      case "lineage": {
+        const name = typeof ch.subject.lineage === "string" ? ch.subject.lineage : "";
+        if (!name) return false;
+        const prev = this.lineageSeqs.get(name) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.lineageSeqs.set(name, ch.seq);
+        if (ch.seq > this.maxLineageSeq) this.maxLineageSeq = ch.seq;
+        if (ch.op === "remove") {
+          this.removedLineages.add(name);
+          return this.lineagesMap.delete(name);
+        }
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.removedLineages.delete(name);
+          this.lineagesMap.set(name, ch.object as LineageView);
+          return true;
+        }
+        return false;
+      }
       default:
-        // docket hints, provider, effect, lineage, or future kinds: ignored safely (§21.2).
+        // docket hints, provider, or future kinds: ignored safely (§21.2).
         return false;
     }
   }
@@ -981,10 +1252,18 @@ export class RunBook {
     this.lists.clear();
     this.workersMap.clear();
     this.poolsMap.clear();
+    this.effectsMap.clear();
+    this.lineagesMap.clear();
     this.runSeqs.clear();
     this.workerSeqs.clear();
     this.poolSeqs.clear();
+    this.effectSeqs.clear();
+    this.lineageSeqs.clear();
+    this.removedEffects.clear();
+    this.removedLineages.clear();
     this.maxPoolSeq = 0;
+    this.maxEffectSeq = 0;
+    this.maxLineageSeq = 0;
     this.cursor = null;
     this.cursorSeq = 0;
     this.resyncing = true;
@@ -995,7 +1274,7 @@ export class RunBook {
    * Take a full snapshot page by page (§21.3, §21.8). Restarts from page 1
    * if a page token expires with 410 mid-snapshot.
    */
-  async snapshot(kinds = "run,worker,pool", limit = 200): Promise<void> {
+  async snapshot(kinds = FEED_KINDS, limit = 200): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       const items: FeedChange[] = [];
       let cursor: string | null = null;
@@ -1030,10 +1309,18 @@ export class RunBook {
       this.runs.clear();
       this.workersMap.clear();
       this.poolsMap.clear();
+      this.effectsMap.clear();
+      this.lineagesMap.clear();
       this.runSeqs.clear();
       this.workerSeqs.clear();
       this.poolSeqs.clear();
+      this.effectSeqs.clear();
+      this.lineageSeqs.clear();
+      this.removedEffects.clear();
+      this.removedLineages.clear();
       this.maxPoolSeq = 0;
+      this.maxEffectSeq = 0;
+      this.maxLineageSeq = 0;
       for (const item of items) this.applyChange(item);
       this.cursor = cursor;
       this.cursorSeq = parseCursorSeq(cursor);
@@ -1054,7 +1341,7 @@ export class RunBook {
    * unchanged and schedules a retry with exponential backoff (honoring `retry_after_ms`).
    */
   pullChanges(o: { waitMs?: number; kinds?: string; limit?: number } = {}): Promise<void> {
-    const kinds = o.kinds ?? "run,worker,pool";
+    const kinds = o.kinds ?? FEED_KINDS;
     const limit = o.limit ?? 500;
     return this.once("feed:sync", async () => {
       this.clearRetry();
@@ -1172,6 +1459,85 @@ export class RunBook {
       if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
       this.changed();
     });
+  }
+
+  /** Read all pages of effects (`GET /api/v1/effects`) following `next` cursors, without clobbering feed-owned effects. */
+  readEffects(opts: { docket?: string; state?: EffectState; limit?: number } = {}): Promise<EffectsListResponse> {
+    const baseQs = new URLSearchParams();
+    if (opts.docket) baseQs.set("docket", opts.docket);
+    if (opts.state) baseQs.set("state", opts.state);
+    baseQs.set("limit", String(opts.limit ?? 200));
+    const key = `effects:${baseQs.toString()}`;
+    let out: EffectsListResponse = { effects: [], next: null };
+    return this.once(key, async () => {
+      const collected: EffectView[] = [];
+      let cursor: string | null = null;
+      const seenCursors = new Set<string>();
+      let dirty = false;
+      for (let page = 0; page < 20; page++) {
+        const qs = new URLSearchParams(baseQs);
+        if (cursor) qs.set("after", cursor);
+        const g = await this.f(`/api/v1/effects?${qs.toString()}`);
+        if (g.status === 404) return;
+        if (g.status !== 200) throw new Error(errorOf(g).message);
+        const body = g.body as EffectsListResponse;
+        for (const e of body.effects ?? []) {
+          collected.push(e);
+          if (this.removedEffects.has(e.effect)) continue;
+          if (this.feedActive && this.effectSeqs.has(e.effect)) continue;
+          const had = this.effectsMap.get(e.effect);
+          if (!had || had.revision < e.revision) {
+            this.effectsMap.set(e.effect, e);
+            dirty = true;
+          }
+        }
+        const next = body.next ?? null;
+        if (!next || seenCursors.has(next)) {
+          cursor = null;
+          break;
+        }
+        seenCursors.add(next);
+        cursor = next;
+      }
+      out = { effects: collected, next: cursor };
+      if (dirty) this.changed();
+    }).then(() => out);
+  }
+
+  /** Read one effect with its last 10 lookups (`GET /api/v1/effects/{id}`). */
+  async readEffect(id: string): Promise<EffectDetailResponse> {
+    const seqBefore = this.effectSeqs.get(id) ?? -1;
+    const g = await this.f(`/api/v1/effects/${encodeURIComponent(id)}`);
+    if (g.status !== 200) throw new Error(errorOf(g).message);
+    const detail = g.body as EffectDetailResponse;
+    const seqAfter = this.effectSeqs.get(id) ?? -1;
+    if (seqAfter === seqBefore && !this.removedEffects.has(id)) {
+      const had = this.effectsMap.get(id);
+      if (!had || had.revision < detail.revision || (!this.feedActive && had.revision === detail.revision)) {
+        const { lookups: _lookups, ...view } = detail;
+        this.effectsMap.set(id, view);
+        this.changed();
+      }
+    }
+    return detail;
+  }
+
+  /** Read one lineage (`GET /api/v1/lineages/{lineage}`). */
+  async readLineage(name: string): Promise<LineageView | null> {
+    const seqBefore = this.lineageSeqs.get(name) ?? -1;
+    const g = await this.f(`/api/v1/lineages/${encodeURIComponent(name)}`);
+    if (g.status === 404) return null;
+    if (g.status !== 200) throw new Error(errorOf(g).message);
+    const view = g.body as LineageView;
+    const seqAfter = this.lineageSeqs.get(name) ?? -1;
+    if (seqAfter === seqBefore && !this.removedLineages.has(name)) {
+      const had = this.lineagesMap.get(name);
+      if (!had || had.revision < view.revision || (!this.feedActive && had.revision === view.revision)) {
+        this.lineagesMap.set(name, view);
+        this.changed();
+      }
+    }
+    return view;
   }
 
   /**
@@ -1328,4 +1694,62 @@ export function quarantinedPlace(a: { text: string; actions?: string[] | null },
   const show = (a.actions ?? []).find((x) => x.startsWith("wh run show "));
   const alias = show ? show.slice("wh run show ".length).trim() : (a.text.split(/[\s:]/)[0] ?? "").replace(/\.\d+$/, "");
   return { here: false, words: alias ? `It's on ${mac}: wh run show ${alias} there, and retry or mark it lost there.` : `It's on ${mac}: settle it there.` };
+}
+
+/** Human-readable byte size for result files (`34 B`, `2.4 KB`, `1.2 MB`). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+/** Display label for a run's role: label if set, else kind (`claude reviewer`, `checker`, `builder`). */
+export function runRoleLabel(r: Pick<RunState, "role">): string {
+  if (r.role.label?.trim()) return r.role.label.trim();
+  return r.role.kind.replace(/_/g, " ");
+}
+
+/** A group of runs on a docket, optionally grouped by round (Review or Build address rounds). */
+export type RunGroup = {
+  key: string;
+  label: string | null;
+  round: number | null;
+  runs: RunState[];
+};
+
+/**
+ * Group a docket's runs by `role.round` when any run belongs to a round
+ * (newest round first, reviewers before checker), placing ungrouped runs last.
+ * When no run has a round, returns one unlabelled group in `orderRuns` order.
+ */
+export function groupRunsForDocket(runs: RunState[]): RunGroup[] {
+  const ordered = orderRuns(runs);
+  if (!ordered.some((r) => typeof r.role.round === "number")) {
+    return ordered.length ? [{ key: "all", label: null, round: null, runs: ordered }] : [];
+  }
+  const byRound = new Map<number, RunState[]>();
+  const other: RunState[] = [];
+  for (const r of ordered) {
+    if (typeof r.role.round === "number") {
+      const list = byRound.get(r.role.round) ?? [];
+      list.push(r);
+      byRound.set(r.role.round, list);
+    } else {
+      other.push(r);
+    }
+  }
+  const roleOrder = (kind: string) => (kind === "builder" ? 0 : kind === "reviewer" ? 1 : kind === "checker" ? 2 : 3);
+  const groups: RunGroup[] = [...byRound.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([round, list]) => ({
+      key: `r${round}`,
+      label: `Round ${round}`,
+      round,
+      runs: [...list].sort((a, b) => roleOrder(a.role.kind) - roleOrder(b.role.kind) || a.alias.localeCompare(b.alias)),
+    }));
+  if (other.length > 0) {
+    groups.push({ key: "other", label: "Other runs", round: null, runs: other });
+  }
+  return groups;
 }
