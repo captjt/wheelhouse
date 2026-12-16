@@ -431,8 +431,11 @@ pub fn register_retry(controller: &'static str, handler: Arc<dyn RetryHandler>) 
 }
 
 #[cfg(test)]
-fn scoped_retry_overrides() -> &'static RwLock<HashMap<String, Option<Arc<dyn RetryHandler>>>> {
-    static O: OnceLock<RwLock<HashMap<String, Option<Arc<dyn RetryHandler>>>>> = OnceLock::new();
+type RetryOverrideMap = HashMap<String, Option<Arc<dyn RetryHandler>>>;
+
+#[cfg(test)]
+fn scoped_retry_overrides() -> &'static RwLock<RetryOverrideMap> {
+    static O: OnceLock<RwLock<RetryOverrideMap>> = OnceLock::new();
     O.get_or_init(|| RwLock::new(HashMap::new()))
 }
 

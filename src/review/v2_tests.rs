@@ -2653,7 +2653,7 @@ async fn r3_n2_stale_failed_reply_hook_does_not_raise_attention() {
     // Now drive `on_effect` for the superseded Failed r1: it must NOT raise attention.
     let stale_view = crate::control::views::effect_view(h.shared.lock().store.conn(), r1).unwrap().unwrap();
     on_effect(&h.shared, &stale_view).await.unwrap();
-    assert!(h.shared.lock().review.attention.get(key).is_none(), "stale Failed reply hook must not raise attention: {:?}", h.shared.lock().review.attention.get(key));
+    assert!(!h.shared.lock().review.attention.contains_key(key), "stale Failed reply hook must not raise attention: {:?}", h.shared.lock().review.attention.get(key));
 }
 
 /// r3-nits (Nit 3): while the head is settling (`Head::Settling`), `step_reviewing`
