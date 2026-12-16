@@ -972,8 +972,11 @@ fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
         let mut core = shared.lock();
         invalidate_open_effects(&mut core, e, ReasonCode::HeadMoved)?;
     }
+    e.checker_run = None;
     e.checker_pane = None;
     e.checker_block = None;
+    e.review_effect = None;
+    e.reply_effects.clear();
     e.phase = Some("reviewer".into());
     Ok(())
 }
@@ -1333,6 +1336,19 @@ fn verified_draft(core: &Core, e: &Pr) -> Result<Option<(String, Value, Option<R
     let Some(rid) = e.checker_run.as_deref().and_then(|s| RunId::parse(s).ok()) else {
         return Ok(None);
     };
+    let Some(round_head) = e.round_head.as_deref() else {
+        return Ok(None);
+    };
+    let Some(run) = cs::run(core.store.conn(), rid)? else {
+        return Ok(None);
+    };
+    let Ok(spec) = run.spec() else {
+        return Ok(None);
+    };
+    match spec.workspace {
+        WorkspaceSpec::Git { ref head, .. } if head.as_str() == round_head => {}
+        _ => return Ok(None),
+    }
     let Some(res) = results::latest_admitted(core.store.conn(), rid, "verified")? else {
         return Ok(None);
     };
@@ -1618,6 +1634,9 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         bail!("{} has no round in progress", e.short());
     }
     if dry {
+        if !matches!(e.phase(), "checking" | "awaiting") {
+            bail!("{} round {} is in phase {}; wait for the checker before previewing", e.short(), e.round, e.phase());
+        }
         let (raw_text, draft, checker_run) = {
             let core = shared.lock();
             verified_draft(&core, &e)?.ok_or_else(|| anyhow!("no admitted checked review for {} round {}", e.short(), e.round))?
@@ -1646,7 +1665,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         Asker::Agent(_) | Asker::Checker => bail!("only you can authorize posting {}'s review; managed panes cannot authorize effects", e.short()),
         Asker::Owner | Asker::Hub => {}
     }
-    if mode != "auto" && e.phase() != "awaiting" {
+    if e.phase() != "awaiting" {
         bail!("{} round {} isn't waiting for you (posting is {mode} and its phase is {}); nothing was posted", e.short(), e.round, e.phase());
     }
 
@@ -1705,8 +1724,11 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         let cv = verified_draft(&core, &e)?.map(|(raw, _, _)| Digest::of(raw.as_bytes()).as_str().to_string());
         (p, pv, cv)
     };
-    if let (Some(pv), Some(cv)) = (&previewed_verified, &current_verified)
-        && pv != cv
+    let Some(cv) = current_verified else {
+        bail!("no admitted checked review for {} round {} at the current head; nothing was posted", e.short(), e.round);
+    };
+    if let Some(pv) = &previewed_verified
+        && *pv != cv
     {
         let mut core = shared.lock();
         invalidate_open_effects(&mut core, &mut e, ReasonCode::DraftChanged)?;

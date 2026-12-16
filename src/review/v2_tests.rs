@@ -1541,6 +1541,47 @@ async fn r1_b2_invalidated_reply_notifies_owner() {
     assert_eq!(att.unwrap().kind, "error");
 }
 
+/// r1-3 (Probe P2): after a head move stands the checker down, `checker_run`
+/// is cleared while `prior_check_blob` stays; `verified_draft` refuses any
+/// checker run whose workspace head differs from `round_head`; and both
+/// preview and owner post (even in `auto` mode) refuse in phase `reviewer`.
+#[tokio::test]
+async fn r1_3_stale_verified_draft_refused_after_head_move() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-3-p2", json!({ "post": "auto" }));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("STALE verdict about head1", false));
+
+    // Large push moves head before step_reviewing sees the verified draft.
+    let mut big = String::from("pub fn retry() {}\n");
+    for i in 1..=40 {
+        big.push_str(&format!("pub fn moved_{i}() {{}}\n"));
+    }
+    let _head2 = h.push_pr_commit("src/app.rs", &big, "feat: big move");
+    let _action = follow_head(&h.shared, key).await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "reviewer");
+    assert!(pr.checker_run.is_none(), "stand_down must clear checker_run");
+    assert!(pr.prior_check_blob.is_some(), "stand_down must keep prior_check_blob");
+
+    // Even if `checker_run` were somehow still pointing at the old head1 checker,
+    // `verified_draft` must reject it because its workspace head != round_head.
+    {
+        let mut stale_pr = pr.clone();
+        stale_pr.checker_run = Some(chk.hex());
+        let core = h.shared.lock();
+        assert!(verified_draft(&core, &stale_pr).unwrap().is_none(), "verified_draft must require checker workspace head == round_head");
+    }
+
+    // Both preview and owner post (in `auto` mode) must refuse in phase `reviewer`.
+    assert!(rounds::post(&h.shared, key, true, Asker::Owner, None).await.is_err(), "preview must refuse in phase reviewer");
+    assert!(rounds::post(&h.shared, key, false, Asker::Owner, None).await.is_err(), "owner post must refuse in phase reviewer even in auto mode");
+    assert!(h.writes().is_empty(), "no stale draft may reach GitHub");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
