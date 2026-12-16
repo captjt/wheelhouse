@@ -755,7 +755,7 @@ async fn r3_2_review_post_allows_checker_under_auto_and_refuses_other_agents() {
     let gh = hub._dir.0.join("gh");
     let stub = r#"#!/bin/sh
 case "$*" in
-  'api user --jq .login') echo "dana" ;;
+  'api user --jq .login') echo "you" ;;
   'api --paginate'*) ;;
   'pr view'*) echo '{"headRefOid":"532aff7","state":"OPEN"}' ;;
   'pr diff'*) ;;
