@@ -197,7 +197,13 @@ impl GhCredential {
 
     /// Spawn `gh` directly with V21's cleared env and publisher-owned `GH_CONFIG_DIR`.
     async fn run_gh_raw(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
+        #[cfg(test)]
+        if self.gh_override.is_none() {
+            panic!("control::publisher::GhCredential::run_gh_raw() called in a unit test without a gh_override test stand-in");
+        }
         let bin = self.bin()?;
+        #[cfg(test)]
+        crate::review::github::assert_test_gh_bin_is_standin(&bin, "control::publisher::GhCredential::run_gh_raw()");
         if let Some(ref gh_cfg) = self.gh_config_dir {
             push::ensure_gh_config_dir(gh_cfg, self.owner_gh_dir.as_deref(), false).map_err(ProviderError::Local)?;
         }

@@ -4336,41 +4336,53 @@ async fn r5_b2_n2_publisher_gh_config_dir_and_every_call_socket_check() {
     assert!(pub_hosts.contains("user: probeuser"), "publisher hosts.yml must copy github.com user: {pub_hosts}");
     assert!(pub_hosts.contains("git_protocol: https"), "publisher hosts.yml must copy github.com git_protocol: {pub_hosts}");
 
-    // If real gh is installed at V21's fixed path, prove a planted Unix socket receives ZERO requests
-    // when gh runs with GH_CONFIG_DIR=<pub_gh> (with HTTPS_PROXY pointed at dead port 9 so it never touches GitHub).
-    if let Ok(real_gh) = push::resolved_gh_bin() {
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let out = StdCommand::new(real_gh)
-            .args(["config", "get", "-h", "github.com", "http_unix_socket"])
-            .env_clear()
-            .env("HOME", &w._dir.0)
-            .env("PATH", "/usr/bin:/bin")
-            .env("GH_CONFIG_DIR", &pub_gh)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "real gh config get failed: {}", String::from_utf8_lossy(&out.stderr));
-        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "real gh under publisher GH_CONFIG_DIR must see empty http_unix_socket");
-        // Even an actual `gh api` attempt under GH_CONFIG_DIR=<pub_gh> (guarded by dead proxy port 9) never touches the planted socket!
-        let _api_out = StdCommand::new(real_gh)
-            .args(["api", "--include", "-X", "GET", "user"])
-            .env_clear()
-            .env("HOME", &w._dir.0)
-            .env("PATH", "/usr/bin:/bin")
-            .env("GH_CONFIG_DIR", &pub_gh)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
-        drop(listener);
-    }
+    // Prove with a config-reading stand-in `gh` that running under GH_CONFIG_DIR=<pub_gh>
+    // sees an empty http_unix_socket and sends ZERO connections to the planted Unix socket.
+    let cfg_standin = w.gh_dir.join("cfg-standin-gh");
+    std::fs::write(
+        &cfg_standin,
+        r#"#!/usr/bin/env python3
+import os, re, socket, sys
+
+cfg_dir = os.environ.get("GH_CONFIG_DIR", "")
+found_sock = ""
+for fname in ("config.yml", "hosts.yml"):
+    p = os.path.join(cfg_dir, fname)
+    if os.path.isfile(p):
+        m = re.search(r"^\s*http_unix_socket:\s*(\S+)", open(p).read(), re.M)
+        if m:
+            found_sock = m.group(1).strip("'\"")
+            break
+
+if len(sys.argv) >= 3 and sys.argv[1] == "config" and sys.argv[2] == "get":
+    if found_sock:
+        print(found_sock)
+    sys.exit(0)
+
+if len(sys.argv) >= 2 and sys.argv[1] == "api":
+    if found_sock:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(found_sock)
+        s.sendall(b"GET /user HTTP/1.1\r\nHost: github.com\r\n\r\n")
+        s.close()
+    sys.stdout.write("HTTP/2 200\r\ncontent-type: application/json\r\n\r\n{\"login\":\"probeuser\"}\n")
+    sys.exit(0)
+
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cfg_standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let standin_cred = GhCredential { gh_override: Some(cfg_standin), gh_config_dir: Some(pub_gh.clone()), owner_gh_dir: Some(owner_gh.clone()), extra_env: Vec::new() };
+    let (ok, stdout, stderr) = standin_cred.run_gh_raw(&["config", "get", "-h", "github.com", "http_unix_socket"], None).await.unwrap();
+    assert!(ok, "stand-in gh config get failed: {stderr}");
+    assert!(stdout.trim().is_empty(), "stand-in gh under publisher GH_CONFIG_DIR must see empty http_unix_socket");
+    let resp = standin_cred.api("GET", "user", None).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
+    drop(listener);
 
     // 2. probe5_c (Authorized preflight + Unknown E9 lookup): logging wrapper proves `config get http_unix_socket`
     //    runs BEFORE any `api` call, so ZERO `api` calls execute when a socket is configured!
@@ -4896,4 +4908,18 @@ async fn r1_n6_update_next_at_raises_revision_when_writing_detail() {
     let seq_after: i64 =
         w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes WHERE subject = ?1", [format!("effect:{}", eid.hex())], |r| r.get(0)).unwrap();
     assert!(seq_after > seq_before, "raising revision on detail write must emit a change-feed row");
+}
+
+#[tokio::test]
+#[should_panic(expected = "real gh")]
+async fn publisher_run_gh_panics_on_non_standin_gh_in_tests() {
+    let cred = GhCredential { gh_override: Some(PathBuf::from("/usr/bin/gh")), gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
+    let _ = cred.run_gh_raw(&["--version"], None).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "without a gh_override test stand-in")]
+async fn publisher_run_gh_panics_without_override_in_tests() {
+    let cred = GhCredential { gh_override: None, gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
+    let _ = cred.run_gh_raw(&["--version"], None).await;
 }
