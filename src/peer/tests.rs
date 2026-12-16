@@ -642,3 +642,21 @@ async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to
     assert_eq!(ans.choice.as_deref(), Some("Open PR"));
     assert_eq!(ans.from_addr, "me");
 }
+
+/// Review r2 (Review's owner routes): `POST /api/review/post` and
+/// `POST /api/review/retry` are matched by `Guarded::OwnerGate`, while `GET`
+/// and other Review routes are not.
+#[test]
+fn r2_review_owner_routes_are_guarded_by_owner_gate() {
+    for (m, p, want) in [
+        (Method::POST, "/api/review/post", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/review/post/", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/review/retry", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/review/retry/", Some(Guarded::OwnerGate)),
+        (Method::GET, "/api/review/post", None),
+        (Method::GET, "/api/review/retry", None),
+        (Method::POST, "/api/review/preview", None),
+    ] {
+        assert_eq!(guarded(&m, p), want, "{m} {p}");
+    }
+}

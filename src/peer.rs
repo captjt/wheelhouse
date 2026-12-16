@@ -155,14 +155,15 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
     )
 }
 
-/// Whether a request acts on an outward effect or a workspace lineage:
-/// `POST` to `/api/v1/effects/{effect}/commands` or `/api/v1/lineages/{lineage}/commands`.
+/// Whether a request acts on an outward effect, a workspace lineage, or Review's
+/// owner post/retry routes: `POST` to `/api/v1/effects/{effect}/commands`,
+/// `/api/v1/lineages/{lineage}/commands`, `/api/review/post`, or `/api/review/retry`.
 pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"])
+    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"] | ["", "api", "review", "post" | "retry"])
 }
 
 /// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
