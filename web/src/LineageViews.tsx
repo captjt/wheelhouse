@@ -146,12 +146,12 @@ function LineageCard({
       {(canMove || canRestore) && (
         <div className="run-actions">
           {canMove && (
-            <button type="button" className="btn btn-small" onClick={onMove}>
+            <button type="button" className="btn btn-small btn-primary" onClick={onMove}>
               Move lineage…
             </button>
           )}
           {canRestore && (
-            <button type="button" className="btn btn-small btn-primary" onClick={onRestore}>
+            <button type="button" className="btn btn-small" onClick={onRestore}>
               Restore from branch…
             </button>
           )}
@@ -185,11 +185,14 @@ export function LineageMoveModal({
   const [acceptedLoss, setAcceptedLoss] = useState(false);
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<LineageCommandSent | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const idRef = useRef<{ key: string; id: string } | null>(null);
+  const lastRevRef = useRef<number | null>(null);
 
-  const loadPreview = async () => {
+  const loadPreview = async (keepNotice = false) => {
     setPreviewState({ status: "loading" });
     setSaid(null);
+    if (!keepNotice) setNotice(null);
     setAcceptedLoss(false);
     const res = await sendPreviewMove(fetchV1, lineage);
     if (res.ok) setPreviewState({ status: "ready", preview: res.preview });
@@ -197,7 +200,10 @@ export function LineageMoveModal({
   };
 
   useEffect(() => {
-    void loadPreview();
+    const revChanged = lastRevRef.current !== null && lastRevRef.current !== lineage.revision;
+    lastRevRef.current = lineage.revision;
+    if (revChanged) setNotice("The lineage changed; the preview is refreshed.");
+    void loadPreview(revChanged);
   }, [lineage.lineage, lineage.revision]);
 
   const preview = previewState.status === "ready" ? previewState.preview : null;
@@ -230,8 +236,15 @@ export function LineageMoveModal({
       onClose();
       return;
     }
-    if (out.kind === "stale" && out.lineage) {
-      runBook.putLineage(out.lineage);
+    if (out.kind === "stale") {
+      setAcceptedLoss(false);
+      setNotice("The lineage changed; the preview is refreshed.");
+      if (out.lineage) {
+        runBook.putLineage(out.lineage);
+      } else {
+        void loadPreview(true);
+      }
+      return;
     }
     setSaid(out);
   };
@@ -250,6 +263,12 @@ export function LineageMoveModal({
         <p className="muted small">
           Preview runs first without writing anything. Moving releases generation {lineage.generation} on {lineage.label ?? "its old home"} and restores the checkpoint on the next eligible worker.
         </p>
+
+        {notice && (
+          <div className="callout callout-blocked run-said" role="status">
+            {notice}
+          </div>
+        )}
 
         {previewState.status === "loading" && <p className="muted">Previewing move…</p>}
 
@@ -378,6 +397,10 @@ export function LineageRestoreModal({
   const defaultBranch = `wh/${lineage.docket}`;
   const ready = !!lostAttempt && acceptedLoss && reason.trim().length > 0 && !busy;
 
+  useEffect(() => {
+    setAcceptedLoss(false);
+  }, [lineage.lineage, lineage.revision, lineage.last_writer?.run, lineage.last_writer?.n]);
+
   const submit = async () => {
     if (!lostAttempt || !ready) return;
     const key = JSON.stringify([lineage.lineage, lineage.revision, branch.trim(), lostAttempt, reason.trim()]);
@@ -397,8 +420,9 @@ export function LineageRestoreModal({
       onClose();
       return;
     }
-    if (out.kind === "stale" && out.lineage) {
-      runBook.putLineage(out.lineage);
+    if (out.kind === "stale") {
+      setAcceptedLoss(false);
+      if (out.lineage) runBook.putLineage(out.lineage);
     }
     setSaid(out);
   };

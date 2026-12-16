@@ -88,19 +88,90 @@ export function effectTone(state: EffectState): Tone {
 
 export type EffectFilter = "all" | "attention" | "pending" | "settled";
 
-/** Whether an effect needs owner attention right now. */
-export function effectNeedsAttention(e: Pick<EffectView, "state" | "permitted">): boolean {
-  if (e.state === "unknown" || e.state === "failed" || e.state === "proposed") return true;
-  if (e.state === "invalidated" && e.permitted.includes("retry")) return true;
+/** Invalidated reasons that mean the effect is already superseded or no longer actionable. */
+export const SUPPRESSED_EFFECT_REASONS = new Set([
+  "retried",
+  "newer_version",
+  "draft_changed",
+  "docket_closed",
+  "head_moved",
+  "parent_failed",
+]);
+
+/** Parse a versioned `op_key` (`<base>:v<n>` with canonical positive integer `n`, matching `control/effects.rs`). */
+export function parseOpKey(opKey?: string | null): { base: string; version: number } | null {
+  if (!opKey) return null;
+  const idx = opKey.lastIndexOf(":v");
+  if (idx <= 0) return null;
+  const base = opKey.slice(0, idx);
+  const ver = opKey.slice(idx + 2);
+  if (!/^[1-9]\d*$/.test(ver)) return null;
+  const version = Number(ver);
+  if (!Number.isSafeInteger(version) || version < 1) return null;
+  return { base, version };
+}
+
+/** Whether a newer `:v<n>` version of the same `op_key` base exists in `allEffects`. */
+export function isEffectSuperseded(
+  e: Pick<EffectView, "effect" | "op_key">,
+  allEffects: ReadonlyArray<Pick<EffectView, "effect" | "op_key">> = [],
+): boolean {
+  const parsed = parseOpKey(e.op_key);
+  if (!parsed || allEffects.length === 0) return false;
+  for (const other of allEffects) {
+    if (other.effect === e.effect) continue;
+    const o = parseOpKey(other.op_key);
+    if (o && o.base === parsed.base && o.version > parsed.version) return true;
+  }
   return false;
 }
 
-export function effectFilterMatches(e: Pick<EffectView, "state" | "permitted">, filter: EffectFilter): boolean {
+/** Whether any known effect depends on `e` as its `parent`. */
+export function effectHasChildren(
+  e: Pick<EffectView, "effect">,
+  allEffects: ReadonlyArray<Pick<EffectView, "parent">> = [],
+): boolean {
+  return allEffects.some((other) => other.parent === e.effect);
+}
+
+function isSuppressedReason(e: Pick<EffectView, "state" | "reason">): boolean {
+  return (e.state === "failed" || e.state === "invalidated") && !!e.reason && SUPPRESSED_EFFECT_REASONS.has(e.reason);
+}
+
+/** Actions offered in the UI, hiding `retry` on superseded versions or suppressed terminal states. */
+export function effectPermittedActions(
+  e: Pick<EffectView, "effect" | "op_key" | "state" | "reason" | "permitted">,
+  allEffects: ReadonlyArray<Pick<EffectView, "effect" | "op_key">> = [],
+): EffectAction[] {
+  const suppressRetry = isEffectSuperseded(e, allEffects) || isSuppressedReason(e);
+  return e.permitted.filter((a): a is EffectAction => {
+    if (a !== "authorize" && a !== "deny" && a !== "lookup" && a !== "resolve" && a !== "retry") return false;
+    if (a === "retry" && suppressRetry) return false;
+    return true;
+  });
+}
+
+/** Whether an effect needs owner attention right now. */
+export function effectNeedsAttention(
+  e: Pick<EffectView, "effect" | "op_key" | "state" | "reason" | "permitted">,
+  allEffects: ReadonlyArray<Pick<EffectView, "effect" | "op_key">> = [],
+): boolean {
+  if (isEffectSuperseded(e, allEffects) || isSuppressedReason(e)) return false;
+  if (e.state === "invalidated") return e.permitted.includes("retry");
+  if (e.state === "unknown" || e.state === "failed" || e.state === "proposed") return true;
+  return false;
+}
+
+export function effectFilterMatches(
+  e: Pick<EffectView, "effect" | "op_key" | "state" | "reason" | "permitted">,
+  filter: EffectFilter,
+  allEffects: ReadonlyArray<Pick<EffectView, "effect" | "op_key">> = [],
+): boolean {
   switch (filter) {
     case "all":
       return true;
     case "attention":
-      return effectNeedsAttention(e);
+      return effectNeedsAttention(e, allEffects);
     case "pending":
       return e.state === "proposed" || e.state === "authorized" || e.state === "sending" || e.state === "unknown";
     case "settled":
@@ -305,13 +376,17 @@ export function effectActionView(e: Pick<EffectView, "kind" | "state" | "target"
   }
 }
 
-export function effectCommandReady(draft: EffectCommandDraft): boolean {
+export function effectCommandReady(draft: EffectCommandDraft, opts: { requirePrReceipt?: boolean } = {}): boolean {
   if (draft.action !== "resolve") return true;
   if (!draft.as) return false;
   if (!draft.reason.trim()) return false;
-  if (draft.as === "confirmed" && draft.prNumber.trim()) {
-    const n = Number(draft.prNumber.trim());
-    if (!Number.isInteger(n) || n <= 0) return false;
+  if (draft.as === "confirmed") {
+    const raw = draft.prNumber.trim();
+    if (opts.requirePrReceipt && !raw) return false;
+    if (raw) {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n <= 0) return false;
+    }
   }
   return true;
 }

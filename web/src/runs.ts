@@ -554,11 +554,12 @@ export function seenNote(a: Pick<AttemptState, "phase" | "observation">): string
   return q === "stale" || q === "unreachable" || q === "suspended" ? seenWords(a) : null;
 }
 
-/** How an attempt ended: `canceled: canceled by owner, exit 0`. */
+/** How an attempt ended: `canceled: canceled by owner, exit 0`, or `completed`. */
 export function endWords(a: AttemptState): string | null {
   const e = a.end;
   if (!e) return null;
-  return `${said(e.outcome)}: ${said(e.reason)}${e.exit != null ? `, exit ${e.exit}` : ""}`;
+  const why = said(e.reason).trim();
+  return `${said(e.outcome)}${why ? `: ${why}` : ""}${e.exit != null ? `, exit ${e.exit}` : ""}`;
 }
 
 /** The color a run's word takes, from the app's own tokens (runs.css). */
@@ -862,6 +863,8 @@ export class RunBook {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryToken = 0;
   private stopped = false;
+  private removedEffects = new Set<string>();
+  private removedLineages = new Set<string>();
   /** Bumped on every change, so a view can tell it moved on. */
   version = 0;
   private gap: number;
@@ -1062,8 +1065,9 @@ export class RunBook {
     return this.effectsMap.get(id);
   }
 
-  /** Store an effect from a direct read or command response without clobbering a newer revision. */
+  /** Store an effect from a direct read or command response without clobbering a newer revision or resurrecting a feed removal. */
   putEffect(effect: EffectView) {
+    if (this.removedEffects.has(effect.effect)) return;
     const had = this.effectsMap.get(effect.effect);
     if (had && had.revision > effect.revision) return;
     if (this.feedActive && this.effectSeqs.has(effect.effect) && had && had.revision === effect.revision) return;
@@ -1091,8 +1095,9 @@ export class RunBook {
     return this.lineagesMap.get(name);
   }
 
-  /** Store a lineage from a direct read or command response without clobbering a newer revision. */
+  /** Store a lineage from a direct read or command response without clobbering a newer revision or resurrecting a feed removal. */
   putLineage(lineage: LineageView) {
+    if (this.removedLineages.has(lineage.lineage)) return;
     const had = this.lineagesMap.get(lineage.lineage);
     if (had && had.revision > lineage.revision) return;
     if (this.feedActive && this.lineageSeqs.has(lineage.lineage) && had && had.revision === lineage.revision) return;
@@ -1203,8 +1208,12 @@ export class RunBook {
         if (ch.seq <= prev) return false;
         this.effectSeqs.set(id, ch.seq);
         if (ch.seq > this.maxEffectSeq) this.maxEffectSeq = ch.seq;
-        if (ch.op === "remove") return this.effectsMap.delete(id);
+        if (ch.op === "remove") {
+          this.removedEffects.add(id);
+          return this.effectsMap.delete(id);
+        }
         if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.removedEffects.delete(id);
           this.effectsMap.set(id, ch.object as EffectView);
           return true;
         }
@@ -1217,8 +1226,12 @@ export class RunBook {
         if (ch.seq <= prev) return false;
         this.lineageSeqs.set(name, ch.seq);
         if (ch.seq > this.maxLineageSeq) this.maxLineageSeq = ch.seq;
-        if (ch.op === "remove") return this.lineagesMap.delete(name);
+        if (ch.op === "remove") {
+          this.removedLineages.add(name);
+          return this.lineagesMap.delete(name);
+        }
         if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.removedLineages.delete(name);
           this.lineagesMap.set(name, ch.object as LineageView);
           return true;
         }
@@ -1246,6 +1259,8 @@ export class RunBook {
     this.poolSeqs.clear();
     this.effectSeqs.clear();
     this.lineageSeqs.clear();
+    this.removedEffects.clear();
+    this.removedLineages.clear();
     this.maxPoolSeq = 0;
     this.maxEffectSeq = 0;
     this.maxLineageSeq = 0;
@@ -1301,6 +1316,8 @@ export class RunBook {
       this.poolSeqs.clear();
       this.effectSeqs.clear();
       this.lineageSeqs.clear();
+      this.removedEffects.clear();
+      this.removedLineages.clear();
       this.maxPoolSeq = 0;
       this.maxEffectSeq = 0;
       this.maxLineageSeq = 0;
@@ -1444,29 +1461,45 @@ export class RunBook {
     });
   }
 
-  /** Read a page of effects (`GET /api/v1/effects`) and merge without clobbering feed-owned effects. */
+  /** Read all pages of effects (`GET /api/v1/effects`) following `next` cursors, without clobbering feed-owned effects. */
   readEffects(opts: { docket?: string; state?: EffectState; limit?: number } = {}): Promise<EffectsListResponse> {
-    const qs = new URLSearchParams();
-    if (opts.docket) qs.set("docket", opts.docket);
-    if (opts.state) qs.set("state", opts.state);
-    qs.set("limit", String(opts.limit ?? 200));
-    const key = `effects:${qs.toString()}`;
+    const baseQs = new URLSearchParams();
+    if (opts.docket) baseQs.set("docket", opts.docket);
+    if (opts.state) baseQs.set("state", opts.state);
+    baseQs.set("limit", String(opts.limit ?? 200));
+    const key = `effects:${baseQs.toString()}`;
     let out: EffectsListResponse = { effects: [], next: null };
     return this.once(key, async () => {
-      const g = await this.f(`/api/v1/effects?${qs.toString()}`);
-      if (g.status === 404) return;
-      if (g.status !== 200) throw new Error(errorOf(g).message);
-      const body = g.body as EffectsListResponse;
-      out = body;
+      const collected: EffectView[] = [];
+      let cursor: string | null = null;
+      const seenCursors = new Set<string>();
       let dirty = false;
-      for (const e of body.effects ?? []) {
-        if (this.feedActive && this.effectSeqs.has(e.effect)) continue;
-        const had = this.effectsMap.get(e.effect);
-        if (!had || had.revision < e.revision) {
-          this.effectsMap.set(e.effect, e);
-          dirty = true;
+      for (let page = 0; page < 20; page++) {
+        const qs = new URLSearchParams(baseQs);
+        if (cursor) qs.set("cursor", cursor);
+        const g = await this.f(`/api/v1/effects?${qs.toString()}`);
+        if (g.status === 404) return;
+        if (g.status !== 200) throw new Error(errorOf(g).message);
+        const body = g.body as EffectsListResponse;
+        for (const e of body.effects ?? []) {
+          collected.push(e);
+          if (this.removedEffects.has(e.effect)) continue;
+          if (this.feedActive && this.effectSeqs.has(e.effect)) continue;
+          const had = this.effectsMap.get(e.effect);
+          if (!had || had.revision < e.revision) {
+            this.effectsMap.set(e.effect, e);
+            dirty = true;
+          }
         }
+        const next = body.next ?? null;
+        if (!next || seenCursors.has(next)) {
+          cursor = null;
+          break;
+        }
+        seenCursors.add(next);
+        cursor = next;
       }
+      out = { effects: collected, next: cursor };
       if (dirty) this.changed();
     }).then(() => out);
   }
@@ -1478,7 +1511,7 @@ export class RunBook {
     if (g.status !== 200) throw new Error(errorOf(g).message);
     const detail = g.body as EffectDetailResponse;
     const seqAfter = this.effectSeqs.get(id) ?? -1;
-    if (seqAfter === seqBefore) {
+    if (seqAfter === seqBefore && !this.removedEffects.has(id)) {
       const had = this.effectsMap.get(id);
       if (!had || had.revision < detail.revision || (!this.feedActive && had.revision === detail.revision)) {
         const { lookups: _lookups, ...view } = detail;
@@ -1497,7 +1530,7 @@ export class RunBook {
     if (g.status !== 200) throw new Error(errorOf(g).message);
     const view = g.body as LineageView;
     const seqAfter = this.lineageSeqs.get(name) ?? -1;
-    if (seqAfter === seqBefore) {
+    if (seqAfter === seqBefore && !this.removedLineages.has(name)) {
       const had = this.lineagesMap.get(name);
       if (!had || had.revision < view.revision || (!this.feedActive && had.revision === view.revision)) {
         this.lineagesMap.set(name, view);

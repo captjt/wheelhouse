@@ -165,9 +165,21 @@ function FlavorBadge({ flavor }: { flavor: Flavor }) {
   );
 }
 
+function EffectsNavItem({ active, fallbackCount }: { active: boolean; fallbackCount: number }) {
+  useBook();
+  const effectsList = runBook.effects() ?? [];
+  const count = effectsList.filter((e) => effectNeedsAttention(e, effectsList)).length || fallbackCount;
+  return (
+    <a className={`nav-item${active ? " on" : ""}`} href="#/effects">
+      <IconPR size={15} />
+      <span className="nav-label">Effects</span>
+      {count > 0 && <span className="nav-count alert">{count}</span>}
+    </a>
+  );
+}
+
 function App() {
   const hub = useHub();
-  useBook();
   // Ages ("4m") move on: the app renders again on the clock (what skips renders reads it itself).
   const clock = useClock();
   const route = useRoute();
@@ -194,8 +206,7 @@ function App() {
   const buildAlerts = (hub.state?.build?.tasks ?? []).filter((t) => t.attention).length;
   const buildCount = (hub.state?.build?.tasks ?? []).filter((t) => t.state === "queued" || t.state === "active").length;
   const reviewCount = (hub.state?.review?.prs ?? []).filter((p) => p.state === "queued" || p.state === "reviewing").length;
-  const effectsList = runBook.effects() ?? [];
-  const effectAlerts = effectsList.filter(effectNeedsAttention).length || (hub.state?.attention ?? []).filter((a) => a.kind === "effect").length;
+  const effectFallbackAlerts = (hub.state?.attention ?? []).filter((a) => a.kind === "effect").length;
   const flavor = hub.state?.flavor ?? null;
   const name = flavor ? `Wheelhouse ${flavor.name === "dev" ? "Dev" : flavor.name}` : "Wheelhouse";
   const hasTeamRef = useRef(false);
@@ -463,11 +474,7 @@ function App() {
         </div>
         <nav className="nav">
           {orderedNavIds.filter((id) => !hiddenNavSet.has(id)).map((id) => renderPrimaryNav(id))}
-          <a className={`nav-item${here === "effects" || here.startsWith("effects/") ? " on" : ""}`} href="#/effects">
-            <IconPR size={15} />
-            <span className="nav-label">Effects</span>
-            {effectAlerts > 0 && <span className="nav-count alert">{effectAlerts}</span>}
-          </a>
+          <EffectsNavItem active={here === "effects" || here.startsWith("effects/")} fallbackCount={effectFallbackAlerts} />
         </nav>
         {pinnedViews.length > 0 && (
           <>

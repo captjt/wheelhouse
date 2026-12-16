@@ -7,8 +7,10 @@ import {
   effectCommandReady,
   effectFilterMatches,
   effectGuidance,
+  effectHasChildren,
   effectKindLabel,
   effectNeedsAttention,
+  effectPermittedActions,
   effectStateLabel,
   effectTone,
   MAX_EFFECT_SENDS,
@@ -21,6 +23,7 @@ import {
 } from "./effects";
 import { docketFrom } from "./hubs";
 import { ago, go, useClock, useHub } from "./live";
+import { LargeTitle } from "./mobile";
 import { newCommandId, runHref, type EffectAction, type EffectView } from "./runs";
 import { Modal, useToast } from "./ui";
 
@@ -51,23 +54,25 @@ export function EffectsView({ initialId }: { initialId?: string }) {
   }, [initialId]);
 
   const ordered = useMemo(() => orderEffects(effects ?? []), [effects]);
-  const attentionCount = useMemo(() => ordered.filter(effectNeedsAttention).length, [ordered]);
-  const shown = useMemo(() => ordered.filter((e) => effectFilterMatches(e, filter)), [ordered, filter]);
+  const attentionCount = useMemo(() => ordered.filter((e) => effectNeedsAttention(e, ordered)).length, [ordered]);
+  const shown = useMemo(() => ordered.filter((e) => effectFilterMatches(e, filter, ordered)), [ordered, filter]);
 
   return (
     <div className="view effects-view">
-      <div className="view-head">
-        <span className="view-title">Effects</span>
-        {attentionCount > 0 && <span className="run-chip run-warn">{attentionCount} need attention</span>}
+      <header className="view-head">
+        <span className="view-title">
+          Effects <span className="view-count">{ordered.length}</span>
+        </span>
+        {attentionCount > 0 && <span className="run-chip run-warn m-hide">{attentionCount} need attention</span>}
         <span className="spacer" />
         <button type="button" className="btn btn-small" onClick={reload}>
           Refresh
         </button>
-      </div>
+      </header>
+      <LargeTitle title="Effects" count={ordered.length} />
 
       <div className="effects-scroll">
         <div className="effects-body">
-          <h1 className="m-large">Effects</h1>
           <p className="muted small effects-lead">
             Outward GitHub writes owned by the single publisher: pushes, pull requests, reviews, comments, and reviewer requests.
           </p>
@@ -131,7 +136,7 @@ export function DocketEffectsPanel({ d }: { d: Docket }) {
 
   if (isRemoteDocket || resyncing || !effects || effects.length === 0) return null;
   const ordered = orderEffects(effects);
-  const needCount = ordered.filter(effectNeedsAttention).length;
+  const needCount = ordered.filter((e) => effectNeedsAttention(e, ordered)).length;
 
   return (
     <section className="runs effects-section" aria-label="Effects">
@@ -171,7 +176,7 @@ function EffectRow({ e, showDocket, onOpen }: { e: EffectView; showDocket: boole
           {showDocket && <span className="effect-docket-tag mono-s">{e.docket}</span>}
           <span className="effect-target">{e.target}</span>
           <span className="spacer" />
-          {e.sends > 0 && <span className="run-worker">{e.sends} send{e.sends === 1 ? "" : "s"}</span>}
+          {e.sends > 0 && <span className="effect-sends">{e.sends} send{e.sends === 1 ? "" : "s"}</span>}
           <span className="run-when" title={`created ${e.created_at}`}>
             {ago(e.updated_at || e.created_at)}
           </span>
@@ -208,9 +213,10 @@ export function EffectDetail({
   const guidance = e ? effectGuidance(e) : null;
   const receipt = e ? receiptSummary(e.receipt) : null;
   const linkedRun = e?.run ? runBook.run(e.run) : undefined;
-  const permittedActions = (e?.permitted ?? []).filter((a): a is EffectAction =>
-    a === "authorize" || a === "deny" || a === "lookup" || a === "resolve" || a === "retry",
-  );
+  const allEffects = runBook.effects() ?? [];
+  const permittedActions = e ? effectPermittedActions(e, allEffects) : [];
+  const hasChildren = e ? effectHasChildren(e, allEffects) : false;
+  const newestLookups = lookups ? [...lookups].reverse() : [];
 
   return (
     <Modal onClose={onClose} className="ask-modal run-modal effect-modal">
@@ -330,14 +336,14 @@ export function EffectDetail({
               )}
             </dl>
 
-            {lookups && lookups.length > 0 && (
+            {newestLookups.length > 0 && (
               <div className="effect-lookups">
                 <div className="artifacts-head">
                   <span className="artifacts-label">Recent lookups</span>
-                  <span className="muted small">{lookups.length}</span>
+                  <span className="muted small">{newestLookups.length}</span>
                 </div>
                 <ul className="effect-lookup-list">
-                  {lookups.map((l, idx) => (
+                  {newestLookups.map((l, idx) => (
                     <li key={`${l.at}-${idx}`} className="effect-lookup-row">
                       <span className={`run-chip run-${l.found === "found" ? "working" : l.found === "failed" ? "error" : "idle"}`}>
                         {l.found}
@@ -358,6 +364,8 @@ export function EffectDetail({
                 key={asking}
                 e={e}
                 action={asking}
+                permitted={permittedActions.includes(asking)}
+                hasChildren={hasChildren}
                 onDone={() => {
                   setAsking(null);
                   reload();
@@ -393,10 +401,14 @@ export function EffectDetail({
 function EffectCommandForm({
   e,
   action,
+  permitted,
+  hasChildren,
   onDone,
 }: {
   e: EffectView;
   action: EffectAction;
+  permitted: boolean;
+  hasChildren: boolean;
   onDone: () => void;
 }) {
   const toast = useToast();
@@ -407,8 +419,8 @@ function EffectCommandForm({
   const idRef = useRef<{ key: string; id: string } | null>(null);
 
   const view = effectActionView(e, action);
-  const permitted = e.permitted.includes(action);
-  const ready = effectCommandReady(draft) && permitted && !busy;
+  const requirePrReceipt = e.kind === "pr_create" && hasChildren;
+  const ready = effectCommandReady(draft, { requirePrReceipt }) && permitted && !busy;
 
   const commandIdFor = () => {
     const key = JSON.stringify([e.effect, e.revision, draft]);
@@ -497,7 +509,7 @@ function EffectCommandForm({
           {draft.as === "confirmed" && e.kind === "pr_create" && (
             <div className="effect-pr-fields">
               <label className="run-field">
-                <span className="muted small">PR number on GitHub (optional)</span>
+                <span className="muted small">PR number on GitHub ({requirePrReceipt ? "required" : "optional"})</span>
                 <input
                   className="set-input run-input"
                   inputMode="numeric"
@@ -517,6 +529,9 @@ function EffectCommandForm({
                   placeholder={`https://github.com/${e.repo}/pull/88`}
                 />
               </label>
+              {requirePrReceipt && (
+                <p className="muted small">Dependent effects need this PR number before they can proceed.</p>
+              )}
             </div>
           )}
         </>

@@ -442,3 +442,110 @@ test("M4 effect and lineage attention items stay distinct and route cleanly", ()
   assert.deepEqual(m4AttentionTarget(items[1]), { href: "/effects/5f2af97c", primaryLabel: "Inspect effect" });
   assert.deepEqual(m4AttentionTarget(items[3]), { href: "/d/D-40", primaryLabel: "Inspect lineage" });
 });
+
+// ---- Round 2 behavior regression tests (r1-6, r1-7, nits) ----
+
+test("r1-6: effectNeedsAttention ignores suppressed invalidated reasons and superseded op_key versions", async () => {
+  const { effectPermittedActions, isEffectSuperseded, parseOpKey } = await import("../src/effects.ts");
+  assert.deepEqual(parseOpKey("pr_create:D-40:v2"), { base: "pr_create:D-40", version: 2 });
+  assert.equal(parseOpKey("pr_create:D-40:v0"), null);
+  assert.equal(parseOpKey("pr_create:D-40:v01"), null);
+
+  const suppressedReasons = ["retried", "newer_version", "draft_changed", "docket_closed", "head_moved", "parent_failed"];
+  for (const reason of suppressedReasons) {
+    const eff = sampleEffect({
+      effect: `eff-${reason}`,
+      state: "invalidated",
+      reason,
+      permitted: ["retry"],
+    });
+    assert.equal(effectNeedsAttention(eff), false, `invalidated reason=${reason} must not trigger attention`);
+    assert.deepEqual(effectPermittedActions(eff), [], `invalidated reason=${reason} must not offer retry`);
+  }
+  const retriedFailed = sampleEffect({
+    effect: "eff-failed-retried",
+    state: "failed",
+    reason: "retried",
+    permitted: ["retry"],
+  });
+  assert.equal(effectNeedsAttention(retriedFailed), false, "failed effect with reason=retried must not trigger attention");
+  assert.deepEqual(effectPermittedActions(retriedFailed), [], "failed effect with reason=retried must not offer retry");
+  const older = sampleEffect({
+    effect: "eff-v1",
+    op_key: "pr_create:D-40:v1",
+    state: "failed",
+    permitted: ["retry"],
+  });
+  const newer = sampleEffect({
+    effect: "eff-v2",
+    op_key: "pr_create:D-40:v2",
+    state: "confirmed",
+    permitted: [],
+  });
+  assert.equal(isEffectSuperseded(older, [older, newer]), true);
+  assert.equal(effectNeedsAttention(older, [older, newer]), false, "superseded :v1 effect must not trigger attention when :v2 exists");
+  assert.deepEqual(effectPermittedActions(older, [older, newer]), [], "superseded :v1 effect must not offer retry");
+  assert.equal(effectNeedsAttention(older, [older]), true, "newest failed :v1 effect still needs attention");
+  assert.deepEqual(effectPermittedActions(older, [older]), ["retry"]);
+});
+
+test("r1-7: pr_create resolve as confirmed requires a PR number when dependent children exist", async () => {
+  const { effectHasChildren } = await import("../src/effects.ts");
+  const parent = sampleEffect({ effect: "eff-pr", kind: "pr_create", state: "unknown" });
+  const child = sampleEffect({ effect: "eff-rev", kind: "reviewers_request", parent: "eff-pr", state: "proposed" });
+  assert.equal(effectHasChildren(parent, [parent, child]), true);
+  assert.equal(effectHasChildren(child, [parent, child]), false);
+
+  const draft = { action: "resolve" as const, as: "confirmed" as const, reason: "Verified PR on GitHub", prNumber: "", prUrl: "" };
+  assert.equal(effectCommandReady(draft, { requirePrReceipt: true }), false, "confirming pr_create with child effects requires a PR number");
+  assert.equal(effectCommandReady({ ...draft, prNumber: "42" }, { requirePrReceipt: true }), true, "valid PR number unlocks resolve");
+  assert.equal(effectCommandReady({ ...draft, as: "failed" as const }, { requirePrReceipt: true }), true, "resolving as failed does not require a PR number");
+});
+
+test("endWords omits dangling colon when end.reason is empty", async () => {
+  const { endWords } = await import("../src/runs.ts");
+  assert.equal(endWords({ end: { outcome: "completed", reason: "", exit: null } } as any), "completed");
+  assert.equal(endWords({ end: { outcome: "completed", reason: "", exit: 0 } } as any), "completed, exit 0");
+  assert.equal(endWords({ end: { outcome: "canceled", reason: "canceled_by_owner", exit: 0 } } as any), "canceled: canceled by owner, exit 0");
+});
+
+test("RunBook feed remove tombstone blocks late putEffect and putLineage resurrection", () => {
+  const book = new RunBook(async () => ({ status: 404, etag: null, body: null }));
+  const eff = sampleEffect({ effect: "eff-rm", revision: 2 });
+  const lin = sampleLineage({ lineage: "build:D-40", revision: 3 });
+
+  book.applyChange({ seq: 1, subject: { kind: "effect", effect: eff.effect }, op: "upsert", revision: 2, object: eff });
+  book.applyChange({ seq: 2, subject: { kind: "lineage", lineage: lin.lineage }, op: "upsert", revision: 3, object: lin });
+  book.applyChange({ seq: 3, subject: { kind: "effect", effect: eff.effect }, op: "remove", revision: 2 });
+  book.applyChange({ seq: 4, subject: { kind: "lineage", lineage: lin.lineage }, op: "remove", revision: 3 });
+
+  // Late command answer must not re-add removed subjects.
+  book.putEffect({ ...eff, revision: 3 });
+  book.putLineage({ ...lin, revision: 4 });
+  assert.equal(book.effect(eff.effect), undefined, "removed effect must stay removed after late putEffect");
+  assert.equal(book.lineage(lin.lineage), undefined, "removed lineage must stay removed after late putLineage");
+
+  // A newer feed upsert clears the tombstone.
+  book.applyChange({ seq: 5, subject: { kind: "effect", effect: eff.effect }, op: "upsert", revision: 4, object: { ...eff, revision: 4 } });
+  assert.equal(book.effect(eff.effect)?.revision, 4);
+});
+
+test("RunBook.readEffects follows next cursor pagination", async () => {
+  const seenUrls: string[] = [];
+  const e1 = sampleEffect({ effect: "eff-p1", created_at: "2026-12-13T12:00:00.000Z" });
+  const e2 = sampleEffect({ effect: "eff-p2", created_at: "2026-12-13T11:00:00.000Z" });
+  const book = new RunBook(async (url) => {
+    seenUrls.push(url);
+    if (!url.includes("cursor=")) {
+      return { status: 200, etag: null, body: { effects: [e1], next: "tok-2" } };
+    }
+    return { status: 200, etag: null, body: { effects: [e2], next: null } };
+  });
+
+  const got = await book.readEffects({ docket: "D-40" });
+  assert.equal(seenUrls.length, 2, "readEffects should request both pages");
+  assert.ok(seenUrls[1].includes("cursor=tok-2"));
+  assert.equal(got.effects.length, 2);
+  assert.equal(book.effect("eff-p1")?.effect, "eff-p1");
+  assert.equal(book.effect("eff-p2")?.effect, "eff-p2");
+});
