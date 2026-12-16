@@ -1016,16 +1016,8 @@ async fn share_down(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>
 /// One check the worker ran, as it reports it.
 #[derive(Deserialize)]
 struct CheckReq {
-    #[allow(dead_code)]
-    run: String,
     name: String,
     command: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    required: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    repo: Option<String>,
     head: String,
     #[serde(default)]
     dirty: bool,

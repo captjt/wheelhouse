@@ -1842,6 +1842,141 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
     assert_eq!(updated.review_effect.as_deref(), Some(e2.hex().as_str()), "mixed-case review_prs row must be updated on retry");
 }
 
+/// r1-nits (Nit 1): `invalidate_open_effects` never discards errors and refuses
+/// an effect that moved to `Sending` instead of letting dismissal record DISMISSED.
+#[tokio::test]
+async fn r1_n1_invalidate_open_effects_refuses_sending_effect() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-n1-inv", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("v1", false));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'sending', revision = revision + 1 WHERE effect_id = ?1", params![eff.hex()])
+            .unwrap();
+    }
+    let res = {
+        let mut core = h.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        invalidate_open_effects(&mut core, &mut pr, ReasonCode::StoodDown)
+    };
+    assert!(res.is_err(), "invalidate_open_effects must fail when effect is already Sending");
+    assert!(rounds::dismiss(&h.shared, key).await.is_err(), "dismiss must fail while effect is Sending");
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.state, "reviewing", "PR must not be marked DISMISSED while effect is Sending");
+}
+
+/// r1-nits (Nit 2): `on_review_post` records the payload's head, not a newer `pr.round_head`.
+#[tokio::test]
+async fn r1_n2_on_review_post_records_payload_head() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-n2-head", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("v1", false));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    let head2 = "2222222222222222222222222222222222222222";
+    {
+        let mut core = h.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.round_head = Some(head2.into());
+        crate::review::save(&mut core, &mut pr).unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![eff.hex(), r#"{"kind":"review","id":88,"url":"https://x/88","state":"APPROVED"}"#],
+            )
+            .unwrap();
+    }
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), eff).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.reviewed_head.as_deref(), Some(h.head1.as_str()), "must record payload head, not newer round_head");
+    assert_eq!(pr.history.last().unwrap()["head"].as_str(), Some(h.head1.as_str()));
+}
+
+/// r1-nits (Nit 4): a finished or posted legacy PR that is reopened or
+/// re-requested is stamped `v2` on its new round, and a linked hub refuses to
+/// start a new round for it.
+#[tokio::test]
+async fn r1_n4_reopened_and_rerequested_legacy_pr_stamped_v2_and_refused_when_linked() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-n4-reopen", json!({}));
+    let _rt = EnvGuard::set(&[("WH_RUNTIME".into(), "rex".into())]);
+
+    // 1. Finished (`cleaned`) legacy PR reopened and requested again.
+    let mut cleaned = Pr::new("acme/api", 71);
+    cleaned.state = "cleaned".into();
+    cleaned.round = 1;
+    cleaned.engine = Some("legacy".into());
+    cleaned.cleaned_at = Some("2026-12-10T00:00:00Z".into());
+    crate::review::save(&mut h.shared.lock(), &mut cleaned).unwrap();
+
+    let reopen_obs = crate::review::rules::Obs {
+        repo: "acme/api".into(),
+        pr: 71,
+        title: Some("Reopened PR".into()),
+        state: "OPEN".into(),
+        head: Some(h.head1.clone()),
+        requested: true,
+        requested_at: Some("2026-12-15T10:00:00Z".into()),
+        ..Default::default()
+    };
+    // Linked hub (`intake = false`) refuses the new round.
+    watch::apply_for_test(&h.shared, &reopen_obs, false).unwrap();
+    let p71_linked = crate::review::get(&h.shared.lock(), "acme/api#71").unwrap().unwrap();
+    assert_eq!(p71_linked.state, "cleaned", "linked hub must refuse new round for reopened PR");
+
+    // Normal hub (`intake = true`) queues the new round stamped `v2`.
+    watch::apply_for_test(&h.shared, &reopen_obs, true).unwrap();
+    let p71 = crate::review::get(&h.shared.lock(), "acme/api#71").unwrap().unwrap();
+    assert_eq!(p71.state, "queued");
+    assert_eq!(p71.engine.as_deref(), Some("v2"), "reopened PR must be stamped v2");
+
+    // 2. Posted legacy PR re-requested for round 2.
+    let mut posted = Pr::new("acme/api", 72);
+    posted.state = "posted".into();
+    posted.round = 1;
+    posted.engine = Some("legacy".into());
+    posted.posted_at = Some("2026-12-10T00:00:00Z".into());
+    posted.requested_at = Some("2026-12-09T00:00:00Z".into());
+    crate::review::save(&mut h.shared.lock(), &mut posted).unwrap();
+
+    let rereq_obs = crate::review::rules::Obs {
+        repo: "acme/api".into(),
+        pr: 72,
+        title: Some("Re-requested PR".into()),
+        state: "OPEN".into(),
+        head: Some(h.head1.clone()),
+        requested: true,
+        requested_at: Some("2026-12-15T10:00:00Z".into()),
+        ..Default::default()
+    };
+    watch::apply_for_test(&h.shared, &rereq_obs, false).unwrap();
+    let p72_linked = crate::review::get(&h.shared.lock(), "acme/api#72").unwrap().unwrap();
+    assert_eq!(p72_linked.state, "posted", "linked hub must refuse new round for re-requested PR");
+
+    watch::apply_for_test(&h.shared, &rereq_obs, true).unwrap();
+    let p72 = crate::review::get(&h.shared.lock(), "acme/api#72").unwrap().unwrap();
+    assert_eq!(p72.state, "queued");
+    assert_eq!(p72.engine.as_deref(), Some("v2"), "re-requested PR must be stamped v2");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

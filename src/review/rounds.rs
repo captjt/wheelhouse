@@ -2259,9 +2259,8 @@ pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
         p.engine = Some(default_engine.clone());
         p
     });
-    if e.engine.is_none() {
-        e.engine = Some(default_engine);
-    }
+    // Starting a new round (new PR, finished PR, or posted PR): stamp the hub's effective engine.
+    e.engine = Some(default_engine);
     e.state = "queued".into();
     e.trigger = Some("manual".into());
     e.requested_at = Some(now());

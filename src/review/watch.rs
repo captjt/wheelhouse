@@ -151,14 +151,15 @@ fn apply(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
     let key = format!("{}#{}", o.repo, o.pr);
     let mut core = shared.lock();
     let before = super::get(&core, &key)?;
-    // §25.1: on a linked hub (`execution.control` set), never take new PRs;
-    // already-tracked in-flight PRs keep advancing to completion (D3).
-    if !intake && before.is_none() {
-        return Ok(());
-    }
     let (after, events) = rules::decide(before.clone(), o, &crate::time::now());
     let Some(mut after) = after else { return Ok(()) };
-    if before.is_none() || (before.as_ref().is_some_and(|b| b.finished()) && !after.finished() && after.engine.is_none()) {
+    let starting_new_round = before.as_ref().is_none_or(|b| b.finished() || matches!(b.state.as_str(), "posted" | "unrequested")) && after.state == "queued";
+    // §25.1: on a linked hub (`execution.control` set), never take new PRs or
+    // start a new round for a finished/posted PR; already-in-flight rounds keep advancing (D3).
+    if !intake && (before.is_none() || starting_new_round) {
+        return Ok(());
+    }
+    if before.is_none() || starting_new_round {
         after.engine = Some(crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string());
     }
     let changed = before.as_ref().is_none_or(|b| serde_json::to_value(b).ok() != serde_json::to_value(&after).ok());

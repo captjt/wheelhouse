@@ -1260,11 +1260,7 @@ impl Agents {
         });
         tokio::spawn(async move {
             while let Some(ran) = rx.recv().await {
-                use base64::Engine;
-                let report = json!({
-                    "run": id, "name": ran.name, "command": ran.command, "required": ran.required, "repo": ran.repo, "head": ran.head,
-                    "dirty": ran.dirty, "exit": ran.exit, "ms": ran.ms, "output": base64::engine::general_purpose::STANDARD.encode(&ran.output),
-                });
+                let report = check_report_payload(&ran);
                 let sent = match &pin {
                     Some(pin) => signed(&w, pin, "POST", "/agent/v1/checks", serde_json::to_vec(&report).unwrap_or_default(), Some(&token), std::time::Duration::from_secs(60))
                         .await
@@ -1288,6 +1284,22 @@ impl Agents {
         });
         (StatusCode::OK, Json(json!({ "run": run, "checks": names }))).into_response()
     }
+}
+
+/// JSON body sent to `POST /agent/v1/checks`, carrying `timeout_s` so the
+/// control plane pins the exact check definition digest (§26.7).
+pub(crate) fn check_report_payload(ran: &crate::checks::Ran) -> Value {
+    use base64::Engine;
+    json!({
+        "name": ran.name,
+        "command": ran.command,
+        "head": ran.head,
+        "dirty": ran.dirty,
+        "exit": ran.exit,
+        "ms": ran.ms,
+        "timeout_s": ran.timeout_s,
+        "output": base64::engine::general_purpose::STANDARD.encode(&ran.output),
+    })
 }
 
 /// `GET /agent/v1/checks/{run}`: how a run's checks went, so far.

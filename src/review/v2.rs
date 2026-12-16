@@ -988,13 +988,20 @@ fn push_note_v2(e: &Pr, rs: &[Reviewer], head: &str, v: &Vars) -> Option<String>
 // ---- Mid-round head moves, Refresh, and checker-only refresh ----
 
 /// Invalidate any still-open (`Proposed` or `Authorized`) review/reply effect for `e`.
+/// Propagates commit errors and refuses if the effect already moved to `Sending` or `Unknown`.
 fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Result<()> {
     let Some(eid_str) = e.review_effect.clone() else { return Ok(()) };
     let Ok(eid) = EffectId::parse(&eid_str) else { return Ok(()) };
     let at = core.clock.wall();
-    let should = effects::get(core.store.conn(), eid)?.is_some_and(|row| matches!(row.state, EffectState::Proposed | EffectState::Authorized));
-    if should {
-        let _ = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, eid, why, &at));
+    let Some(row) = effects::get(core.store.conn(), eid)? else { return Ok(()) };
+    match row.state {
+        EffectState::Proposed | EffectState::Authorized => {
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, eid, why, &at))?;
+        }
+        EffectState::Sending | EffectState::Unknown => {
+            bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it", e.round, eid.short(), row.state);
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -2022,11 +2029,13 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
                     }
                     None => (0, 0, None, None),
                 };
-                let preview_text = effects::payload_of(core.store.conn(), &eff.payload).ok().and_then(|p| match p {
-                    Payload::ReviewPost { review, .. } => Some(post::preview_text(&post::Rendered { payload: review, replies: Vec::new() })),
-                    _ => None,
-                });
-                let head = pr.round_head.clone();
+                let (preview_text, payload_head) = match effects::payload_of(core.store.conn(), &eff.payload).ok() {
+                    Some(Payload::ReviewPost { head, review, .. }) => {
+                        (Some(post::preview_text(&post::Rendered { payload: review, replies: Vec::new() })), Some(head.as_str().to_string()))
+                    }
+                    _ => (None, None),
+                };
+                let head = payload_head.or_else(|| pr.round_head.clone());
                 let by_who = match eff.basis.as_ref().map(|b| b.kind) {
                     Some(BasisKind::Approval) => "you",
                     Some(BasisKind::Rule) => "rule",
@@ -2412,29 +2421,37 @@ pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
     if e.state != "reviewing" {
         bail!("{} has no round in progress", e.short());
     }
-    // Check if an effect is already Confirmed, Sending, or Unknown.
-    if let Some(eid) = e.review_effect.as_deref().and_then(|s| EffectId::parse(s).ok()) {
-        let row = effects::get(shared.lock().store.conn(), eid)?;
-        if let Some(row) = row {
+    // Check and invalidate atomically under one hub lock so a Sending race
+    // cannot record DISMISSED while GitHub gets the review.
+    let already = {
+        let mut core = shared.lock();
+        if let Some(eid) = e.review_effect.as_deref().and_then(|s| EffectId::parse(s).ok())
+            && let Some(row) = effects::get(core.store.conn(), eid)?
+        {
             match row.state {
                 EffectState::Confirmed => {
                     let url = row.receipt.as_ref().and_then(|r| match r {
                         ProviderReceipt::Review { url, .. } => Some(url.clone()),
                         _ => None,
                     });
-                    effects::wake_publisher();
-                    return Ok(json!({ "already": true, "message": "already posted", "effect": eid.hex(), "round": e.round, "url": url }));
+                    Some(json!({ "already": true, "message": "already posted", "effect": eid.hex(), "round": e.round, "url": url }))
                 }
                 EffectState::Sending | EffectState::Unknown => {
                     bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it before dismissing", e.round, eid.short(), row.state);
                 }
                 EffectState::Proposed | EffectState::Authorized => {
-                    let mut core = shared.lock();
                     invalidate_open_effects(&mut core, &mut e, ReasonCode::StoodDown)?;
+                    None
                 }
-                _ => {}
+                _ => None,
             }
+        } else {
+            None
         }
+    };
+    if let Some(v) = already {
+        effects::wake_publisher();
+        return Ok(v);
     }
     close_runs(shared, &e, "round dismissed");
     let head = e.round_head.clone();

@@ -377,3 +377,33 @@ async fn r1_4_blind_reviewers_have_no_channel_through_images_artifacts_share_or_
     assert_eq!(st, StatusCode::FORBIDDEN, "blind direct hook must be refused: {v}");
     assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 }
+
+/// r1-nits (Nit 5): worker check reports send `timeout_s`, and `POST /agent/v1/checks`
+/// pins that exact `timeout_s` into the `check-report` definition digest.
+#[tokio::test]
+async fn r1_n5_worker_check_report_sends_timeout_s_and_pins_digest() {
+    let (shared, worker, key, docket) = setup_hub();
+    let (_run, tok) = spawn_with_token(&shared, worker, &key, &docket, RoleKind::Checker, "review:acme/api#61/r1/check", "checker", IsolationMode::Isolated);
+    let app = routes(shared.clone()).with_state(shared.clone());
+
+    let ran = crate::checks::Ran {
+        name: "lint".into(),
+        command: "cargo clippy".into(),
+        required: true,
+        head: HEAD_OID.into(),
+        dirty: false,
+        exit: Some(0),
+        ms: 321,
+        timeout_s: 95,
+        output: b"ok\n".to_vec(),
+    };
+    let payload = crate::worker::local::check_report_payload(&ran);
+    assert_eq!(payload["timeout_s"], json!(95), "worker payload must send timeout_s");
+
+    let (st, resp) = call(&app, &shared, worker, &key, "POST", "/agent/v1/checks", &tok, Some(payload)).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let core = shared.lock();
+    let entries = core.store.entries(&docket).unwrap();
+    let report = entries.iter().map(|e| e.entry().unwrap()).find(|e| e.kind == "observed" && e.data["what"] == "check-report").expect("check-report");
+    assert_eq!(report.data["digest"], crate::checks::def_digest("lint", "cargo clippy", 95).as_str(), "check-report digest must pin client timeout_s");
+}
