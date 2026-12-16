@@ -2478,10 +2478,7 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
 /// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
 /// legacy functions (`review::post::legacy_run`, `build::steps::legacy_open_pr`,
 /// `build::address::legacy_push`) may write to GitHub.
-///
-/// Stays `#[ignore]` until M4-D and M4-E rename those legacy functions; M4-Q un-ignores it.
 #[test]
-#[ignore = "un-ignored by M4-Q once M4-D and M4-E rename legacy_run, legacy_open_pr and legacy_push"]
 fn only_publisher_and_legacy_functions_write_to_github() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
