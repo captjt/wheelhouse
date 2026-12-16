@@ -1568,7 +1568,8 @@ async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
         .unwrap()
         .0
     };
-    let stale_view = set_effect_state(&shared, stale_pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 999, url: "https://github.com/acme/api/pull/999".into(), reused: false }));
+    let stale_view =
+        set_effect_state(&shared, stale_pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 999, url: "https://github.com/acme/api/pull/999".into(), reused: false }));
     befx::on_effect(&shared, &stale_view).await.unwrap();
     let mid = get(&shared.lock(), &d).unwrap().unwrap();
     assert_eq!(mid.state, "active", "stale non-current PrCreate must not flip Build to open");
@@ -1875,7 +1876,8 @@ async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
     let after = get(&shared.lock(), &d).unwrap().unwrap();
     let v2_pr_id = EffectId::parse(after.extra["v2_open_chain"]["pr_create"].as_str().unwrap()).unwrap();
     let v2_pr_row = cefx::get(shared.lock().store.conn(), v2_pr_id).unwrap().unwrap();
-    match cefx::payload_of(shared.lock().store.conn(), &v2_pr_row.payload).unwrap() {
+    let v2_pr_payload = cefx::payload_of(shared.lock().store.conn(), &v2_pr_row.payload).unwrap();
+    match v2_pr_payload {
         Payload::PrCreate { head, .. } => assert_eq!(head, tip2, "re-proposed pr_create must use fresh tip2"),
         other => panic!("expected PrCreate payload, got {other:?}"),
     }
@@ -2128,13 +2130,9 @@ async fn r1_nit3_embedded_checks_refuse_when_head_mismatches_checked_head() {
     .unwrap();
 
     let w_settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
-    let worker = crate::worker::Worker::open(
-        &dir.0.join("worker"),
-        w_settings,
-        std::sync::Arc::new(NoopObserve),
-        crate::worker::rex::RexAdapter::open(crate::worker::rex::RexSetting::Cli),
-    )
-    .unwrap();
+    let worker =
+        crate::worker::Worker::open(&dir.0.join("worker"), w_settings, std::sync::Arc::new(NoopObserve), crate::worker::rex::RexAdapter::open(crate::worker::rex::RexSetting::Cli))
+            .unwrap();
     let wid = worker.worker;
 
     let d = open_build_docket(&shared, "Build R1-Nit3");
@@ -2206,12 +2204,7 @@ async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
     let pr_view = set_effect_state(&shared, pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 42, url: "https://github.com/acme/api/pull/42".into(), reused: false }));
 
     // Simulate a crash when persisting build_tasks during on_effect.
-    shared
-        .lock()
-        .store
-        .conn()
-        .execute_batch("CREATE TRIGGER fail_build_tasks_update BEFORE UPDATE ON build_tasks BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;")
-        .unwrap();
+    shared.lock().store.conn().execute_batch("CREATE TRIGGER fail_build_tasks_update BEFORE UPDATE ON build_tasks BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;").unwrap();
     let first = befx::on_effect(&shared, &pr_view).await;
     assert!(first.is_err(), "simulated build_tasks save failure must fail on_effect");
 
@@ -2303,9 +2296,8 @@ async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
 fn r1_2_router_accepts_m4g_effect_and_lineage_routes_without_panic() {
     let (shared, _dir) = test_hub("r1-2");
     // Simulates M4-G mounting effects::routes() and lineages::routes() alongside server::router.
-    let _app = crate::server::router(shared.clone())
-        .merge(crate::control::effects::routes().with_state(shared.clone()))
-        .merge(crate::control::lineages::routes().with_state(shared));
+    let _app =
+        crate::server::router(shared.clone()).merge(crate::control::effects::routes().with_state(shared.clone())).merge(crate::control::lineages::routes().with_state(shared));
 
     // main.rs must not start a duplicate publisher loop (M4-G owns it).
     let main_src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();

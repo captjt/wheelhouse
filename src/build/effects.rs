@@ -1237,15 +1237,8 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                 }
             }
             if let Some(ref a) = att_clone {
-                let staged = s.sign(
-                    tx,
-                    &docket,
-                    "observed",
-                    &Who::Hub,
-                    Some(a.text.clone()),
-                    json!({ "what": "build-attention", "kind": a.kind, "effect": eff_hex }),
-                    Vec::new(),
-                )?;
+                let staged =
+                    s.sign(tx, &docket, "observed", &Who::Hub, Some(a.text.clone()), json!({ "what": "build-attention", "kind": a.kind, "effect": eff_hex }), Vec::new())?;
                 tx.append_staged(&staged)?;
             }
             Ok(())
@@ -1289,21 +1282,21 @@ pub(super) fn with_retry_git_env<R>(env: publisher::push::GitEnv, f: impl FnOnce
     out
 }
 
+fn retry_git_env(state_dir: &Path) -> publisher::push::GitEnv {
+    #[cfg(test)]
+    if let Some(env) = TEST_RETRY_GIT_ENV.with(|c| c.borrow().clone()) {
+        return env;
+    }
+    let mut e = publisher::GhCredential::new().git_env();
+    e.gh_config_dir = Some(publisher::push::gh_config_dir(state_dir));
+    e
+}
+
 /// Query the live remote tip of `repo`/`branch` through the publisher's hardened
 /// `ls-remote` path (`publisher::push::ls_remote_with`, V20, V21).
 fn ls_remote_lease(state_dir: &Path, repo: &str, branch: &str) -> Result<Option<GitOid>> {
     let clone_dir = publisher::push::bare_clone_path(state_dir, repo).map_err(|e| effects::refused(ErrorCode::InvalidSpec, e))?;
-    let env = {
-        #[cfg(test)]
-        let test_env = TEST_RETRY_GIT_ENV.with(|c| c.borrow().clone());
-        #[cfg(not(test))]
-        let test_env: Option<publisher::push::GitEnv> = None;
-        test_env.unwrap_or_else(|| {
-            let mut e = publisher::GhCredential::new().git_env();
-            e.gh_config_dir = Some(publisher::push::gh_config_dir(state_dir));
-            e
-        })
-    };
+    let env = retry_git_env(state_dir);
     let repo_s = repo.to_string();
     let branch_s = branch.to_string();
     let res = std::thread::spawn(move || -> std::result::Result<Option<GitOid>, String> {
@@ -1338,12 +1331,10 @@ impl RetryHandler for BuildRetryHandler {
                 let t = task.as_ref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("No Build task found for {}.", old.docket)))?;
                 let head_str = t.checked_head.as_deref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no checked head to push.", t.docket)))?;
                 let fresh_new = GitOid::parse(head_str).map_err(|e| effects::refused(ErrorCode::InvalidState, format!("Invalid checked head {head_str:?}: {e}")))?;
-                let rb = v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
+                let rb =
+                    v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
                 if !rb.refs.values().any(|oid| oid == &fresh_new) {
-                    return Err(effects::refused(
-                        ErrorCode::InvalidState,
-                        format!("{}'s verified bundle does not match checked head {}.", t.docket, short(head_str)),
-                    ));
+                    return Err(effects::refused(ErrorCode::InvalidState, format!("{}'s verified bundle does not match checked head {}.", t.docket, short(head_str))));
                 }
                 let state_dir: PathBuf = tx.conn().path().and_then(|p| Path::new(p).parent().map(Path::to_path_buf)).unwrap_or_else(crate::paths::state_dir);
                 let fresh_lease = ls_remote_lease(&state_dir, repo, branch)?;

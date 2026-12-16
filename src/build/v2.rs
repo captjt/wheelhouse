@@ -1168,11 +1168,7 @@ pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result
             if let Some(dir) = dir.filter(|d| d.join(".git").exists()) {
                 let actual_head = crate::review::rounds::git(&dir, &["rev-parse", "HEAD"]).await?;
                 if actual_head.trim() != head {
-                    bail!(
-                        "embedded workspace HEAD ({}) does not match checked_head ({}); refusing to run witnessed checks",
-                        short(actual_head.trim()),
-                        short(&head)
-                    );
+                    bail!("embedded workspace HEAD ({}) does not match checked_head ({}); refusing to run witnessed checks", short(actual_head.trim()), short(&head));
                 }
                 let target = crate::checks::Target { repo: t.repo.clone(), dir, base: t.base_head.clone(), specs: sp, path: cfg.path_dirs.clone() };
                 let run = crate::checks::spawn(shared, &t.docket, target, "build");
