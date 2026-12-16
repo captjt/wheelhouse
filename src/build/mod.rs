@@ -338,10 +338,35 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
         && db_rev > my_rev
     {
         if let Some(oc) = w.extra.get("v2_open_chain") {
-            t.extra.insert("v2_open_chain".into(), oc.clone());
+            let w_ver = oc.get("version").and_then(Value::as_u64).unwrap_or(0);
+            let my_ver = t.extra.get("v2_open_chain").and_then(|v| v.get("version")).and_then(Value::as_u64).unwrap_or(0);
+            if w_ver > my_ver {
+                t.extra.insert("v2_open_chain".into(), oc.clone());
+            }
         }
         if let Some(ac) = w.extra.get("v2_address_chain") {
-            t.extra.insert("v2_address_chain".into(), ac.clone());
+            let w_key = (ac.get("round").and_then(Value::as_i64).unwrap_or(0), ac.get("version").and_then(Value::as_u64).unwrap_or(0));
+            let my_key = t
+                .extra
+                .get("v2_address_chain")
+                .map(|v| (v.get("round").and_then(Value::as_i64).unwrap_or(0), v.get("version").and_then(Value::as_u64).unwrap_or(0)))
+                .unwrap_or((0, 0));
+            if w_key > my_key {
+                t.extra.insert("v2_address_chain".into(), ac.clone());
+            }
+        }
+        if let Some(ppr) = w.extra.get("v2_pending_push_retry")
+            && !t.extra.contains_key("v2_pending_push_retry")
+        {
+            // Preserve a concurrently queued push retry unless this step replaced that chain with a newer version.
+            let old_eff = ppr.get("old_effect").and_then(Value::as_str);
+            let still_matches = old_eff.is_some_and(|oe| {
+                t.extra.get("v2_open_chain").and_then(|c| c.get("push")).and_then(Value::as_str) == Some(oe)
+                    || t.extra.get("v2_address_chain").and_then(|c| c.get("push")).and_then(Value::as_str) == Some(oe)
+            });
+            if still_matches {
+                t.extra.insert("v2_pending_push_retry".into(), ppr.clone());
+            }
         }
     }
     t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));

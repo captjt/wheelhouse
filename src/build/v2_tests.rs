@@ -1129,7 +1129,15 @@ fn retry_of_comment_reply_updates_wh_effect_marker() {
             })
             .unwrap();
         core.store.conn().execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_transient' WHERE effect_id = ?1", [eid.hex()]).unwrap();
-        let mut t = Task { docket: d.clone(), key: d.clone(), repo: "acme/api".into(), state: "active".into(), phase: Some("pushing".into()), engine: Some("v2".into()), ..Default::default() };
+        let mut t = Task {
+            docket: d.clone(),
+            key: d.clone(),
+            repo: "acme/api".into(),
+            state: "active".into(),
+            phase: Some("pushing".into()),
+            engine: Some("v2".into()),
+            ..Default::default()
+        };
         t.extra.insert(
             "v2_address_chain".into(),
             json!({
@@ -2523,7 +2531,10 @@ async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
             "reviews": [], "comments": [], "rerequest": [], "checks": [], "base_state": null }
     }));
     t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
-    t.extra.insert("v2_replies_text".into(), json!(serde_json::to_string(&json!({ "replies": [{ "comment_id": 101, "body": "Fixed in fix.txt." }], "answers": [], "rerequest": [], "summary": "x" })).unwrap()));
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(serde_json::to_string(&json!({ "replies": [{ "comment_id": 101, "body": "Fixed in fix.txt." }], "answers": [], "rerequest": [], "summary": "x" })).unwrap()),
+    );
     {
         let mut core = shared.lock();
         put_blob(&mut core, &rb_bytes);
@@ -2624,15 +2635,18 @@ async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_atten
     t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
     t.extra.insert(
         "v2_replies_text".into(),
-        json!(serde_json::to_string(&json!({
-            "replies": [
-                { "comment_id": 101, "body": "Fixed first." },
-                { "comment_id": 102, "body": "Fixed second." }
-            ],
-            "answers": [],
-            "rerequest": [],
-            "summary": "x"
-        })).unwrap()),
+        json!(
+            serde_json::to_string(&json!({
+                "replies": [
+                    { "comment_id": 101, "body": "Fixed first." },
+                    { "comment_id": 102, "body": "Fixed second." }
+                ],
+                "answers": [],
+                "rerequest": [],
+                "summary": "x"
+            }))
+            .unwrap()
+        ),
     );
     {
         let mut core = shared.lock();
@@ -2720,4 +2734,81 @@ async fn r2_8_discard_stops_on_invalidation_error_and_pages_all_effects() {
     let core = shared.lock();
     let still_open = extra_ids.iter().filter(|id| matches!(cefx::get(core.store.conn(), **id).unwrap().unwrap().state, EffectState::Proposed | EffectState::Authorized)).count();
     assert_eq!(still_open, 0, "discard must page through all effects and invalidate every one past 200");
+}
+
+/// r2-nit2: `build::save` compares chain versions so a newer chain proposed by
+/// a Build step (v3) is never overwritten by an older retry's chain (v2) when
+/// `db_rev > my_rev`.
+#[test]
+fn r2_nit2_save_keeps_newer_step_chain_over_older_retry() {
+    let (shared, _dir) = test_hub("r2-nit2");
+    let d = open_build_docket(&shared, "Build R2-Nit2");
+    let mut t = Task {
+        docket: d.clone(),
+        key: d.clone(),
+        repo: "acme/api".into(),
+        state: "active".into(),
+        phase: Some("open_gate".into()),
+        engine: Some("v2".into()),
+        ..Default::default()
+    };
+    t.extra.insert("v2_open_chain".into(), json!({ "version": 1, "head": "a", "branch": "b", "push": EffectId(cs::new_id()).hex() }));
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    // Step takes a snapshot at rev 1, then proposes a brand-new v3 open chain.
+    let mut step_snap = get(&shared.lock(), &d).unwrap().unwrap();
+    let v3_push = EffectId(cs::new_id());
+    step_snap.extra.insert("v2_open_chain".into(), json!({ "version": 3, "head": "c", "branch": "b", "push": v3_push.hex() }));
+
+    // Meanwhile, an older retry wrote v2 to the DB (bumping db_rev to 2 > step_snap's my_rev 1).
+    let mut db_retry = get(&shared.lock(), &d).unwrap().unwrap();
+    let v2_push = EffectId(cs::new_id());
+    db_retry.extra.insert("v2_open_chain".into(), json!({ "version": 2, "head": "b", "branch": "b", "push": v2_push.hex() }));
+    save(&mut shared.lock(), &mut db_retry).unwrap();
+
+    // Step saves its newer v3 chain: save must keep v3, NOT overwrite it with DB's older v2!
+    save(&mut shared.lock(), &mut step_snap).unwrap();
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.extra["v2_open_chain"]["version"], 3, "newer v3 chain must not be overwritten by older v2 retry");
+    assert_eq!(after.extra["v2_open_chain"]["push"].as_str(), Some(v3_push.hex().as_str()));
+}
+
+/// r2-nit3: `step_planning` checks exact `PLAN_READY` BEFORE recording `v2_plan_ver`,
+/// and raises an attention item on a near-miss marker like `PLAN_READY: done` so it
+/// does not stall silently.
+#[tokio::test]
+async fn r2_nit3_plan_near_miss_marker_raises_attention_without_advancing_plan_ver() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, _dir) = test_hub("r2-nit3");
+    let repo = TestRepo::new("r2-nit3");
+    let git_base = repo._dir.0.join("git");
+    let _env = crate::settings::EnvGuard::set(&[("WH_GIT_BASE", Some(&git_base))]);
+    let cfg = test_cfg(&repo.clone);
+    let _wid = enroll_worker(&shared, "hub", "embedded", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build R2-Nit3");
+    let mut t = make_task(&d, &repo.base);
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    v2::start(&shared, &cfg, &mut t).await.unwrap();
+    let run_id = RunId::parse(t.extra["v2_builder_run"].as_str().unwrap()).unwrap();
+    let plan_md = "## Intent\nRetry.\n\n## Acceptance\n- [ ] Works\n\n## Approach\nLoop.\n\n## Out of scope\n- None\n";
+    let digest = Digest::of(plan_md.as_bytes());
+    let files_json = serde_json::to_string(&vec![json!({ "path": ".tmp/plan.md", "digest": digest.as_str(), "bytes": plan_md.len() })]).unwrap();
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        put_blob(&mut core, plan_md.as_bytes());
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'plan', 1, 'PLAN_READY: done', ?2, NULL, 'admitted', ?3)",
+                params![run_id.hex(), files_json, at],
+            )
+            .unwrap();
+    }
+    let att = v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert!(att.as_ref().is_some_and(|a| a.kind == "plan-marker"), "near-miss marker must raise plan-marker attention, got {att:?}");
+    assert_eq!(t.extra.get("v2_plan_ver").and_then(Value::as_u64).unwrap_or(0), 0, "near-miss marker must not advance v2_plan_ver");
+    assert_eq!(t.phase(), "planning");
 }

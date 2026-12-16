@@ -865,10 +865,10 @@ async fn step_planning(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Op
     if let Some(pr) = plan_res
         && pr.version > extra_u32(t, "v2_plan_ver")
     {
-        set_extra_u32(t, "v2_plan_ver", pr.version);
         if pr.marker.trim() != "PLAN_READY" {
-            return Ok(None);
+            return Ok(att("plan-marker", format!("Builder wrote {:?} to .tmp/status.txt; expected exact PLAN_READY.", pr.marker.trim())));
         }
+        set_extra_u32(t, "v2_plan_ver", pr.version);
         let sig = result_sig(&pr);
         if t.extra.get("v2_stale_plan_sig").and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(None);

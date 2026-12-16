@@ -1460,9 +1460,8 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
     }
 
     // Stateless `git ls-remote` outside any lock and without touching the publisher's bare clone.
-    let fresh_lease = publisher::push::ls_remote_stateless_with(&req.repo, &req.branch, env)
-        .await
-        .map_err(|e| anyhow!("could not read remote tip of {} {}: {e}", req.repo, req.branch))?;
+    let fresh_lease =
+        publisher::push::ls_remote_stateless_with(&req.repo, &req.branch, env).await.map_err(|e| anyhow!("could not read remote tip of {} {}: {e}", req.repo, req.branch))?;
 
     let push_payload =
         Payload::Push { repo: req.repo.clone(), branch: req.branch.clone(), new: fresh_new.clone(), bundle: rb.digest.clone(), lease: fresh_lease, rewrite: req.rewrite };
@@ -1706,7 +1705,8 @@ impl RetryHandler for BuildRetryHandler {
         if let Payload::Push { repo, branch, rewrite, .. } = &old_payload {
             let head_str = t.checked_head.as_deref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no checked head to push.", t.docket)))?;
             let fresh_new = GitOid::parse(head_str).map_err(|e| effects::refused(ErrorCode::InvalidState, format!("Invalid checked head {head_str:?}: {e}")))?;
-            let rb = v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
+            let rb =
+                v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
             if !rb.refs.values().any(|oid| oid == &fresh_new) {
                 return Err(effects::refused(ErrorCode::InvalidState, format!("{}'s verified bundle does not match checked head {}.", t.docket, short(head_str))));
             }
