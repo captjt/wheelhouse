@@ -2233,9 +2233,28 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
             };
 
             let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
-            if tty && !yes {
+            if let Some(ref al) = accept_loss_obj {
+                let run_info = al["lost_attempt"]["run"].as_str().and_then(fetch_run_object);
+                if !tty && !yes {
+                    let who = lost_attempt_desc(&al["lost_attempt"], &cur.body, run_info.as_ref());
+                    let msg = format!("Moving {lineage} with --accept-loss (loses {who}) requires --yes without a terminal.");
+                    if json_out {
+                        println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                    }
+                    return Err(exit(2, (!json_out).then_some(msg)));
+                }
+                if tty && !yes {
+                    eprint!("{}", lineage_preview_text(&lineage, &prev.body));
+                    eprint!("{}", lineage_move_prompt(&lineage, Some(al), &cur.body, run_info.as_ref()));
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                        return Err(exit(1, Some("left as it is".into())));
+                    }
+                }
+            } else if tty && !yes {
                 eprint!("{}", lineage_preview_text(&lineage, &prev.body));
-                eprint!("Move {lineage}? [y/N] ");
+                eprint!("{}", lineage_move_prompt(&lineage, None, &cur.body, None));
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes") {
@@ -2291,10 +2310,24 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
                 None => (!cur.body["last_writer"].is_null()).then(|| cur.body["last_writer"].clone()),
             };
             let branch = (!from_branch.trim().is_empty()).then(|| from_branch.trim().to_string());
+            let shown_branch = branch.clone().unwrap_or_else(|| format!("wh/{}", cur.body["docket"].as_str().unwrap_or("?")));
+            let run_info = lost.as_ref().and_then(|l| l["run"].as_str()).and_then(fetch_run_object);
             let tty = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !json_out;
+            if !tty && !yes {
+                let msg = match lost.as_ref() {
+                    Some(l) => {
+                        let who = lost_attempt_desc(l, &cur.body, run_info.as_ref());
+                        format!("Restoring {lineage} from branch {shown_branch} (loses {who}) requires --yes without a terminal.")
+                    }
+                    None => format!("Restoring {lineage} from branch {shown_branch} requires --yes without a terminal."),
+                };
+                if json_out {
+                    println!("{}", json!({ "error": { "code": "invalid_spec", "message": msg, "retry": "never", "correlation": "local" } }));
+                }
+                return Err(exit(2, (!json_out).then_some(msg)));
+            }
             if tty && !yes {
-                let shown_branch = branch.clone().unwrap_or_else(|| format!("wh/{}", cur.body["docket"].as_str().unwrap_or("?")));
-                eprint!("Restore {lineage} from branch {shown_branch}? [y/N] ");
+                eprint!("{}", lineage_restore_prompt(&lineage, &shown_branch, lost.as_ref(), &cur.body, run_info.as_ref()));
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes") {
@@ -2343,6 +2376,57 @@ fn short_attempt(a: &Value) -> String {
     let run = a["run"].as_str().unwrap_or("?");
     let n = a["n"].as_u64().unwrap_or(0);
     format!("{}.{n}", run.get(..8).unwrap_or(run))
+}
+
+fn fetch_run_object(run_id: &str) -> Option<Value> {
+    let (status, bytes) = client::call("GET", &format!("/api/v1/runs/{}", seg(run_id)), None, Duration::from_secs(5)).ok()?;
+    (status == 200).then(|| serde_json::from_slice(&bytes).ok())?
+}
+
+/// Describe a lost attempt and whose it was (alias, role, worker/docket) for
+/// `wh lineage move --accept-loss` and `wh lineage restore` prompts (r1-N4).
+pub fn lost_attempt_desc(lost: &Value, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    let short = short_attempt(lost);
+    let n = lost["n"].as_u64();
+    let run = run_obj.and_then(|v| v.get("run").or(Some(v)));
+    let attempt_row = run.and_then(|r| r["attempts"].as_array()).and_then(|arr| arr.iter().find(|a| a["attempt"]["n"].as_u64() == n));
+    let alias = attempt_row
+        .and_then(|a| a["alias"].as_str())
+        .map(str::to_string)
+        .or_else(|| run.and_then(|r| r["alias"].as_str()).map(|al| n.map_or_else(|| al.to_string(), |n| format!("{al}.{n}"))));
+    let role = run.and_then(|r| r["role"]["label"].as_str().or_else(|| r["role"]["kind"].as_str())).map(str::trim).filter(|s| !s.is_empty());
+    let worker = attempt_row.and_then(|a| a["worker_label"].as_str()).or_else(|| lineage_view["label"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let docket = run.and_then(|r| r["docket"].as_str()).or_else(|| lineage_view["docket"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+
+    let mut owner_parts: Vec<String> = Vec::new();
+    if let Some(al) = alias {
+        owner_parts.push(al);
+    } else if let Some(d) = docket {
+        owner_parts.push(d.to_string());
+    }
+    match (role, worker) {
+        (Some(r), Some(w)) => owner_parts.push(format!("{r} on {w}")),
+        (Some(r), None) => owner_parts.push(r.to_string()),
+        (None, Some(w)) => owner_parts.push(format!("on {w}")),
+        (None, None) => {}
+    }
+    if owner_parts.is_empty() { format!("attempt {short}") } else { format!("attempt {short} ({})", owner_parts.join(", ")) }
+}
+
+/// Interactive confirmation prompt for `wh lineage move` (r1-N4).
+pub fn lineage_move_prompt(lineage: &str, accept_loss: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    match accept_loss.filter(|al| al["lost_attempt"].is_object()) {
+        Some(al) => format!("Move {lineage} and lose {}'s uncheckpointed work? [y/N] ", lost_attempt_desc(&al["lost_attempt"], lineage_view, run_obj)),
+        None => format!("Move {lineage}? [y/N] "),
+    }
+}
+
+/// Interactive confirmation prompt for `wh lineage restore` (r1-N4).
+pub fn lineage_restore_prompt(lineage: &str, branch: &str, lost: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
+    match lost {
+        Some(l) => format!("Restore {lineage} from branch {branch} and lose {}'s unpushed work? [y/N] ", lost_attempt_desc(l, lineage_view, run_obj)),
+        None => format!("Restore {lineage} from branch {branch}? [y/N] "),
+    }
 }
 
 fn short_digest(s: &str) -> &str {
@@ -2712,5 +2796,35 @@ mod tests {
         assert_eq!(parse_attempt_ref("6f8a0c2e000000000000000000000000.2"), Some(json!({ "run": "6f8a0c2e000000000000000000000000", "n": 2 })));
         assert_eq!(parse_attempt_ref("6f8a0c2e000000000000000000000000.0"), None);
         assert_eq!(parse_attempt_ref("not-an-id.1"), None);
+    }
+
+    /// Review r1-N4: `wh lineage move --accept-loss` and `wh lineage restore`
+    /// prompts name both the lost attempt and whose it was (alias, role, worker).
+    #[test]
+    fn r1_n4_lineage_loss_prompts_name_attempt_and_owner() {
+        let lost = json!({ "run": "6f8a0c2e000000000000000000000000", "n": 2 });
+        let lineage_view = json!({ "lineage": "build:D-40", "docket": "D-40", "label": "mbp" });
+        let run_obj = json!({
+            "run": {
+                "alias": "D-40/r3",
+                "docket": "D-40",
+                "role": { "kind": "builder", "label": "Build builder" },
+                "attempts": [{
+                    "attempt": { "run": "6f8a0c2e000000000000000000000000", "n": 2 },
+                    "alias": "D-40/r3.2",
+                    "worker_label": "mbp"
+                }]
+            }
+        });
+        let al = json!({ "lost_attempt": lost });
+        let mp = lineage_move_prompt("build:D-40", Some(&al), &lineage_view, Some(&run_obj));
+        assert!(mp.contains("6f8a0c2e.2") && mp.contains("D-40/r3.2") && mp.contains("Build builder") && mp.contains("mbp"), "{mp}");
+
+        let rp = lineage_restore_prompt("build:D-40", "wh/D-40", Some(&lost), &lineage_view, Some(&run_obj));
+        assert!(rp.contains("wh/D-40") && rp.contains("6f8a0c2e.2") && rp.contains("D-40/r3.2") && rp.contains("Build builder") && rp.contains("mbp"), "{rp}");
+
+        // Fallback when run lookup is unavailable still names attempt, docket, and worker.
+        let rp_fallback = lineage_restore_prompt("build:D-40", "wh/D-40", Some(&lost), &lineage_view, None);
+        assert!(rp_fallback.contains("6f8a0c2e.2") && rp_fallback.contains("D-40") && rp_fallback.contains("mbp"), "{rp_fallback}");
     }
 }

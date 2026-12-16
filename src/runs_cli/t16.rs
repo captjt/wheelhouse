@@ -526,14 +526,22 @@ async fn m4_lineages_cli_show_preview_move_accept_loss_and_restore() {
     // `wh lineage move` on loss lineage without `--accept-loss` -> exit 2 `invalid_state`.
     let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--reason", "move anyway", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "{v}");
-    // With `--accept-loss` -> succeeds (moving, gen 2).
+    // r1-N4: `--accept-loss` without a tty requires `--yes` (refused exit 2).
     let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--accept-loss", "--reason", "accept lost attempt", "--json"]).await;
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_spec")), "non-tty --accept-loss without --yes must fail: {v}");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("--yes"), "error must mention --yes: {v}");
+    // With `--accept-loss --yes` -> succeeds (moving, gen 2).
+    let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--accept-loss", "--yes", "--reason", "accept lost attempt", "--json"]).await;
     assert_eq!((code, v["state"].as_str(), v["generation"].as_u64()), (0, Some("moving"), Some(2)), "{v}");
 
-    // `wh lineage restore --from-branch` (default branch `wh/D-1`) restores from bare origin -> moving, gen 3!
+    // r1-N4: `wh lineage restore --from-branch` without a tty requires `--yes` (refused exit 2).
     let (code, v) = wh(&s, &["lineage", "restore", "build:D-1-branch", "--from-branch", "--reason", "dead mac", "--json"]).await;
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_spec")), "non-tty restore without --yes must fail: {v}");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("--yes"), "error must mention --yes: {v}");
+    // With `--yes` (default branch `wh/D-1`) restores from bare origin -> moving, gen 3!
+    let (code, v) = wh(&s, &["lineage", "restore", "build:D-1-branch", "--from-branch", "--yes", "--reason", "dead mac", "--json"]).await;
     assert_eq!((code, v["state"].as_str(), v["generation"].as_u64(), v["checkpoint"]["tip"].as_str()), (0, Some("moving"), Some(3), Some(branch_tip.as_str())), "{v}");
     // Restoring a non-parked lineage is refused (exit 2 `invalid_state`).
-    let (code, v) = wh(&s, &["lineage", "restore", "build:D-1-branch", "--from-branch", "wh/D-1", "--reason", "again", "--json"]).await;
+    let (code, v) = wh(&s, &["lineage", "restore", "build:D-1-branch", "--from-branch", "wh/D-1", "--yes", "--reason", "again", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "{v}");
 }
