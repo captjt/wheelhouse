@@ -1318,7 +1318,10 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                     follow_head(shared, &key).await?;
                     return Ok(None);
                 }
-                Head::Settling if p.ready => return Ok(None),
+                Head::Settling if p.ready => {
+                    let err_att = effect_attention(&shared.lock(), &e)?;
+                    return Ok(err_att);
+                }
                 _ => {}
             }
             send_deltas(shared, &key).await?;
@@ -1363,7 +1366,10 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                         follow_head(shared, &key).await?;
                         return Ok(None);
                     }
-                    Head::Settling => return Ok(None),
+                    Head::Settling => {
+                        let err_att = effect_attention(&shared.lock(), &e)?;
+                        return Ok(err_att);
+                    }
                     Head::Same => {}
                 }
                 if first {
@@ -2277,23 +2283,29 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
     }
 }
 
+fn is_current_reply(core: &Core, key: &str, eff_round: i64, eff_id: EffectId) -> Result<bool> {
+    Ok(super::get(core, key)?.is_some_and(|pr| {
+        if pr.round != eff_round {
+            return false;
+        }
+        let parent = current_review_effect(core.store.conn(), &pr).ok().flatten().map(|r| r.effect_id);
+        current_reply_effects(core.store.conn(), &pr, parent).ok().is_some_and(|rs| rs.iter().any(|r| r.effect_id == eff_id))
+    }))
+}
+
 fn on_comment_reply(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) -> Result<()> {
     match eff.state {
         EffectState::Failed => {
-            let detail = eff.detail.as_deref().unwrap_or("unknown error");
-            let text = format!("GitHub refused a review reply: {detail}");
             let mut core = shared.lock();
-            set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });
+            if is_current_reply(&core, key, eff_round, eff.effect)? {
+                let detail = eff.detail.as_deref().unwrap_or("unknown error");
+                let text = format!("GitHub refused a review reply: {detail}");
+                set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });
+            }
         }
         EffectState::Invalidated => {
             let mut core = shared.lock();
-            let is_current = super::get(&core, key)?.is_some_and(|pr| {
-                if pr.round != eff_round {
-                    return false;
-                }
-                let parent = current_review_effect(core.store.conn(), &pr).ok().flatten().map(|r| r.effect_id);
-                current_reply_effects(core.store.conn(), &pr, parent).ok().is_some_and(|rs| rs.iter().any(|r| r.effect_id == eff.effect))
-            });
+            let is_current = is_current_reply(&core, key, eff_round, eff.effect)?;
             let skip = matches!(eff.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown | ReasonCode::ParentFailed));
             let parent_stood_down = eff
                 .parent

@@ -2606,6 +2606,92 @@ async fn r3_3_v22_intake_checked_under_hub_lock_when_inserting_new_round() {
     assert!(crate::review::get(&h.shared.lock(), "acme/api#88").unwrap().is_none(), "watch::apply must check role::intake under hub lock, not reuse pre-scan intake");
 }
 
+/// r3-nits (Nit 2): a late `Failed` hook for a stale/superseded reply must not
+/// raise owner attention.
+#[tokio::test]
+async fn r3_n2_stale_failed_reply_hook_does_not_raise_attention() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r3-n2-reply", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let rev = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rev.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422 stale', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![r1.hex()],
+            )
+            .unwrap();
+    }
+    // Retry r1 -> r2 supersedes r1.
+    let _retry_guard = effects::scoped_retry_handler("review", Arc::new(ReviewRetryHandler)).await;
+    let r1_rev = effects::get(h.shared.lock().store.conn(), r1).unwrap().unwrap().revision;
+    let cmd = effects::EffectCommand {
+        command_id: CommandId(cs::new_id()),
+        action: "retry".into(),
+        expected_revision: r1_rev,
+        resolve_as: None,
+        receipt: None,
+        reason: None,
+        block: None,
+    };
+    let _r2 = effects::apply_owner_command(&h.shared, r1, &cmd).unwrap().proposed.unwrap();
+    h.shared.lock().review.attention.remove(key);
+
+    // Now drive `on_effect` for the superseded Failed r1: it must NOT raise attention.
+    let stale_view = crate::control::views::effect_view(h.shared.lock().store.conn(), r1).unwrap().unwrap();
+    on_effect(&h.shared, &stale_view).await.unwrap();
+    assert!(h.shared.lock().review.attention.get(key).is_none(), "stale Failed reply hook must not raise attention: {:?}", h.shared.lock().review.attention.get(key));
+}
+
+/// r3-nits (Nit 3): while the head is settling (`Head::Settling`), `step_reviewing`
+/// must keep any ledger-derived effect-failure attention instead of returning `None`
+/// and letting `attend` clear it.
+#[tokio::test]
+async fn r3_n3_effect_failure_attention_preserved_while_head_settling() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r3-n3-settle-att", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let rev = EffectId::parse(p["effect"].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422 line not in diff', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rev.hex()],
+            )
+            .unwrap();
+    }
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), rev).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+    assert!(h.shared.lock().review.attention.get(key).is_some_and(|a| a.text.contains("GitHub refused")));
+
+    // Move e.head via saw_head to enter the settle window (`Head::Settling`).
+    let head2 = "4444444444444444444444444444444444444444";
+    rounds::saw_head(&h.shared, key, head2).unwrap();
+    h.shared.lock().store.meta_set("review.paused", "0").unwrap();
+    let cfg = crate::review::config(&h.shared).unwrap();
+    watch::advance(&h.shared, &cfg).await;
+    let after = h.shared.lock().review.attention.get(key).cloned();
+    assert!(after.as_ref().is_some_and(|a| a.text.contains("GitHub refused")), "effect failure attention must stay during settle window: {after:?}");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

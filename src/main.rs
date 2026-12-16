@@ -1276,12 +1276,11 @@ fn enc(s: &str) -> String {
 
 /// Register controller effect hooks and retry handlers at boot (docs/fleet-v2.md §25.8, M4r1-S12).
 /// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
-/// finds every registered controller. M4-D (`review`) and M4-E (`build::register_hooks()`)
-/// plug in here once merged.
+/// finds every registered controller. Review registers here; M4-E (`build::register_hooks()`)
+/// plugs in here once merged.
 fn register_effect_hooks() {
-    // M4-D (Review) and M4-E (Build) register their effect hooks and retry handlers here
-    // once merged (for example, `build::register_hooks()` and Review's registration).
     review::register_hooks();
+    // M4-E (Build) registers `build::register_hooks()` here once merged.
 }
 
 /// Start the supervised publisher without delaying `server::serve` binding the
