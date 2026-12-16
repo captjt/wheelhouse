@@ -2656,7 +2656,8 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
-    if let Some(msg) = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch) {
+    let v22 = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch);
+    if let Some(msg) = v22 {
         return Err(fail(StatusCode::CONFLICT, msg));
     }
     if (change.review_enabled == Some(true) || change.build_paused == Some(false))
