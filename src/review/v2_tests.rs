@@ -118,7 +118,7 @@ impl ReviewHarness {
         std::fs::write(author.join("auth/login.rs"), "pub fn login() {}\n").unwrap();
         git_sync(&author, &["add", "."]);
         git_sync(&author, &["commit", "--quiet", "-m", "chore: init"]);
-        git_sync(&author, &["push", "--quiet", "origin", "HEAD:main"]);
+        git_sync(&origin, &["fetch", "--quiet", author.to_str().unwrap(), "+HEAD:refs/heads/main"]);
         let base_sha = git_sync(&author, &["rev-parse", "HEAD"]);
 
         git_sync(&author, &["checkout", "--quiet", "-b", "retries"]);
@@ -128,7 +128,7 @@ impl ReviewHarness {
         }
         std::fs::write(author.join("src/app.rs"), body).unwrap();
         git_sync(&author, &["commit", "--quiet", "-am", "feat: backoff"]);
-        git_sync(&author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        git_sync(&origin, &["fetch", "--quiet", author.to_str().unwrap(), "+HEAD:refs/pull/61/head"]);
         let head1 = git_sync(&author, &["rev-parse", "HEAD"]);
 
         git_sync(&root, &["clone", "--quiet", origin.to_str().unwrap(), checkout.to_str().unwrap()]);
@@ -342,24 +342,26 @@ esac
     }
 
     fn push_pr_commit(&self, file: &str, content: &str, msg: &str) -> String {
+        let origin = self.root.join("origin/acme/api.git");
         std::fs::write(self.author.join(file), content).unwrap();
         git_sync(&self.author, &["add", file]);
         git_sync(&self.author, &["commit", "--quiet", "-m", msg]);
-        git_sync(&self.author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        git_sync(&origin, &["fetch", "--quiet", self.author.to_str().unwrap(), "+HEAD:refs/pull/61/head"]);
         let sha = git_sync(&self.author, &["rev-parse", "HEAD"]);
         self.set_fake_head(&sha);
         sha
     }
 
     fn push_base_merge(&self) -> String {
+        let origin = self.root.join("origin/acme/api.git");
         git_sync(&self.author, &["checkout", "--quiet", "main"]);
         std::fs::write(self.author.join("README.md"), "# Updated main\n").unwrap();
         git_sync(&self.author, &["add", "README.md"]);
         git_sync(&self.author, &["commit", "--quiet", "-m", "docs: readme"]);
-        git_sync(&self.author, &["push", "--quiet", "origin", "HEAD:main"]);
+        git_sync(&origin, &["fetch", "--quiet", self.author.to_str().unwrap(), "+HEAD:refs/heads/main"]);
         git_sync(&self.author, &["checkout", "--quiet", "retries"]);
         git_sync(&self.author, &["merge", "--quiet", "--no-edit", "main"]);
-        git_sync(&self.author, &["push", "--quiet", "--force", "origin", "HEAD:refs/pull/61/head"]);
+        git_sync(&origin, &["fetch", "--quiet", self.author.to_str().unwrap(), "+HEAD:refs/pull/61/head"]);
         let sha = git_sync(&self.author, &["rev-parse", "HEAD"]);
         self.set_fake_head(&sha);
         sha
