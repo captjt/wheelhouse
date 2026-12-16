@@ -398,6 +398,37 @@ fn split_op_key_version(op_key: &str) -> Option<(&str, u32)> {
     Some((base, ver))
 }
 
+type EffectAttentionRow = (String, String, String, String, String, String, u32, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String);
+
+fn effect_attention_rows(c: &rusqlite::Connection, states: &[std::sync::Arc<DocketState>]) -> rusqlite::Result<Vec<EffectAttentionRow>> {
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EffectAttentionRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?))
+    };
+    let mut rows: Vec<EffectAttentionRow> = {
+        let mut st = c.prepare(
+            "SELECT effect_id, op_key, kind, docket, target, state, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at, created_at
+             FROM exec_effects
+             WHERE state IN ('proposed', 'sending', 'unknown')",
+        )?;
+        st.query_map([], map_row)?.filter_map(Result::ok).collect()
+    };
+    // Bound `failed` and `invalidated` reads to open dockets via `exec_effects_docket`
+    // so closed-docket history is never scanned under the hub lock (r2-N1).
+    let open_dockets: Vec<&str> = states.iter().filter(|s| s.is_open()).map(|s| s.id.as_str()).collect();
+    if !open_dockets.is_empty() {
+        let mut st = c.prepare(
+            "SELECT effect_id, op_key, kind, docket, target, state, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at, created_at
+             FROM exec_effects
+             WHERE docket = ?1 AND state IN ('failed', 'invalidated')",
+        )?;
+        for docket in open_dockets {
+            rows.extend(st.query_map([docket], map_row)?.filter_map(Result::ok));
+        }
+    }
+    rows.sort_by(|a, b| a.13.cmp(&b.13).then_with(|| a.0.cmp(&b.0)));
+    Ok(rows)
+}
+
 const EFFECT_VERSION_SQL: &str = "SELECT op_key FROM exec_effects WHERE op_key >= ?1 AND op_key < ?2";
 
 fn max_versions_for_bases<'a>(c: &rusqlite::Connection, bases: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, u32> {
@@ -464,20 +495,8 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
         }
     }
 
-    type Row = (String, String, String, String, String, String, u32, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String);
-    let rows: Vec<Row> = match c.prepare(
-        "SELECT effect_id, op_key, kind, docket, target, state, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at
-         FROM exec_effects
-         WHERE state IN ('proposed', 'sending', 'unknown', 'failed', 'invalidated')
-         ORDER BY created_at, effect_id",
-    ) {
-        Ok(mut st) => st
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))
-            })
-            .ok()
-            .map(|iter| iter.filter_map(Result::ok).collect())
-            .unwrap_or_default(),
+    let rows = match effect_attention_rows(c, states) {
+        Ok(r) => r,
         Err(e) => {
             say!("effects: attention items can't be read: {e:#}");
             return out;
@@ -496,7 +515,7 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
 
     let proposed_ids: std::collections::HashSet<&str> = rows.iter().filter(|r| r.5 == "proposed").map(|r| r.0.as_str()).collect();
 
-    for (id, op_key, kind_s, docket, target, state_s, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at) in &rows {
+    for (id, op_key, kind_s, docket, target, state_s, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at, _created_at) in &rows {
         let Ok(kind) = crate::control::store::parse::<EffectKind>(kind_s) else { continue };
         let Ok(state) = crate::control::store::parse::<EffectState>(state_s) else { continue };
         let st_opt = states.iter().find(|s| s.id == *docket);
@@ -1281,5 +1300,39 @@ mod tests {
         let items = attention(&core, &states);
         assert!(!items.iter().any(|i| i["op_key"] == "build:D-1:push:v1"), "superseded failed row suppressed");
         assert!(items.iter().any(|i| i["op_key"] == "build:D-1:pr:v1"), "non-superseded failed row surfaces despite nested :v1:sub:v2");
+    }
+
+    /// Review r2-N1: `effect_attention`'s outer query must not read historical
+    /// `failed` and `invalidated` rows from closed dockets on every state read,
+    /// while still reading active (`proposed`/`sending`/`unknown`) rows and
+    /// open-docket `failed`/`invalidated` rows.
+    #[test]
+    fn r2_n1_effect_attention_skips_failed_and_invalidated_on_closed_dockets() {
+        let mut core = crate::hub::test_core();
+        let d_open = core.open(&crate::hub::Who::Owner, "Open docket", json!({})).unwrap();
+        let d_closed = core.open(&crate::hub::Who::Owner, "Closed docket", json!({})).unwrap();
+        core.append(&d_closed, "set", &crate::hub::Who::Owner, None, json!({ "status": "done" })).unwrap();
+        assert!(!core.store.state(&d_closed).unwrap().unwrap().is_open());
+
+        let seed = |core: &mut Core, id: &str, op_key: &str, docket: &str, state: &str, reason: Option<&str>| {
+            let payload_d = crate::execution::ids::Digest::of(op_key.as_bytes());
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, reason, revision, created_at, updated_at)
+                     VALUES (?1, ?2, 'build', 'issue_comment', ?3, 'acme/api', 'acme/api#1', ?4, ?5, 1, ?6, 1, '2026-12-16T10:00:00.000Z', '2026-12-16T10:00:00.000Z')",
+                    rusqlite::params![id, op_key, docket, payload_d.as_str(), state, reason],
+                )
+                .unwrap();
+        };
+        seed(&mut core, "a0000000000000000000000000000001", "build:D-1:open:v1", &d_open, "failed", Some("provider_refused"));
+        seed(&mut core, "a0000000000000000000000000000002", "build:D-2:oldfail:v1", &d_closed, "failed", Some("provider_refused"));
+        seed(&mut core, "a0000000000000000000000000000003", "build:D-2:oldinv:v1", &d_closed, "invalidated", Some("branch_moved"));
+        seed(&mut core, "a0000000000000000000000000000004", "build:D-2:unk:v1", &d_closed, "unknown", None);
+
+        let states = core.store.states().unwrap();
+        let rows = effect_attention_rows(core.store.conn(), &states).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(ids, ["a0000000000000000000000000000001", "a0000000000000000000000000000004"], "outer query must skip closed-docket failed/invalidated rows, got: {ids:?}");
     }
 }

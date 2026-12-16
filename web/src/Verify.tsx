@@ -3,7 +3,7 @@ import { appName, type CheckRun, type Docket, type DocketPage, type Evidence, ty
 import { IconBuild, IconCheck, IconHistory, IconPR, IconPause, IconPlay, IconShield, IconX, LiveIcon, StatusIcon } from "./icons";
 import { ago, agoLong, go, stamp, useData, useHub } from "./live";
 import { InlineMd, Kbd, Modal } from "./ui";
-import { cantRun, checkState, checkWord, duration, independence, notRun, shortSha, whyWord } from "./evidence";
+import { cantRun, checkState, checkWord, duration, evidenceMarkLabel, evidenceTooltip, independence, notRun, reportedEvidence, shortSha, verifiedEvidence, whyWord } from "./evidence";
 
 /**
  * Verify, on a docket: what its done rests on, the checks Wheelhouse ran
@@ -97,42 +97,70 @@ export function VerifySection({ d, ev, onCheck }: { d: Docket; ev?: Evidence | n
         </div>
       )}
 
-      {(ev.needs || ev.evidence.length > 0 || word) && (
-        <div className="vf-block">
-          <div className="vf-sub">Done rests on</div>
-          {ev.evidence.length > 0 || word ? (
-            <ul className="vf-list">
-              {word && (
-                <li className="vf-ev">
-                  <span className="vf-mark mark-said" title="You said so: nothing witnessed or checkable was behind it">
-                    said
-                  </span>
-                  <span className="vf-ev-what">
-                    Your word: <span className="vf-word-why">“{ev.closed_on}”</span>
-                  </span>
-                </li>
-              )}
-              {ev.evidence.map((e) => (
-                <li key={`${e.how}-${e.what}`} className="vf-ev">
-                  <span className={`vf-mark mark-${e.how}`} title={e.how === "witnessed" ? "Wheelhouse saw it happen and wrote it down" : "Read from a source anyone can read again"}>
-                    {e.how}
-                  </span>
-                  <span className="vf-ev-what">
-                    <InlineMd text={e.what} />
-                  </span>
-                  <span className="vf-at" title={e.at ? `${stamp(e.at)}${e.seq ? ` · entry #${e.seq}` : ""}` : undefined}>
-                    {agoLong(e.at)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="empty-inline">
-              <span className="empty-inline-text">No witnessed evidence yet — closes on a passing check, merged PR, or your word</span>
-            </div>
-          )}
-        </div>
-      )}
+      {(() => {
+        const verified = verifiedEvidence(ev);
+        const reported = reportedEvidence(ev);
+        return (
+          <>
+            {(ev.needs || verified.length > 0 || word) && (
+              <div className="vf-block">
+                <div className="vf-sub">Done rests on</div>
+                {verified.length > 0 || word ? (
+                  <ul className="vf-list">
+                    {word && (
+                      <li className="vf-ev">
+                        <span className="vf-mark mark-said" title="You said so: nothing witnessed or checkable was behind it">
+                          said
+                        </span>
+                        <span className="vf-ev-what">
+                          Your word: <span className="vf-word-why">“{ev.closed_on}”</span>
+                        </span>
+                      </li>
+                    )}
+                    {verified.map((e) => (
+                      <li key={`${e.how}-${e.what}`} className="vf-ev">
+                        <span className={`vf-mark mark-${e.how}`} title={evidenceTooltip(e.how)}>
+                          {evidenceMarkLabel(e.how)}
+                        </span>
+                        <span className="vf-ev-what">
+                          <InlineMd text={e.what} />
+                        </span>
+                        <span className="vf-at" title={e.at ? `${stamp(e.at)}${e.seq ? ` · entry #${e.seq}` : ""}` : undefined}>
+                          {agoLong(e.at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="empty-inline">
+                    <span className="empty-inline-text">No witnessed evidence yet — closes on a passing check, merged PR, or your word</span>
+                  </div>
+                )}
+              </div>
+            )}
+            {reported.length > 0 && (
+              <div className="vf-block">
+                <div className="vf-sub">Reported</div>
+                <ul className="vf-list">
+                  {reported.map((e) => (
+                    <li key={`${e.how}-${e.what}`} className="vf-ev">
+                      <span className="vf-mark mark-said" title={evidenceTooltip(e.how)}>
+                        {evidenceMarkLabel(e.how)}
+                      </span>
+                      <span className="vf-ev-what">
+                        <InlineMd text={e.what} />
+                      </span>
+                      <span className="vf-at" title={e.at ? `${stamp(e.at)}${e.seq ? ` · entry #${e.seq}` : ""}` : undefined}>
+                        {agoLong(e.at)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {showChecks && (
         <div className="vf-block">
@@ -187,13 +215,19 @@ function CheckIcon({ state }: { state: ReturnType<typeof checkState> }) {
 
 function CheckRow({ c, onOpen }: { c: CheckRun; onOpen: () => void }) {
   const st = checkState(c);
+  const reported = c.mark === "said";
   return (
-    <div className={`vf-check st-${st}`} title={`${c.name}: ${checkWord(c)} at ${shortSha(c.head)}${c.dirty ? ", with uncommitted changes" : ""}\nRan because ${whyWord(c.why)} · ${stamp(c.at)} · entry #${c.seq}, witnessed`}>
+    <div className={`vf-check st-${st}`} title={`${c.name}: ${checkWord(c)} at ${shortSha(c.head)}${c.dirty ? ", with uncommitted changes" : ""}\nRan because ${whyWord(c.why)} · ${stamp(c.at)} · entry #${c.seq}, ${reported ? "reported" : "witnessed"}`}>
       <span className="vf-icon">
         <CheckIcon state={st} />
       </span>
       <span className="vf-name">{c.name}</span>
       <span className="vf-result">{checkWord(c)}</span>
+      {reported && (
+        <span className="vf-mark mark-said" title="Reported by a worker; not witnessed by the hub">
+          reported
+        </span>
+      )}
       {!c.required && (
         <span className="vf-opt" title="An optional check only informs: it doesn't hold a PR, a push, or a close">
           optional

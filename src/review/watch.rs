@@ -71,15 +71,18 @@ async fn integrate_next(shared: &Shared) {
     let Some(p) = next else { return };
     let key = p.key();
     shared.lock().review.integrate_tried.insert(key.clone(), Instant::now());
-    let lock = super::lock(shared, &key);
-    let _g = lock.lock().await;
-    let done = async {
-        let f = super::links::Facts::fetch(&p.repo, p.pr).await?;
-        super::links::integrate(shared, &key, &f, None).await
-    }
-    .await;
+    let done = match super::links::Facts::fetch(&p.repo, p.pr).await {
+        Ok(f) => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            super::links::integrate(shared, &key, &f, None).await
+        }
+        Err(err) => Err(err),
+    };
     match done {
         Ok(()) => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
             let mut core = shared.lock();
             if let Ok(Some(mut e)) = super::get(&core, &key) {
                 e.integrated_at = Some(crate::time::now());
@@ -127,18 +130,36 @@ pub async fn scan(shared: &Shared, cfg: &Config) {
         let key = format!("{}#{}", o.repo, o.pr);
         let lock = super::lock(shared, &key);
         let _g = lock.lock().await;
-        if let Err(e) = apply(shared, &o) {
+        if let Err(e) = apply(shared, &o, None) {
             say!("review: {key}: {e:#}");
         }
     }
 }
 
-fn apply(shared: &Shared, o: &rules::Obs) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn apply_for_test(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
+    apply(shared, o, Some(intake))
+}
+
+fn apply(shared: &Shared, o: &rules::Obs, intake_override: Option<bool>) -> Result<()> {
     let key = format!("{}#{}", o.repo, o.pr);
     let mut core = shared.lock();
+    // V22 (r3-3): read `role::intake` under the hub lock in the same critical
+    // section as saving a new PR or new round so a concurrent `execution.control`
+    // change cannot fall between them.
+    let intake = intake_override.unwrap_or_else(|| crate::control::role::intake(&core));
     let before = super::get(&core, &key)?;
     let (after, events) = rules::decide(before.clone(), o, &crate::time::now());
     let Some(mut after) = after else { return Ok(()) };
+    let starting_new_round = before.as_ref().is_none_or(|b| b.finished() || matches!(b.state.as_str(), "posted" | "unrequested")) && after.state == "queued";
+    // §25.1: on a linked hub (`execution.control` set), never take new PRs or
+    // start a new round for a finished/posted PR; already-in-flight rounds keep advancing (D3).
+    if !intake && (before.is_none() || starting_new_round) {
+        return Ok(());
+    }
+    if before.is_none() || starting_new_round {
+        after.engine = Some(crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string());
+    }
     let changed = before.as_ref().is_none_or(|b| serde_json::to_value(b).ok() != serde_json::to_value(&after).ok());
     if changed {
         super::save(&mut core, &mut after)?;
@@ -166,8 +187,6 @@ pub async fn advance(shared: &Shared, cfg: &Config) {
         if held {
             continue;
         }
-        let lock = super::lock(shared, &key);
-        let _g = lock.lock().await;
         let Ok(Some(e)) = super::get(&shared.lock(), &key) else { continue };
         let att = match step(shared, cfg, e, paused, &mut active).await {
             Ok(a) => a,
@@ -231,12 +250,29 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
             *active += 1;
             set_doing(shared, Some(format!("Starting round {} of {}", e.round + 1, e.short())));
-            let started = async {
-                rounds::prep(shared, &key).await?;
-                rounds::start(shared, &key).await
-            }
-            .await;
+            let v2 = e.is_v2();
+            let started = if v2 {
+                // `v2::prep` (git fetch + `fetch_context`) runs outside `review::lock`
+                // so effect hooks taking `try_lock` never contend with slow I/O.
+                match super::v2::prep(shared, &key).await {
+                    Ok(()) => {
+                        let lock = super::lock(shared, &key);
+                        let _g = lock.lock().await;
+                        super::v2::start(shared, &key).await
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                let lock = super::lock(shared, &key);
+                let _g = lock.lock().await;
+                match rounds::prep(shared, &key).await {
+                    Ok(()) => rounds::start(shared, &key).await,
+                    Err(err) => Err(err),
+                }
+            };
             if let Err(err) = started {
+                let lock = super::lock(shared, &key);
+                let _g = lock.lock().await;
                 let mut core = shared.lock();
                 if let Ok(Some(mut e)) = super::get(&core, &key) {
                     e.start_error = Some(format!("{err:#}"));
@@ -248,6 +284,15 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             Ok(None)
         }
         "reviewing" => {
+            if e.is_v2() {
+                return super::v2::step_reviewing(shared, cfg, e).await;
+            }
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if e.state != "reviewing" {
+                return Ok(None);
+            }
             let round = e.round;
             match e.phase() {
                 "reviewer" => {
@@ -378,6 +423,16 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
         }
         "posted" => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if e.state != "posted" {
+                return Ok(None);
+            }
+            if e.is_v2() {
+                super::v2::close_runs(shared, &e, "round posted");
+                return super::v2::effect_attention(&shared.lock(), &e);
+            }
             if e.pane.is_some() || e.checker_pane.is_some() {
                 let checker = e.checker_block.clone().and_then(|b| super::panes::state(shared, &b)).map(|s| s.0);
                 if checker.as_deref() != Some("working") {
@@ -387,8 +442,18 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             Ok(None)
         }
         "merged" | "closed" => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if !matches!(e.state.as_str(), "merged" | "closed") {
+                return Ok(None);
+            }
             set_doing(shared, Some(format!("Cleaning up {}", e.short())));
-            rounds::cleanup(shared, &key).await?;
+            if e.is_v2() {
+                super::v2::cleanup(shared, &key).await?;
+            } else {
+                rounds::cleanup(shared, &key).await?;
+            }
             Ok(None)
         }
         _ => Ok(None),
@@ -416,11 +481,31 @@ pub fn status(shared: &Shared) -> Value {
     // Under the lock, only what's kept: every PR (parsed once each, when
     // written: `Store::review_parsed`) with its docket, the config, and the
     // protocol's own state. The list is made after, with the files it reads.
+    struct StatusRow {
+        pr: std::sync::Arc<super::Pr>,
+        docket: Option<String>,
+        v2_draft: Value,
+        review_effect: Option<String>,
+    }
     let (prs, cfg, over, attention, top) = {
         let core = shared.lock();
         let rows = core.store.review_parsed().unwrap_or_default();
         // As before: one that doesn't read leaves the list empty.
-        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>)> = rows.into_iter().map(|r| r.pr.map(|p| (p, r.docket))).collect::<Result<_, _>>().unwrap_or_default();
+        let prs: Vec<StatusRow> = rows
+            .into_iter()
+            .map(|r| {
+                r.pr.map(|pr| {
+                    let (v2_draft, review_effect) = if pr.is_v2() {
+                        let eff = super::v2::current_review_effect(core.store.conn(), &pr).ok().flatten().map(|row| row.effect_id.hex());
+                        (super::v2::draft_summary(&core, &pr), eff)
+                    } else {
+                        (Value::Null, pr.review_effect.clone())
+                    };
+                    StatusRow { pr, docket: r.docket, v2_draft, review_effect }
+                })
+            })
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
         let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
         let top = json!({
             "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Review),
@@ -437,26 +522,31 @@ pub fn status(shared: &Shared) -> Value {
     let rule = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|(p, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|(p, _)| p.state != "cleaned" || p.history.last().is_some())
-        .map(|(p, docket)| {
-            let p = &**p;
+        .filter(|row| !row.pr.finished() || row.pr.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|row| row.pr.state != "cleaned" || row.pr.history.last().is_some())
+        .map(|row| {
+            let p = &*row.pr;
             let mut v = super::summary(p);
-            let docket = docket.clone();
+            let docket = row.docket.clone();
+            let v2_draft = &row.v2_draft;
+            let review_effect = &row.review_effect;
             v["full_key"] = json!(p.key());
+            v["engine"] = json!(p.effective_engine());
             v["head"] = json!(p.head);
             v["round_head"] = json!(p.round_head);
             v["reviewers_done"] = json!(p.reviewers_done);
             v["reviewers_total"] = json!(p.reviewers_total);
-            v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort })).collect::<Vec<_>>());
+            v["reviewers"] = json!(p.round_reviewer_list().iter().map(|r| json!({ "name": r.name, "agent": r.agent, "effort": r.effort, "run": r.run })).collect::<Vec<_>>());
             v["checker_effort"] = json!(p.checker_effort);
+            v["checker_run"] = json!(p.checker_run);
+            v["review_effect"] = json!(review_effect);
             v["start_error"] = json!(p.start_error);
             v["attention"] = json!(attention.get(&p.key()));
             v["posted_at"] = json!(p.posted_at);
             v["updated_at"] = json!(p.updated_at);
             // History is for a docket's panel; Recap has its own.
             v["history"] = if docket.is_some() { json!(p.history.iter().rev().collect::<Vec<_>>()) } else { json!([]) };
-            v["draft"] = draft_summary(p);
+            v["draft"] = if p.is_v2() { v2_draft.clone() } else { draft_summary(p) };
             v["post_decision"] = json!(p.post_decision.as_ref().filter(|d| d["round"] == json!(p.round)));
             v["post"] = json!(cfg.as_ref().map(|c| super::post_with(over.clone(), c, Some(&p.repo)).kind()));
             v["docket"] = json!(docket);

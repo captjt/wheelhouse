@@ -102,11 +102,11 @@ pub struct Ran {
     pub name: String,
     pub command: String,
     pub required: bool,
-    pub repo: String,
     pub head: String,
     pub dirty: bool,
     pub exit: Option<i32>,
     pub ms: u64,
+    pub timeout_s: u32,
     pub output: Vec<u8>,
 }
 
@@ -125,11 +125,11 @@ pub async fn run_here(t: &Target, each: tokio::sync::mpsc::UnboundedSender<Ran>)
             name: spec.name.clone(),
             command: spec.run.clone(),
             required: spec.required,
-            repo: t.repo.clone(),
             head: head.clone(),
             dirty,
             exit,
             ms: took.as_millis() as u64,
+            timeout_s: u32::try_from(spec.timeout).unwrap_or(u32::MAX),
             output,
         });
     }

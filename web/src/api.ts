@@ -409,6 +409,7 @@ export type CheckRun = {
   seq: number;
   at: string;
   repo?: string | null;
+  mark?: "witnessed" | "checkable" | "said" | string;
 };
 
 /** A checker's judgment, said by the checker. */
@@ -427,16 +428,18 @@ export type VerdictView = {
   mark: Mark;
 };
 
+export type EvidenceLine = {
+  how: "witnessed" | "checkable" | "said";
+  what: string;
+  seq?: number | null;
+  at?: string | null;
+};
+
 /** What a docket's done rests on, and what checks it (src/evidence.rs). */
 export type Evidence = {
   /** Its intent has acceptance items, so done needs evidence. */
   needs: boolean;
-  evidence: {
-    how: "witnessed" | "checkable";
-    what: string;
-    seq?: number | null;
-    at?: string | null;
-  }[];
+  evidence: EvidenceLine[];
   checks: CheckRun[];
   repo?: string | null;
   configured: { name: string; run: string; required: boolean }[];
@@ -483,6 +486,17 @@ export type Attention = {
   check?: string | null;
   /** Fleet attention item subject (`worker:<id>` or `run:<id>`; M3-F). */
   subject?: string | null;
+  /** M4 effect attention item fields (M4-G `evidence::attention`). */
+  effect?: string | null;
+  alert?: "auth_expired" | "rate_limit" | "local_failure" | string | null;
+  state?: string | null;
+  op_key?: string | null;
+  effect_kind?: string | null;
+  target?: string | null;
+  permitted?: string[] | null;
+  /** M4 lineage attention item fields (M4-G `evidence::attention`). */
+  lineage?: string | null;
+  reason?: string | null;
   /** The commands that settle it, as `wh attention` prints them. */
   actions?: string[] | null;
 };

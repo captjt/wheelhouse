@@ -274,9 +274,9 @@ async fn t10_wh_from_a_remote_runs_pane_reads_writes_and_shares_on_the_studio() 
     let (rc, out, err) = p.wh(&format!("check {docket} --wait")).await;
     assert_eq!(rc, 0, "an optional check failing doesn't fail it: {err}{out}");
     assert!(out.contains("✓ test") && out.contains("✗ lint") && out.contains("optional"), "{out}");
-    until("both checks are on the Studio's record", || entries(&a, &docket).iter().filter(|x| x.kind == "check").count() == 2).await;
+    until("both checks are on the Studio's record", || entries(&a, &docket).iter().filter(|x| x.kind == "observed" && x.data["what"] == "check-report").count() == 2).await;
     let e = entries(&a, &docket);
-    let test = e.iter().find(|x| x.kind == "check" && x.data["name"] == "test").unwrap();
+    let test = e.iter().find(|x| x.kind == "observed" && x.data["what"] == "check-report" && x.data["name"] == "test").unwrap();
     assert_eq!(test.data["reported_by"], json!({ "worker": pin.worker, "label": "mbp" }));
     assert_eq!((test.data["ok"].as_bool(), crate::record::mark(test)), (Some(true), "said"), "reported, never witnessed");
     let out_hex = test.data["output"].as_str().unwrap().trim_start_matches("sha256:").to_string();

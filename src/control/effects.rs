@@ -1567,6 +1567,27 @@ pub struct CommandOutcome {
 
 /// Apply `POST /api/v1/effects/{effect}/commands` synchronously under the hub lock.
 pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -> std::result::Result<CommandOutcome, ApiError> {
+    apply_owner_command_with_retry_lookup(shared, id, req, retry_handler)
+}
+
+/// Test helper: apply an owner command using an explicit `Option<Arc<dyn RetryHandler>>`
+/// instead of reading the process-global retry registry (r3-2).
+#[cfg(test)]
+pub(crate) fn apply_owner_command_with_retry(
+    shared: &Shared,
+    id: EffectId,
+    req: &EffectCommand,
+    handler: Option<Arc<dyn RetryHandler>>,
+) -> std::result::Result<CommandOutcome, ApiError> {
+    apply_owner_command_with_retry_lookup(shared, id, req, |_| handler.clone())
+}
+
+fn apply_owner_command_with_retry_lookup(
+    shared: &Shared,
+    id: EffectId,
+    req: &EffectCommand,
+    lookup: impl Fn(&str) -> Option<Arc<dyn RetryHandler>>,
+) -> std::result::Result<CommandOutcome, ApiError> {
     if !matches!(req.action.as_str(), "authorize" | "deny" | "resolve" | "lookup" | "retry") {
         return Err(api_error(ErrorCode::InvalidSpec, format!("Unknown effect action {:?}: expected authorize, deny, resolve, lookup or retry.", req.action)));
     }
@@ -1647,7 +1668,7 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
             }
             "retry" => {
                 let ctrl = row.controller.clone();
-                let handler = retry_handler(&ctrl);
+                let handler = lookup(&ctrl);
                 if let Some(h) = handler {
                     let new_id = retry_in_opt(tx, s, id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))?;
                     proposed = new_id;
@@ -2307,17 +2328,18 @@ mod tests {
         let make_retry =
             || EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: 1, resolve_as: None, receipt: None, reason: None, block: None };
 
-        // Review and build without a registered RetryHandler answer 409 invalid_state.
-        let err_r = apply_owner_command(&shared, rev_id, &make_retry()).err().expect("review retry without handler must fail");
+        // Review and build without a RetryHandler answer 409 invalid_state (tested
+        // via explicit `None` so this never depends on global registry state, r3-2).
+        let err_r = apply_owner_command_with_retry(&shared, rev_id, &make_retry(), None).err().expect("review retry without handler must fail");
         assert_eq!(err_r.code, ErrorCode::InvalidState);
         assert!(err_r.message.contains("Review hasn't taken over"));
 
-        let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without handler must fail");
+        let err_b = apply_owner_command_with_retry(&shared, bld_id, &make_retry(), None).err().expect("build retry without handler must fail");
         assert_eq!(err_b.code, ErrorCode::InvalidState);
         assert!(err_b.message.contains("Build hasn't taken over"));
 
         // Owner effect keeps fallback and proposes v2 with bumped marker.
-        let out_o = apply_owner_command(&shared, own_id, &make_retry()).unwrap();
+        let out_o = apply_owner_command_with_retry(&shared, own_id, &make_retry(), None).unwrap();
         let new_id = out_o.proposed.expect("owner retry must propose v2");
         let new_row = get(shared.lock().store.conn(), new_id).unwrap().unwrap();
         assert_eq!(new_row.op_key, "owner:D-61:note:v2");

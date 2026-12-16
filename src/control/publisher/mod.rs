@@ -177,16 +177,13 @@ pub struct GhCredential {
 
 impl GhCredential {
     pub fn new() -> Self {
-        let gh_override = {
-            #[cfg(feature = "faults")]
-            {
-                std::env::var_os("WH_GH").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute())
-            }
-            #[cfg(not(feature = "faults"))]
-            {
-                None
-            }
-        };
+        // V21: production and unit-test builds always use fixed `gh` paths and
+        // the publisher's own `GH_CONFIG_DIR`, whatever `WH_GH` says. Only
+        // `faults` e2e builds honor an absolute `WH_GH` stand-in path.
+        #[cfg(feature = "faults")]
+        let gh_override = std::env::var_os("WH_GH").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+        #[cfg(not(feature = "faults"))]
+        let gh_override = None;
         Self { gh_override, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
     }
 
@@ -2239,6 +2236,9 @@ where
             }
         };
 
+        // Note: setting and unsetting `execution.control` within one step isn't
+        // noticed here, which is harmless because this publisher is already booted
+        // for this control plane and no other control plane ran in between.
         loop {
             let is_control = {
                 let core = shared.lock();

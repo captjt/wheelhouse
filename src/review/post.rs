@@ -430,9 +430,10 @@ pub struct Args<'a> {
     pub dry: bool,
 }
 
-/// What posted: `{review_id, state, url, inline, replies, merge_risk}`; or
-/// with `dry`, `{dry_run: true, preview}`.
-pub async fn run(a: &Args<'_>, draft: &Value) -> Result<Value, Refusal> {
+/// Legacy M1 review post path (§25.1, §25.2): kept for `engine = "legacy"` PRs
+/// until they finish. What posted: `{review_id, state, url, inline, replies, merge_risk}`;
+/// or with `dry`, `{dry_run: true, preview}`.
+pub async fn legacy_run(a: &Args<'_>, draft: &Value) -> Result<Value, Refusal> {
     let risk = check(draft, a.require_risk).map_err(Refusal::Rule)?;
     let pr = a.pr.to_string();
     let live = github::gh(&["pr", "view", &pr, "-R", a.repo, "--json", "headRefOid,state"], None).await.map_err(|e| Refusal::Other(format!("can't read #{pr}: {e:#}")))?;
