@@ -139,7 +139,7 @@ fn default_live_review_rounds(c: &Connection) -> Vec<LiveRound> {
     let mut out = Vec::new();
     for (key, body) in rows.flatten() {
         let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
-        if v.get("engine").and_then(Value::as_str) != Some("v2") {
+        if v.get("engine").and_then(Value::as_str) == Some("v1") {
             continue;
         }
         let state = v.get("state").and_then(Value::as_str).unwrap_or("");
@@ -160,7 +160,7 @@ fn default_live_build_rounds(c: &Connection) -> Vec<LiveRound> {
     let mut out = Vec::new();
     for (docket, body) in rows.flatten() {
         let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
-        if v.get("engine").and_then(Value::as_str) != Some("v2") {
+        if v.get("engine").and_then(Value::as_str) == Some("v1") {
             continue;
         }
         let state = v.get("state").and_then(Value::as_str).unwrap_or("");
@@ -354,6 +354,7 @@ mod tests {
 
     #[test]
     fn r2_v22_registered_live_round_probe_refuses_control_change() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
         let core = crate::hub::test_core();
         struct Unreg;
         impl Drop for Unreg {
@@ -368,5 +369,30 @@ mod tests {
         let msg = control_change_refusal(&core, &cur, &next).expect("registered probe must refuse");
         assert!(msg.contains("Review acme/api#99") && msg.contains("finish or cancel them first"), "{msg}");
         assert!(control_change_refusal(&core, &cur, &cur).is_none(), "no-op control value passes");
+    }
+
+    #[test]
+    fn r3_7_fallback_probes_treat_missing_engine_as_v2() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        // Rows with no `engine` field default to v2 (`effective_engine` semantics).
+        c.execute(
+            "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#201', 'acme/api', 201, 'D-201', ?1, '2026-12-16T12:00:00Z')",
+            [json!({ "state": "reviewing" }).to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-202', ?1, '2026-12-16T12:00:00Z')", [json!({ "state": "running" }).to_string()]).unwrap();
+        // Explicit `engine: "v1"` rows are skipped.
+        c.execute(
+            "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#203', 'acme/api', 203, 'D-203', ?1, '2026-12-16T12:00:00Z')",
+            [json!({ "engine": "v1", "state": "reviewing" }).to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-204', ?1, '2026-12-16T12:00:00Z')", [json!({ "engine": "v1", "state": "running" }).to_string()])
+            .unwrap();
+
+        let live = live_v2_rounds(c);
+        assert_eq!(live, vec![LiveRound { controller: "Review".into(), label: "acme/api#201".into() }, LiveRound { controller: "Build".into(), label: "D-202".into() },]);
     }
 }

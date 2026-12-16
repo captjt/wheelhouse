@@ -5357,10 +5357,10 @@ mod tests {
                 rusqlite::params!["D-40", json!({ "engine": "v2", "state": "building" }).to_string()],
             )
             .unwrap();
-            // Live v1 Review round (no engine=v2) and terminal v2 rounds -> must NOT block.
+            // Live v1 Review round (`engine: "v1"`) and terminal v2 rounds -> must NOT block.
             c.execute(
                 "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 11, 'D-11', ?2, '2026-12-16T12:00:00Z')",
-                rusqlite::params!["acme/api#11", json!({ "state": "reviewing" }).to_string()],
+                rusqlite::params!["acme/api#11", json!({ "engine": "v1", "state": "reviewing" }).to_string()],
             )
             .unwrap();
             c.execute(
