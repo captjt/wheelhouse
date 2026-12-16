@@ -590,7 +590,7 @@ async fn submit_plan_builder(shared: &Shared, cfg: &Config, t: &mut Task, login:
         ResultSpec {
             name: "plan".into(),
             files: vec![".tmp/plan.md".into()],
-            marker: Marker { file: ".tmp/status.txt".into(), prefix: "PLAN".into() },
+            marker: Marker { file: ".tmp/status.txt".into(), prefix: "PLAN_READY".into() },
             required: true,
             bundle: false,
         },
@@ -861,6 +861,9 @@ async fn step_planning(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Op
         && pr.version > extra_u32(t, "v2_plan_ver")
     {
         set_extra_u32(t, "v2_plan_ver", pr.version);
+        if pr.marker.trim() != "PLAN_READY" {
+            return Ok(None);
+        }
         let sig = result_sig(&pr);
         if t.extra.get("v2_stale_plan_sig").and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(None);
@@ -1128,6 +1131,13 @@ async fn step_checking(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Op
 
 // ---- M4-F Checks (reported and repeated, §26.7, T15) ----
 
+/// How long to wait for a remote worker's check report before raising an attention item.
+pub(super) const REMOTE_CHECK_TIMEOUT_SECS: i64 = 600;
+
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// Schedule checks through M4-F (`control::checks::request`) after the checker passes.
 pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let head = t.checked_head.clone().unwrap_or_default();
@@ -1156,6 +1166,14 @@ pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result
                 core.runs.worker.as_ref().map(|w| w.lineage_dir(&lin, generation))
             };
             if let Some(dir) = dir.filter(|d| d.join(".git").exists()) {
+                let actual_head = crate::review::rounds::git(&dir, &["rev-parse", "HEAD"]).await?;
+                if actual_head.trim() != head {
+                    bail!(
+                        "embedded workspace HEAD ({}) does not match checked_head ({}); refusing to run witnessed checks",
+                        short(actual_head.trim()),
+                        short(&head)
+                    );
+                }
                 let target = crate::checks::Target { repo: t.repo.clone(), dir, base: t.base_head.clone(), specs: sp, path: cfg.path_dirs.clone() };
                 let run = crate::checks::spawn(shared, &t.docket, target, "build");
                 t.extra.insert("v2_check_mode".into(), json!("embedded"));
@@ -1177,6 +1195,7 @@ pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result
             // repeat opens a gate (T15).
             t.extra.insert("v2_check_mode".into(), json!("remote_report"));
             t.extra.insert("v2_check_generation".into(), json!(generation));
+            t.extra.insert("v2_check_started_epoch".into(), json!(epoch_now()));
             t.extra.insert("verified_head".into(), json!(head));
             t.extra.remove("check_run");
             t.phase = Some("verifying".into());
@@ -1214,6 +1233,11 @@ async fn step_verifying(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<O
         let reports = crate::checks::latest_reports(&entries, &head);
         let all_reported = !sp.is_empty() && sp.iter().all(|s| reports.contains_key(&s.name));
         if !all_reported {
+            if let Some(started) = t.extra.get("v2_check_started_epoch").and_then(Value::as_i64)
+                && epoch_now() - started >= REMOTE_CHECK_TIMEOUT_SECS
+            {
+                return Ok(att("check-timeout", format!("Remote checks for {} at {} timed out waiting for the worker's report.", t.docket, short(&head))));
+            }
             return Ok(None);
         }
 

@@ -2009,3 +2009,289 @@ async fn r1_8_build_start_refused_on_linked_hub() {
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "POST /api/build/start must return 409 on a linked hub, got {status}: {body_str}");
     assert!(body_str.contains("Build takes new work on the Studio"), "unexpected route body: {body_str}");
 }
+
+/// r1-nit1: `BuildRetryHandler` bumps the task revision so a concurrent Build
+/// loop step saving a stale Task snapshot cannot overwrite the retried chain pointers.
+#[tokio::test]
+async fn r1_nit1_stale_loop_save_does_not_overwrite_retried_chain() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-nit1");
+    let repo = TestRepo::new("r1-nit1");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-Nit1");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-nit1", "f.txt", "hello\n", "feat: add f");
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add f", "body": "Adds f." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let push_id = EffectId::parse(t.extra["v2_open_chain"]["push"].as_str().unwrap()).unwrap();
+    let _ = set_effect_state(&shared, push_id, "failed", Some("provider_refused"), None);
+
+    // Loop step loads a snapshot BEFORE the owner clicks Retry.
+    let mut stale_snapshot = get(&shared.lock(), &d).unwrap().unwrap();
+
+    // Owner retries the push -> BuildRetryHandler updates v2_open_chain to v2_push.
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+
+    // Loop step finishes and saves its stale snapshot.
+    stale_snapshot.extra.insert("step_note".into(), json!("touched"));
+    save(&mut shared.lock(), &mut stale_snapshot).unwrap();
+
+    // The stored task must still point at v2_push (not reverted to v1 push_id).
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.extra["v2_open_chain"]["push"].as_str(), Some(v2_push.effect_id.hex().as_str()), "stale loop save must not overwrite retried chain pointers");
+}
+
+/// r1-nit2: waiting for a remote worker's check report times out and raises an
+/// attention item without opening the gate.
+#[tokio::test]
+async fn r1_nit2_remote_check_report_timeout_raises_attention() {
+    let (shared, _dir) = test_hub("r1-nit2");
+    let repo = TestRepo::new("r1-nit2");
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": repo.clone.display().to_string(),
+                    "base": "main",
+                    "checks": { "unit": { "run": "sh pass.sh", "timeout": 30, "required": true } }
+                }
+            },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" }
+        }),
+        None,
+    )
+    .unwrap();
+    let d = open_build_docket(&shared, "Build R1-Nit2");
+    let mut t = make_task(&d, &repo.base);
+    t.phase = Some("verifying".into());
+    t.checked_head = Some(repo.base.as_str().to_string());
+    t.extra.insert("v2_check_mode".into(), json!("remote_report"));
+    // Simulate a check request that started 15 minutes ago with no report arriving.
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 900;
+    t.extra.insert("v2_check_started_epoch".into(), json!(started));
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    let att = v2::step(&shared, &cfg, &mut t).await.unwrap();
+    let a = att.expect("timed-out remote check report must raise an attention item");
+    assert_eq!(a.kind, "check-timeout", "unexpected attention kind: {a:?}");
+    assert_eq!(t.phase(), "verifying", "timed-out remote check must keep gate closed");
+}
+
+/// r1-nit3: embedded witnessed checks verify `HEAD == checked_head` before
+/// running, and refuse clearly if the workspace is on a different commit.
+#[tokio::test]
+async fn r1_nit3_embedded_checks_refuse_when_head_mismatches_checked_head() {
+    struct NoopObserve;
+    impl crate::worker::observe::Observe for NoopObserve {
+        fn coverage(&self) -> crate::mirror::Coverage {
+            crate::mirror::Coverage::Complete
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn pane(&self, _: &str) -> crate::worker::observe::Seen {
+            crate::worker::observe::Seen::Gone
+        }
+        fn panes(&self) -> Vec<crate::worker::observe::PaneView> {
+            Vec::new()
+        }
+    }
+
+    let (shared, dir) = test_hub("r1-nit3");
+    let repo = TestRepo::new("r1-nit3");
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "repos": {
+                "acme/api": {
+                    "checkout": repo.clone.display().to_string(),
+                    "base": "main",
+                    "checks": { "unit": { "run": "sh pass.sh", "timeout": 30, "required": true } }
+                }
+            },
+            "builder": { "agent": "claude" },
+            "checker": { "agent": "codex" }
+        }),
+        None,
+    )
+    .unwrap();
+
+    let w_settings = crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock"));
+    let worker = crate::worker::Worker::open(
+        &dir.0.join("worker"),
+        w_settings,
+        std::sync::Arc::new(NoopObserve),
+        crate::worker::rex::RexAdapter::open(crate::worker::rex::RexSetting::Cli),
+    )
+    .unwrap();
+    let wid = worker.worker;
+
+    let d = open_build_docket(&shared, "Build R1-Nit3");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-nit3", "f.txt", "changed\n", "feat: new tip");
+    let mut t = make_task(&d, &repo.base);
+    t.phase = Some("checking".into());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+
+    // Prepare the embedded lineage dir at repo.base (NOT tip) so HEAD != checked_head.
+    let lin_dir = worker.lineage_dir(&t.lineage(), 1);
+    std::fs::create_dir_all(lin_dir.parent().unwrap()).unwrap();
+    let mut clone_cmd = ProcCommand::new("git");
+    clone_cmd.args(["clone", repo.clone.to_str().unwrap(), lin_dir.to_str().unwrap()]);
+    for (k, v) in &repo.env {
+        clone_cmd.env(k, v);
+    }
+    assert!(clone_cmd.output().unwrap().status.success());
+
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        let at = core.clock.wall();
+        cs::enroll_embedded(core.store.conn(), wid, "hub", "k", &at).unwrap();
+        core.runs.worker = Some(worker);
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, created_at, updated_at) \
+                 VALUES (?1, 'acme/api', ?2, ?3, 1, 'live', ?4, ?4)",
+                params![t.lineage(), d, wid.hex(), at],
+            )
+            .unwrap();
+        save(&mut core, &mut t).unwrap();
+    }
+
+    let err = v2::start_checks(&shared, &cfg, &mut t).await.expect_err("embedded checks must refuse when workspace HEAD != checked_head");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("HEAD") && msg.contains("checked_head"), "error must clearly report HEAD != checked_head, got: {msg}");
+    assert_ne!(t.phase(), "verifying", "refused embedded check must not enter verifying");
+    assert!(t.extra.get("verified_head").is_none(), "refused embedded check must not stamp verified_head");
+}
+
+/// r1-nit4: `on_effect` commits `v2_handled_effects` atomically with its docket
+/// entries so a failure/crash before task persistence cannot leave duplicate entries on replay.
+#[tokio::test]
+async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-nit4");
+    let repo = TestRepo::new("r1-nit4");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-Nit4");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-nit4", "f.txt", "hello\n", "feat: add f");
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add f", "body": "Adds f." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let pr_id = EffectId::parse(t.extra["v2_open_chain"]["pr_create"].as_str().unwrap()).unwrap();
+    let pr_view = set_effect_state(&shared, pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 42, url: "https://github.com/acme/api/pull/42".into(), reused: false }));
+
+    // Simulate a crash when persisting build_tasks during on_effect.
+    shared
+        .lock()
+        .store
+        .conn()
+        .execute_batch("CREATE TRIGGER fail_build_tasks_update BEFORE UPDATE ON build_tasks BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;")
+        .unwrap();
+    let first = befx::on_effect(&shared, &pr_view).await;
+    assert!(first.is_err(), "simulated build_tasks save failure must fail on_effect");
+
+    // No orphan link or opened entries may have committed before build_tasks saved!
+    {
+        let core = shared.lock();
+        let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+        let opened_n = entries.iter().filter(|e| e.kind == "observed" && e.data["event"] == "opened").count();
+        let link_n = entries.iter().filter(|e| e.kind == "link" && e.data["kind"] == "github-pr").count();
+        assert_eq!(opened_n, 0, "failed save must roll back opened event");
+        assert_eq!(link_n, 0, "failed save must roll back PR link entry");
+    }
+
+    // Remove the trigger and replay on_effect: exactly one link and one opened entry commit.
+    shared.lock().store.conn().execute_batch("DROP TRIGGER fail_build_tasks_update;").unwrap();
+    befx::on_effect(&shared, &pr_view).await.unwrap();
+    befx::on_effect(&shared, &pr_view).await.unwrap();
+    let core = shared.lock();
+    let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+    assert_eq!(entries.iter().filter(|e| e.kind == "observed" && e.data["event"] == "opened").count(), 1);
+    assert_eq!(entries.iter().filter(|e| e.kind == "link" && e.data["kind"] == "github-pr").count(), 1);
+}
+
+/// r1-nit6: the `plan` result marker matches `PLAN_READY` exactly (not a broad `PLAN` prefix).
+#[tokio::test]
+async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, _dir) = test_hub("r1-nit6");
+    let repo = TestRepo::new("r1-nit6");
+    let git_base = repo._dir.0.join("git");
+    let _env = crate::settings::EnvGuard::set(&[("WH_GIT_BASE", Some(&git_base))]);
+    let cfg = test_cfg(&repo.clone);
+    let _wid = enroll_worker(&shared, "hub", "embedded", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+    let d = open_build_docket(&shared, "Build R1-Nit6");
+    let mut t = make_task(&d, &repo.base);
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    v2::start(&shared, &cfg, &mut t).await.unwrap();
+    let run_id = RunId::parse(t.extra["v2_builder_run"].as_str().unwrap()).unwrap();
+    let run = cs::run(shared.lock().store.conn(), run_id).unwrap().unwrap();
+    let policy = run.policy();
+    let results: Vec<ResultSpec> = serde_json::from_value(policy.rest.get("results").cloned().unwrap()).unwrap();
+    let plan_spec = results.iter().find(|r| r.name == "plan").expect("plan ResultSpec present");
+    assert_eq!(plan_spec.marker.prefix, "PLAN_READY", "plan ResultSpec marker must be PLAN_READY, not a short PLAN prefix");
+
+    // A result whose marker has extra trailing text (e.g. "PLAN_READY_DRAFT") must NOT advance planning.
+    let plan_md = "## Intent\nRetry.\n\n## Acceptance\n- [ ] Works\n\n## Approach\nLoop.\n\n## Out of scope\n- None\n";
+    let digest = Digest::of(plan_md.as_bytes());
+    let files_json = serde_json::to_string(&vec![json!({ "path": ".tmp/plan.md", "digest": digest.as_str(), "bytes": plan_md.len() })]).unwrap();
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        put_blob(&mut core, plan_md.as_bytes());
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'plan', 1, 'PLAN_READY_DRAFT', ?2, NULL, 'admitted', ?3)",
+                params![run_id.hex(), files_json, at],
+            )
+            .unwrap();
+    }
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "planning", "non-exact PLAN_READY_DRAFT marker must not advance past planning");
+    assert_eq!(t.plan_version, 0);
+
+    // Exact "PLAN_READY" marker advances planning to plan_gate.
+    {
+        let core = shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) \
+                 VALUES (?1, 1, 'plan', 2, 'PLAN_READY', ?2, NULL, 'admitted', ?3)",
+                params![run_id.hex(), files_json, at],
+            )
+            .unwrap();
+    }
+    v2::step(&shared, &cfg, &mut t).await.unwrap();
+    assert_eq!(t.phase(), "plan_gate", "exact PLAN_READY marker must advance to plan_gate");
+    assert_eq!(t.plan_version, 1);
+}

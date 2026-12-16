@@ -328,9 +328,23 @@ pub fn set_trigger(shared: &crate::hub::Shared, docket: &str, trigger: &str) {
 }
 
 /// Save a Build's state; note its phase on the docket when it changes.
+/// Preserves newer chain pointers if a concurrent `BuildRetryHandler` bumped `v2_task_rev`.
 pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
     t.updated_at = Some(crate::time::now());
     let was: Option<Task> = get(core, &t.docket)?;
+    let db_rev = was.as_ref().and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
+    let my_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(ref w) = was
+        && db_rev > my_rev
+    {
+        if let Some(oc) = w.extra.get("v2_open_chain") {
+            t.extra.insert("v2_open_chain".into(), oc.clone());
+        }
+        if let Some(ac) = w.extra.get("v2_address_chain") {
+            t.extra.insert("v2_address_chain".into(), ac.clone());
+        }
+    }
+    t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
     core.store.put_build_task(&t.docket, &serde_json::to_string(t)?)?;
     let moved = was.as_ref().is_none_or(|w| w.state != t.state || w.phase != t.phase);
     if moved {
@@ -351,6 +365,11 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
     index_panes(core, t);
     core.live_changed();
     Ok(())
+}
+
+/// Re-index panes for `t` after a transactional `build_tasks` update.
+pub(crate) fn refresh_panes(core: &mut Core, t: &Task) {
+    index_panes(core, t);
 }
 
 fn index_panes(core: &mut Core, t: &Task) {

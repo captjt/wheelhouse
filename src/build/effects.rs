@@ -571,7 +571,20 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
 
     if !needs_push && replies.is_empty() && comment.is_none() && rerequest.is_empty() {
         // Nothing outward to do: finish the round.
-        finish_address_round_in_task(shared, t, "no-effects");
+        let mut pending = PendingRecordWrites::default();
+        finish_address_round_in_task(t, "no-effects", &mut pending);
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            for (hex, bytes) in &pending.blobs {
+                tx.put_blob(hex, bytes, &at)?;
+            }
+            for (kind, body, data) in &pending.entries {
+                let staged = s.sign(tx, &t.docket, kind, &Who::Hub, body.clone(), data.clone(), Vec::new())?;
+                tx.append_staged(&staged)?;
+            }
+            Ok(())
+        })?;
         return Ok(());
     }
 
@@ -906,7 +919,15 @@ pub async fn step_pushing(shared: &Shared, _cfg: &Config, t: &mut Task) -> Resul
     Ok(None)
 }
 
-fn finish_address_round_in_task(shared: &Shared, t: &mut Task, record_key: &str) {
+/// Pending docket record entries and blobs to commit atomically alongside
+/// `build_tasks` (including `v2_handled_effects`) inside `on_effect`.
+#[derive(Default)]
+struct PendingRecordWrites {
+    blobs: Vec<(String, Vec<u8>)>,
+    entries: Vec<(&'static str, Option<String>, Value)>,
+}
+
+fn finish_address_round_in_task(t: &mut Task, record_key: &str, pending: &mut PendingRecordWrites) {
     let round = t.rounds;
     let head = t.checked_head.clone().or_else(|| t.pushed_head.clone()).unwrap_or_default();
     let branch = t.branch.clone().unwrap_or_default();
@@ -920,31 +941,34 @@ fn finish_address_round_in_task(shared: &Shared, t: &mut Task, record_key: &str)
     let has_comment = address_chain(t).is_some_and(|c| c.issue_comment.is_some());
     let has_rerequest = address_chain(t).is_some_and(|c| c.reviewers_request.is_some());
     if mark_effect_recorded(t, record_key) {
-        let mut core = shared.lock();
         if let Some(raw) = t.extra.get("v2_replies_text").and_then(Value::as_str) {
-            steps::keep(
-                &mut core,
-                t,
-                format!("Round {round}'s replies"),
-                "replies.json".into(),
-                raw.as_bytes().to_vec(),
-                &format!("Round {round}"),
-                json!({ "role": "replies", "round": round }),
-            );
+            let bytes = raw.as_bytes().to_vec();
+            let digest = Digest::of(&bytes);
+            pending.blobs.push((digest.hex().to_string(), bytes.clone()));
+            pending.entries.push((
+                "artifact",
+                Some(format!("Round {round}'s replies")),
+                json!({
+                    "name": "replies.json",
+                    "sha256": digest.hex(),
+                    "bytes": bytes.len(),
+                    "title": format!("Round {round}"),
+                    "role": "replies",
+                    "round": round,
+                }),
+            ));
         }
-        let _ = super::event(
-            &mut core,
-            &t.docket,
-            "pushed-round",
-            format!(
+        pending.entries.push((
+            "observed",
+            Some(format!(
                 "Round {round}: pushed {branch} at {}, {replies_count} repl{} posted{}{}.",
                 short(&head),
                 if replies_count == 1 { "y" } else { "ies" },
                 if has_comment { ", with a comment answering the reviews" } else { "" },
                 if has_rerequest { ", and reviewers asked again" } else { "" },
-            ),
-            json!({ "round": round, "head": head, "replies": replies_count }),
-        );
+            )),
+            json!({ "what": "build-event", "event": "pushed-round", "round": round, "head": head, "replies": replies_count }),
+        ));
     }
     t.round = None;
     t.state = "open".into();
@@ -975,11 +999,16 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
     }
 
     let mut attention: Option<Attention> = None;
+    let mut pending = PendingRecordWrites::default();
+    let mut cancel_runs_after = false;
     let is_open_chain = open_chain(&t).is_some_and(|c| c.contains(e.effect));
     let is_addr_chain = address_chain(&t).is_some_and(|c| c.contains(e.effect));
     if !is_open_chain && !is_addr_chain {
         return Ok(());
     }
+
+    let prev_state = t.state.clone();
+    let prev_phase = t.phase.clone();
 
     match e.state {
         EffectState::Confirmed => match e.kind {
@@ -993,7 +1022,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
-                        finish_address_round_in_task(shared, &mut t, &rk);
+                        finish_address_round_in_task(&mut t, &rk, &mut pending);
                     }
                 }
             }
@@ -1010,21 +1039,18 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                 }
                 t.state = "open".into();
                 t.phase = None;
-                v2::cancel_live_runs(shared, &t, ReasonCode::CanceledByOwner);
+                cancel_runs_after = true;
                 let opened_key = format!("opened:{}", e.effect.hex());
                 if mark_effect_recorded(&mut t, &opened_key) {
                     let branch = t.branch.clone().unwrap_or_default();
                     let head = t.pushed_head.clone().or_else(|| t.checked_head.clone()).unwrap_or_default();
                     let num = t.pr_number.unwrap_or(0);
-                    let mut core = shared.lock();
-                    let _ = core.append(&t.docket, "link", &Who::Hub, None, json!({ "kind": "github-pr", "url": t.pr_url, "key": format!("{}#{num}", t.repo) }));
-                    let _ = super::event(
-                        &mut core,
-                        &t.docket,
-                        "opened",
-                        format!("Opened {}#{num} from {branch} at {}.", t.repo.rsplit('/').next().unwrap_or(&t.repo), short(&head)),
-                        json!({ "pr": num, "url": t.pr_url, "head": head, "effect": e.effect.hex() }),
-                    );
+                    pending.entries.push(("link", None, json!({ "kind": "github-pr", "url": t.pr_url, "key": format!("{}#{num}", t.repo) })));
+                    pending.entries.push((
+                        "observed",
+                        Some(format!("Opened {}#{num} from {branch} at {}.", t.repo.rsplit('/').next().unwrap_or(&t.repo), short(&head))),
+                        json!({ "what": "build-event", "event": "opened", "pr": num, "url": t.pr_url, "head": head, "effect": e.effect.hex() }),
+                    ));
                 }
             }
             EffectKind::CommentReply | EffectKind::IssueComment => {
@@ -1034,7 +1060,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
-                        finish_address_round_in_task(shared, &mut t, &rk);
+                        finish_address_round_in_task(&mut t, &rk, &mut pending);
                     }
                 }
             }
@@ -1045,7 +1071,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
-                        finish_address_round_in_task(shared, &mut t, &rk);
+                        finish_address_round_in_task(&mut t, &rk, &mut pending);
                     }
                 }
             }
@@ -1096,7 +1122,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                         && ac.all_blocking_confirmed()
                     {
                         let rk = format!("pushed-round:{}", ac.root.hex());
-                        finish_address_round_in_task(shared, &mut t, &rk);
+                        finish_address_round_in_task(&mut t, &rk, &mut pending);
                     }
                 }
                 EffectKind::ReviewPost => {}
@@ -1163,16 +1189,79 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
         _ => {}
     }
 
-    let mut core = shared.lock();
-    super::save(&mut core, &mut t)?;
-    if let Some(a) = attention {
-        core.build.attention.insert(t.docket.clone(), a.clone());
-        let _ = core.append(&t.docket, "observed", &Who::Hub, Some(a.text), json!({ "what": "build-attention", "kind": a.kind, "effect": e.effect.hex() }));
-    } else if e.state == EffectState::Confirmed && (e.kind == EffectKind::PrCreate || (is_addr_chain && t.state == "open")) {
-        core.build.attention.remove(&t.docket);
+    // Commit `build_tasks` (with `v2_handled_effects` and `v2_task_rev`) and all
+    // docket entries in ONE SQLite transaction so a crash cannot leave duplicate entries.
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let moved = prev_state != t.state || prev_phase != t.phase;
+        let next_status = match t.state.as_str() {
+            "queued" => Some("todo"),
+            "active" | "open" => Some("in_progress"),
+            "merged" => Some("done"),
+            "closed" | "discarded" => Some("dropped"),
+            _ => None,
+        };
+        let cur_status = core.store.state(&t.docket)?.map(|s| s.status);
+        let db_rev = super::get(&core, &t.docket)?.and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
+        t.updated_at = Some(crate::time::now());
+        t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
+        let task_json = serde_json::to_string(&t)?;
+        let summary_val = super::summary(&t);
+        let docket = t.docket.clone();
+        let updated_at = t.updated_at.clone().unwrap_or_else(|| at.clone());
+        let att_clone = attention.clone();
+        let eff_hex = e.effect.hex().to_string();
+
+        core.commit(&[Who::Hub], |tx, s| {
+            tx.conn().execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
+                rusqlite::params![docket, task_json, updated_at],
+            )?;
+            for (hex, bytes) in &pending.blobs {
+                tx.put_blob(hex, bytes, &at)?;
+            }
+            for (kind, body, data) in &pending.entries {
+                let staged = s.sign(tx, &docket, kind, &Who::Hub, body.clone(), data.clone(), Vec::new())?;
+                tx.append_staged(&staged)?;
+            }
+            if moved {
+                let staged = s.sign(tx, &docket, "observed", &Who::Hub, None, json!({ "what": "build", "build": summary_val }), Vec::new())?;
+                tx.append_staged(&staged)?;
+                if let Some(st_val) = next_status
+                    && cur_status.as_deref() != Some(st_val)
+                {
+                    let staged = s.sign(tx, &docket, "set", &Who::Hub, None, json!({ "status": st_val }), Vec::new())?;
+                    tx.append_staged(&staged)?;
+                }
+            }
+            if let Some(ref a) = att_clone {
+                let staged = s.sign(
+                    tx,
+                    &docket,
+                    "observed",
+                    &Who::Hub,
+                    Some(a.text.clone()),
+                    json!({ "what": "build-attention", "kind": a.kind, "effect": eff_hex }),
+                    Vec::new(),
+                )?;
+                tx.append_staged(&staged)?;
+            }
+            Ok(())
+        })?;
+        super::refresh_panes(&mut core, &t);
+        if let Some(a) = attention {
+            core.build.attention.insert(t.docket.clone(), a);
+        } else if e.state == EffectState::Confirmed && (e.kind == EffectKind::PrCreate || (is_addr_chain && t.state == "open")) {
+            core.build.attention.remove(&t.docket);
+        }
+        core.build.check_now.notify_one();
+        core.live_changed();
     }
-    core.build.check_now.notify_one();
-    core.live_changed();
+    if cancel_runs_after {
+        v2::cancel_live_runs(shared, &t, ReasonCode::CanceledByOwner);
+    }
     Ok(())
 }
 
@@ -1500,7 +1589,16 @@ impl RetryHandler for BuildRetryHandler {
                 }
             }
             if changed {
-                tx.conn().execute("UPDATE build_tasks SET body = ?2 WHERE docket = ?1", rusqlite::params![t.docket, serde_json::to_string(t)?])?;
+                let old_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+                t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+                t.updated_at = Some(at.to_string());
+                let updated = tx.conn().execute(
+                    "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+                    rusqlite::params![t.docket, serde_json::to_string(t)?, at, old_rev as i64],
+                )?;
+                if updated != 1 {
+                    return Err(effects::refused(ErrorCode::StaleRevision, format!("{} changed while retrying its effect; retry again.", t.docket)));
+                }
             }
         }
 
