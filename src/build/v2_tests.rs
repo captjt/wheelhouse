@@ -1415,3 +1415,160 @@ fn r1_1_existing_embedded_grant_upgraded_with_projects() {
     let grant_after: Grant = serde_json::from_str(&g_after).unwrap();
     assert_eq!(grant_after.projects, ["acme/*".to_string()].into_iter().collect());
 }
+
+fn set_effect_state(shared: &Shared, id: EffectId, state: &str, reason: Option<&str>, receipt: Option<ProviderReceipt>) -> crate::execution::effect::EffectView {
+    let core = shared.lock();
+    let at = core.clock.wall();
+    core.store
+        .conn()
+        .execute(
+            "UPDATE exec_effects SET state = ?2, reason = ?3, receipt = ?4, revision = revision + 1, updated_at = ?5 WHERE effect_id = ?1",
+            params![id.hex(), state, reason, receipt.map(|r| serde_json::to_string(&r).unwrap()), at],
+        )
+        .unwrap();
+    cviews::effect_view(core.store.conn(), id).unwrap().unwrap()
+}
+
+/// r1-3 (P2): discard after push confirmed while pr_create and reviewers_request
+/// are still Authorized must invalidate every remaining member, and any late
+/// confirmation must leave the Build discarded without opening a PR or canceling
+/// runs for a finished/non-current chain.
+#[tokio::test]
+async fn r1_3_discard_mid_chain_invalidates_pr_and_never_resurrects() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-3-p2");
+    let repo = TestRepo::new("r1-3-p2");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-3 P2");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r13", "f.txt", "hello\n", "feat: add f");
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add retry backoff", "body": "Adds retry backoff." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_open_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let pr_id = EffectId::parse(chain["pr_create"].as_str().unwrap()).unwrap();
+    let rr_id = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+
+    // Push confirms; pr_create and reviewers_request are still Authorized.
+    let v = set_effect_state(&shared, push_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v).await.unwrap();
+
+    // Owner discards while the PR is pending.
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let pr_state = cefx::get(shared.lock().store.conn(), pr_id).unwrap().unwrap().state;
+    let rr_state = cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state;
+    assert_eq!(pr_state, EffectState::Invalidated, "pr_create must be invalidated on discard");
+    assert_eq!(rr_state, EffectState::Invalidated, "reviewers_request must be invalidated on discard");
+
+    // Even if a late confirmation arrives for pr_create, on_effect ignores it and never resurrects the Build.
+    let late = set_effect_state(&shared, pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 9, url: "https://github.com/acme/api/pull/9".into(), reused: false }));
+    befx::on_effect(&shared, &late).await.unwrap();
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.state, "discarded", "discarded Build must never be resurrected as open");
+    assert_eq!(after.pr_number, None, "late PR confirmation must not populate pr_number on a discarded Build");
+}
+
+/// r1-3: discard mid-address chain invalidates remaining replies/comment/rerequest,
+/// and `on_effect` ignores effects from a chain that is no longer the current one.
+#[tokio::test]
+async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-3-addr");
+    let repo = TestRepo::new("r1-3-addr");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-3 Addr");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r13a", "fix.txt", "fixed\n", "fix: feedback");
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(77);
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1, "items": ["thread:101"], "update": null, "from": repo.base.as_str(), "summary": "1 thread",
+        "open": { "me": "alice", "head": repo.base.as_str(), "base": "main", "base_oid": repo.base.as_str(),
+            "threads": [{ "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "Fix.", "comments": [{ "id": 101, "author": "dana", "body": "Fix." }] }],
+            "reviews": [], "comments": [], "rerequest": ["dana"], "checks": [], "base_state": null }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(serde_json::to_string(&json!({ "replies": [{ "comment_id": 101, "body": "Fixed in fix.txt." }], "answers": [], "rerequest": ["dana"], "summary": "x" })).unwrap()),
+    );
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let reply_id = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let rr_id = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+
+    // Push confirms; replies and reviewers_request are still Authorized.
+    let v = set_effect_state(&shared, push_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v).await.unwrap();
+
+    // Simulate a stale open-chain PrCreate (not in current v2_open_chain) arriving while Build is active:
+    // on_effect must ignore it and NOT set state = open or clear phase!
+    let stale_pr_id = {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        let body_digest = Digest::of(b"stale body");
+        core.commit(&[Who::Hub], |tx, s| {
+            tx.put_blob(body_digest.hex(), b"stale body", &at)?;
+            cefx::propose_at(
+                tx,
+                s,
+                &cefx::Proposal {
+                    op_key: format!("build:{d}:open:pr:stale:v1"),
+                    controller: "build",
+                    docket: d.clone(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (stale)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "stale".into(),
+                        head: tip.clone(),
+                        title: "Stale PR".into(),
+                        body: body_digest.clone(),
+                        draft: true,
+                    },
+                    parent: None,
+                },
+                &at,
+            )
+        })
+        .unwrap()
+        .0
+    };
+    let stale_view = set_effect_state(&shared, stale_pr_id, "confirmed", None, Some(ProviderReceipt::Pr { number: 999, url: "https://github.com/acme/api/pull/999".into(), reused: false }));
+    befx::on_effect(&shared, &stale_view).await.unwrap();
+    let mid = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(mid.state, "active", "stale non-current PrCreate must not flip Build to open");
+    assert_eq!(mid.pr_number, Some(77), "stale non-current PrCreate must not alter pr_number");
+
+    // Now discard mid-address chain: reply and reviewers_request must both be Invalidated.
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "dropped").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    assert_eq!(cefx::get(shared.lock().store.conn(), reply_id).unwrap().unwrap().state, EffectState::Invalidated);
+    assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
+}

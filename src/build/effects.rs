@@ -49,6 +49,20 @@ pub struct OpenChain {
     pub reviewers_request: Option<EffectId>,
 }
 
+impl OpenChain {
+    fn all_ids(&self) -> Vec<EffectId> {
+        let mut out = vec![self.push, self.pr_create];
+        if let Some(rr) = self.reviewers_request {
+            out.push(rr);
+        }
+        out
+    }
+
+    fn contains(&self, id: EffectId) -> bool {
+        self.push == id || self.pr_create == id || self.reviewers_request == Some(id)
+    }
+}
+
 /// Tracked address-round effect chain stored in `Task.extra["v2_address_chain"]`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddressChain {
@@ -81,6 +95,14 @@ impl AddressChain {
         out.extend(self.replies.iter().copied());
         if let Some(ic) = self.issue_comment {
             out.push(ic);
+        }
+        out
+    }
+
+    fn all_ids(&self) -> Vec<EffectId> {
+        let mut out = self.blocking_ids();
+        if let Some(rr) = self.reviewers_request {
+            out.push(rr);
         }
         out
     }
@@ -482,16 +504,18 @@ pub async fn authorize_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
     Ok(())
 }
 
-/// Invalidate any pending open-PR effect chain (cascades `parent_failed` to children).
+/// Invalidate every non-terminal member of the open-PR effect chain.
 pub fn invalidate_open(shared: &Shared, t: &mut Task, why: ReasonCode) {
     let Some(chain) = open_chain(t) else { return };
     let mut core = shared.lock();
     let at = core.clock.wall();
     let _ = core.commit(&[Who::Hub], |tx, s| {
-        if let Ok(Some(row)) = effects::get(tx.conn(), chain.push)
-            && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
-        {
-            let _ = effects::invalidate_at(tx, s, chain.push, why, &at);
+        for id in chain.all_ids() {
+            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+                && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+            {
+                let _ = effects::invalidate_at(tx, s, id, why, &at);
+            }
         }
         Ok(())
     });
@@ -796,16 +820,49 @@ pub async fn authorize_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
     Ok(())
 }
 
-/// Invalidate any pending address-round effect chain.
+/// Invalidate every non-terminal member of the address-round effect chain.
 pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) {
     let Some(chain) = address_chain(t) else { return };
     let mut core = shared.lock();
     let at = core.clock.wall();
     let _ = core.commit(&[Who::Hub], |tx, s| {
-        if let Ok(Some(row)) = effects::get(tx.conn(), chain.root)
-            && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
-        {
-            let _ = effects::invalidate_at(tx, s, chain.root, why, &at);
+        for id in chain.all_ids() {
+            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+                && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+            {
+                let _ = effects::invalidate_at(tx, s, id, why, &at);
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Invalidate every non-terminal Build effect for `t.docket` (open chain,
+/// address chain, and any remaining Proposed/Authorized rows) on discard.
+pub fn invalidate_all_for_docket(shared: &Shared, t: &mut Task, why: ReasonCode) {
+    let mut ids: Vec<EffectId> = Vec::new();
+    if let Some(c) = open_chain(t) {
+        ids.extend(c.all_ids());
+    }
+    if let Some(c) = address_chain(t) {
+        ids.extend(c.all_ids());
+    }
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let _ = core.commit(&[Who::Hub], |tx, s| {
+        if let Ok((rows, _)) = effects::list_effects(tx.conn(), Some(&t.docket), None, 200, None) {
+            for r in rows {
+                if r.controller == "build" && matches!(r.state, EffectState::Proposed | EffectState::Authorized) && !ids.contains(&r.effect) {
+                    ids.push(r.effect);
+                }
+            }
+        }
+        for id in ids {
+            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+                && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+            {
+                let _ = effects::invalidate_at(tx, s, id, why, &at);
+            }
         }
         Ok(())
     });
@@ -889,9 +946,16 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
         }
     };
 
+    if t.finished() {
+        return Ok(());
+    }
+
     let mut attention: Option<Attention> = None;
-    let is_open_chain = open_chain(&t).is_some_and(|c| c.push == e.effect || c.pr_create == e.effect || c.reviewers_request == Some(e.effect));
+    let is_open_chain = open_chain(&t).is_some_and(|c| c.contains(e.effect));
     let is_addr_chain = address_chain(&t).is_some_and(|c| c.contains(e.effect));
+    if !is_open_chain && !is_addr_chain {
+        return Ok(());
+    }
 
     match e.state {
         EffectState::Confirmed => match e.kind {

@@ -1927,8 +1927,7 @@ pub fn cancel_live_runs(shared: &Shared, t: &Task, reason: ReasonCode) {
 /// Discard a v2 Build: cancel runs, invalidate open effects, end the writable
 /// lineage via `control::lineages::end`, and clean up the control-plane ref.
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
-    befx::invalidate_open(shared, t, ReasonCode::DocketClosed);
-    befx::invalidate_push(shared, t, ReasonCode::DocketClosed);
+    befx::invalidate_all_for_docket(shared, t, ReasonCode::DocketClosed);
     cancel_live_runs(shared, t, ReasonCode::DocketClosed);
     steps::close_asks(shared, t);
     cleanup_control_ref(shared, t).await;
