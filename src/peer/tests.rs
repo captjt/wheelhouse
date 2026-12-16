@@ -941,3 +941,111 @@ async fn r3_4_agent_cannot_impersonate_owner_on_messages_notes_send_or_compose()
         assert_eq!(last.actor.typ, "person", "owner note must stay person, got {:?}", last.actor);
     }
 }
+
+/// One HTTP request with arbitrary method over the Unix socket.
+async fn req_sock(sock: &std::path::Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:7500\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// One HTTP request with arbitrary method over loopback TCP.
+async fn req_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        addr.port(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// Seed a worker and an uncertain delivery on `shared` for `r3-5` tests.
+fn seed_worker_and_delivery(shared: &Shared) -> (String, String, String) {
+    let worker_id = crate::control::store::new_id();
+    let binding_id = crate::control::store::new_id();
+    let delivery_id = crate::control::store::new_id();
+    let now = crate::time::now_ms();
+    let core = shared.lock();
+    let c = core.store.conn();
+    let grant = json!({ "revision": 1, "roles": [], "max_slots": 0, "trust": "owner" }).to_string();
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'studio-b', 1, 'active', ?2, ?3, ?3)",
+        rusqlite::params![worker_id.hex(), grant, now],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, created_at, updated_at) VALUES (?1, ?2, 1, 'send', 'sha256:abc', 'uncertain', ?3, ?3)",
+        rusqlite::params![delivery_id.hex(), binding_id.hex(), now],
+    )
+    .unwrap();
+    (worker_id.hex(), binding_id.hex(), delivery_id.hex())
+}
+
+/// Review r3-5: Fleet v2 owner routes (`PUT`/`DELETE /api/v1/pools/{name}`,
+/// `POST /api/v1/workers/invites`, `POST /api/v1/workers/{w}/commands`, and
+/// `POST /api/v1/bindings/{b}/deliveries/{d}/resolve`) refuse agents with 403
+/// on socket and loopback, allow the owner (200/201), and leave
+/// `POST /api/v1/runs/{run}/commands` open.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (wid, bid, did) = seed_worker_and_delivery(&agent_hub.shared);
+
+    let put_body = json!({ "command_id": crate::control::store::new_id().hex(), "description": "gpu pool" }).to_string();
+    let del_body = json!({ "command_id": crate::control::store::new_id().hex(), "expected_revision": 1 }).to_string();
+    let inv_body = json!({ "label": "worker-1", "kind": "host" }).to_string();
+    let wcmd_body = json!({ "command_id": crate::control::store::new_id().hex(), "action": "drain", "expected_enrollment": 1 }).to_string();
+    let res_body = "{}".to_string();
+
+    let routes = [
+        ("PUT", "/api/v1/pools/gpu".to_string(), put_body.clone()),
+        ("DELETE", "/api/v1/pools/gpu".to_string(), del_body.clone()),
+        ("POST", "/api/v1/workers/invites".to_string(), inv_body.clone()),
+        ("POST", format!("/api/v1/workers/{wid}/commands"), wcmd_body.clone()),
+        ("POST", format!("/api/v1/bindings/{bid}/deliveries/{did}/resolve"), res_body.clone()),
+    ];
+
+    // 1. Agent caller is refused 403 on both socket and loopback.
+    for (method, path, body) in &routes {
+        for (via, (st, resp)) in [("socket", req_sock(&agent_hub.sock, method, path, body).await), ("loopback", req_http(agent_hub.http_addr, method, path, body).await)] {
+            assert_eq!(st, 403, "{via} {method} {path} must refuse agent: {resp}");
+            assert!(resp.contains(AGENT_OWNER_GATE), "{via} {method} {path}: {resp}");
+        }
+    }
+
+    // 2. `POST /api/v1/runs/{run}/commands` stays open for agents (not middleware 403).
+    let run_id = crate::control::store::new_id().hex();
+    let run_cmd = json!({ "command_id": crate::control::store::new_id().hex(), "action": "cancel", "expected_revision": 1 }).to_string();
+    let (st, resp) = req_sock(&agent_hub.sock, "POST", &format!("/api/v1/runs/{run_id}/commands"), &run_cmd).await;
+    assert_ne!(st, 403, "runs commands must stay open for agents: {resp}");
+
+    // 3. Owner caller (plain shell process) gets 200/201 on every route.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (owid, obid, odid) = seed_worker_and_delivery(&owner_hub.shared);
+
+    let (st, resp) = req_sock(&owner_hub.sock, "PUT", "/api/v1/pools/gpu", &put_body).await;
+    assert_eq!(st, 200, "owner PUT pool must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "DELETE", "/api/v1/pools/gpu", &del_body).await;
+    assert_eq!(st, 200, "owner DELETE pool must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", "/api/v1/workers/invites", &inv_body).await;
+    assert_eq!(st, 201, "owner POST worker invite must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/workers/{owid}/commands"), &wcmd_body).await;
+    assert_eq!(st, 200, "owner POST worker command must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/bindings/{obid}/deliveries/{odid}/resolve"), &res_body).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner POST delivery resolve must succeed: {resp}");
+}

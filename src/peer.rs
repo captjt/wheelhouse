@@ -155,18 +155,33 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
     )
 }
 
-/// Whether a request acts on an outward effect, a workspace lineage, or Review's
-/// retry route: `POST` to `/api/v1/effects/{effect}/commands`,
-/// `/api/v1/lineages/{lineage}/commands`, or `/api/review/retry`.
+/// Whether a request acts on an owner-gated route:
+/// - `POST /api/v1/effects/{effect}/commands`
+/// - `POST /api/v1/lineages/{lineage}/commands`
+/// - `PUT` / `DELETE /api/v1/pools/{name}` (r3-5)
+/// - `POST /api/v1/workers/invites` (r3-5)
+/// - `POST /api/v1/workers/{worker}/commands` (r3-5)
+/// - `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve` (r3-5)
+/// - `POST /api/review/retry`
 ///
 /// `/api/review/post` is handled in `review_native_post` via caller classification
 /// and `asker`, so a PR's checker can still post when posting is `auto`.
+/// `POST /api/v1/runs/{run}/commands` stays open so agents can cancel their own runs.
 pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
-    if method != Method::POST {
-        return false;
-    }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"] | ["", "api", "review", "retry"])
+    match *method {
+        Method::POST => matches!(
+            parts.as_slice(),
+            ["", "api", "v1", "effects", _, "commands"]
+                | ["", "api", "v1", "lineages", _, "commands"]
+                | ["", "api", "v1", "workers", "invites"]
+                | ["", "api", "v1", "workers", _, "commands"]
+                | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
+                | ["", "api", "review", "retry"]
+        ),
+        Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        _ => false,
+    }
 }
 
 /// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
