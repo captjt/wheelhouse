@@ -304,9 +304,17 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     assert_eq!(code, 0);
     assert!(txt.as_str().unwrap_or("").contains("result draft v1 (attempt 1, marker READY_TO_POST · 1 file"), "{txt}");
 
-    // `wh effect ls` with filters.
+    // `wh effect ls` with filters and truthful JSON pagination (r1-N5).
     let (code, v) = wh(&s, &["effect", "ls", "--docket", &docket, "--json"]).await;
-    assert_eq!((code, v["effects"].as_array().map(Vec::len)), (0, Some(5)), "{v}");
+    assert_eq!((code, v["effects"].as_array().map(Vec::len), v["next"].is_null()), (0, Some(5), true), "{v}");
+    let (code, p1) = wh(&s, &["effect", "ls", "--docket", &docket, "--limit", "2", "--json"]).await;
+    let next1 = p1["next"].as_str().expect("page 1 must return truthful next cursor").to_string();
+    assert_eq!((code, p1["effects"].as_array().map(Vec::len)), (0, Some(2)), "{p1}");
+    let (code, p2) = wh(&s, &["effect", "ls", "--docket", &docket, "--limit", "2", "--after", &next1, "--json"]).await;
+    let next2 = p2["next"].as_str().expect("page 2 must return truthful next cursor").to_string();
+    assert_eq!((code, p2["effects"].as_array().map(Vec::len)), (0, Some(2)), "{p2}");
+    let (code, p3) = wh(&s, &["effect", "ls", "--docket", &docket, "--limit", "2", "--after", &next2, "--json"]).await;
+    assert_eq!((code, p3["effects"].as_array().map(Vec::len), p3["next"].is_null()), (0, Some(1), true), "{p3}");
     let (code, v) = wh(&s, &["effect", "ls", "--state", "unknown", "--json"]).await;
     assert_eq!((code, v["effects"].as_array().map(Vec::len), v["effects"][0]["effect"].as_str()), (0, Some(1), Some(e_unk.hex().as_str())), "{v}");
 

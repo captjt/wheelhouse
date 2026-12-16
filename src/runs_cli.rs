@@ -377,6 +377,10 @@ pub enum EffectCmd {
         #[arg(long, value_parser = ["proposed", "authorized", "sending", "confirmed", "unknown", "denied", "invalidated", "failed"])]
         state: Option<String>,
         #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// One effect and its last 10 lookups. EFFECT is its ID or a unique hex prefix.
@@ -1805,7 +1809,7 @@ fn alias_of(run: &str) -> Option<String> {
 /// Run a `wh effect` subcommand with complete JSON and §9.5 exit codes.
 pub fn effect(cmd: EffectCmd) -> Result<()> {
     match cmd {
-        EffectCmd::Ls { docket, state, json: json_out } => effect_ls(docket.as_deref(), state.as_deref(), json_out),
+        EffectCmd::Ls { docket, state, limit, after, json: json_out } => effect_ls(docket.as_deref(), state.as_deref(), limit, after.as_deref(), json_out),
         EffectCmd::Show { effect, json: json_out } => {
             let id = resolve_effect_id(&effect, json_out)?;
             let a = ask("GET", &format!("/api/v1/effects/{}", seg(&id)), &[], None, json_out, "")?;
@@ -1836,18 +1840,40 @@ pub fn effect(cmd: EffectCmd) -> Result<()> {
     }
 }
 
-fn effect_ls(docket: Option<&str>, state: Option<&str>, json_out: bool) -> Result<()> {
-    let mut q = "limit=200".to_string();
+/// Collect up to `max_pages` pages of `/api/v1/effects`, preserving the server's
+/// `next` cursor truthfully whenever more pages remain (r1-N5).
+fn collect_effect_pages<E>(
+    mut after: Option<String>,
+    max_pages: usize,
+    mut fetch_page: impl FnMut(Option<&str>) -> std::result::Result<(Vec<Value>, Option<String>), E>,
+) -> std::result::Result<(Vec<Value>, Option<String>), E> {
+    let mut effects = Vec::new();
+    let mut next_cursor = None;
+    for _ in 0..max_pages.max(1) {
+        let (page, next) = fetch_page(after.as_deref())?;
+        effects.extend(page);
+        next_cursor = next;
+        match &next_cursor {
+            Some(n) => after = Some(n.clone()),
+            None => break,
+        }
+    }
+    Ok((effects, next_cursor))
+}
+
+fn effect_ls(docket: Option<&str>, state: Option<&str>, limit: Option<u32>, after: Option<&str>, json_out: bool) -> Result<()> {
+    let single_page = limit.is_some() || after.is_some();
+    let page_limit = limit.unwrap_or(200);
+    let mut q = format!("limit={page_limit}");
     if let Some(d) = docket {
         q.push_str(&format!("&docket={}", seg(&crate::normalize(d))));
     }
     if let Some(s) = state {
         q.push_str(&format!("&state={}", seg(s)));
     }
-    let mut effects: Vec<Value> = Vec::new();
-    let mut after: Option<String> = None;
-    for _ in 0..20 {
-        let path = match &after {
+    let max_pages = if single_page { 1 } else { 20 };
+    let (effects, next_cursor) = collect_effect_pages(after.map(str::to_string), max_pages, |cursor| {
+        let path = match cursor {
             Some(a) => format!("/api/v1/effects?{q}&after={}", seg(a)),
             None => format!("/api/v1/effects?{q}"),
         };
@@ -1855,14 +1881,12 @@ fn effect_ls(docket: Option<&str>, state: Option<&str>, json_out: bool) -> Resul
         if !a.ok() {
             return Err(refused(&a, json_out));
         }
-        effects.extend(a.body["effects"].as_array().cloned().unwrap_or_default());
-        match a.body["next"].as_str() {
-            Some(n) => after = Some(n.to_string()),
-            None => break,
-        }
-    }
+        let page = a.body["effects"].as_array().cloned().unwrap_or_default();
+        let next = a.body["next"].as_str().map(str::to_string);
+        Ok((page, next))
+    })?;
     if json_out {
-        println!("{}", json!({ "effects": effects, "next": Value::Null }));
+        println!("{}", json!({ "effects": effects, "next": next_cursor }));
         return Ok(());
     }
     if effects.is_empty() {
@@ -1872,6 +1896,9 @@ fn effect_ls(docket: Option<&str>, state: Option<&str>, json_out: bool) -> Resul
     println!("{}", effect_header());
     for e in &effects {
         println!("{}", effect_line(e));
+    }
+    if let Some(n) = next_cursor {
+        println!("… more effects available: wh effect ls --after {n}");
     }
     Ok(())
 }
@@ -2826,5 +2853,32 @@ mod tests {
         // Fallback when run lookup is unavailable still names attempt, docket, and worker.
         let rp_fallback = lineage_restore_prompt("build:D-40", "wh/D-40", Some(&lost), &lineage_view, None);
         assert!(rp_fallback.contains("6f8a0c2e.2") && rp_fallback.contains("D-40") && rp_fallback.contains("mbp"), "{rp_fallback}");
+    }
+
+    /// Review r1-N5: `collect_effect_pages` keeps the real `next` cursor when
+    /// the page cap stops early instead of falsely reporting `null`.
+    #[test]
+    fn r1_n5_effect_ls_pages_truthfully_keeps_next() {
+        let pages: [(&str, Option<&str>); 3] = [("e1", Some("e1")), ("e2", Some("e2")), ("e3", None)];
+        let mut idx = 0usize;
+        let (items, next) = collect_effect_pages::<()>(None, 2, |_| {
+            let (id, n) = pages[idx];
+            idx += 1;
+            Ok((vec![json!({ "effect": id })], n.map(str::to_string)))
+        })
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(next.as_deref(), Some("e2"), "stopped at page cap: must return truthful next cursor");
+
+        // Resuming from `next` drains the final page and returns `None`.
+        let (rest, end_next) = collect_effect_pages::<()>(next, 2, |cursor| {
+            assert_eq!(cursor, Some("e2"));
+            let (id, n) = pages[idx];
+            idx += 1;
+            Ok((vec![json!({ "effect": id })], n.map(str::to_string)))
+        })
+        .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(end_next, None);
     }
 }

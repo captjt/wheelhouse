@@ -179,13 +179,55 @@ pub fn all_pools() -> ArgValueCandidates {
 }
 
 /// An outward effect, by its short (or full) ID: `wh effect show <Tab>`.
+/// Follows `next` cursors across pages (r1-N5).
 pub fn effects() -> ArgValueCompleter {
-    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/v1/effects?limit=200")).map(|(t, v)| effect_candidates(&v, t)).unwrap_or_default())
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_effects(get)).map(|(t, v)| effect_candidates(&v, t)).unwrap_or_default())
 }
 
 /// A live, moving or parked workspace lineage: `wh lineage show <Tab>`.
+/// Follows `next` cursors across snapshot pages (r1-N5).
 pub fn lineages() -> ArgValueCompleter {
-    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/v1/snapshot?kinds=lineage&limit=200")).map(|(t, v)| lineage_candidates(&v, t)).unwrap_or_default())
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_lineages(get)).map(|(t, v)| lineage_candidates(&v, t)).unwrap_or_default())
+}
+
+fn fetch_paged_effects(mut fetch: impl FnMut(&str) -> Option<Value>) -> Option<Value> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    for page_idx in 0..20 {
+        let path = match &after {
+            Some(a) => format!("/api/v1/effects?limit=200&after={a}"),
+            None => "/api/v1/effects?limit=200".to_string(),
+        };
+        let Some(v) = fetch(&path) else {
+            return if page_idx == 0 { None } else { Some(serde_json::json!({ "effects": all })) };
+        };
+        all.extend(v["effects"].as_array().into_iter().flatten().cloned());
+        match v["next"].as_str() {
+            Some(n) if !n.is_empty() => after = Some(n.to_string()),
+            _ => break,
+        }
+    }
+    Some(serde_json::json!({ "effects": all }))
+}
+
+fn fetch_paged_lineages(mut fetch: impl FnMut(&str) -> Option<Value>) -> Option<Value> {
+    let mut all = Vec::new();
+    let mut page_tok: Option<String> = None;
+    for page_idx in 0..20 {
+        let path = match &page_tok {
+            Some(p) => format!("/api/v1/snapshot?kinds=lineage&limit=200&page={p}"),
+            None => "/api/v1/snapshot?kinds=lineage&limit=200".to_string(),
+        };
+        let Some(v) = fetch(&path) else {
+            return if page_idx == 0 { None } else { Some(serde_json::json!({ "items": all })) };
+        };
+        all.extend(v["items"].as_array().into_iter().flatten().cloned());
+        match v["next"].as_str() {
+            Some(n) if !n.is_empty() => page_tok = Some(n.to_string()),
+            _ => break,
+        }
+    }
+    Some(serde_json::json!({ "items": all }))
 }
 
 /// A message to you, or to this pane: `wh reply <Tab>`.
