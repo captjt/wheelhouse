@@ -431,52 +431,83 @@ pub fn register_retry(controller: &'static str, handler: Arc<dyn RetryHandler>) 
     retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
 }
 
+#[cfg(test)]
+type RetryOverrideMap = HashMap<String, Option<Arc<dyn RetryHandler>>>;
+
+#[cfg(test)]
+fn scoped_retry_overrides() -> &'static RwLock<RetryOverrideMap> {
+    static O: OnceLock<RwLock<RetryOverrideMap>> = OnceLock::new();
+    O.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// Look up a controller's registered retry handler.
 pub fn retry_handler(controller: &str) -> Option<Arc<dyn RetryHandler>> {
+    #[cfg(test)]
+    if let Some(over) = scoped_retry_overrides().read().expect("retry overrides lock poisoned").get(controller) {
+        return over.clone();
+    }
     retry_handlers().read().expect("retry handlers lock poisoned").get(controller).cloned()
 }
 
 #[cfg(test)]
-static RETRY_HANDLER_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// Test-only RAII guard for the process-global retry handler registry (P8):
-/// serializes tests that mutate `retry_handlers()` and restores the previous
-/// registration on drop so no test leaks into or overwrites another's handler.
-#[cfg(test)]
-pub struct ScopedRetryHandler {
-    controller: &'static str,
-    prev: Option<Arc<dyn RetryHandler>>,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+fn retry_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 #[cfg(test)]
-impl Drop for ScopedRetryHandler {
+pub(crate) struct RetryHandlerGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    controller: String,
+    prev: Option<Option<Arc<dyn RetryHandler>>>,
+}
+
+#[cfg(test)]
+impl Drop for RetryHandlerGuard {
     fn drop(&mut self) {
-        let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+        let mut map = scoped_retry_overrides().write().expect("retry overrides lock poisoned");
         match self.prev.take() {
-            Some(h) => {
-                map.insert(self.controller.to_string(), h);
+            Some(v) => {
+                map.insert(self.controller.clone(), v);
             }
             None => {
-                map.remove(self.controller);
+                map.remove(&self.controller);
             }
         }
     }
 }
 
-/// Register `handler` for `controller` for the lifetime of the returned guard,
-/// serialized under the process-wide test retry-registry lock (P8).
+/// Register a test-scoped controller retry handler that takes precedence over
+/// the process-global registry (immune to concurrent unguarded `register_retry`
+/// calls) and restores the previous override on drop.
 #[cfg(test)]
-pub async fn scoped_retry_handler(controller: &'static str, handler: Arc<dyn RetryHandler>) -> ScopedRetryHandler {
-    let guard = RETRY_HANDLER_TEST_LOCK.lock().await;
-    let prev = retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
-    ScopedRetryHandler { controller, prev, _guard: guard }
+pub(crate) async fn scoped_retry_handler(controller: &str, handler: Arc<dyn RetryHandler>) -> RetryHandlerGuard {
+    let lock = retry_test_lock().lock().await;
+    let prev = scoped_retry_overrides().write().expect("retry overrides lock poisoned").insert(controller.to_string(), Some(handler));
+    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev }
 }
 
-/// Acquire the test retry-registry lock without installing a handler (P8).
+/// Serialize a test that calls boot-time registration (`register_effect_hooks`,
+/// `register_hooks`) and restore the process-global retry registry on drop.
 #[cfg(test)]
-pub async fn lock_retry_handlers_for_test() -> tokio::sync::MutexGuard<'static, ()> {
-    RETRY_HANDLER_TEST_LOCK.lock().await
+pub(crate) struct RetryRegistryGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    snapshot: HashMap<String, Arc<dyn RetryHandler>>,
+}
+
+#[cfg(test)]
+impl Drop for RetryRegistryGuard {
+    fn drop(&mut self) {
+        let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+        *map = std::mem::take(&mut self.snapshot);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn guard_retry_registry() -> RetryRegistryGuard {
+    let lock = retry_test_lock().lock().await;
+    let snapshot = retry_handlers().read().expect("retry handlers lock poisoned").clone();
+    RetryRegistryGuard { _lock: lock, snapshot }
 }
 
 // ---- Refusal carrier (for clean rollback + typed ApiError) -------------------------------
@@ -2205,7 +2236,7 @@ mod tests {
     /// for review/build effects, keeps fallback for owner effects, and settled() returns Err on unknown ID.
     #[tokio::test]
     async fn r1_open2_retry_handler_and_settled_returns_err() {
-        let _retry_lock = RETRY_HANDLER_TEST_LOCK.lock().await;
+        let _retry_guard = guard_retry_registry().await;
         let shared = Shared::new(test_core());
 
         // settled() on unknown effect returns Err instead of panicking.

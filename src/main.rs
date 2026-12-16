@@ -2536,6 +2536,7 @@ mod cli_tests {
             core.store.meta_set(control::store::META_AUTHORITY, "1").unwrap();
         }
 
+        let _retry_guard = control::effects::guard_retry_registry().await;
         register_effect_hooks();
         boot_and_supervise_publisher(shared.clone());
         control::publisher::wait_for_boot_if_control(&shared).await;

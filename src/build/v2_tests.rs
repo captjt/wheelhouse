@@ -233,7 +233,7 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
 /// Register Build's effect hook and retry handler for the duration of a test,
 /// serialized under `control::effects::scoped_retry_handler` so no test replaces
 /// or leaks into another test's retry handler mid-assertion (P8).
-async fn scoped_build_hooks() -> cefx::ScopedRetryHandler {
+async fn scoped_build_hooks() -> cefx::RetryHandlerGuard {
     let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await;
     crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
     guard
@@ -2331,14 +2331,14 @@ async fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     let _app = crate::server::router(shared);
 
     // build::register_hooks() is public and idempotent for M4-G's register_effect_hooks.
-    let guard = scoped_build_hooks().await;
+    let guard = cefx::guard_retry_registry().await;
     crate::build::register_hooks();
     crate::build::register_hooks();
     assert!(crate::control::hooks::get("build").is_some());
     assert!(cefx::retry_handler("build").is_some());
     drop(guard);
-    let _lock = cefx::lock_retry_handlers_for_test().await;
-    assert!(cefx::retry_handler("build").is_none(), "scoped retry guard must restore global registry on drop");
+    let _check = cefx::guard_retry_registry().await;
+    assert!(cefx::retry_handler("build").is_none(), "guard_retry_registry must restore global registry on drop");
 }
 
 /// r2-1 + r2-nit4: retrying a failed push returns immediately without running git
