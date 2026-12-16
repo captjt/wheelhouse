@@ -1210,13 +1210,14 @@ fn att(kind: &str, text: impl Into<String>, round: i64) -> Option<Attention> {
 pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result<Option<Attention>> {
     let key = e.key();
     let round = e.round;
+    let force_live = shared.lock().review.head_check_needed.remove(&key);
     match e.phase() {
         "reviewer" => {
             let p = progress(shared, &mut e)?;
             if p.dirty {
                 super::save(&mut shared.lock(), &mut e)?;
             }
-            match rounds::head_now(shared, &e, p.ready).await? {
+            match rounds::head_now(shared, &e, p.ready || force_live).await? {
                 Head::Moved(_) => {
                     follow_head(shared, &key).await?;
                     return Ok(None);
@@ -1261,7 +1262,7 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                     finish_run(shared, rid);
                 }
                 let first = phase != "awaiting";
-                match rounds::head_now(shared, &e, first).await? {
+                match rounds::head_now(shared, &e, first || force_live).await? {
                     Head::Moved(_) => {
                         follow_head(shared, &key).await?;
                         return Ok(None);
@@ -1283,7 +1284,7 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                 };
             }
             if phase == "checking" {
-                if let Head::Moved(_) = rounds::head_now(shared, &e, false).await? {
+                if let Head::Moved(_) = rounds::head_now(shared, &e, force_live).await? {
                     follow_head(shared, &key).await?;
                     return Ok(None);
                 }
@@ -1615,11 +1616,12 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
     if let Some(row) = &eff_row {
         match row.state {
             EffectState::Confirmed => {
-                let view = crate::control::views::effect_view(shared.lock().store.conn(), review_id)?;
-                if let Some(view) = view {
-                    on_effect(shared, &view).await?;
-                }
-                return Ok(json!({ "already": true, "effect": review_id.hex(), "state": "confirmed", "replies": e.reply_effects }));
+                let url = row.receipt.as_ref().and_then(|r| match r {
+                    ProviderReceipt::Review { url, .. } => Some(url.clone()),
+                    _ => None,
+                });
+                effects::wake_publisher();
+                return Ok(json!({ "already": true, "message": "already posted", "effect": review_id.hex(), "state": "confirmed", "url": url, "replies": e.reply_effects }));
             }
             EffectState::Authorized | EffectState::Sending => {
                 return Ok(json!({
@@ -1848,16 +1850,18 @@ pub async fn on_effect(shared: &Shared, eff: &EffectView) -> Result<()> {
     };
 
     let lock = super::lock(shared, &key);
-    let _g = lock.lock().await;
+    let Ok(_g) = lock.try_lock() else {
+        bail!("review hook deferred for {key}: PR lock is busy");
+    };
 
     match eff.kind {
-        EffectKind::ReviewPost => on_review_post(shared, &key, eff_round, eff).await,
+        EffectKind::ReviewPost => on_review_post(shared, &key, eff_round, eff),
         EffectKind::CommentReply => on_comment_reply(shared, &key, eff_round, eff),
         _ => Ok(()),
     }
 }
 
-async fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) -> Result<()> {
+fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) -> Result<()> {
     match eff.state {
         EffectState::Confirmed => {
             let mut to_finish: Vec<RunId> = Vec::new();
@@ -1957,17 +1961,9 @@ async fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &Effect
         EffectState::Invalidated => {
             match eff.reason {
                 Some(ReasonCode::HeadMoved) => {
-                    let repo_pr = {
-                        let core = shared.lock();
-                        super::get(&core, key)?.map(|p| (p.repo, p.pr))
-                    };
-                    if let Some((repo, pr_num)) = repo_pr
-                        && let Ok(live) = github::live_head(&repo, pr_num).await
-                        && !live.is_empty()
-                    {
-                        rounds::saw_head(shared, key, &live)?;
-                    }
-                    shared.lock().review.check_now.notify_one();
+                    let mut core = shared.lock();
+                    core.review.head_check_needed.insert(key.to_string());
+                    core.review.check_now.notify_one();
                 }
                 Some(ReasonCode::PrClosed) => {
                     shared.lock().review.check_now.notify_one();
@@ -2179,14 +2175,12 @@ pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
         if let Some(row) = row {
             match row.state {
                 EffectState::Confirmed => {
-                    let view = {
-                        let core = shared.lock();
-                        crate::control::views::effect_view(core.store.conn(), eid)?
-                    };
-                    if let Some(view) = view {
-                        on_effect(shared, &view).await?;
-                    }
-                    return Ok(json!({ "already": true, "effect": eid.hex(), "round": e.round }));
+                    let url = row.receipt.as_ref().and_then(|r| match r {
+                        ProviderReceipt::Review { url, .. } => Some(url.clone()),
+                        _ => None,
+                    });
+                    effects::wake_publisher();
+                    return Ok(json!({ "already": true, "message": "already posted", "effect": eid.hex(), "round": e.round, "url": url }));
                 }
                 EffectState::Sending | EffectState::Unknown => {
                     bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it before dismissing", e.round, eid.short(), row.state);

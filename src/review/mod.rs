@@ -134,6 +134,9 @@ pub struct Hub {
     pub panes: BTreeMap<String, (String, String)>,
     /// When the hub last tried to read what each PR is for.
     pub integrate_tried: HashMap<String, std::time::Instant>,
+    /// PR keys whose review effect was invalidated with `HeadMoved` so the next
+    /// `step_reviewing` reads the PR head live off the hook.
+    pub head_check_needed: std::collections::HashSet<String>,
 }
 
 // ---- Settings ----

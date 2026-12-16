@@ -1265,6 +1265,152 @@ async fn linked_hub_refuses_new_pr_intake_but_advances_in_flight() {
     assert_eq!(updated.title.as_deref(), Some("Retry with backoff (updated)"));
 }
 
+/// Helper: drive a v2 round to phase `checking` with both drafts admitted at head1.
+async fn drive_to_checking(h: &ReviewHarness, key: &str) -> RunId {
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    for name in ["claude", "codex"] {
+        let rid = RunId::parse(pr.reviewers[name].run.as_deref().unwrap()).unwrap();
+        h.bind_run(rid, h.w_hub);
+        h.admit_draft(rid, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# ok\n", &format!("READY_TO_POST {}", short(&h.head1)));
+    }
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking");
+    let chk = RunId::parse(pr.checker_run.as_deref().unwrap()).unwrap();
+    h.bind_run(chk, h.w_hub);
+    chk
+}
+
+/// r1-B1 (Probe P1): Post and Dismiss after Confirmed under `review::lock(key)`
+/// never deadlock, answer "already posted", and leave hook execution to the publisher.
+#[tokio::test]
+async fn r1_b1_post_and_dismiss_after_confirm_under_review_lock_complete() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-b1-p1", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("v1", false));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    let digest = prev["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+    // Publisher confirmed it (E6), but its durable hook has not run yet.
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![eff.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+    }
+    // Same as server.rs `review_act`: hold the per-PR lock while calling post and dismiss.
+    let lock = crate::review::lock(&h.shared, key);
+    let _g = lock.lock().await;
+    let r_post = tokio::time::timeout(std::time::Duration::from_secs(2), rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)))
+        .await
+        .expect("post after Confirmed must not deadlock")
+        .expect("post after Confirmed must succeed");
+    assert_eq!(r_post["already"], json!(true));
+    assert_eq!(r_post["state"], json!("confirmed"));
+
+    let r_dismiss = tokio::time::timeout(std::time::Duration::from_secs(2), rounds::dismiss(&h.shared, key))
+        .await
+        .expect("dismiss after Confirmed must not deadlock")
+        .expect("dismiss after Confirmed must succeed");
+    assert_eq!(r_dismiss["already"], json!(true));
+    // Neither Post nor Dismiss ran the hook inline; the effect stays unhandled for the publisher.
+    assert_eq!(crate::control::hooks::unhandled(h.shared.lock().store.conn()).unwrap(), vec![eff]);
+}
+
+/// r1-B1: `on_effect` takes the per-PR lock with `try_lock`, returns busy without
+/// marking `handled_at`, and handles the effect on the next publisher pass.
+#[tokio::test]
+async fn r1_b1_hook_returns_busy_when_lock_held_and_handles_on_next_pass() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-b1-busy", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("v1", false));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    let digest = prev["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![eff.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+    }
+    let reg = crate::control::hooks::Registry::new();
+    reg.register("review", std::sync::Arc::new(ReviewEffectHook));
+
+    let lock = crate::review::lock(&h.shared, key);
+    let guard = lock.lock().await;
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), reg.drive_unhandled(&h.shared)).await.expect("hook must not block on held PR lock");
+    assert!(first.is_err(), "hook must return busy error when PR lock is held");
+    assert_eq!(crate::control::hooks::unhandled(h.shared.lock().store.conn()).unwrap(), vec![eff], "effect must stay unhandled");
+    drop(guard);
+
+    let second = reg.drive_unhandled(&h.shared).await.expect("hook must succeed once PR lock is free");
+    assert_eq!(second, 1);
+    assert!(crate::control::hooks::unhandled(h.shared.lock().store.conn()).unwrap().is_empty());
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.state, "posted");
+}
+
+/// r1-B1: `on_effect` makes no inline network call on `Invalidated(HeadMoved)`.
+#[tokio::test]
+async fn r1_b1_head_moved_invalidation_hook_makes_no_network_call() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-b1-nonet", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("v1", false));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| effects::invalidate_at(tx, s, eff, ReasonCode::HeadMoved, &at)).unwrap();
+    }
+    // Replace WH_GH with a trap script that records any invocation.
+    let marker = h.root.join("gh-called");
+    let trap = h.root.join("trap-gh");
+    std::fs::write(&trap, format!("#!/bin/sh\necho called > \"{}\"\nexit 1\n", marker.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe { std::env::set_var("WH_GH", &trap) };
+
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), eff).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+    assert!(!marker.exists(), "on_effect must never invoke gh / github::live_head inline");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
