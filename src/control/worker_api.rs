@@ -884,6 +884,11 @@ impl Links {
         }
     }
 
+    /// `w`'s latest inventory, however old.
+    fn latest_inventory(&self, w: WorkerId) -> Option<Inventory> {
+        lock(&self.0.inventories).get(&w).map(|(_, i)| i.clone())
+    }
+
     /// `w`'s latest inventory, if it's fresh (within `stale_after`).
     pub fn fresh_inventory(&self, w: WorkerId) -> Option<Inventory> {
         let stale = u64::from(Tuning::default().stale_after_ms);
@@ -1558,6 +1563,17 @@ fn complete(inv: &Inventory) -> bool {
     !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete))
 }
 
+/// The attempts an inventory shows live: a launch whose pane is there,
+/// with its binding, generation and correlation (as a Register's verdict
+/// reads it).
+fn live_in(inv: &Inventory) -> Vec<AttemptRef> {
+    inv.launches
+        .iter()
+        .filter(|l| inv.runtimes.iter().flat_map(|rt| rt.panes.iter()).any(|p| p.binding == Some((l.binding, l.generation)) && p.correlation == Some(l.correlation)))
+        .map(|l| l.attempt)
+        .collect()
+}
+
 /// One verdict per attempt in the worker's inventory (§10.4 step 2, §8.6):
 /// - `stop` for one this control plane ended, canceled or superseded while
 ///   the worker had launched it (a launch, or its reservation Launched), or
@@ -1896,8 +1912,22 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     // embedded one does once the tracker's read is old (M1-D1 r3a).
     let stale = u64::from(Tuning::default().stale_after_ms);
     if links.healthy_at(w).is_some_and(|t| links.now().saturating_sub(t) < stale) {
+        // An attempt that complete inventory shows live, never observed
+        // since it started here (no reason given), is current too: until
+        // now only a Register's verdicts made a remote attempt current, so
+        // a run started after its worker registered showed "unknown" for
+        // its whole life.
+        let live = links.latest_inventory(w).map(|inv| live_in(&inv)).unwrap_or_default();
         core.store.write(|tx| {
-            tx.conn().execute("UPDATE exec_attempts SET obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'current'", params![w.hex(), at])?;
+            let c = tx.conn();
+            c.execute("UPDATE exec_attempts SET obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'current'", params![w.hex(), at])?;
+            for a in &live {
+                c.execute(
+                    "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?4 WHERE run_id = ?1 AND n = ?2 AND worker_id = ?3
+                       AND phase IN ('starting', 'running', 'waiting', 'finishing', 'stopping') AND obs_quality = 'unknown' AND obs_reason IS NULL",
+                    params![a.run.hex(), a.n, w.hex(), at],
+                )?;
+            }
             Ok(())
         })?;
     }

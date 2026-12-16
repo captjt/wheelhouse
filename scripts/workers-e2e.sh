@@ -117,6 +117,9 @@ until_() { # what seconds command...
 run_is() { # run status
   [ "$(on a "$wh" run show "$1" --json | jq -r .status)" = "$2" ]
 }
+obs_current() { # run: its current attempt is observed current
+  [ "$(on a "$wh" run show "$1" --json | jq -r '.attempts[-1].observation.quality')" = current ]
+}
 phase_of() { # run: its current attempt's phase
   on a "$wh" run show "$1" --json | jq -r '.attempts[-1].phase'
 }
@@ -169,6 +172,8 @@ step "a run pinned to B goes Running there, and ends when its agent quits"
 r=$(on a "$wh" run start --on mbp -C "$t/work" --json "Fix the flaky retry test") || fail "run start: $r"
 RUN=$(jq -r .run.run <<<"$r")
 until_ "the run runs" 30 run_is "$RUN" running
+# Seen on B's Rex, so current: not "unknown (unreconciled)" until B registers again.
+until_ "A sees the run current on B" 20 obs_current "$RUN"
 [ "$(b_panes)" = 1 ] || fail "B's panes: $(jq -c . "$t/rex-b.json")"
 [ "$(a_panes)" = 0 ] || fail "A opened a pane of its own: $(jq -c . "$t/rex-a.json")"
 jq -e '[.sessions[].windows[].blocks[]][0] | .process == "claude" and (.argv | index("Fix the flaky retry test"))' "$t/rex-b.json" >/dev/null || fail "B's pane: $(jq -c . "$t/rex-b.json")"
