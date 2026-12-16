@@ -2221,9 +2221,9 @@ mod tests {
             assert_eq!(err_b.code, ErrorCode::InvalidState);
             assert!(err_b.message.contains("Build hasn't taken over"));
         } else {
-            let out_b = apply_owner_command(&shared, bld_id, &make_retry()).expect("build retry with M4-E handler must propose v2");
-            let new_b = out_b.proposed.expect("build retry must propose v2");
-            assert_eq!(get(shared.lock().store.conn(), new_b).unwrap().unwrap().state, Proposed);
+            // D-61 has no active Build task, so M4-E's handler refuses with InvalidState (r2-2).
+            let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without an active Build task must be refused");
+            assert_eq!(err_b.code, ErrorCode::InvalidState);
         }
 
         // Owner effect keeps fallback and proposes v2 with bumped marker.

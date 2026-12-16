@@ -941,27 +941,27 @@ async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
     assert_ne!(v2_push.effect_id, push_id);
     assert!(v2_push.op_key.ends_with(":v2"), "expected :v2 op_key, got {}", v2_push.op_key);
     assert_eq!(v2_push.state, EffectState::Proposed);
-    {
+    let v2_pr_id = {
         let core = shared.lock();
         let (all, _) = cefx::list_effects(core.store.conn(), Some(&d), None, 50, None).unwrap();
-        let v2_pr = all.iter().find(|e| e.parent == Some(v2_push.effect_id) && e.kind == EffectKind::PrCreate);
-        assert!(v2_pr.is_some(), "retry of push must re-propose its pr_create child");
-        assert!(v2_pr.unwrap().op_key.ends_with(":v2"));
-    }
+        let v2_pr = all.iter().find(|e| e.parent == Some(v2_push.effect_id) && e.kind == EffectKind::PrCreate).expect("retry of push must re-propose its pr_create child");
+        assert!(v2_pr.op_key.ends_with(":v2"));
+        v2_pr.effect
+    };
 
-    // 3. E14 retry: Unknown at MAX_SENDS (3) with absence_proved_at set -> proposes v2!
+    // 3. E14 retry: Unknown at MAX_SENDS (3) with absence_proved_at set on the current v2_pr -> proposes v3!
     {
         let core = shared.lock();
         let at = core.clock.wall();
         core.store
             .conn()
-            .execute("UPDATE exec_effects SET state = 'unknown', sends = 3, absence_proved_at = ?2, updated_at = ?2 WHERE effect_id = ?1", params![pr_id.hex(), at])
+            .execute("UPDATE exec_effects SET state = 'unknown', sends = 3, absence_proved_at = ?2, updated_at = ?2 WHERE effect_id = ?1", params![v2_pr_id.hex(), at])
             .unwrap();
     }
-    let v2_pr_e14 = run_build_retry(&shared, pr_id);
-    assert!(v2_pr_e14.op_key.ends_with(":v2") || v2_pr_e14.op_key.ends_with(":v3"));
-    assert_eq!(v2_pr_e14.state, EffectState::Proposed);
-    assert_eq!(cefx::get(shared.lock().store.conn(), pr_id).unwrap().unwrap().state, EffectState::Failed);
+    let v3_pr_e14 = run_build_retry(&shared, v2_pr_id);
+    assert!(v3_pr_e14.op_key.ends_with(":v3"), "expected :v3, got {}", v3_pr_e14.op_key);
+    assert_eq!(v3_pr_e14.state, EffectState::Proposed);
+    assert_eq!(cefx::get(shared.lock().store.conn(), v2_pr_id).unwrap().unwrap().state, EffectState::Failed);
 }
 
 #[tokio::test]
@@ -1129,6 +1129,22 @@ fn retry_of_comment_reply_updates_wh_effect_marker() {
             })
             .unwrap();
         core.store.conn().execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_transient' WHERE effect_id = ?1", [eid.hex()]).unwrap();
+        let mut t = Task { docket: d.clone(), key: d.clone(), repo: "acme/api".into(), state: "active".into(), phase: Some("pushing".into()), engine: Some("v2".into()), ..Default::default() };
+        t.extra.insert(
+            "v2_address_chain".into(),
+            json!({
+                "round": 1,
+                "version": 1,
+                "head": "0000000000000000000000000000000000000001",
+                "branch": "wh/d-reply",
+                "root": eid.hex(),
+                "root_digest": Digest::of(b"r").as_str(),
+                "replies": [eid.hex()],
+                "confirmed": [],
+                "failed_replies": []
+            }),
+        );
+        save(&mut core, &mut t).unwrap();
         eid
     };
 
@@ -2371,4 +2387,336 @@ async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
     assert!(!dir.0.join("publisher/acme/api.git").exists(), "stateless ls-remote must not touch publisher bare clone");
     let v2_row = cefx::get(shared.lock().store.conn(), v2_id).unwrap().unwrap();
     assert_eq!(v2_row.state, EffectState::Proposed);
+}
+
+// ===================== Round 3 review probes & regression tests =====================
+
+fn probe2_retry(shared: &Shared, old_id: EffectId) -> anyhow::Result<EffectId> {
+    let h = cefx::retry_handler("build").expect("build retry handler registered");
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).map(|(id, _)| id)
+}
+
+fn probe2_git_env(repo: &TestRepo) -> crate::control::publisher::push::GitEnv {
+    crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), repo._dir.0.join("git").display().to_string())],
+    }
+}
+
+async fn probe2_open_chain(shared: &Shared, repo: &TestRepo, tag: &str) -> (String, Task, EffectId, EffectId, EffectId, GitOid) {
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(shared, &format!("Probe {tag}"));
+    let (tip, rb, rb_bytes) = repo.make_bundle(&format!("wh/{d}-{tag}"), "f.txt", "hello\n", "feat: add f");
+    let mut t = make_task(&d, &repo.base);
+    t.branch = Some(format!("wh/{d}-{tag}"));
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add retry backoff", "body": "Adds retry backoff." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_open(shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let c = t.extra.get("v2_open_chain").unwrap().clone();
+    let push = EffectId::parse(c["push"].as_str().unwrap()).unwrap();
+    let pr = EffectId::parse(c["pr_create"].as_str().unwrap()).unwrap();
+    let rr = EffectId::parse(c["reviewers_request"].as_str().unwrap()).unwrap();
+    (d, t, push, pr, rr, tip)
+}
+
+/// r2-2 (probe2_b3a): after discard, retrying the pr_create invalidated by
+/// `docket_closed` must be refused.
+#[tokio::test]
+async fn probe2_b3_retry_of_docket_closed_pr_create_after_discard_is_refused() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("p2-b3a");
+    let repo = TestRepo::new("p2-b3a");
+    let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "b3a").await;
+    let v = set_effect_state(&shared, push, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v).await.unwrap();
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let pr_row = cefx::get(shared.lock().store.conn(), pr).unwrap().unwrap();
+    assert_eq!(pr_row.state, EffectState::Invalidated);
+    let res = probe2_retry(&shared, pr);
+    assert!(res.is_err(), "retrying a pr_create of a discarded Build (docket_closed) must be refused");
+}
+
+/// r2-2 (probe2_b3b): a push that Failed before discard must still be refused on
+/// retry after discard.
+#[tokio::test]
+async fn probe2_b3_retry_of_failed_push_after_discard_is_refused() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("p2-b3b");
+    let repo = TestRepo::new("p2-b3b");
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "b3b").await;
+    let fv = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| cefx::cascade_parent_failed(tx, s, push, &at).map(|_| ())).unwrap();
+    }
+    befx::on_effect(&shared, &fv).await.unwrap();
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let res = befx::with_retry_git_env(probe2_git_env(&repo), || probe2_retry(&shared, push));
+    let err = res.expect_err("retrying a push of a discarded Build must be refused");
+    assert!(format!("{err:#}").contains("was discarded; start it again"), "unexpected refusal message: {err:#}");
+}
+
+/// r2-4 (probe2_b3c): pr_create already Sending when the owner discards; when it
+/// confirms, the owner gets an attention item and a `link` entry while the Build stays discarded.
+#[tokio::test]
+async fn probe2_b3_pr_confirmed_after_discard_mid_send_tells_owner() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("p2-b3c");
+    let repo = TestRepo::new("p2-b3c");
+    let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "b3c").await;
+    let v = set_effect_state(&shared, push, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v).await.unwrap();
+    let _ = set_effect_state(&shared, pr, "sending", None, None);
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    assert_eq!(cefx::get(shared.lock().store.conn(), pr).unwrap().unwrap().state, EffectState::Sending, "discard can't stop a Sending effect");
+    let late = set_effect_state(&shared, pr, "confirmed", None, Some(ProviderReceipt::Pr { number: 41, url: "https://github.com/acme/api/pull/41".into(), reused: false }));
+    befx::on_effect(&shared, &late).await.unwrap();
+    let core = shared.lock();
+    let att = core.build.attention.get(&d).cloned();
+    let mentions = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).any(|e| e.kind == "link" && format!("{e:?}").contains("pull/41"));
+    let after = get(&core, &d).unwrap().unwrap();
+    assert_eq!(after.state, "discarded", "Build must stay discarded");
+    assert!(att.as_ref().is_some_and(|a| a.text.contains("PR #41") && a.text.contains("discarded")), "missing attention for post-discard PR: {att:?}");
+    assert!(mentions, "post-discard PR must write a link entry");
+}
+
+/// r2-5 (probe2_b4a): retrying a reply invalidated by `parent_failed` (its push
+/// failed) must be refused or stay under a push, never post free-standing.
+#[tokio::test]
+async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("p2-b4a");
+    let repo = TestRepo::new("p2-b4a");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Probe B4a");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-p2b4a", "fix.txt", "fixed\n", "fix: feedback");
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(77);
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1, "items": ["thread:101"], "update": null, "from": repo.base.as_str(), "summary": "1 thread",
+        "open": { "me": "alice", "head": repo.base.as_str(), "base": "main", "base_oid": repo.base.as_str(),
+            "threads": [{ "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "Fix.", "comments": [{ "id": 101, "author": "dana", "body": "Fix." }] }],
+            "reviews": [], "comments": [], "rerequest": [], "checks": [], "base_state": null }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_replies_text".into(), json!(serde_json::to_string(&json!({ "replies": [{ "comment_id": 101, "body": "Fixed in fix.txt." }], "answers": [], "rerequest": [], "summary": "x" })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let reply = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let fv = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| cefx::cascade_parent_failed(tx, s, push, &at).map(|_| ())).unwrap();
+    }
+    befx::on_effect(&shared, &fv).await.unwrap();
+    assert_eq!(cefx::get(shared.lock().store.conn(), reply).unwrap().unwrap().state, EffectState::Invalidated);
+    let res = probe2_retry(&shared, reply);
+    match res {
+        Err(_) => {}
+        Ok(id) => {
+            let row = cefx::get(shared.lock().store.conn(), id).unwrap().unwrap();
+            assert!(row.parent.is_some(), "a retried reply whose push never landed must stay under a push (or be refused), not post free-standing");
+        }
+    }
+}
+
+/// r2-6 (probe2_b1): an owner-narrowed embedded grant (`projects: []`) survives
+/// reboot without being re-widened to `["*"]`.
+#[test]
+fn probe2_b1_owner_narrowed_embedded_grant_is_not_rewidened_on_boot() {
+    let (shared, _dir) = test_hub("p2-b1");
+    let core = shared.lock();
+    let c = core.store.conn();
+    let wid = WorkerId(cs::new_id());
+    cs::enroll_embedded(c, wid, "hub", "k1", "x").unwrap();
+    let narrowed = Grant {
+        revision: 2,
+        projects: BTreeSet::new(),
+        roles: [RoleKind::Agent].into_iter().collect(),
+        pools: BTreeSet::new(),
+        max_slots: 1,
+        trust: TrustClass::Owner,
+        labels: BTreeSet::new(),
+    };
+    c.execute("UPDATE exec_workers SET grant_json = ?2 WHERE worker_id = ?1", params![wid.hex(), serde_json::to_string(&narrowed).unwrap()]).unwrap();
+    cs::enroll_embedded(c, wid, "hub", "k1", "y").unwrap();
+    let g: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [wid.hex()], |r| r.get(0)).unwrap();
+    let grant: Grant = serde_json::from_str(&g).unwrap();
+    assert!(grant.projects.is_empty(), "an owner-narrowed embedded grant must survive a reboot");
+}
+
+/// r2-6 (probe2_b1r): a remote worker's grant is never touched by the embedded upgrade.
+#[test]
+fn probe2_b1_remote_worker_grant_untouched() {
+    let (shared, _dir) = test_hub("p2-b1r");
+    let core = shared.lock();
+    let c = core.store.conn();
+    let host = WorkerId(cs::new_id());
+    let old = json!({ "revision": 1, "roles": ["builder"], "max_slots": 2, "trust": "sandbox" }).to_string();
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'mbp', 'k', 1, 'active', ?2, 'x', 'x')",
+        params![host.hex(), old],
+    )
+    .unwrap();
+    cs::enroll_embedded(c, WorkerId(cs::new_id()), "hub", "k1", "x").unwrap();
+    let g: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [host.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(g, old);
+}
+
+/// r2-7: a permanently Failed reply or issue_comment settles the round once push
+/// and remaining siblings settle, while preserving its `effect-failed` attention.
+#[tokio::test]
+async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_attention() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r2-7");
+    let repo = TestRepo::new("r2-7");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R2-7");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r27", "fix.txt", "fixed\n", "fix: feedback");
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(79);
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1, "items": ["thread:101", "thread:102"], "update": null, "from": repo.base.as_str(), "summary": "2 threads",
+        "open": { "me": "alice", "head": repo.base.as_str(), "base": "main", "base_oid": repo.base.as_str(),
+            "threads": [
+                { "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "First.", "comments": [{ "id": 101, "author": "dana", "body": "First." }] },
+                { "comment_id": 102, "author": "dana", "path": "fix.txt", "line": 2, "body": "Second.", "comments": [{ "id": 102, "author": "dana", "body": "Second." }] }
+            ],
+            "reviews": [], "comments": [], "rerequest": [], "checks": [], "base_state": null }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(serde_json::to_string(&json!({
+            "replies": [
+                { "comment_id": 101, "body": "Fixed first." },
+                { "comment_id": 102, "body": "Fixed second." }
+            ],
+            "answers": [],
+            "rerequest": [],
+            "summary": "x"
+        })).unwrap()),
+    );
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let r1 = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let r2 = EffectId::parse(chain["replies"][1].as_str().unwrap()).unwrap();
+
+    // Push confirms; r1 fails permanently (404 deleted comment); r2 confirms.
+    let v_push = set_effect_state(&shared, push_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v_push).await.unwrap();
+    let v_r1 = set_effect_state(&shared, r1, "failed", Some("provider_refused"), None);
+    befx::on_effect(&shared, &v_r1).await.unwrap();
+    let v_r2 = set_effect_state(&shared, r2, "confirmed", None, Some(ProviderReceipt::Comment { id: 2, url: "https://github.com/acme/api/pull/79#c2".into() }));
+    befx::on_effect(&shared, &v_r2).await.unwrap();
+
+    let core = shared.lock();
+    let after = get(&core, &d).unwrap().unwrap();
+    assert_eq!(after.state, "open", "round must finish even when one reply permanently failed");
+    assert!(after.round.is_none(), "round must clear once push confirmed and every reply settled");
+    assert!(core.build.attention.get(&d).is_some_and(|a| a.kind == "effect-failed"), "failed reply attention must stay visible after round finishes");
+}
+
+/// r2-8: `discard` stops and reports an error if effect invalidation fails
+/// (leaving Build non-discarded), and invalidates all pending Build effects across
+/// pagination past 200 rows.
+#[tokio::test]
+async fn r2_8_discard_stops_on_invalidation_error_and_pages_all_effects() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r2-8");
+    let repo = TestRepo::new("r2-8");
+    let (d, _t, _push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r28").await;
+
+    // 1. Trigger a failure on exec_effects UPDATE: discard must stop with Err and NOT mark discarded.
+    shared
+        .lock()
+        .store
+        .conn()
+        .execute_batch("CREATE TRIGGER fail_effects_update BEFORE UPDATE ON exec_effects BEGIN SELECT RAISE(ABORT, 'simulated invalidation failure'); END;")
+        .unwrap();
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    let err = super::steps::discard(&shared, &mut t, "you discarded it").await;
+    shared.lock().store.conn().execute_batch("DROP TRIGGER fail_effects_update;").unwrap();
+    assert!(err.is_err(), "discard must propagate invalidation errors");
+    assert_ne!(t.state, "discarded", "failed invalidation must not mark Build discarded");
+
+    // 2. Add 205 extra Proposed build effects (> 200 page size) and verify discard invalidates every one.
+    let mut extra_ids = Vec::new();
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            for i in 0..205 {
+                let op_key = format!("build:{d}:extra:{i}:v1");
+                let id = cefx::propose_at(
+                    tx,
+                    s,
+                    &cefx::Proposal {
+                        op_key: op_key.clone(),
+                        controller: "build",
+                        docket: d.clone(),
+                        run: None,
+                        repo: "acme/api".into(),
+                        target: "acme/api#1".into(),
+                        payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("Extra {i}\n\n{}", effect_marker(&op_key)) },
+                        parent: None,
+                    },
+                    &at,
+                )?;
+                extra_ids.push(id);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    assert_eq!(t.state, "discarded");
+    let core = shared.lock();
+    let still_open = extra_ids.iter().filter(|id| matches!(cefx::get(core.store.conn(), **id).unwrap().unwrap().state, EffectState::Proposed | EffectState::Authorized)).count();
+    assert_eq!(still_open, 0, "discard must page through all effects and invalidate every one past 200");
 }

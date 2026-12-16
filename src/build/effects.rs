@@ -84,10 +84,12 @@ pub struct AddressChain {
     pub reviewers_request: Option<EffectId>,
     #[serde(default)]
     pub confirmed: BTreeSet<String>,
+    #[serde(default)]
+    pub failed_replies: BTreeSet<String>,
 }
 
 impl AddressChain {
-    /// Blocking effects that must confirm before the round finishes (everything
+    /// Blocking effects that must settle before the round finishes (everything
     /// except `reviewers_request`, which §25.9 says never blocks).
     fn blocking_ids(&self) -> Vec<EffectId> {
         let mut out = Vec::new();
@@ -113,13 +115,23 @@ impl AddressChain {
         self.push == Some(id) || self.replies.contains(&id) || self.issue_comment == Some(id) || self.reviewers_request == Some(id)
     }
 
-    fn all_blocking_confirmed(&self) -> bool {
-        let ids = self.blocking_ids();
-        if ids.is_empty() {
-            // Reviewers-only round: finish once reviewers_request settles.
+    /// True when the push (if any) confirmed and every reply / `issue_comment`
+    /// has settled (either Confirmed, or permanently Failed/Denied so a 404 on
+    /// a deleted comment does not hold the round open forever).
+    fn all_blocking_settled(&self) -> bool {
+        if let Some(p) = self.push
+            && !self.confirmed.contains(&p.hex())
+        {
+            return false;
+        }
+        if self.push.is_none() && self.replies.is_empty() && self.issue_comment.is_none() {
             return self.reviewers_request.is_none_or(|r| self.confirmed.contains(&r.hex()));
         }
-        ids.iter().all(|id| self.confirmed.contains(&id.hex()))
+        let reply_settled = |id: &EffectId| {
+            let h = id.hex();
+            self.confirmed.contains(&h) || self.failed_replies.contains(&h)
+        };
+        self.replies.iter().all(reply_settled) && self.issue_comment.as_ref().is_none_or(reply_settled)
     }
 }
 
@@ -507,20 +519,21 @@ pub async fn authorize_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
 }
 
 /// Invalidate every non-terminal member of the open-PR effect chain.
-pub fn invalidate_open(shared: &Shared, t: &mut Task, why: ReasonCode) {
-    let Some(chain) = open_chain(t) else { return };
+pub fn invalidate_open(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result<()> {
+    let Some(chain) = open_chain(t) else { return Ok(()) };
     let mut core = shared.lock();
     let at = core.clock.wall();
-    let _ = core.commit(&[Who::Hub], |tx, s| {
+    core.commit(&[Who::Hub], |tx, s| {
         for id in chain.all_ids() {
-            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+            if let Some(row) = effects::get(tx.conn(), id)?
                 && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
             {
-                let _ = effects::invalidate_at(tx, s, id, why, &at);
+                effects::invalidate_at(tx, s, id, why, &at)?;
             }
         }
         Ok(())
-    });
+    })?;
+    Ok(())
 }
 
 /// Step while `phase == "opening"`: wait for the publisher to confirm the chain
@@ -727,6 +740,7 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                 issue_comment: ic_id,
                 reviewers_request: rr_id,
                 confirmed: BTreeSet::new(),
+                failed_replies: BTreeSet::new(),
             })
         })?;
         chain
@@ -856,51 +870,68 @@ fn authorize_address_chain(tx: &mut Tx<'_>, s: &mut Signer<'_>, chain: &AddressC
 }
 
 /// Invalidate every non-terminal member of the address-round effect chain.
-pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) {
-    let Some(chain) = address_chain(t) else { return };
+pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result<()> {
+    let Some(chain) = address_chain(t) else { return Ok(()) };
     let mut core = shared.lock();
     let at = core.clock.wall();
-    let _ = core.commit(&[Who::Hub], |tx, s| {
+    core.commit(&[Who::Hub], |tx, s| {
         for id in chain.all_ids() {
-            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+            if let Some(row) = effects::get(tx.conn(), id)?
                 && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
             {
-                let _ = effects::invalidate_at(tx, s, id, why, &at);
+                effects::invalidate_at(tx, s, id, why, &at)?;
             }
         }
         Ok(())
-    });
+    })?;
+    Ok(())
 }
 
 /// Invalidate every non-terminal Build effect for `t.docket` (open chain,
-/// address chain, and any remaining Proposed/Authorized rows) on discard.
-pub fn invalidate_all_for_docket(shared: &Shared, t: &mut Task, why: ReasonCode) {
+/// address chain, and every paginated Proposed/Authorized row) on discard.
+pub fn invalidate_all_for_docket(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result<()> {
     let mut ids: Vec<EffectId> = Vec::new();
+    let mut seen: BTreeSet<EffectId> = BTreeSet::new();
     if let Some(c) = open_chain(t) {
-        ids.extend(c.all_ids());
+        for id in c.all_ids() {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
     }
     if let Some(c) = address_chain(t) {
-        ids.extend(c.all_ids());
+        for id in c.all_ids() {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
     }
     let mut core = shared.lock();
     let at = core.clock.wall();
-    let _ = core.commit(&[Who::Hub], |tx, s| {
-        if let Ok((rows, _)) = effects::list_effects(tx.conn(), Some(&t.docket), None, 200, None) {
+    core.commit(&[Who::Hub], |tx, s| {
+        let mut cursor: Option<EffectId> = None;
+        loop {
+            let (rows, next) = effects::list_effects(tx.conn(), Some(&t.docket), None, 200, cursor)?;
             for r in rows {
-                if r.controller == "build" && matches!(r.state, EffectState::Proposed | EffectState::Authorized) && !ids.contains(&r.effect) {
+                if r.controller == "build" && matches!(r.state, EffectState::Proposed | EffectState::Authorized) && seen.insert(r.effect) {
                     ids.push(r.effect);
                 }
             }
+            match next {
+                Some(c) if cursor != Some(c) => cursor = Some(c),
+                _ => break,
+            }
         }
-        for id in ids {
-            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+        for id in &ids {
+            if let Some(row) = effects::get(tx.conn(), *id)?
                 && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
             {
-                let _ = effects::invalidate_at(tx, s, id, why, &at);
+                effects::invalidate_at(tx, s, *id, why, &at)?;
             }
         }
         Ok(())
-    });
+    })?;
+    Ok(())
 }
 
 pub async fn step_pushing(shared: &Shared, _cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
@@ -995,6 +1026,67 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
     };
 
     if t.finished() {
+        // Never resurrect a finished Build or alter its state/pr_number, but if an
+        // in-flight `pr_create` or `push` confirmed after discard/finish, tell the
+        // owner via attention and a `link` entry so it is never silently orphaned.
+        if e.state == EffectState::Confirmed && matches!(e.kind, EffectKind::PrCreate | EffectKind::Push) {
+            let after_key = format!("after-finish:{}", e.effect.hex());
+            if mark_effect_recorded(&mut t, &after_key) {
+                let (att_item, link_data) = match (&e.kind, &e.receipt) {
+                    (EffectKind::PrCreate, Some(ProviderReceipt::Pr { number, url, .. })) => {
+                        let msg = if t.state == "discarded" {
+                            format!("PR #{number} opened after you discarded {}: close it or start the Build again", t.docket)
+                        } else {
+                            format!("PR #{number} opened after {} ended ({}): close it or start the Build again", t.docket, t.state)
+                        };
+                        (Attention { kind: "effect-after-discard".into(), text: msg }, json!({ "kind": "github-pr", "url": url, "key": format!("{}#{number}", t.repo) }))
+                    }
+                    (EffectKind::Push, Some(ProviderReceipt::Pushed { branch, sha })) => {
+                        let msg = if t.state == "discarded" {
+                            format!("Branch {branch} pushed ({}) after you discarded {}: delete the branch or start the Build again", short(sha.as_str()), t.docket)
+                        } else {
+                            format!("Branch {branch} pushed ({}) after {} ended ({}): delete the branch or start the Build again", short(sha.as_str()), t.docket, t.state)
+                        };
+                        (
+                            Attention { kind: "effect-after-discard".into(), text: msg },
+                            json!({ "kind": "github-branch", "url": format!("https://github.com/{}/tree/{branch}", t.repo), "key": format!("{}@{branch}", t.repo) }),
+                        )
+                    }
+                    _ => return Ok(()),
+                };
+                let mut core = shared.lock();
+                let at = core.clock.wall();
+                let db_rev = super::get(&core, &t.docket)?.and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
+                t.updated_at = Some(crate::time::now());
+                t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
+                let task_json = serde_json::to_string(&t)?;
+                let docket = t.docket.clone();
+                let updated_at = t.updated_at.clone().unwrap_or_else(|| at.clone());
+                let eff_hex = e.effect.hex().to_string();
+                core.commit(&[Who::Hub], |tx, s| {
+                    tx.conn().execute(
+                        "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
+                        rusqlite::params![docket, task_json, updated_at],
+                    )?;
+                    let link_staged = s.sign(tx, &docket, "link", &Who::Hub, None, link_data.clone(), Vec::new())?;
+                    tx.append_staged(&link_staged)?;
+                    let att_staged = s.sign(
+                        tx,
+                        &docket,
+                        "observed",
+                        &Who::Hub,
+                        Some(att_item.text.clone()),
+                        json!({ "what": "build-attention", "kind": att_item.kind, "effect": eff_hex }),
+                        Vec::new(),
+                    )?;
+                    tx.append_staged(&att_staged)?;
+                    Ok(())
+                })?;
+                core.build.attention.insert(t.docket.clone(), att_item);
+                core.live_changed();
+            }
+        }
         return Ok(());
     }
 
@@ -1018,7 +1110,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                 }
                 if is_addr_chain && let Some(mut ac) = address_chain(&t) {
                     ac.confirmed.insert(e.effect.hex().to_string());
-                    let done = ac.all_blocking_confirmed();
+                    let done = ac.all_blocking_settled();
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
@@ -1056,7 +1148,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
             EffectKind::CommentReply | EffectKind::IssueComment => {
                 if is_addr_chain && let Some(mut ac) = address_chain(&t) {
                     ac.confirmed.insert(e.effect.hex().to_string());
-                    let done = ac.all_blocking_confirmed();
+                    let done = ac.all_blocking_settled();
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
@@ -1067,7 +1159,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
             EffectKind::ReviewersRequest => {
                 if is_addr_chain && let Some(mut ac) = address_chain(&t) {
                     ac.confirmed.insert(e.effect.hex().to_string());
-                    let done = ac.all_blocking_confirmed();
+                    let done = ac.all_blocking_settled();
                     let rk = format!("pushed-round:{}", ac.root.hex());
                     set_address_chain(&mut t, Some(&ac));
                     if done {
@@ -1107,19 +1199,38 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     attention = att("effect-failed", format!("Opening the PR failed: {detail}"));
                 }
                 EffectKind::CommentReply => {
-                    // §25.9: earlier effects stand; attention per reply.
+                    // §25.9: earlier effects stand; attention per reply. Treat permanently
+                    // failed reply as settled for finishing the round so a 404 doesn't wedge it.
                     attention = att("effect-failed", format!("GitHub refused the reply on {}: {detail}", e.target));
+                    if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                        ac.failed_replies.insert(e.effect.hex().to_string());
+                        let done = ac.all_blocking_settled();
+                        let rk = format!("pushed-round:{}", ac.root.hex());
+                        set_address_chain(&mut t, Some(&ac));
+                        if done {
+                            finish_address_round_in_task(&mut t, &rk, &mut pending);
+                        }
+                    }
                 }
                 EffectKind::IssueComment => {
-                    // §25.9: attention; the round's replies stand.
+                    // §25.9: attention; the round's replies stand; treat as settled for finishing.
                     attention = att("effect-failed", format!("GitHub refused the answers comment on {}: {detail}", e.target));
+                    if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                        ac.failed_replies.insert(e.effect.hex().to_string());
+                        let done = ac.all_blocking_settled();
+                        let rk = format!("pushed-round:{}", ac.root.hex());
+                        set_address_chain(&mut t, Some(&ac));
+                        if done {
+                            finish_address_round_in_task(&mut t, &rk, &mut pending);
+                        }
+                    }
                 }
                 EffectKind::ReviewersRequest => {
                     // §25.9: attention, nothing blocks.
                     attention = att("effect-failed", format!("GitHub refused requesting reviewers on {}: {detail}", e.target));
                     if is_addr_chain
                         && let Some(ac) = address_chain(&t)
-                        && ac.all_blocking_confirmed()
+                        && ac.all_blocking_settled()
                     {
                         let rk = format!("pushed-round:{}", ac.root.hex());
                         finish_address_round_in_task(&mut t, &rk, &mut pending);
@@ -1184,13 +1295,25 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     t.phase = Some("opening".into());
                 }
             }
-            EffectKind::CommentReply | EffectKind::IssueComment | EffectKind::ReviewersRequest | EffectKind::ReviewPost => {}
+            EffectKind::CommentReply | EffectKind::IssueComment => {
+                if is_addr_chain && let Some(mut ac) = address_chain(&t) {
+                    ac.failed_replies.insert(e.effect.hex().to_string());
+                    let done = ac.all_blocking_settled();
+                    let rk = format!("pushed-round:{}", ac.root.hex());
+                    set_address_chain(&mut t, Some(&ac));
+                    if done {
+                        finish_address_round_in_task(&mut t, &rk, &mut pending);
+                    }
+                }
+            }
+            EffectKind::ReviewersRequest | EffectKind::ReviewPost => {}
         },
         _ => {}
     }
 
     // Commit `build_tasks` (with `v2_handled_effects` and `v2_task_rev`) and all
     // docket entries in ONE SQLite transaction so a crash cannot leave duplicate entries.
+    let addr_has_failed_replies = address_chain(&t).is_some_and(|ac| !ac.failed_replies.is_empty());
     {
         let mut core = shared.lock();
         let at = core.clock.wall();
@@ -1246,7 +1369,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
         super::refresh_panes(&mut core, &t);
         if let Some(a) = attention {
             core.build.attention.insert(t.docket.clone(), a);
-        } else if e.state == EffectState::Confirmed && (e.kind == EffectKind::PrCreate || (is_addr_chain && t.state == "open")) {
+        } else if e.state == EffectState::Confirmed && (e.kind == EffectKind::PrCreate || (is_addr_chain && t.state == "open" && !addr_has_failed_replies)) {
             core.build.attention.remove(&t.docket);
         }
         core.build.check_now.notify_one();
@@ -1551,26 +1674,45 @@ impl RetryHandler for BuildRetryHandler {
         let mut task: Option<Task> =
             tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&old.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok());
 
+        // B3 / r2-2: refuse retrying any effect when the Build is missing/finished,
+        // when `old` is not in the current open or address chain, or when `old` ended
+        // due to draft_changed, docket_closed, newer_version, or stood_down.
+        let t = task.as_mut().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no active Build.", old.docket)))?;
+        if t.finished() {
+            let msg = match t.state.as_str() {
+                "discarded" => format!("{}'s Build was discarded; start it again.", t.docket),
+                other => format!("{}'s Build is {other}; start a new Build instead.", t.docket),
+            };
+            return Err(effects::refused(ErrorCode::InvalidState, msg));
+        }
+        let in_open = open_chain(t).is_some_and(|c| c.contains(old.effect));
+        let in_addr = address_chain(t).is_some_and(|c| c.contains(old.effect));
+        if !in_open && !in_addr {
+            return Err(effects::refused(
+                ErrorCode::InvalidState,
+                format!("Effect {} is not part of {}'s current chain; propose a new chain instead.", old.effect.short(), t.docket),
+            ));
+        }
+        if matches!(old.reason, Some(ReasonCode::DraftChanged | ReasonCode::DocketClosed | ReasonCode::NewerVersion | ReasonCode::StoodDown)) {
+            return Err(effects::refused(
+                ErrorCode::InvalidState,
+                format!("Effect {} ended because of {}; propose a new chain instead.", old.effect.short(), cs::word(&old.reason.unwrap())),
+            ));
+        }
+
         // For Push: never run git/network under the hub lock. Validate synchronously
         // and record a deferred push retry so Build's async step reads the live lease
         // via stateless ls-remote and proposes v<n+1> fresh.
         if let Payload::Push { repo, branch, rewrite, .. } = &old_payload {
-            if old.state == EffectState::Invalidated && matches!(old.reason, Some(ReasonCode::DraftChanged | ReasonCode::DocketClosed)) {
-                return Err(effects::refused(
-                    ErrorCode::InvalidState,
-                    "That push was invalidated because the draft changed or the docket closed; propose a new chain instead.",
-                ));
-            }
-            let t = task.as_mut().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("No Build task found for {}.", old.docket)))?;
             let head_str = t.checked_head.as_deref().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no checked head to push.", t.docket)))?;
             let fresh_new = GitOid::parse(head_str).map_err(|e| effects::refused(ErrorCode::InvalidState, format!("Invalid checked head {head_str:?}: {e}")))?;
             let rb = v2::built_bundle(t).ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no verified return bundle for {}.", t.docket, short(head_str))))?;
             if !rb.refs.values().any(|oid| oid == &fresh_new) {
                 return Err(effects::refused(ErrorCode::InvalidState, format!("{}'s verified bundle does not match checked head {}.", t.docket, short(head_str))));
             }
-            let chain_kind = if open_chain(t).is_some_and(|c| c.push == old.effect) {
+            let chain_kind = if in_open && open_chain(t).is_some_and(|c| c.push == old.effect) {
                 "open"
-            } else if address_chain(t).is_some_and(|c| c.push == Some(old.effect)) {
+            } else if in_addr && address_chain(t).is_some_and(|c| c.push == Some(old.effect)) {
                 "address"
             } else {
                 return Err(effects::refused(
@@ -1601,32 +1743,46 @@ impl RetryHandler for BuildRetryHandler {
             return Ok(old.effect);
         }
 
+        // Resolve parent for non-push child effects (r2-5): never drop a failed push
+        // or pr_create parent and let a child post free-standing before its parent lands.
+        let resolve_parent = |cur_parent: Option<EffectId>, retry_msg: &str| -> Result<Option<EffectId>> {
+            let Some(pid) = cur_parent else {
+                return Ok(None);
+            };
+            let Some(p_row) = effects::get(tx.conn(), pid)? else {
+                return Err(effects::refused(ErrorCode::InvalidState, retry_msg));
+            };
+            match p_row.state {
+                EffectState::Confirmed | EffectState::Proposed | EffectState::Authorized | EffectState::Sending | EffectState::Unknown => Ok(Some(pid)),
+                EffectState::Failed | EffectState::Denied | EffectState::Invalidated => Err(effects::refused(ErrorCode::InvalidState, retry_msg)),
+            }
+        };
+
         let (new_payload, new_parent, new_target) = match &old_payload {
             Payload::Push { .. } => unreachable!("handled above"),
             Payload::PrCreate { .. } => {
-                // Keep parent only if it exists and isn't terminally failed/invalidated.
-                let parent = old.parent.filter(|pid| {
-                    effects::get(tx.conn(), *pid)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| matches!(r.state, EffectState::Confirmed | EffectState::Proposed | EffectState::Authorized | EffectState::Sending | EffectState::Unknown))
-                });
+                let want_parent = if in_open { open_chain(t).map(|c| c.push) } else { old.parent };
+                let parent = resolve_parent(want_parent, "Retry the push first; the PR cannot open before the push lands.")?;
                 (old_payload.clone(), parent, old.target.clone())
             }
             Payload::CommentReply { .. } | Payload::IssueComment { .. } => {
                 let bumped = effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?;
-                let parent = old.parent.filter(|pid| effects::get(tx.conn(), *pid).ok().flatten().is_some_and(|r| r.state == EffectState::Confirmed));
+                let want_parent = if in_addr { address_chain(t).and_then(|c| c.push) } else { old.parent };
+                let parent = resolve_parent(want_parent, "Retry the push first; this reply cannot post before the push lands.")?;
                 (bumped, parent, old.target.clone())
             }
             Payload::ReviewersRequest { repo, pr, reviewers } => {
-                if let Some(num) = task.as_ref().and_then(|t| t.pr_number) {
+                if let Some(num) = t.pr_number {
+                    let want_parent = if in_addr { address_chain(t).and_then(|c| c.push) } else { None };
+                    let parent = resolve_parent(want_parent, "Retry the push first; reviewers cannot be requested before the push lands.")?;
                     (
                         Payload::ReviewersRequest { repo: repo.clone(), pr: PrRef::Number(num as u64), reviewers: reviewers.clone() },
-                        None,
+                        parent,
                         format!("{}#{num}", repo.to_ascii_lowercase()),
                     )
                 } else {
-                    let parent = old.parent.filter(|pid| effects::get(tx.conn(), *pid).ok().flatten().is_some_and(|r| r.state == EffectState::Confirmed));
+                    let want_parent = if in_open { open_chain(t).map(|c| c.pr_create) } else { old.parent };
+                    let parent = resolve_parent(want_parent, "Retry opening the PR first; reviewers cannot be requested before the PR exists.")?;
                     (Payload::ReviewersRequest { repo: repo.clone(), pr: *pr, reviewers: reviewers.clone() }, parent, old.target.clone())
                 }
             }
@@ -1654,57 +1810,57 @@ impl RetryHandler for BuildRetryHandler {
         )?;
 
         // Update tracked chain pointers on `build_tasks` inside the same transaction.
-        if let Some(ref mut t) = task {
-            let mut changed = false;
-            if let Some(mut oc) = open_chain(t) {
-                if oc.pr_create == old.effect {
-                    oc.pr_create = new_id;
-                    set_open_chain(t, Some(&oc));
-                    changed = true;
-                } else if oc.reviewers_request == Some(old.effect) {
-                    oc.reviewers_request = Some(new_id);
-                    set_open_chain(t, Some(&oc));
-                    changed = true;
+        let mut changed = false;
+        if let Some(mut oc) = open_chain(t) {
+            if oc.pr_create == old.effect {
+                oc.pr_create = new_id;
+                set_open_chain(t, Some(&oc));
+                changed = true;
+            } else if oc.reviewers_request == Some(old.effect) {
+                oc.reviewers_request = Some(new_id);
+                set_open_chain(t, Some(&oc));
+                changed = true;
+            }
+        }
+        if let Some(mut ac) = address_chain(t) {
+            let mut ac_changed = false;
+            if ac.root == old.effect {
+                ac.root = new_id;
+                ac.root_digest = new_digest;
+                ac.version = effects::parse_op_key(next_op_key).map(|(_, v)| v).unwrap_or(ac.version + 1);
+                ac_changed = true;
+            }
+            for rid in &mut ac.replies {
+                if *rid == old.effect {
+                    ac.failed_replies.remove(&rid.hex());
+                    *rid = new_id;
+                    ac_changed = true;
                 }
             }
-            if let Some(mut ac) = address_chain(t) {
-                let mut ac_changed = false;
-                if ac.root == old.effect {
-                    ac.root = new_id;
-                    ac.root_digest = new_digest;
-                    ac.version = effects::parse_op_key(next_op_key).map(|(_, v)| v).unwrap_or(ac.version + 1);
-                    ac_changed = true;
-                }
-                for rid in &mut ac.replies {
-                    if *rid == old.effect {
-                        *rid = new_id;
-                        ac_changed = true;
-                    }
-                }
-                if ac.issue_comment == Some(old.effect) {
-                    ac.issue_comment = Some(new_id);
-                    ac_changed = true;
-                }
-                if ac.reviewers_request == Some(old.effect) {
-                    ac.reviewers_request = Some(new_id);
-                    ac_changed = true;
-                }
-                if ac_changed {
-                    set_address_chain(t, Some(&ac));
-                    changed = true;
-                }
+            if ac.issue_comment == Some(old.effect) {
+                ac.failed_replies.remove(&old.effect.hex());
+                ac.issue_comment = Some(new_id);
+                ac_changed = true;
             }
-            if changed {
-                let old_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
-                t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
-                t.updated_at = Some(at.to_string());
-                let updated = tx.conn().execute(
-                    "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
-                    rusqlite::params![t.docket, serde_json::to_string(t)?, at, old_rev as i64],
-                )?;
-                if updated != 1 {
-                    return Err(effects::refused(ErrorCode::StaleRevision, format!("{} changed while retrying its effect; retry again.", t.docket)));
-                }
+            if ac.reviewers_request == Some(old.effect) {
+                ac.reviewers_request = Some(new_id);
+                ac_changed = true;
+            }
+            if ac_changed {
+                set_address_chain(t, Some(&ac));
+                changed = true;
+            }
+        }
+        if changed {
+            let old_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+            t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+            t.updated_at = Some(at.to_string());
+            let updated = tx.conn().execute(
+                "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+                rusqlite::params![t.docket, serde_json::to_string(t)?, at, old_rev as i64],
+            )?;
+            if updated != 1 {
+                return Err(effects::refused(ErrorCode::StaleRevision, format!("{} changed while retrying its effect; retry again.", t.docket)));
             }
         }
 

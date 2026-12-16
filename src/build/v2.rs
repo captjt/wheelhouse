@@ -1605,11 +1605,11 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
             befx::authorize_open(shared, cfg, t).await?;
         }
         ("open", Some(2)) => {
-            befx::invalidate_open(shared, t, ReasonCode::DocketClosed);
+            befx::invalidate_open(shared, t, ReasonCode::DocketClosed)?;
             discard(shared, t, "you discarded it before it opened").await?;
         }
         ("open", _) => {
-            befx::invalidate_open(shared, t, ReasonCode::DraftChanged);
+            befx::invalidate_open(shared, t, ReasonCode::DraftChanged)?;
             if let Some(s) = t.extra.get("v2_last_built_sig").cloned() {
                 t.extra.insert("v2_stale_built_sig".into(), s);
             }
@@ -1897,7 +1897,7 @@ async fn answer_push(shared: &Shared, cfg: &Config, t: &mut Task, r: Reply) -> R
             befx::authorize_push(shared, cfg, t).await?;
         }
         Some(2) => {
-            befx::invalidate_push(shared, t, ReasonCode::DocketClosed);
+            befx::invalidate_push(shared, t, ReasonCode::DocketClosed)?;
             let ids: Vec<String> = t.round.as_ref().and_then(|r| serde_json::from_value(r["items"].clone()).ok()).unwrap_or_default();
             t.seen.extend(ids);
             cancel_live_runs(shared, t, ReasonCode::CanceledByOwner);
@@ -1915,7 +1915,7 @@ async fn answer_push(shared: &Shared, cfg: &Config, t: &mut Task, r: Reply) -> R
             )?;
         }
         _ => {
-            befx::invalidate_push(shared, t, ReasonCode::DraftChanged);
+            befx::invalidate_push(shared, t, ReasonCode::DraftChanged)?;
             if let Some(s) = t.extra.get("v2_last_replies_sig").cloned() {
                 t.extra.insert("v2_stale_replies_sig".into(), s);
             }
@@ -1952,7 +1952,7 @@ pub fn cancel_live_runs(shared: &Shared, t: &Task, reason: ReasonCode) {
 /// Discard a v2 Build: cancel runs, invalidate open effects, end the writable
 /// lineage via `control::lineages::end`, and clean up the control-plane ref.
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
-    befx::invalidate_all_for_docket(shared, t, ReasonCode::DocketClosed);
+    befx::invalidate_all_for_docket(shared, t, ReasonCode::DocketClosed)?;
     cancel_live_runs(shared, t, ReasonCode::DocketClosed);
     steps::close_asks(shared, t);
     cleanup_control_ref(shared, t).await;
