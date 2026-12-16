@@ -106,11 +106,6 @@ fn set_doing(shared: &Shared, what: Option<String>) {
 
 /// Check GitHub, and apply what it says to every PR.
 pub async fn scan(shared: &Shared, cfg: &Config) {
-    let intake = crate::control::role::intake(&shared.lock());
-    scan_with_intake(shared, cfg, intake).await;
-}
-
-async fn scan_with_intake(shared: &Shared, cfg: &Config, intake: bool) {
     let tracked: Vec<(String, i64)> = {
         let core = shared.lock();
         super::all_shared(&core).unwrap_or_default().into_iter().filter(|p| !p.finished() && cfg.repos.contains_key(&p.repo)).map(|p| (p.repo.clone(), p.pr)).collect()
@@ -135,7 +130,7 @@ async fn scan_with_intake(shared: &Shared, cfg: &Config, intake: bool) {
         let key = format!("{}#{}", o.repo, o.pr);
         let lock = super::lock(shared, &key);
         let _g = lock.lock().await;
-        if let Err(e) = apply(shared, &o, intake) {
+        if let Err(e) = apply(shared, &o, None) {
             say!("review: {key}: {e:#}");
         }
     }
@@ -143,12 +138,16 @@ async fn scan_with_intake(shared: &Shared, cfg: &Config, intake: bool) {
 
 #[cfg(test)]
 pub(crate) fn apply_for_test(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
-    apply(shared, o, intake)
+    apply(shared, o, Some(intake))
 }
 
-fn apply(shared: &Shared, o: &rules::Obs, intake: bool) -> Result<()> {
+fn apply(shared: &Shared, o: &rules::Obs, intake_override: Option<bool>) -> Result<()> {
     let key = format!("{}#{}", o.repo, o.pr);
     let mut core = shared.lock();
+    // V22 (r3-3): read `role::intake` under the hub lock in the same critical
+    // section as saving a new PR or new round so a concurrent `execution.control`
+    // change cannot fall between them.
+    let intake = intake_override.unwrap_or_else(|| crate::control::role::intake(&core));
     let before = super::get(&core, &key)?;
     let (after, events) = rules::decide(before.clone(), o, &crate::time::now());
     let Some(mut after) = after else { return Ok(()) };

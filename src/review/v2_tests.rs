@@ -2529,6 +2529,83 @@ async fn r3_2_unguarded_registration_does_not_clobber_scoped_handler() {
     assert!(Arc::ptr_eq(&now, &mine), "an unguarded register_hooks() replaced the scoped handler mid-test");
 }
 
+/// r3-3 (V22): every path that inserts or starts a new v2 round (`watch::scan` ->
+/// `apply`, `rounds::pickup`, and `v2::start`) must check `role::intake` under
+/// the hub lock in the same critical section as saving the round, so a concurrent
+/// `execution.control` change during GitHub I/O cannot sneak a v2 round onto a
+/// linked hub.
+#[tokio::test]
+async fn r3_3_v22_intake_checked_under_hub_lock_when_inserting_new_round() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r3-3-v22", json!({}));
+    let key = "acme/api#61";
+    let checkout = h.root.join("checkout");
+    std::fs::write(
+        h.root.join("wh-config/review.lua"),
+        format!(
+            "return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }}, reviewers = {{ {{ name = \"claude\", agent = \"claude\" }}, {{ name = \"codex\", agent = \"codex\" }} }}, checker = \"claude\", post = \"ask\", guides = {{ review = \"Review it.\" }} }}\n",
+            checkout.display().to_string()
+        ),
+    )
+    .unwrap();
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+
+    let settings_path = h.root.join("wh-config/settings.json");
+
+    // 1. `v2::start`: if `execution.control` is set after `prep`, `start` must refuse
+    // under the hub lock without inserting a live v2 round.
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.example.ts.net"}}"#).unwrap();
+    let res = start(&h.shared, key).await;
+    assert!(res.is_err(), "v2::start must refuse to start a new v2 round once execution.control is set");
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.state, "queued", "pr must stay queued when v2::start refuses under V22");
+    assert!(pr.reviewers.is_empty(), "no reviewer runs should be recorded when v2::start refuses");
+
+    // 2. `rounds::pickup` TOCTOU: clear `execution.control` so the pre-check passes,
+    // then have `WH_GH` write `execution.control` mid-call during `pr view` before
+    // `pickup` takes `shared.lock()` to save the PR.
+    std::fs::write(&settings_path, "{}").unwrap();
+    let race_gh = h.root.join("race-gh");
+    let race_script = format!(
+        "#!/bin/bash\nset -euo pipefail\nprintf '{{\"execution\":{{\"control\":\"https://studio.example.ts.net\"}}}}' > \"{}\"\nexec \"{}\" \"$@\"\n",
+        settings_path.display(),
+        h.fake_gh_script.display()
+    );
+    std::fs::write(&race_gh, race_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&race_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _gh_env = crate::settings::EnvGuard::set(&[("WH_GH", Some(race_gh.as_path()))]);
+
+    let res = rounds::pickup(&h.shared, "acme/api", 99).await;
+    assert!(res.is_err(), "pickup must re-check role::intake under hub lock after pr_view: {res:?}");
+    assert!(crate::review::get(&h.shared.lock(), "acme/api#99").unwrap().is_none(), "pickup must not insert PR #99 after execution.control was set during pr_view");
+
+    // 3. `watch::scan` -> `apply` TOCTOU: clear `execution.control` so `scan` starts
+    // with intake=true, then `race-gh` writes `execution.control` during `github::scan`
+    // before `apply` locks `shared.lock()`.
+    std::fs::write(&settings_path, "{}").unwrap();
+    let scan_gh = h.root.join("scan-race-gh");
+    let scan_script = format!(
+        "#!/bin/bash\nset -euo pipefail\nprintf '{{\"execution\":{{\"control\":\"https://studio.example.ts.net\"}}}}' > \"{}\"\nprintf '{{\"data\":{{\"viewer\":{{\"login\":\"you\"}},\"search\":{{\"nodes\":[{{\"number\":88,\"title\":\"Race PR\",\"url\":\"https://github.com/acme/api/pull/88\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"{}\",\"author\":{{\"login\":\"dana\"}},\"repository\":{{\"nameWithOwner\":\"acme/api\"}},\"reviewRequests\":{{\"nodes\":[{{\"requestedReviewer\":{{\"login\":\"you\"}}}}]}}}}]}}}}}}'\n",
+        settings_path.display(),
+        h.head1
+    );
+    std::fs::write(&scan_gh, scan_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&scan_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _scan_env = crate::settings::EnvGuard::set(&[("WH_GH", Some(scan_gh.as_path()))]);
+    let cfg = crate::review::config(&h.shared).unwrap();
+    watch::scan(&h.shared, &cfg).await;
+    assert!(crate::review::get(&h.shared.lock(), "acme/api#88").unwrap().is_none(), "watch::apply must check role::intake under hub lock, not reuse pre-scan intake");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

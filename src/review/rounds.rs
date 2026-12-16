@@ -2252,6 +2252,12 @@ pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
         bail!("{repo}#{n} is {state}");
     }
     let mut core = shared.lock();
+    // V22 (r3-3): re-check `role::intake` under the hub lock in the same critical
+    // section as saving the queued PR so a control change during `pr_view` cannot slip in.
+    if !crate::control::role::intake(&core) {
+        let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
+        bail!("{msg}");
+    }
     let default_engine = crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string();
     let mut e = super::get(&core, &key)?.unwrap_or_else(|| {
         let mut p = Pr::new(repo, n);

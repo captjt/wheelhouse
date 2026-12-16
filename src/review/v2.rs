@@ -536,6 +536,11 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
     let cfg = super::config(shared)?;
     let (mut e, docket) = {
         let core = shared.lock();
+        // V22 (r3-3): do not start a new v2 round on a linked hub.
+        if !crate::control::role::intake(&core) {
+            let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
+            bail!("{msg}");
+        }
         let e = super::get(&core, key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
         let d = super::docket_of(&core, key).ok_or_else(|| anyhow!("{key} has no docket"))?;
         (e, d)
@@ -615,9 +620,24 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
         if rs.len() == 1 { "" } else { "s" },
         rs.iter().map(|r| format!("{}{}", r.name, r.effort.as_deref().map(|x| format!(" ({x})")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
     );
-    let mut core = shared.lock();
-    super::save(&mut core, &mut e)?;
-    super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub)?;
+    let refused_msg = {
+        let mut core = shared.lock();
+        // V22 (r3-3): re-check `role::intake` under the hub lock in the same
+        // critical section as saving the live v2 round.
+        if !crate::control::role::intake(&core) {
+            Some(crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into()))
+        } else {
+            super::save(&mut core, &mut e)?;
+            super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub)?;
+            None
+        }
+    };
+    if let Some(msg) = refused_msg {
+        for run_id in submitted {
+            cancel_run(shared, run_id, "control plane changed");
+        }
+        bail!("{msg}");
+    }
     Ok(())
 }
 
