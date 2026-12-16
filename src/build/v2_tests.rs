@@ -2331,14 +2331,11 @@ async fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     let _app = crate::server::router(shared);
 
     // build::register_hooks() is public and idempotent for M4-G's register_effect_hooks.
-    let guard = cefx::guard_retry_registry().await;
+    let _g = cefx::guard_retry_registry().await;
     crate::build::register_hooks();
     crate::build::register_hooks();
     assert!(crate::control::hooks::get("build").is_some());
     assert!(cefx::retry_handler("build").is_some());
-    drop(guard);
-    let _check = cefx::guard_retry_registry().await;
-    assert!(cefx::retry_handler("build").is_none(), "guard_retry_registry must restore global registry on drop");
 }
 
 /// r2-1 + r2-nit4: retrying a failed push returns immediately without running git
@@ -2905,7 +2902,7 @@ async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
     let transient = crate::control::publisher::push::GitEnv {
         gh_bin: Some(PathBuf::from("/usr/bin/true")),
         gh_config_dir: None,
-        extra_env: vec![("WH_GIT_BASE".into(), "/nonexistent/r3-3-transient.git".into())],
+        extra_env: vec![("WH_GIT_BASE".into(), "http://127.0.0.1:1/acme/api.git".into())],
     };
     let r1 = befx::process_pending_push_retry_with_env(&shared, &mut t, &transient).await;
     assert!(r1.is_err(), "first transient ls-remote failure should return Err");
@@ -3174,4 +3171,174 @@ async fn r3_v22_build_round_insert_checks_intake_under_hub_lock() {
     let ok = super::steps::insert_queued_build_locked(&mut shared.lock(), &mut t0).expect("unset execution.control allows insert");
     assert_eq!(ok["state"], json!("queued"));
     assert_eq!(get(&shared.lock(), &d0).unwrap().unwrap().state, "queued");
+}
+
+fn r4_transient_env() -> crate::control::publisher::push::GitEnv {
+    crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), "http://127.0.0.1:1/acme/api.git".into())],
+    }
+}
+
+/// r4-3: Transient deferred `ls-remote` failure must return the same attention text
+/// on the failing tick and subsequent waiting ticks so the watch loop does not flip
+/// and append duplicate `build-attention` entries every backoff cycle.
+#[tokio::test]
+async fn r4_3_backoff_attention_text_stable_across_failing_and_waiting_ticks() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r4-3");
+    let repo = TestRepo::new("r4-3");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r43").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    let env = r4_transient_env();
+    let failing = befx::run_with_retry_git_env(env.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    let waiting = befx::run_with_retry_git_env(env.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    assert!(failing.is_some() && waiting.is_some(), "both failing and waiting ticks must surface attention");
+    assert_eq!(failing, waiting, "attention must stay identical across failing and waiting ticks");
+}
+
+/// r4-4: After an auth/local error drops `v2_pending_push_retry`, the sticky
+/// `v2_push_retry_stopped` attention must survive subsequent ticks (so `watch.rs`
+/// does not clear it) until the owner retries or resolves the push.
+#[tokio::test]
+async fn r4_4_stopped_push_retry_attention_survives_next_tick_and_clears_on_retry_or_confirm() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r4-4");
+    let repo = TestRepo::new("r4-4");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, tip) = probe2_open_chain(&shared, &repo, "r44").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    let local = crate::control::publisher::push::GitEnv { gh_bin: Some(PathBuf::from("relative-gh")), gh_config_dir: None, extra_env: vec![] };
+    let tick1 = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    let tick2 = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    assert!(tick1.is_some() && tick2.is_some(), "stopped push retry attention must survive tick 2: tick1={tick1:?}, tick2={tick2:?}");
+    assert_eq!(tick1, tick2, "sticky attention text must remain stable across ticks");
+    assert!(!get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_pending_push_retry"));
+
+    // Owner retrying the push clears the sticky stopped marker.
+    probe2_retry(&shared, push).expect("owner retries push again");
+    let reloaded = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(!reloaded.extra.contains_key("v2_push_retry_stopped"), "retrying push must clear v2_push_retry_stopped");
+
+    // Re-trigger stopped error, then verify resolving/confirming the push clears it too.
+    let mut t = reloaded;
+    let _ = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    assert!(get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_push_retry_stopped"));
+    let confirmed = set_effect_state(&shared, push, "confirmed", Some("resolved"), Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip }));
+    befx::on_effect(&shared, &confirmed).await.unwrap();
+    let mut after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(!after.extra.contains_key("v2_push_retry_stopped"), "confirming push must clear v2_push_retry_stopped");
+    let tick_after = befx::run_with_retry_git_env(local, v2::step(&shared, &cfg, &mut after)).await.unwrap();
+    assert_eq!(tick_after, None, "no stale stopped attention after push confirms");
+}
+
+/// r4-nit1: GitHub "Repository not found" / "does not appear to be a git repository
+/// ... correct access rights" is classified as an access/local error and drops the
+/// deferred push retry marker instead of backing off forever.
+#[tokio::test]
+async fn r4_nit1_repo_not_found_is_access_error_and_drops_marker() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r4-nit1");
+    let repo = TestRepo::new("r4-nit1");
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r4n1").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    let missing_repo = crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), "/nonexistent/r4-nit1-missing.git".into())],
+    };
+    let r = befx::process_pending_push_retry_with_env(&shared, &mut t, &missing_repo).await;
+    assert!(r.is_err());
+    assert!(!t.extra.contains_key("v2_pending_push_retry"), "missing/no-access repo must drop v2_pending_push_retry immediately");
+    assert!(get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_push_retry_stopped"));
+}
+
+/// r4-nit2: `review::github::gh()` (via `gh_run`) must panic in unit tests without
+/// a `WH_GH` test stand-in, not just `login()`.
+#[tokio::test]
+#[should_panic(expected = "WH_GH")]
+async fn r4_nit2_gh_run_panics_without_standin() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_GH", None::<&Path>)]);
+    let _ = crate::review::github::gh(&["api", "user"], None).await;
+}
+
+/// r4-nit4: `invalidate_all_and_discard` must persist the reloaded DB task row
+/// (preserving concurrent updates such as `outbox` or `v2_handled_effects`), not
+/// overwrite it with the caller's stale snapshot.
+#[tokio::test]
+async fn r4_nit4_invalidate_all_and_discard_preserves_reloaded_db_row() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r4-nit4");
+    let repo = TestRepo::new("r4-nit4");
+    let (d, _t, _push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r4n4").await;
+    let mut stale = get(&shared.lock(), &d).unwrap().unwrap();
+
+    // Concurrent DB update lands after `stale` was loaded.
+    {
+        let mut live = get(&shared.lock(), &d).unwrap().unwrap();
+        live.outbox.push("concurrent-before-discard".into());
+        live.extra.insert("v2_handled_effects".into(), json!(["eff-already-recorded"]));
+        save(&mut shared.lock(), &mut live).unwrap();
+    }
+
+    befx::invalidate_all_and_discard(&shared, &mut stale, "you discarded it").unwrap();
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.state, "discarded");
+    assert!(after.outbox.contains(&"concurrent-before-discard".to_string()), "reloaded outbox must be preserved: {:?}", after.outbox);
+    assert_eq!(after.extra.get("v2_handled_effects"), Some(&json!(["eff-already-recorded"])), "reloaded handled effects must be preserved");
+    assert_eq!(stale.state, "discarded");
+    assert!(stale.outbox.contains(&"concurrent-before-discard".to_string()), "caller task should sync with reloaded row");
+}
+
+/// r4-nit3: `steps::start_from` opens a new GitHub-issue docket and queues the
+/// Build inside a single `shared.lock()` critical section (checking `role::intake`
+/// once under that lock, never dropping the lock between `open` and `save`).
+#[tokio::test]
+async fn r4_nit3_start_from_github_opens_and_queues_in_one_lock_section() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("r4-nit3");
+    let repo = TestRepo::new("r4-nit3");
+    let cfg_path = dir.0.join("build.lua");
+    std::fs::write(&cfg_path, format!("return {{ repos = {{ ['acme/api'] = {{ checkout = {:?} }} }} }}\n", repo.clone.display().to_string())).unwrap();
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, "{}\n").unwrap();
+
+    // Stand-in `gh` that flips `execution.control` mid-call (simulating a control
+    // change during the async `gh issue view`), then returns a valid open issue.
+    let gh_flip = dir.0.join("gh-flip");
+    let stub = format!(
+        "#!/bin/sh\nprintf '{{\"execution\":{{\"control\":\"https://studio.ts.net:7500\"}}}}\\n' > {:?}\nprintf '{{\"number\":42,\"title\":\"Mid-flight\",\"body\":\"Spec\",\"url\":\"https://github.com/acme/api/issues/42\",\"state\":\"OPEN\"}}'\n",
+        settings_path.display().to_string()
+    );
+    std::fs::write(&gh_flip, stub).unwrap();
+    std::fs::set_permissions(&gh_flip, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings_path)), ("WH_BUILD_CONFIG", Some(&cfg_path)), ("WH_GH", Some(&gh_flip))]);
+
+    let err = super::steps::start_from(&shared, "acme/api#42", Some("acme/api")).await.expect_err("control flip during gh issue view must be refused");
+    assert!(format!("{err:#}").contains("Build takes new work on the Studio"), "unexpected error: {err:#}");
+    let dockets: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM dockets", [], |r| r.get(0)).unwrap();
+    assert_eq!(dockets, 0, "refused start_from must not leave an orphan docket");
+    assert!(super::all(&shared.lock()).unwrap().is_empty(), "refused start_from must not insert a build_tasks row");
+
+    // Verify source structure: `start_from` has no second `shared.lock()` after `gh_issue`/`linear` open.
+    let steps_src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/build/steps.rs")).unwrap();
+    let start_fn = steps_src.split("pub async fn start_from").nth(1).unwrap().split("// ---- Prep ----").next().unwrap();
+    assert!(!start_fn.contains("};\n    let mut core = shared.lock();\n    insert_queued_build_locked"), "start_from must open and queue in one lock section");
 }

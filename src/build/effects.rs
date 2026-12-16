@@ -937,23 +937,25 @@ pub fn invalidate_all_and_discard(shared: &Shared, t: &mut Task, why: &str) -> R
             }
         }
 
-        let db_rev = cur.as_ref().and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
-        t.state = "discarded".into();
-        t.phase = None;
-        t.why = Some(why_s.clone());
-        t.ended_at = Some(ended_at.clone());
-        t.extra.remove("v2_pending_push_retry");
-        t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
-        t.updated_at = Some(at.clone());
+        let mut target = cur.unwrap_or_else(|| t.clone());
+        let db_rev = target.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+        target.state = "discarded".into();
+        target.phase = None;
+        target.why = Some(why_s.clone());
+        target.ended_at = Some(ended_at.clone());
+        target.extra.remove("v2_pending_push_retry");
+        target.extra.remove("v2_push_retry_stopped");
+        target.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
+        target.updated_at = Some(at.clone());
         tx.conn().execute(
             "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, ?3) \
              ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
-            rusqlite::params![docket, serde_json::to_string(&t)?, at],
+            rusqlite::params![docket, serde_json::to_string(&target)?, at],
         )?;
         let discarded_staged =
             s.sign(tx, &docket, "observed", &Who::Hub, Some(format!("Discarded: {why_s}. Its branch stays.")), json!({ "what": "build-event", "event": "discarded" }), Vec::new())?;
         tx.append_staged(&discarded_staged)?;
-        let obs_staged = s.sign(tx, &docket, "observed", &Who::Hub, None, json!({ "what": "build", "build": super::summary(t) }), Vec::new())?;
+        let obs_staged = s.sign(tx, &docket, "observed", &Who::Hub, None, json!({ "what": "build", "build": super::summary(&target) }), Vec::new())?;
         tx.append_staged(&obs_staged)?;
         if let Some(st) = tx.state(&docket)?
             && st.status != "dropped"
@@ -961,6 +963,7 @@ pub fn invalidate_all_and_discard(shared: &Shared, t: &mut Task, why: &str) -> R
             let set_staged = s.sign(tx, &docket, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
             tx.append_staged(&set_staged)?;
         }
+        *t = target;
         Ok(())
     })?;
     super::refresh_panes(&mut core, t);
@@ -1221,6 +1224,8 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
     match e.state {
         EffectState::Confirmed => match e.kind {
             EffectKind::Push => {
+                t.extra.remove("v2_pending_push_retry");
+                t.extra.remove("v2_push_retry_stopped");
                 if let Some(ProviderReceipt::Pushed { sha, .. }) = &e.receipt {
                     t.pushed_head = Some(sha.as_str().to_string());
                 }
@@ -1567,11 +1572,21 @@ pub struct PendingPushRetry {
     pub last_error: Option<String>,
 }
 
-/// Attention to keep visible while a deferred push retry is waiting out transient backoff.
+/// Attention to keep visible while a deferred push retry is waiting out transient
+/// backoff (`v2_pending_push_retry.last_error`) or after an access/local error
+/// stopped it (`v2_push_retry_stopped`) until the owner retries or resolves the push.
 pub fn pending_push_retry_attention(t: &Task) -> Option<Attention> {
-    let req: PendingPushRetry = serde_json::from_value(t.extra.get("v2_pending_push_retry")?.clone()).ok()?;
-    let err = req.last_error?;
-    Some(Attention { kind: "effect-failed".into(), text: format!("Retrying push for {} (waiting to retry): {err}", t.docket) })
+    if let Some(raw) = t.extra.get("v2_pending_push_retry")
+        && let Ok(req) = serde_json::from_value::<PendingPushRetry>(raw.clone())
+        && let Some(err) = req.last_error
+    {
+        return Some(Attention { kind: "effect-failed".into(), text: format!("Retrying push for {} (waiting to retry): {err}", t.docket) });
+    }
+    if let Some(stopped) = t.extra.get("v2_push_retry_stopped") {
+        let text = stopped.as_str().or_else(|| stopped.get("text").and_then(Value::as_str))?;
+        return Some(Attention { kind: "effect-failed".into(), text: text.to_string() });
+    }
+    None
 }
 
 fn record_pending_push_retry_backoff(shared: &Shared, t: &mut Task, req: &PendingPushRetry) -> Result<()> {
@@ -1619,6 +1634,7 @@ fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_eff
     let docket = t.docket.clone();
     let att_text = att_item.text.clone();
     let att_kind = att_item.kind.clone();
+    let stopped_val = json!({ "effect": eff_hex, "text": att_text });
     core.commit(&[Who::Hub], |tx, s| {
         if let Some(mut cur) = tx
             .conn()
@@ -1629,6 +1645,7 @@ fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_eff
         {
             let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
             cur.extra.remove("v2_pending_push_retry");
+            cur.extra.insert("v2_push_retry_stopped".into(), stopped_val.clone());
             cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
             cur.updated_at = Some(at.clone());
             let updated = tx.conn().execute(
@@ -1637,11 +1654,13 @@ fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_eff
             )?;
             if updated == 1 {
                 t.extra.remove("v2_pending_push_retry");
+                t.extra.insert("v2_push_retry_stopped".into(), stopped_val.clone());
                 t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
                 t.updated_at = Some(at.clone());
             }
         } else {
             t.extra.remove("v2_pending_push_retry");
+            t.extra.insert("v2_push_retry_stopped".into(), stopped_val.clone());
         }
         let staged = s.sign(tx, &docket, "observed", &Who::Hub, Some(att_text.clone()), json!({ "what": "build-attention", "kind": att_kind, "effect": eff_hex }), Vec::new())?;
         tx.append_staged(&staged)?;
@@ -1721,11 +1740,6 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
         Ok(lease) => lease,
         Err(publisher::ProviderError::Local(msg)) => {
             let text = format!("Retrying push for {} stopped ({msg}). Fix GitHub sign-in or repo access, then retry the push.", t.docket);
-            let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, text.clone());
-            bail!("{text}");
-        }
-        Err(publisher::ProviderError::Http(r)) if matches!(r.status, 401 | 403 | 404) => {
-            let text = format!("Retrying push for {} stopped (HTTP {}). Fix GitHub sign-in or repo access, then retry the push.", t.docket, r.status);
             let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, text.clone());
             bail!("{text}");
         }
@@ -1946,6 +1960,7 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
                 set_address_chain(&mut cur, Some(&ac));
             }
             cur.extra.remove("v2_pending_push_retry");
+            cur.extra.remove("v2_push_retry_stopped");
             let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
             cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
             cur.updated_at = Some(at.clone());
@@ -2040,6 +2055,7 @@ impl RetryHandler for BuildRetryHandler {
             };
             let old_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
             t.extra.insert("v2_pending_push_retry".into(), serde_json::to_value(&pending)?);
+            t.extra.remove("v2_push_retry_stopped");
             t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
             t.updated_at = Some(at.to_string());
             let updated = tx.conn().execute(

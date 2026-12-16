@@ -427,6 +427,8 @@ fn is_git_auth_error(combined: &str) -> bool {
         || low.contains("401 unauthorized")
         || low.contains("not logged into")
         || low.contains("gh auth login")
+        || low.contains("repository not found")
+        || (low.contains("does not appear to be a git repository") && low.contains("correct access rights"))
 }
 
 /// Return the path components under `<WH_STATE>/publisher/` up to `clone_dir` inclusive

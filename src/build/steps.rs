@@ -121,8 +121,9 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         let core = shared.lock();
         core.fleet.owns(spec) || (crate::fleet::is_fleet(spec) && core.writable(spec) && core.store.state_arc(spec).ok().flatten().is_some())
     };
-    let mut t = if let Some(d) = own.then(|| spec.to_string()) {
-        let core = shared.lock();
+    if let Some(d) = own.then(|| spec.to_string()) {
+        let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let st = core.store.state(&d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
         // Its pen elsewhere: what a build writes on it wouldn't be kept.
         if let Some(h) = core.pen_away(&d) {
@@ -131,7 +132,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         // A docket linked to a Linear issue builds as that issue: its key,
         // its branch, and "Closes ENG-142" on the PR. The issue is enough
         // context without an intent.
-        if let Some(l) = st.linear.clone() {
+        let mut t = if let Some(l) = st.linear.clone() {
             let mut t = Task {
                 docket: d.clone(),
                 key: l.key.clone(),
@@ -149,7 +150,8 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
                 bail!("{d} has no intent yet: write what it's for first (wh intent {d} - < intent.md)");
             }
             Task { docket: d.clone(), key: d.clone(), title: st.title.clone(), source: "docket".into(), trigger: "manual".into(), repo: pick_repo(repo)?, ..Default::default() }
-        }
+        };
+        insert_queued_build_locked(&mut core, &mut t)
     } else if let Some((r, Some(n))) = gh_issue {
         let v: Value = serde_json::from_str(&github::gh(&["issue", "view", &n.to_string(), "--repo", &r, "--json", "number,title,body,url,state"], None).await?)?;
         if v["state"] != "OPEN" {
@@ -164,7 +166,8 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         core.append(&d, "link", &Who::Owner, None, json!({ "kind": "github-issue", "url": v["url"], "key": key }))?;
         let body = v["body"].as_str().unwrap_or("").trim();
         core.append(&d, "intent", &Who::Hub, Some(if body.is_empty() { title.clone() } else { body.to_string() }), json!({ "source": "github", "key": key }))?;
-        Task { docket: d, key, title, url: v["url"].as_str().map(str::to_string), source: "github".into(), trigger: "manual".into(), repo, ..Default::default() }
+        let mut t = Task { docket: d, key, title, url: v["url"].as_str().map(str::to_string), source: "github".into(), trigger: "manual".into(), repo, ..Default::default() };
+        insert_queued_build_locked(&mut core, &mut t)
     } else if crate::linear::is_key(spec) {
         let i = crate::linear::issue(spec).await?;
         let repo = pick_repo(repo)?;
@@ -186,12 +189,10 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         if let Some(b) = i.branch.clone().filter(|b| super::safe_branch(b)) {
             t.branch = Some(b);
         }
-        t
+        insert_queued_build_locked(&mut core, &mut t)
     } else {
         bail!("start a Build from a docket (D-12), a GitHub issue (owner/name#45), or a Linear issue (ENG-142)");
-    };
-    let mut core = shared.lock();
-    insert_queued_build_locked(&mut core, &mut t)
+    }
 }
 
 // ---- Prep ----

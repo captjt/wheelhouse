@@ -385,6 +385,9 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
             });
             if still_matches {
                 t.extra.insert("v2_pending_push_retry".into(), ppr.clone());
+                if !w.extra.contains_key("v2_push_retry_stopped") {
+                    t.extra.remove("v2_push_retry_stopped");
+                }
             }
         }
     }

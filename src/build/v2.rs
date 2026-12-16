@@ -760,7 +760,7 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
     //    Never short-circuit the rest of the step so owner answers and phase steps still run.
     let push_retry_att = match befx::process_pending_push_retry(shared, t).await {
         Ok(_) => befx::pending_push_retry_attention(t),
-        Err(e) => att("effect-failed", format!("Retrying push failed: {e:#}")),
+        Err(e) => befx::pending_push_retry_attention(t).or_else(|| att("effect-failed", format!("Retrying push failed: {e:#}"))),
     };
 
     // 1. Handle owner answers to asks first.

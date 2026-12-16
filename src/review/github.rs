@@ -58,6 +58,8 @@ pub async fn gh_graphql(args: &[&str]) -> Result<String> {
 }
 
 async fn gh_run(args: &[&str], stdin: Option<String>, partial: bool) -> Result<String> {
+    #[cfg(test)]
+    assert_test_gh_standin();
     let mut c = Command::new(gh_bin());
     c.args(args).env("PATH", command_path()).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").current_dir(crate::paths::home());
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).kill_on_drop(true);
@@ -89,22 +91,20 @@ static LOGIN: OnceLock<String> = OnceLock::new();
 #[cfg(test)]
 fn assert_test_gh_standin() {
     let Some(raw) = std::env::var_os("WH_GH").filter(|v| !v.is_empty()) else {
-        panic!("review::github::login() called in a unit test without a WH_GH test stand-in");
+        panic!("review::github::gh_run() called in a unit test without a WH_GH test stand-in");
     };
     let p = PathBuf::from(&raw);
     let real_gh = crate::paths::which("gh");
     if p == Path::new("gh") || real_gh.as_ref().is_some_and(|r| r == &p) || matches!(p.to_str(), Some("/opt/homebrew/bin/gh" | "/usr/local/bin/gh" | "/usr/bin/gh")) {
-        panic!("review::github::login() called in a unit test with real gh ({}); set WH_GH to a test stand-in", p.display());
+        panic!("review::github::gh_run() called in a unit test with real gh ({}); set WH_GH to a test stand-in", p.display());
     }
     if !p.exists() {
-        panic!("review::github::login() called in a unit test with missing WH_GH stand-in ({})", p.display());
+        panic!("review::github::gh_run() called in a unit test with missing WH_GH stand-in ({})", p.display());
     }
 }
 
 /// The signed-in GitHub account.
 pub async fn login() -> Result<String> {
-    #[cfg(test)]
-    assert_test_gh_standin();
     #[cfg(not(test))]
     if let Some(l) = LOGIN.get() {
         return Ok(l.clone());
