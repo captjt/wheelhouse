@@ -388,7 +388,11 @@ fn boot_notify() -> &'static Arc<tokio::sync::Notify> {
 /// `role::intake` is true and the publisher has not finished booting,
 /// controllers cannot propose effects (M4-B note N1, r1-N1).
 pub fn require_boot(shared: &Shared) {
-    if let Ok(cid) = cs::control_id(shared.lock().store.conn()) {
+    let cid = {
+        let core = shared.lock();
+        cs::control_id(core.store.conn()).ok()
+    };
+    if let Some(cid) = cid {
         required_boots().lock().unwrap_or_else(|e| e.into_inner()).insert(cid);
         booted_controls().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
     }
