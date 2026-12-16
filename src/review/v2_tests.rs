@@ -2063,6 +2063,61 @@ async fn r2_s3_retry_refuses_docket_closed_reply() {
     assert!(res.is_err(), "retry of a docket_closed chain must be refused");
 }
 
+/// r2-S4 (Probe Q4): a reply retry must render fresh from the current verified
+/// draft and refuse when that reply is no longer in the draft or when its
+/// parent review is not Confirmed.
+#[tokio::test]
+async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s4-q4", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let rev = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+
+    // 1. Parent review Failed (not Confirmed): reply retry must be refused.
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422', settled_at = updated_at WHERE effect_id = ?1", params![rev.hex()])
+            .unwrap();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = 'x', settled_at = updated_at WHERE effect_id = ?1", params![r1.hex()])
+            .unwrap();
+    }
+    let res_unconfirmed = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+    };
+    assert!(res_unconfirmed.is_err(), "reply retry must be refused when parent review is not Confirmed");
+
+    // 2. Parent review Confirmed, but current verified draft no longer has that reply: refused (Probe Q4).
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at WHERE effect_id = ?1",
+                params![rev.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+    }
+    h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("v2 without reply", false));
+    let res_missing = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+    };
+    assert!(res_missing.is_err(), "reply retry must refuse when current draft no longer has that reply");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

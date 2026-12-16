@@ -2373,23 +2373,42 @@ impl RetryHandler for ReviewRetryHandler {
             return Ok(new_id);
         }
 
-        // CommentReply: render fresh from the current draft if present, else bump version.
-        let new_payload = match (&old_payload, &pr_row) {
-            (Payload::CommentReply { repo, pr: pr_num, reply_to, .. }, Some((_, _, pr))) => {
-                let fresh_body = verified_draft_conn(tx.conn(), pr).ok().flatten().and_then(|(_, draft, _)| {
-                    let replies = draft.get("replies")?.as_array()?;
-                    replies.iter().find_map(|item| {
-                        let id = item.get("comment_id").or_else(|| item.get("id"))?;
-                        let n = id.as_u64().or_else(|| id.as_str().and_then(|x| x.parse().ok()))?;
-                        (n == *reply_to).then(|| item.get("body").and_then(Value::as_str).map(str::to_string)).flatten()
-                    })
-                });
-                match fresh_body {
-                    Some(body) => Payload::CommentReply { repo: repo.clone(), pr: *pr_num, reply_to: *reply_to, body: format!("{body}\n\n{}", effect_marker(next_op_key)) },
-                    None => effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?,
-                }
-            }
-            _ => effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?,
+        if old.kind != EffectKind::CommentReply {
+            bail!("ReviewRetryHandler does not handle {:?} effects", old.kind);
+        }
+
+        // S4: a reply retry renders fresh from the current verified draft or
+        // refuses; requires matching round (checked above), a Confirmed parent
+        // review, and that comment_id still present in the current draft.
+        let (actual_key, docket, mut pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for reply effect {}", old.effect.short()))?;
+        let parent_id = old.parent.ok_or_else(|| anyhow!("cannot retry reply {}: it has no parent review effect", old.effect.short()))?;
+        let parent_row = effects::get(tx.conn(), parent_id)?.ok_or_else(|| anyhow!("cannot retry reply {}: parent review {} not found", old.effect.short(), parent_id.short()))?;
+        if parent_row.state != EffectState::Confirmed {
+            bail!("cannot retry reply {}: parent review {} is {:?}, not confirmed", old.effect.short(), parent_id.short(), parent_row.state);
+        }
+        let Payload::CommentReply { repo, pr: pr_num, reply_to, .. } = &old_payload else {
+            bail!("unexpected payload for comment_reply {}", old.effect.short());
+        };
+        let (_, draft, _) = verified_draft_conn(tx.conn(), &pr)?
+            .ok_or_else(|| anyhow!("cannot retry reply {}: no current checked review for {} round {}", old.effect.short(), pr.short(), pr.round))?;
+        let head = pr.round_head.as_deref().unwrap_or("");
+        let me: String = tx.conn().query_row("SELECT v FROM meta WHERE k = 'review.gh_login'", [], |r| r.get(0)).optional()?.unwrap_or_default();
+        let (by, checked_by) = byline_names_for(&pr, "Claude Code");
+        let byline = Byline { by: &by, checked_by: checked_by.as_deref(), marker: None, me: &me };
+        let rendered = post::render(&draft, &byline, head, &std::collections::HashSet::new(), None);
+        let fresh_body = rendered
+            .replies
+            .iter()
+            .find_map(|(id_val, body)| {
+                let n = id_val.as_u64().or_else(|| id_val.as_str().and_then(|x| x.parse().ok()))?;
+                (n == *reply_to).then(|| body.clone())
+            })
+            .ok_or_else(|| anyhow!("cannot retry reply {}: the current checked review no longer has a reply to comment {reply_to}", old.effect.short()))?;
+        let new_payload = Payload::CommentReply {
+            repo: repo.clone(),
+            pr: *pr_num,
+            reply_to: *reply_to,
+            body: format!("{fresh_body}\n\n{}", effect_marker(next_op_key)),
         };
         let new_id = effects::propose_at(
             tx,
@@ -2402,20 +2421,18 @@ impl RetryHandler for ReviewRetryHandler {
                 repo: old.repo.clone(),
                 target: old.target.clone(),
                 payload: new_payload,
-                parent: old.parent,
+                parent: Some(parent_id),
             },
             at,
         )?;
-        if let Some((actual_key, docket, mut pr)) = pr_row {
-            let old_hex = old.effect.hex();
-            if let Some(slot) = pr.reply_effects.iter_mut().find(|x| **x == old_hex) {
-                *slot = new_id.hex();
-            } else {
-                pr.reply_effects.push(new_id.hex());
-            }
-            let updated = serde_json::to_string(&pr)?;
-            tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
+        let old_hex = old.effect.hex();
+        if let Some(slot) = pr.reply_effects.iter_mut().find(|x| **x == old_hex) {
+            *slot = new_id.hex();
+        } else {
+            pr.reply_effects.push(new_id.hex());
         }
+        let updated = serde_json::to_string(&pr)?;
+        tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
         Ok(new_id)
     }
 }
