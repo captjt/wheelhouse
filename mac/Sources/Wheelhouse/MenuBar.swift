@@ -200,6 +200,7 @@ struct SettingsView: View {
             OrdersSettings().tabItem { Label("Standing Orders", systemImage: "list.bullet.clipboard") }.tag("orders")
             AgentsSettings().tabItem { Label("Agents", systemImage: "person.2") }.tag("agents")
             WorkersSettings().tabItem { Label("Workers", systemImage: "server.rack") }.tag("workers")
+            PoolsSettings().tabItem { Label("Pools", systemImage: "square.grid.2x2") }.tag("pools")
             ReposSettings().tabItem { Label("Repos", systemImage: "folder") }.tag("repos")
             GuidesSettings().tabItem { Label("Guides & Briefs", systemImage: "text.book.closed") }.tag("guides")
             MemorySettings().tabItem { Label("Memory", systemImage: "brain") }.tag("memory")

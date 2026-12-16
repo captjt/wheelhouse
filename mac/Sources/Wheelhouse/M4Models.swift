@@ -825,7 +825,32 @@ struct PoolDraft: Hashable, Sendable {
     var projects = ""
     var roles: Set<String> = []
 
-    static let allRoles = ["agent", "reviewer", "checker", "builder"]
+    static let allRoles = ["agent", "reviewer", "checker", "builder", "helper"]
+
+    static func poolNameOk(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 32, let first = trimmed.unicodeScalars.first else { return false }
+        let firstOk = (first.value >= 97 && first.value <= 122) || (first.value >= 48 && first.value <= 57)
+        guard firstOk else { return false }
+        return trimmed.unicodeScalars.allSatisfy {
+            ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "-"
+        }
+    }
+
+    static func projectPatternOk(_ pattern: String) -> Bool {
+        let s = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s == "*" { return true }
+        let parts = s.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let owner = String(parts[0])
+        let name = String(parts[1])
+        func partOk(_ x: String) -> Bool {
+            !x.isEmpty && x.count <= 100 && x.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "_" || $0 == "-"
+            }
+        }
+        return partOk(owner) && (name == "*" || partOk(name))
+    }
 
     static func from(_ pool: PoolView) -> PoolDraft {
         PoolDraft(
@@ -840,12 +865,12 @@ struct PoolDraft: Hashable, Sendable {
         if !editing {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return "Enter a pool name." }
-            let ok = trimmed.unicodeScalars.allSatisfy {
-                ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "-" || $0 == "_"
+            if !Self.poolNameOk(trimmed) {
+                return "Pool names use 1 to 32 lowercase letters, digits, and dashes."
             }
-            if !ok || trimmed.hasPrefix("-") {
-                return "Pool names use lowercase letters, digits, dashes, or underscores."
-            }
+        }
+        if let bad = parsedProjects.first(where: { !Self.projectPatternOk($0) }) {
+            return "\"\(bad)\" is not a project pattern: use *, owner/*, or owner/name."
         }
         return nil
     }
@@ -889,18 +914,30 @@ struct GrantDraft: Hashable, Sendable {
     var pools: Set<String> = []
     var labels = ""
     var maxSlots = ""
+    var reason = ""
 
     static func from(_ grant: WorkerGrant) -> GrantDraft {
-        GrantDraft(
+        let slotsStr = (grant.maxSlots == 0 || grant.maxSlots >= 4_294_967_295) ? "0" : "\(grant.maxSlots)"
+        return GrantDraft(
             projects: grant.projects.joined(separator: ", "),
-            roles: Set(grant.roles),
+            roles: Set(grant.roles.isEmpty ? ["agent"] : grant.roles),
             pools: Set(grant.pools),
             labels: grant.labels.joined(separator: ", "),
-            maxSlots: grant.maxSlots == 0 ? "0" : "\(grant.maxSlots)"
+            maxSlots: slotsStr,
+            reason: ""
         )
     }
 
     var problem: String? {
+        if roles.isEmpty {
+            return "Pick at least one role this worker may run."
+        }
+        if let badProj = Self.splitList(projects).first(where: { !PoolDraft.projectPatternOk($0) }) {
+            return "\"\(badProj)\" is not a project pattern: use *, owner/*, or owner/name."
+        }
+        if let badLabel = Self.splitList(labels).first(where: { !PoolDraft.poolNameOk($0) }) {
+            return "\"\(badLabel)\" is not a label: 1 to 32 lowercase letters, digits, and dashes."
+        }
         let trimmed = maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             guard let n = Int(trimmed), n >= 0, n <= 256 else {
@@ -910,7 +947,7 @@ struct GrantDraft: Hashable, Sendable {
         return nil
     }
 
-    private static func splitList(_ s: String) -> [String] {
+    static func splitList(_ s: String) -> [String] {
         var seen = Set<String>()
         return s
             .split(whereSeparator: { $0 == "," || $0.isWhitespace })
@@ -919,37 +956,68 @@ struct GrantDraft: Hashable, Sendable {
     }
 
     func requestBody(worker: WorkerView, commandId: String) -> [String: Any] {
-        let parsedSlots = UInt32(maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)) ?? worker.grant.maxSlots
+        let parsedSlots = UInt32(maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let grantObj: [String: Any] = [
             "projects": Self.splitList(projects),
             "roles": PoolDraft.allRoles.filter { roles.contains($0) },
             "pools": pools.sorted(),
             "labels": Self.splitList(labels),
             "max_slots": parsedSlots,
-            "trust": worker.grant.trust,
         ]
-        return [
+        var body: [String: Any] = [
             "command_id": commandId,
             "action": "grant",
             "expected_enrollment": worker.enrollment,
             "grant": grantObj,
         ]
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReason.isEmpty {
+            body["reason"] = trimmedReason
+        }
+        return body
     }
+}
+
+struct InviteControlInfo: Hashable, Sendable, Codable {
+    var id: String?
+    var fingerprint: String?
+    var endpoint: String?
 }
 
 struct WorkerInviteResponse: Hashable, Sendable, Codable {
     let invite: String
     let code: String
     let expiresAt: String
+    var control: InviteControlInfo?
     var controlUrl: String?
     var controlFingerprint: String?
     var rotates: String?
 
     enum CodingKeys: String, CodingKey {
-        case invite, code, rotates
+        case invite, code, control, rotates
         case expiresAt = "expires_at"
         case controlUrl = "control_url"
         case controlFingerprint = "control_fingerprint"
+    }
+
+    var resolvedEndpoint: String {
+        control?.endpoint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? controlUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? ""
+    }
+
+    var resolvedFingerprint: String {
+        control?.fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? controlFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? ""
+    }
+
+    var cliCommand: String {
+        if rotates != nil {
+            return "wh worker rotate"
+        }
+        let ep = resolvedEndpoint.isEmpty ? "https://<this Mac>.<tailnet>.ts.net:7500" : resolvedEndpoint
+        return "wh worker enroll --server \(ep)"
     }
 }
 

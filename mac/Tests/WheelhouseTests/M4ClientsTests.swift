@@ -376,8 +376,210 @@ private func sampleLineageDict(
     badPool.name = "mac-studio"
     #expect(badPool.problem(editing: false) == nil)
 
-    var badGrant = GrantDraft(maxSlots: "-1")
+    var badGrant = GrantDraft(roles: ["agent"], maxSlots: "-1")
     #expect(badGrant.problem != nil)
     badGrant.maxSlots = "4"
     #expect(badGrant.problem == nil)
+    badGrant.roles = []
+    #expect(badGrant.problem != nil)
+}
+
+@Test @MainActor func placementStatePoolsGrantsAndInvitesM3Parity() async throws {
+    // 1. PlacementState validation & RawRunSpec building
+    var ps = PlacementState()
+    #expect(ps.problem != nil) // empty folder
+    ps.cwd = "~/git/app"
+    #expect(ps.problem == nil)
+    let localSpec = try #require(ps.buildRawRunSpec(docket: "D-40", app: "claude-code", prompt: "Fix tests"))
+    #expect((localSpec["placement"] as? [String: Any])?["mode"] as? String == "this_device")
+    #expect((localSpec["workspace"] as? [String: Any])?["kind"] as? String == "folder")
+
+    ps.host = "herdr:dgx"
+    #expect(ps.buildRawRunSpec(docket: "D-40", app: "claude-code") == nil) // Herdr not sent to /api/v1/placement/preview
+
+    ps.workspace = .git
+    ps.repo = "bad-repo"
+    #expect(ps.problem != nil)
+    ps.repo = "acme/api"
+    ps.head = "not-a-sha"
+    #expect(ps.problem != nil)
+    ps.head = "0123456789abcdef0123456789abcdef01234567"
+    ps.target = .pool("mac-pool")
+    ps.requires = "tool:xcodebuild, label:gpu"
+    ps.priority = .normal
+    #expect(ps.problem == nil)
+
+    let gitSpec = try #require(ps.buildRawRunSpec(docket: nil, app: "codex", prompt: "Review", title: "API review"))
+    let gitPlacement = try #require(gitSpec["placement"] as? [String: Any])
+    #expect(gitPlacement["mode"] as? String == "pool")
+    #expect(gitPlacement["pool"] as? String == "mac-pool")
+    #expect(gitPlacement["requires"] as? [String] == ["tool:xcodebuild", "label:gpu"])
+    #expect(gitSpec["priority"] as? String == "normal")
+    #expect(gitSpec["title"] as? String == "API review")
+
+    // Folder mode restricts targets to This Mac
+    let targets = [
+        PlacementTarget(kind: .auto, worker: nil, pool: nil, label: "Auto", reachable: true, slots: nil, members: [], note: "best worker"),
+        PlacementTarget(kind: .worker, worker: "w-local", pool: nil, label: "This Mac", reachable: true, slots: SlotPair(used: 1, total: 4), members: [], note: "3 of 4 free"),
+        PlacementTarget(kind: .pool, worker: nil, pool: "mac-pool", label: "mac-pool", reachable: true, slots: nil, members: ["mbp", "studio"], note: "2 workers"),
+    ]
+    #expect(PlacementState.targetsForWorkspace(targets, workspace: .folder).map(\.label) == ["This Mac"])
+    #expect(PlacementState.targetsForWorkspace(targets, workspace: .git).count == 3)
+    #expect(PlacementState.targetNote(targets[1]) == "3 of 4 free")
+    #expect(PlacementState.targetNote(targets[2]) == "2 workers (mbp, studio)")
+
+    // 2. RunBook Pools PUT/DELETE, Grants, Invites (normal + rotate), Placement preview & submit
+    let transport = M4MockTransport { method, path, body in
+        if method == "PUT", path == "/api/v1/pools/gpu-macs" {
+            #expect(body?["projects"] as? [String] == ["acme/*"])
+            return try jsonResponse(200, [
+                "name": "gpu-macs",
+                "kind": "host",
+                "generation": 1,
+                "description": "GPU Macs",
+                "projects": ["acme/*"],
+                "roles": ["builder"],
+                "members": [],
+                "revision": 1,
+            ])
+        }
+        if method == "DELETE", path == "/api/v1/pools/gpu-macs" {
+            #expect(body?["expected_revision"] as? UInt64 == 1)
+            return try jsonResponse(200, ["ok": true])
+        }
+        if method == "POST", path == "/api/v1/workers/invites" {
+            let isRotate = (body?["rotate"] as? Bool) == true
+            #expect(body?["kind"] as? String == "host")
+            if isRotate {
+                #expect(body?["grant"] == nil)
+            } else {
+                let grant = body?["grant"] as? [String: Any]
+                #expect(grant?["pools"] as? [String] == ["gpu-macs"])
+                #expect(grant?["labels"] as? [String] == ["gpu"])
+            }
+            return try jsonResponse(201, [
+                "invite": "inv_1",
+                "code": "ABCD-1234",
+                "expires_at": "2026-12-13T12:15:00Z",
+                "control": [
+                    "id": "ctrl_1",
+                    "fingerprint": "sha256:deadbeef",
+                    "endpoint": "https://hub.example.ts.net:7500",
+                ],
+                "rotates": isRotate ? "w-mbp" : NSNull(),
+            ])
+        }
+        if method == "POST", path == "/api/v1/workers/w-mbp/commands" {
+            #expect(body?["action"] as? String == "grant")
+            #expect(body?["expected_enrollment"] as? Int == 2)
+            let grant = body?["grant"] as? [String: Any]
+            #expect(grant?["trust"] == nil)
+            #expect(grant?["pools"] as? [String] == ["gpu-macs"])
+            return try jsonResponse(200, [
+                "worker": "w-mbp",
+                "label": "mbp",
+                "kind": "host",
+                "state": "active",
+                "enrollment": 2,
+                "revision": 5,
+                "observation": ["quality": "current"],
+                "charged": 0,
+                "grant": [
+                    "revision": 2,
+                    "projects": ["acme/*"],
+                    "roles": ["agent", "builder"],
+                    "pools": ["gpu-macs"],
+                    "labels": ["gpu"],
+                    "max_slots": 4,
+                    "trust": "full",
+                ],
+                "pools": ["gpu-macs"],
+                "runtimes": [],
+                "attempts": [],
+            ])
+        }
+        if method == "POST", path == "/api/v1/placement/preview" {
+            return try jsonResponse(200, [
+                "stage": "placed",
+                "text": "Would start on mbp (3 of 4 slots free).",
+                "candidates": [],
+                "permits": [],
+                "at": "2026-12-13T12:00:00Z",
+            ])
+        }
+        if method == "POST", path == "/api/v1/runs" {
+            return try jsonResponse(201, [
+                "run": [
+                    "run": "r-new",
+                    "alias": "D-99/r1",
+                    "docket": "D-99",
+                    "role": ["kind": "agent"],
+                    "desired": "run",
+                    "status": "queued",
+                    "revision": 1,
+                    "created_at": "2026-12-13T12:00:00Z",
+                    "updated_at": "2026-12-13T12:00:00Z",
+                ],
+            ])
+        }
+        return try jsonResponse(404, ["error": ["code": "not_found", "message": "Not found"]])
+    }
+
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+
+    let poolDraft = PoolDraft(name: "gpu-macs", description: "GPU Macs", projects: "acme/*", roles: ["builder"])
+    let putRes = await book.putPool(draft: poolDraft, expectedRevision: nil, editing: false, commandId: String(repeating: "1", count: 32))
+    if case let .done(pool) = putRes {
+        #expect(pool?.name == "gpu-macs")
+        #expect(book.hostPools.map(\.name) == ["gpu-macs"])
+    } else {
+        Issue.record("expected .done for putPool, got \(putRes)")
+    }
+
+    let inv = await book.createInvite(label: "mbp", projects: ["acme/*"], roles: ["agent"], pools: ["gpu-macs"], labels: ["gpu"], maxSlots: 4, ttlSeconds: 900, rotate: false)
+    if case let .success(resp) = inv {
+        #expect(resp.code == "ABCD-1234")
+        #expect(resp.cliCommand == "wh worker enroll --server https://hub.example.ts.net:7500")
+        #expect(resp.resolvedFingerprint == "sha256:deadbeef")
+    } else {
+        Issue.record("expected .success for createInvite, got \(inv)")
+    }
+
+    let rot = await book.createInvite(label: "mbp", projects: [], roles: [], pools: [], labels: [], maxSlots: nil, ttlSeconds: 900, rotate: true)
+    if case let .success(resp) = rot {
+        #expect(resp.cliCommand == "wh worker rotate")
+    } else {
+        Issue.record("expected .success for rotate invite, got \(rot)")
+    }
+
+    let workerData = Data(#"{"worker":"w-mbp","label":"mbp","kind":"host","state":"active","enrollment":2,"revision":4,"observation":{"quality":"current"},"charged":0,"grant":{"revision":1,"projects":[],"roles":["agent"],"pools":[],"labels":[],"max_slots":4,"trust":"full"},"pools":[],"runtimes":[],"attempts":[]}"#.utf8)
+    let worker = try JSONDecoder().decode(WorkerView.self, from: workerData)
+    let gDraft = GrantDraft(projects: "acme/*", roles: ["agent", "builder"], pools: ["gpu-macs"], labels: "gpu", maxSlots: "4", reason: "add gpu pool")
+    let gRes = await book.sendGrantCommand(worker: worker, draft: gDraft, commandId: String(repeating: "2", count: 32))
+    if case let .done(updated) = gRes {
+        #expect(updated.pools == ["gpu-macs"])
+    } else {
+        Issue.record("expected .done for sendGrantCommand, got \(gRes)")
+    }
+
+    let delRes = await book.deletePool(name: "gpu-macs", expectedRevision: 1, commandId: String(repeating: "3", count: 32))
+    if case .done = delRes {
+        #expect(book.hostPools.isEmpty)
+    } else {
+        Issue.record("expected .done for deletePool, got \(delRes)")
+    }
+
+    let prevRes = await book.previewPlacement(spec: gitSpec)
+    if case let .success(exp) = prevRes {
+        #expect(exp.text.hasPrefix("Would start on mbp"))
+    } else {
+        Issue.record("expected .success for previewPlacement, got \(prevRes)")
+    }
+
+    let subRes = await book.submitRun(spec: gitSpec, requestId: String(repeating: "4", count: 32))
+    if case let .success(run) = subRes {
+        #expect(run.alias == "D-99/r1")
+    } else {
+        Issue.record("expected .success for submitRun, got \(subRes)")
+    }
 }

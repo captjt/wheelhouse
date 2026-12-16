@@ -1782,6 +1782,24 @@ struct PoolMember: Hashable, Sendable, Codable {
     let state: WorkerState
 }
 
+struct PoolOffer: Hashable, Sendable, Codable {
+    let pool: String
+    let template: String
+    let capabilities: Capabilities
+    let affinity: String
+    var max: UInt32?
+
+    var summaryText: String {
+        var parts = ["template \(template)", "affinity \(affinity)"]
+        if let max { parts.append("max \(max)") }
+        let agents = capabilities.agents.map(\.displayText).joined(separator: ", ")
+        let tools = capabilities.tools.joined(separator: ", ")
+        let capsBits = ["\(capabilities.os)/\(capabilities.arch)", agents, tools].filter { !$0.isEmpty }
+        if !capsBits.isEmpty { parts.append(capsBits.joined(separator: " · ")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct PoolView: Hashable, Sendable, Codable, Identifiable {
     let name: String
     let kind: String
@@ -1791,12 +1809,13 @@ struct PoolView: Hashable, Sendable, Codable, Identifiable {
     var projects: [String]
     var roles: [String]
     var members: [PoolMember]
+    var offer: PoolOffer?
     let revision: UInt64
 
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, generation, provider, description, projects, roles, members, revision
+        case name, kind, generation, provider, description, projects, roles, members, offer, revision
     }
 
     init(from decoder: Decoder) throws {
@@ -1809,6 +1828,7 @@ struct PoolView: Hashable, Sendable, Codable, Identifiable {
         projects = try c.decodeIfPresent([String].self, forKey: .projects) ?? []
         roles = try c.decodeIfPresent([String].self, forKey: .roles) ?? []
         members = try c.decodeIfPresent([PoolMember].self, forKey: .members) ?? []
+        offer = try c.decodeIfPresent(PoolOffer.self, forKey: .offer)
         revision = try c.decode(UInt64.self, forKey: .revision)
     }
 }

@@ -1160,21 +1160,21 @@ final class RunBook {
         labels: [String],
         maxSlots: UInt32?,
         ttlSeconds: Int,
-        rotateWorkerId: String? = nil
+        rotate: Bool = false
     ) async -> Result<WorkerInviteResponse, FeedSyncError> {
         var body: [String: Any] = [
-            "label": label,
+            "label": label.trimmingCharacters(in: .whitespacesAndNewlines),
+            "kind": "host",
             "ttl_s": ttlSeconds,
         ]
-        if let rotateWorkerId {
-            body["rotate"] = rotateWorkerId
+        if rotate {
+            body["rotate"] = true
         } else {
-            var grant: [String: Any] = [
-                "projects": projects,
-                "roles": roles,
-                "pools": pools,
-                "labels": labels,
-            ]
+            var grant: [String: Any] = [:]
+            if !projects.isEmpty { grant["projects"] = projects }
+            if !roles.isEmpty { grant["roles"] = roles }
+            if !pools.isEmpty { grant["pools"] = pools }
+            if !labels.isEmpty { grant["labels"] = labels }
             if let maxSlots { grant["max_slots"] = maxSlots }
             body["grant"] = grant
         }
