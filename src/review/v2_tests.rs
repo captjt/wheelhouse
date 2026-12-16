@@ -1628,6 +1628,71 @@ async fn r1_5_wh_gh_does_not_move_publisher_off_v21() {
     assert_eq!(test_cred.gh_override.as_deref(), Some(std::path::Path::new("/tmp/fake-gh")), "WH_TEST_PUBLISHER_GH seam should work in test/faults builds");
 }
 
+/// r1-8 (§26.6): `POST /api/review/retry` and `POST /api/review/check` (with a
+/// PR key) reach `retry_reviewer` and `check_now` through `review_act`, while
+/// `POST /api/review/check` with `{}` keeps nudging the scan loop.
+#[tokio::test]
+async fn r1_8_retry_and_check_routes_are_reachable() {
+    use tower::ServiceExt as _;
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-8-routes", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+    start(&h.shared, key).await.unwrap();
+
+    // Admit claude's draft, end codex without a draft (§26.6 partial draft).
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    let claude_run = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
+    let codex_run = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
+    h.bind_run(claude_run, h.w_hub);
+    h.admit_draft(claude_run, h.w_hub, 1, 1, r#"{"event":"COMMENT","findings":[]}"#, "# ok\n", &format!("READY_TO_POST {}", short(&h.head1)));
+    h.bind_run(codex_run, h.w_hub);
+    h.end_run(codex_run, Outcome::Failed, Some(ReasonCode::ResultMissing));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let app = crate::server::router(h.shared.clone());
+    let post_json = |uri: &str, body: Value| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, v)
+        }
+    };
+
+    // 1. Plain `/api/review/check` with `{}` still nudges the watcher.
+    let (st, v) = post_json("/api/review/check", json!({})).await;
+    assert_eq!(st, axum::http::StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], json!(true));
+
+    // 2. `/api/review/retry` starts a replacement reviewer run for codex.
+    let (st, v) = post_json("/api/review/retry", json!({ "key": key, "reviewer": "codex" })).await;
+    assert_eq!(st, axum::http::StatusCode::OK, "retry route must succeed: {v}");
+    let retried_run = v["run"].as_str().expect("retry route returns replacement run id");
+    assert_ne!(retried_run, codex_run.hex());
+
+    // 3. `/api/review/check` with `key` starts the checker immediately with partial drafts.
+    let (st, v) = post_json("/api/review/check", json!({ "key": key })).await;
+    assert_eq!(st, axum::http::StatusCode::OK, "check-now route must succeed: {v}");
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(pr.phase(), "checking", "check route must transition PR into checking");
+    assert!(pr.checker_run.is_some(), "check route must submit a checker run");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

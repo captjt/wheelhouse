@@ -374,7 +374,7 @@ enum Cmd {
         stop: bool,
     },
     /// Reviews: status, on, off, pause, resume, check,
-    /// post-mode ask|auto|config, pickup, preview, post, dismiss.
+    /// post-mode ask|auto|config, pickup, preview, post, dismiss, retry.
     /// A PR is OWNER/NAME N (or OWNER/NAME#N).
     Review {
         #[arg(add = complete::words(complete::REVIEW))]
@@ -1704,7 +1704,24 @@ fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: boo
         "pause" => settings(json!({ "paused": true }))?,
         "resume" => settings(json!({ "paused": false }))?,
         "post-mode" => settings(json!({ "post": args.first().map(String::as_str).unwrap_or("config") }))?,
-        "check" => client::json("POST", "/api/review/check", Some(&json!({})))?,
+        "check" => {
+            if args.is_empty() {
+                client::json("POST", "/api/review/check", Some(&json!({})))?
+            } else {
+                let key = pr_key(args)?;
+                client::json_within("POST", "/api/review/check", Some(&json!({ "key": key, "block": block })), std::time::Duration::from_secs(300))?
+            }
+        }
+        "retry" => {
+            let (key, reviewer) = match args {
+                [one] => (pr_key(&[one.clone()])?, None),
+                [one, two] if review::pr::parse_key(one).is_some() => (pr_key(&[one.clone()])?, Some(two.clone())),
+                [repo, n] => (pr_key(&[repo.clone(), n.clone()])?, None),
+                [repo, n, rev] => (pr_key(&[repo.clone(), n.clone()])?, Some(rev.clone())),
+                _ => bail!("give the PR as OWNER/NAME N [REVIEWER], such as: acme/api 12 codex"),
+            };
+            client::json_within("POST", "/api/review/retry", Some(&json!({ "key": key, "reviewer": reviewer, "block": block })), std::time::Duration::from_secs(300))?
+        }
         "pickup" => {
             let key = pr_key(args)?;
             let (repo, pr) = review::pr::parse_key(&key).expect("checked");
@@ -1729,7 +1746,7 @@ fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: boo
             }
             v
         }
-        other => bail!("wh review takes status, on, off, pause, resume, check, post-mode, pickup, preview, post or dismiss, not {other}"),
+        other => bail!("wh review takes status, on, off, pause, resume, check, post-mode, pickup, preview, post, dismiss or retry, not {other}"),
     };
     if as_json || !matches!(action, "status" | "on" | "off" | "pause" | "resume" | "post-mode") {
         println!("{}", serde_json::to_string_pretty(&out)?);

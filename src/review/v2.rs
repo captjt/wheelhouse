@@ -686,7 +686,6 @@ pub fn progress(shared: &Shared, e: &mut Pr) -> Result<ProgressV2> {
 }
 
 /// Retry one reviewer whose v2 run ended without an admitted draft (§26.6).
-#[allow(dead_code)]
 pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> Result<RunId> {
     let cfg = super::config(shared)?;
     let (mut e, docket) = {
@@ -727,9 +726,42 @@ pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> 
 
 /// Start the checker immediately with whatever drafts have been admitted (§26.6
 /// "Check now" action for partial drafts).
-#[allow(dead_code)]
 pub async fn check_now(shared: &Shared, key: &str) -> Result<()> {
     start_checker_inner(shared, key, true).await
+}
+
+/// Route entry point for `POST /api/review/retry` (§26.6): retries the named
+/// reviewer (or the first missing-draft reviewer, or the checker when in phase
+/// `checking`).
+pub async fn retry_action(shared: &Shared, key: &str, reviewer: Option<&str>) -> Result<Value> {
+    let e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
+    if !e.is_v2() || e.state != "reviewing" {
+        bail!("{key} has no v2 round in progress");
+    }
+    let target = reviewer.map(str::trim).filter(|s| !s.is_empty());
+    if target == Some("checker") || (target.is_none() && e.phase() == "checking") {
+        start_checker_inner(shared, key, true).await?;
+        let run = super::get(&shared.lock(), key)?.and_then(|p| p.checker_run);
+        return Ok(json!({ "ok": true, "role": "checker", "run": run }));
+    }
+    let name = match target {
+        Some(n) => n.to_string(),
+        None => e
+            .round_reviewer_list()
+            .into_iter()
+            .find(|r| r.missing_draft)
+            .map(|r| r.name)
+            .ok_or_else(|| anyhow!("name the reviewer to retry for {key}"))?,
+    };
+    let run_id = retry_reviewer(shared, key, &name).await?;
+    Ok(json!({ "ok": true, "reviewer": name, "run": run_id.hex() }))
+}
+
+/// Route entry point for `POST /api/review/check` with a PR key (§26.6).
+pub async fn check_now_action(shared: &Shared, key: &str) -> Result<Value> {
+    check_now(shared, key).await?;
+    let run = super::get(&shared.lock(), key)?.and_then(|p| p.checker_run);
+    Ok(json!({ "ok": true, "phase": "checking", "checker_run": run }))
 }
 
 // ---- Checker ----
