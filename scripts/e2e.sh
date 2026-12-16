@@ -26,7 +26,7 @@ suites=(
   "runtimes-1|7634|0 1|env RUNTIMES_SHARD=1 scripts/runtimes-e2e.sh"
   "runtimes-2|7684|0 1|env RUNTIMES_SHARD=2 scripts/runtimes-e2e.sh"
   "team|7710|0 1 2 10 11|scripts/team-e2e.sh"
-  "build-rex|7614|0 1|scripts/build-e2e.sh rex"
+  "build-rex|7614|0 1 2|scripts/build-e2e.sh rex"
   # Herdr is on its way out as a runtime; its Build and Review suites are
   # off on this branch. scripts/build-e2e.sh herdr and WH_RUNTIME=herdr
   # scripts/review-e2e.sh still run them by hand.
@@ -119,11 +119,11 @@ logs=$(mktemp -d "${TMPDIR:-/tmp}"/wh-e2e.XXXXXX)
 logs=${logs//\/\//\/}
 # Built once, here; the suites skip their own build when WH_E2E_BUILT is set.
 # Suites that use fault points (t05) or the publisher stand-in gh seam
-# (review-rex, fleet) run target/release/faults/wh; then the plain build is
-# put back (cargo keeps both, so that's only a copy).
+# (build-rex, review-rex, fleet) run target/release/faults/wh; then the plain
+# build is put back (cargo keeps both, so that's only a copy).
 need_faults=""
 for s in "${chosen[@]}"; do
-  case $(field "$s" 1) in t05 | review-rex | fleet) need_faults=1 ;; esac
+  case $(field "$s" 1) in t05 | build-rex | review-rex | fleet) need_faults=1 ;; esac
 done
 if [ -n "$need_faults" ]; then
   cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"

@@ -2574,7 +2574,7 @@ fn lookup_pr_conn(c: &rusqlite::Connection, op_key: &str, docket: &str) -> Resul
 pub struct ReviewRetryHandler;
 
 impl RetryHandler for ReviewRetryHandler {
-    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId> {
+    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<Option<EffectId>> {
         // S3: refuse dead chains whose reason says the effect was superseded or
         // abandoned, and refuse effects from older rounds.
         if let Some(reason) = old.reason
@@ -2706,7 +2706,7 @@ impl RetryHandler for ReviewRetryHandler {
                 )?;
             }
 
-            return Ok(new_id);
+            return Ok(Some(new_id));
         }
 
         if old.kind != EffectKind::CommentReply {
@@ -2767,7 +2767,7 @@ impl RetryHandler for ReviewRetryHandler {
             },
             at,
         )?;
-        Ok(new_id)
+        Ok(Some(new_id))
     }
 }
 

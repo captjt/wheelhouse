@@ -3,10 +3,106 @@
 //! Antigravity and Pi no `git push`, `gh` or `wh send|share|reply`, and no
 //! MCP servers.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::config::Config;
+use crate::execution::wire::Launch as WireLaunch;
 use crate::review::agentcli::{self, Launch};
+
+/// Environment variables removed from every dispatched Build `Launch` (§25.2).
+pub const DISPATCH_UNSET: [&str; 12] = [
+    "HC_TERMINAL_ID",
+    "HC_SCOPE",
+    "HC_TERMINAL_SOCKET",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GIT_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "LINEAR_API_KEY",
+    "WH_LINEAR_KEY",
+];
+
+/// Build a walled `wire::Launch` for a dispatched v2 Build role (§25.2, §26.2).
+/// Unlike legacy `argv`, puts the wall's env and unsets in `Launch.env` /
+/// `Launch.unset` so `argv[0]` is the agent program itself and `cwd` is filled
+/// in by the worker at activation time.
+pub fn dispatched_launch(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> WireLaunch {
+    let a = cfg.agent(agent);
+    let program = a.program.as_deref().map(|p| crate::paths::expand(p).display().to_string()).unwrap_or_else(|| agent.to_string());
+    let mut args: Vec<String> = match (&a.args, agent) {
+        (Some(x), _) => x.clone(),
+        (None, "claude") => vec!["--permission-mode".into(), "auto".into()],
+        (None, "agy") => vec!["--mode".into(), "auto".into()],
+        (None, "pi") => Vec::new(),
+        (None, _) => [
+            "--approve-for-me",
+            "--no-alt-screen",
+            "--disable",
+            "apps",
+            "-c",
+            "plugins.\"github@openai-curated\".enabled=false",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect(),
+    };
+    args.extend(a.extra_args.iter().cloned());
+    args.extend(extra_args.iter().cloned());
+    let args = agentcli::with_effort(agent, &args, effort);
+
+    let mut argv = vec![program];
+    if agent == "claude" {
+        let session = agentcli::uuid_v4();
+        argv.extend(["--session-id".to_string(), session]);
+        argv.extend(args);
+        argv.push("--disallowedTools".into());
+        for d in ["Bash(git push:*)", "Bash(gh:*)", "Bash(wh send:*)", "Bash(wh share:*)", "Bash(wh reply:*)"] {
+            argv.push(d.into());
+        }
+        if !cfg.mcp {
+            argv.push("--strict-mcp-config".into());
+        }
+        argv.extend(["-n".to_string(), title.to_string()]);
+    } else if agent == "agy" {
+        argv.extend(args);
+    } else if agent == "pi" {
+        argv.extend(["--session-id".to_string(), agentcli::uuid_v4()]);
+        argv.extend(args);
+        argv.extend(["--no-extensions".into(), "--no-approve".into()]);
+        if !cfg.mcp {
+            argv.push("--no-mcp".into());
+        }
+        argv.extend(["--name".into(), title.to_string()]);
+    } else {
+        argv.extend(args);
+        if !cfg.mcp {
+            argv.extend(agentcli::codex_mcp_off(&argv[0]));
+        }
+    }
+
+    let never = "wheelhouse-agents-never-push:///";
+    let instead = format!("url.{never}.pushInsteadOf");
+    let git_cfg = [("remote.origin.pushurl", never), ("credential.helper", ""), (instead.as_str(), "https://"), (instead.as_str(), "git@"), (instead.as_str(), "ssh://")];
+    let mut env = BTreeMap::new();
+    env.insert("GH_TOKEN".into(), agentcli::NO_TOKEN.into());
+    env.insert("GITHUB_TOKEN".into(), agentcli::NO_TOKEN.into());
+    env.insert("GH_CONFIG_DIR".into(), ".tmp/gh-empty".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_SSH_COMMAND".into(), "false".into());
+    env.insert("GIT_CONFIG_COUNT".into(), git_cfg.len().to_string());
+    for (i, (k, v)) in git_cfg.iter().enumerate() {
+        env.insert(format!("GIT_CONFIG_KEY_{i}"), (*k).to_string());
+        env.insert(format!("GIT_CONFIG_VALUE_{i}"), (*v).to_string());
+    }
+
+    WireLaunch { argv, env, unset: DISPATCH_UNSET.iter().map(|s| s.to_string()).collect(), cwd: String::new(), then_deliver: None, token: false }
+}
 
 /// The pane's program: `env` with the wall up (Review's and Build's are one).
 pub fn env_wall(cfg: &Config, wt: &Path) -> Vec<String> {

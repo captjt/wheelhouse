@@ -116,6 +116,7 @@ pub async fn linear(shared: &Shared, cfg: &Config) {
 async fn offer(shared: &Shared, key: &str, repo: &str, why: &str) -> Result<()> {
     let i = crate::linear::issue(key).await?;
     let mut core = shared.lock();
+    steps::refuse_if_not_intake_locked(&core)?;
     let d = core.open(&Who::Hub, &format!("{}: {}", i.identifier, i.title), json!({ "protocol": "build", "title_source": "build" }))?;
     crate::linear::link(&mut core, &d, &i, &Who::Hub)?;
     crate::linear::apply(&mut core, &d, &i)?;

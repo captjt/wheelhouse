@@ -2449,6 +2449,7 @@ struct BuildStart {
 }
 
 async fn build_start(State(shared): State<Shared>, Json(req): Json<BuildStart>) -> ApiResult {
+    crate::build::steps::refuse_if_not_intake(&shared).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     crate::build::steps::start_from(&shared, &req.from, req.repo.as_deref()).await.map(Json).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 

@@ -416,8 +416,9 @@ pub fn clear_lookups(effect: EffectId) {
 /// Controller callback for `POST /api/v1/effects/{effect}/commands {action: "retry"}`
 /// so E14 and `v<n+1>` proposal commit in the same transaction (§25.4, §25.9, r2-N2).
 pub trait RetryHandler: Send + Sync {
-    /// Propose `v<n+1>` (`next_op_key`) for `old` inside `tx`.
-    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId>;
+    /// Propose `v<n+1>` (`next_op_key`) for `old` inside `tx`, or return `Ok(None)`
+    /// when the retry is queued asynchronously and clients should re-read effects.
+    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<Option<EffectId>>;
 }
 
 fn retry_handlers() -> &'static RwLock<HashMap<String, Arc<dyn RetryHandler>>> {
@@ -1220,6 +1221,15 @@ pub fn retry_in<F>(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, at: &str, m
 where
     F: FnOnce(&mut Tx<'_>, &mut Signer<'_>, &EffectView, &str) -> Result<EffectId>,
 {
+    retry_in_opt(tx, s, e, at, |tx, s, old, next_key| make_next(tx, s, old, next_key).map(Some))?.ok_or_else(|| anyhow!("retry handler returned no effect ID"))
+}
+
+/// Like [`retry_in`], allowing a controller's retry handler to return `Ok(None)`
+/// when the retry is queued asynchronously (r3-nit3).
+pub fn retry_in_opt<F>(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, at: &str, make_next: F) -> Result<Option<EffectId>>
+where
+    F: FnOnce(&mut Tx<'_>, &mut Signer<'_>, &EffectView, &str) -> Result<Option<EffectId>>,
+{
     let row = get(tx.conn(), e)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There is no effect {}.", e.short())))?;
     let next_key = next_op_key(&row.op_key).ok_or_else(|| refused(ErrorCode::InvalidSpec, format!("Effect op_key {:?} has no :v<n> suffix to increment.", row.op_key)))?;
     let (base, _) = parse_op_key(&row.op_key).expect("parsed above");
@@ -1603,6 +1613,7 @@ fn apply_owner_command_with_retry_lookup(
         let mut wake_publisher = false;
         let mut drive_hooks = false;
         let mut proposed = None;
+        let mut deferred_retry = false;
 
         match req.action.as_str() {
             "authorize" => {
@@ -1628,6 +1639,9 @@ fn apply_owner_command_with_retry_lookup(
                 let stored = tx.append_staged(&staged)?;
                 let basis = Basis { kind: BasisKind::Approval, entry: Some(stored.id), detail };
                 authorize_checked(tx, s, id, basis, None, &at)?;
+                if row.controller == "build" {
+                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "authorized", &at)?;
+                }
                 wake_publisher = true;
             }
             "deny" => {
@@ -1638,6 +1652,9 @@ fn apply_owner_command_with_retry_lookup(
                 let as_state = req.resolve_as.expect("checked above");
                 let why = req.reason.as_deref().expect("checked above");
                 resolve(tx, s, id, as_state, why, &owner, req.receipt.clone(), &at)?;
+                if row.controller == "build" && as_state == ResolveAs::Confirmed {
+                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "confirmed", &at)?;
+                }
                 drive_hooks = true;
                 if as_state == ResolveAs::Confirmed {
                     wake_publisher = true;
@@ -1659,8 +1676,11 @@ fn apply_owner_command_with_retry_lookup(
                 let ctrl = row.controller.clone();
                 let handler = lookup(&ctrl);
                 if let Some(h) = handler {
-                    let new_id = retry_in(tx, s, id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))?;
-                    proposed = Some(new_id);
+                    let new_id = retry_in_opt(tx, s, id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))?;
+                    proposed = new_id;
+                    if new_id.is_none() {
+                        deferred_retry = true;
+                    }
                     if row.state == Unknown {
                         drive_hooks = true;
                     }
@@ -1699,13 +1719,26 @@ fn apply_owner_command_with_retry_lookup(
         }
 
         let view = views::effect_view(tx.conn(), id)?.ok_or_else(|| anyhow!("effect {} disappeared", id.short()))?;
-        let resp_body = serde_json::to_string(&view)?;
+        let resp_body = if deferred_retry {
+            let mut v = serde_json::to_value(&view)?;
+            v["retry_queued"] = json!(true);
+            v["message"] = json!("Retry queued asynchronously; re-read effects once the new version is proposed.");
+            serde_json::to_string(&v)?
+        } else {
+            serde_json::to_string(&view)?
+        };
         store_owner_cmd(tx.conn(), req.command_id, &subject, &digest, &resp_body, &at)?;
         Ok(CommandOutcome { body: resp_body, replayed: false, wake_publisher, drive_hooks, proposed })
     });
 
     match res {
-        Ok((out, _)) => Ok(out),
+        Ok((out, _)) => {
+            if !out.replayed && matches!(req.action.as_str(), "retry" | "authorize" | "resolve") {
+                core.build.check_now.notify_one();
+                core.live_changed();
+            }
+            Ok(out)
+        }
         Err(e) => Err(as_api("effect command", e)),
     }
 }
@@ -2231,6 +2264,7 @@ mod tests {
     /// for review/build effects, keeps fallback for owner effects, and settled() returns Err on unknown ID.
     #[tokio::test]
     async fn r1_open2_retry_handler_and_settled_returns_err() {
+        let _retry_guard = guard_retry_registry().await;
         let shared = Shared::new(test_core());
 
         // settled() on unknown effect returns Err instead of panicking.

@@ -1726,8 +1726,8 @@ async fn r1_9_retry_handler_renders_fresh_payload_from_current_draft_and_head() 
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
-        new_id
+        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
+        new_id.expect("ReviewRetryHandler must propose v2")
     };
     let core = h.shared.lock();
     let row = effects::get(core.store.conn(), e2).unwrap().unwrap();
@@ -1828,8 +1828,8 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
-        new_id
+        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
+        new_id.expect("ReviewRetryHandler must propose v2")
     };
     let updated = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
     let current = current_review_effect(h.shared.lock().store.conn(), &updated).unwrap().unwrap();
@@ -2001,7 +2001,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res.is_err(), "retry of a draft_changed chain must be refused");
     assert_eq!(effects::get(h.shared.lock().store.conn(), e2).unwrap().unwrap().state, EffectState::Proposed, "v2 must stay Proposed");
@@ -2016,7 +2016,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
             let mut core = h.shared.lock();
             let at = core.clock.wall();
             let handler = ReviewRetryHandler;
-            core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
         };
         assert!(res.is_err(), "retry of {reason:?} chain must be refused");
     }
@@ -2033,7 +2033,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res.is_err(), "retry of an older round's effect must be refused");
 }
@@ -2057,7 +2057,7 @@ async fn r2_s3_retry_refuses_docket_closed_reply() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res.is_err(), "retry of a docket_closed chain must be refused");
 }
@@ -2118,7 +2118,7 @@ async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res_unconfirmed.is_err(), "reply retry must be refused when parent review is not Confirmed");
 
@@ -2138,7 +2138,7 @@ async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res_missing.is_err(), "reply retry must refuse when current draft no longer has that reply");
 }
@@ -2174,7 +2174,10 @@ async fn r2_s5_retry_resolves_current_effect_from_ledger_without_stale_cache() {
         let mut core = h.shared.lock();
         let at = core.clock.wall();
         let handler = ReviewRetryHandler;
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap().0
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in_opt(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+            .unwrap()
+            .0
+            .expect("ReviewRetryHandler must propose v2")
     };
 
     // 1. `get` and `all` (cached) must never disagree after retry (Probe Q5).

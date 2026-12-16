@@ -40,7 +40,7 @@ pub(super) fn wt(t: &Task) -> PathBuf {
     PathBuf::from(t.worktree.clone().unwrap_or_default())
 }
 
-fn slug(s: &str, max: usize) -> String {
+pub(super) fn slug(s: &str, max: usize) -> String {
     let mut out = String::new();
     for w in s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
         if out.len() + w.len() + 1 > max {
@@ -56,9 +56,50 @@ fn slug(s: &str, max: usize) -> String {
 
 // ---- Start ----
 
+/// Refuse starting a new Build or v2 Build round under an already-held hub lock
+/// when this hub is linked to another control plane (`execution.control` set) or
+/// settings cannot be read (§25.1, V22).
+pub(crate) fn refuse_if_not_intake_locked(core: &crate::hub::Core) -> Result<()> {
+    if crate::control::role::intake(core) {
+        return Ok(());
+    }
+    let msg = crate::control::role::control_url()
+        .map(|url| format!("Build takes new work on the Studio ({})", crate::control::role::studio_name(core, &url)))
+        .unwrap_or_else(|| "Build takes new work on the Studio".into());
+    bail!("{msg}");
+}
+
+/// Refuse starting a new Build on a hub that is linked to another control plane
+/// (`execution.control` set) or when settings cannot be read (§25.1, `role::intake`).
+pub fn refuse_if_not_intake(shared: &Shared) -> Result<()> {
+    let core = shared.lock();
+    refuse_if_not_intake_locked(&core)
+}
+
+/// Insert a newly queued Build task while holding the hub lock, reading
+/// `role::intake` in the same critical section so a concurrent `execution.control`
+/// change can never slip between the check and the insert (V22).
+pub(crate) fn insert_queued_build_locked(core: &mut crate::hub::Core, t: &mut Task) -> Result<Value> {
+    refuse_if_not_intake_locked(core)?;
+    if let Some(old) = super::get(core, &t.docket)?
+        && !old.finished()
+    {
+        bail!("{} already has a Build ({})", t.docket, old.state);
+    }
+    t.state = "queued".into();
+    let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+    t.engine = Some(crate::control::store::effective_engine(None, herdr_spawn).to_string());
+    t.created_at = Some(now());
+    super::save(core, t)?;
+    super::event(core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;
+    core.build.check_now.notify_one();
+    Ok(json!({ "docket": t.docket, "key": t.key, "repo": t.repo, "state": t.state }))
+}
+
 /// Start a Build: from a docket with an intent (`D-12`), a GitHub issue
 /// (`owner/name#45` or its URL), or a Linear issue (`ENG-142`).
 pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Result<Value> {
+    refuse_if_not_intake(shared)?;
     let cfg = super::config(shared)?;
     let spec = spec.trim();
     let pick_repo = |want: Option<&str>| -> Result<String> {
@@ -80,8 +121,9 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         let core = shared.lock();
         core.fleet.owns(spec) || (crate::fleet::is_fleet(spec) && core.writable(spec) && core.store.state_arc(spec).ok().flatten().is_some())
     };
-    let mut t = if let Some(d) = own.then(|| spec.to_string()) {
-        let core = shared.lock();
+    if let Some(d) = own.then(|| spec.to_string()) {
+        let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let st = core.store.state(&d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
         // Its pen elsewhere: what a build writes on it wouldn't be kept.
         if let Some(h) = core.pen_away(&d) {
@@ -90,7 +132,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         // A docket linked to a Linear issue builds as that issue: its key,
         // its branch, and "Closes ENG-142" on the PR. The issue is enough
         // context without an intent.
-        if let Some(l) = st.linear.clone() {
+        let mut t = if let Some(l) = st.linear.clone() {
             let mut t = Task {
                 docket: d.clone(),
                 key: l.key.clone(),
@@ -108,7 +150,8 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
                 bail!("{d} has no intent yet: write what it's for first (wh intent {d} - < intent.md)");
             }
             Task { docket: d.clone(), key: d.clone(), title: st.title.clone(), source: "docket".into(), trigger: "manual".into(), repo: pick_repo(repo)?, ..Default::default() }
-        }
+        };
+        insert_queued_build_locked(&mut core, &mut t)
     } else if let Some((r, Some(n))) = gh_issue {
         let v: Value = serde_json::from_str(&github::gh(&["issue", "view", &n.to_string(), "--repo", &r, "--json", "number,title,body,url,state"], None).await?)?;
         if v["state"] != "OPEN" {
@@ -118,15 +161,18 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         let key = format!("{r}#{n}");
         let title = v["title"].as_str().unwrap_or("").to_string();
         let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let d = core.open(&Who::Owner, &format!("Build {}: {title}", key.rsplit('/').next().unwrap_or(&key)), json!({ "protocol": "build", "title_source": "build" }))?;
         core.append(&d, "link", &Who::Owner, None, json!({ "kind": "github-issue", "url": v["url"], "key": key }))?;
         let body = v["body"].as_str().unwrap_or("").trim();
         core.append(&d, "intent", &Who::Hub, Some(if body.is_empty() { title.clone() } else { body.to_string() }), json!({ "source": "github", "key": key }))?;
-        Task { docket: d, key, title, url: v["url"].as_str().map(str::to_string), source: "github".into(), trigger: "manual".into(), repo, ..Default::default() }
+        let mut t = Task { docket: d, key, title, url: v["url"].as_str().map(str::to_string), source: "github".into(), trigger: "manual".into(), repo, ..Default::default() };
+        insert_queued_build_locked(&mut core, &mut t)
     } else if crate::linear::is_key(spec) {
         let i = crate::linear::issue(spec).await?;
         let repo = pick_repo(repo)?;
         let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let d = core.open(&Who::Owner, &format!("Build {}: {}", i.identifier, i.title), json!({ "protocol": "build", "title_source": "build" }))?;
         crate::linear::link(&mut core, &d, &i, &Who::Owner)?;
         crate::linear::apply(&mut core, &d, &i)?;
@@ -143,22 +189,10 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         if let Some(b) = i.branch.clone().filter(|b| super::safe_branch(b)) {
             t.branch = Some(b);
         }
-        t
+        insert_queued_build_locked(&mut core, &mut t)
     } else {
         bail!("start a Build from a docket (D-12), a GitHub issue (owner/name#45), or a Linear issue (ENG-142)");
-    };
-    let mut core = shared.lock();
-    if let Some(old) = super::get(&core, &t.docket)?
-        && !old.finished()
-    {
-        bail!("{} already has a Build ({})", t.docket, old.state);
     }
-    t.state = "queued".into();
-    t.created_at = Some(now());
-    super::save(&mut core, &mut t)?;
-    super::event(&mut core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;
-    core.build.check_now.notify_one();
-    Ok(json!({ "docket": t.docket, "key": t.key, "repo": t.repo, "state": t.state }))
 }
 
 // ---- Prep ----
@@ -318,7 +352,7 @@ pub(super) fn vars(cfg: &Config, t: &Task, login: &str) -> crate::review::briefs
     v
 }
 
-fn closes(t: &Task) -> Option<String> {
+pub(super) fn closes(t: &Task) -> Option<String> {
     match t.source.as_str() {
         "linear" => Some(format!("Closes {}", t.key)),
         "github" => Some(if t.key.rsplit_once('#').map(|x| x.0) == Some(t.repo.as_str()) {
@@ -330,7 +364,7 @@ fn closes(t: &Task) -> Option<String> {
     }
 }
 
-fn app_of(agent: &str) -> &'static str {
+pub(super) fn app_of(agent: &str) -> &'static str {
     match agent {
         "claude" => "claude-code",
         "agy" => "agy",
@@ -452,10 +486,13 @@ pub(super) async fn open_role(shared: &Shared, cfg: &Config, t: &mut Task, role:
 
 /// Prep, write the briefs, and start the builder on the plan.
 pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::start(shared, cfg, t).await;
+    }
     prep(shared, cfg, t).await?;
     let taken: Vec<i64> = super::all(&shared.lock())?.iter().filter(|x| !x.finished() && x.docket != t.docket).filter_map(|x| x.port).collect();
     t.port = (4310..4400).find(|p| !taken.contains(p));
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let w = wt(t);
     let v = vars(cfg, t, &login);
     let render = |n: &str| crate::review::briefs::render(&brief(n), &v);
@@ -503,7 +540,7 @@ pub(super) fn close_ask(shared: &Shared, t: &mut Task, what: &str, why: &str) {
     }
 }
 
-fn close_asks(shared: &Shared, t: &mut Task) {
+pub(super) fn close_asks(shared: &Shared, t: &mut Task) {
     let mut core = shared.lock();
     for a in t.asks.values() {
         let _ = core.store.set_message_status(a.message, "done", Some("the Build moved on"));
@@ -542,6 +579,9 @@ fn idle_for(at: Option<&str>) -> Option<i64> {
 
 /// One step of an active Build. Returns what needs you beyond its asks.
 pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
+    if t.is_v2() {
+        return super::v2::step(shared, cfg, t).await;
+    }
     // Your answers first.
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();
@@ -611,7 +651,7 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
         "prereview" => return super::prereview::step(shared, cfg, t).await,
         "verifying" => return verifying(shared, cfg, t).await,
         "pushing" => {
-            if let Err(e) = super::address::push(shared, cfg, t).await.and_then(|a| a.map_or(Ok(()), |a| Err(anyhow!(a.text)))) {
+            if let Err(e) = super::address::legacy_push(shared, cfg, t).await.and_then(|a| a.map_or(Ok(()), |a| Err(anyhow!(a.text)))) {
                 let e = format!("{e:#}");
                 if t.phase() == "pushing" {
                     super::address::ask_push(shared, t)?;
@@ -639,7 +679,7 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
             }
         }
         "opening" => {
-            if let Err(e) = open_pr(shared, cfg, t).await {
+            if let Err(e) = legacy_open_pr(shared, cfg, t).await {
                 let e = format!("{e:#}");
                 if t.phase() == "opening" {
                     t.phase = Some("open_gate".into());
@@ -1055,7 +1095,7 @@ async fn after_check(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> 
 }
 
 /// The repo's witnessed checks, as Build's config has them.
-fn specs(cfg: &Config, t: &Task) -> Vec<super::config::CheckSpec> {
+pub(super) fn specs(cfg: &Config, t: &Task) -> Vec<super::config::CheckSpec> {
     cfg.repos.get(&t.repo).map(|r| r.checks.clone()).unwrap_or_default()
 }
 
@@ -1262,8 +1302,9 @@ fn ask_open(shared: &Shared, t: &mut Task, failed: Option<&str>) -> Result<()> {
 
 // ---- Opening the PR ----
 
-/// Push the checked head and open the PR, with the plan and the footer.
-pub async fn open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+/// Push the checked head and open the PR on M1's legacy path (renamed
+/// `legacy_open_pr` for §25.2's GitHub-write grep rule).
+pub async fn legacy_open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let w = wt(t);
     let branch = t.branch.clone().unwrap_or_default();
     let base = t.base.clone().unwrap_or_default();
@@ -1318,7 +1359,7 @@ pub async fn open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> 
     }
     git(&w, &["-c", "credential.helper=", "-c", &helper, "push", "--quiet", &url, &format!("HEAD:refs/heads/{branch}")]).await?;
     t.pushed_head = Some(head.clone());
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let names = [(&t.builder, "builder"), (&t.checker, "checker")].map(|(a, _)| agentcli::display_name(&a.agent, &w, a.session.as_deref()));
     let mode = cfg.repos.get(&t.repo).and_then(|r| r.plan.clone()).unwrap_or_else(|| "full".into());
     let mut full = String::new();
@@ -1408,6 +1449,9 @@ pub(super) async fn close_panes(shared: &Shared, t: &mut Task) {
 
 /// Stop a Build: its panes close and its worktree goes; its branch stays.
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::discard(shared, t, why).await;
+    }
     close_panes(shared, t).await;
     close_asks(shared, t);
     remove_worktree(shared, t, false).await;
@@ -1435,6 +1479,9 @@ async fn remove_worktree(shared: &Shared, t: &Task, branch_too: bool) {
 
 /// An open PR merged or closed: clean up.
 pub(super) async fn ended(shared: &Shared, t: &mut Task, merged: bool) -> Result<()> {
+    if t.is_v2() {
+        return super::v2::ended(shared, t, merged).await;
+    }
     close_asks(shared, t);
     remove_worktree(shared, t, merged).await;
     t.state = if merged { "merged" } else { "closed" }.into();
@@ -1454,6 +1501,7 @@ pub(super) async fn ended(shared: &Shared, t: &mut Task, merged: bool) -> Result
 /// An open PR's step: your answer to "address it?" at once; GitHub on
 /// each poll, for its end and for anything new to address.
 pub async fn step_open(shared: &Shared, cfg: &Config, t: &mut Task, poll: bool) -> Result<Option<Attention>> {
+    super::effects::reconcile_gate_asks_from_effects(shared, t)?;
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();
         t.asks.iter().filter_map(|(what, a)| crate::messages::answer_to(&core, a.message).map(|m| (what.clone(), decide::read(&a.options, m.choice.as_deref(), &m.body)))).collect()

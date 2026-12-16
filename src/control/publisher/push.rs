@@ -121,7 +121,9 @@ impl GitEnv {
             if let Some((_, base)) = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_BASE") {
                 return if base.ends_with(".git") { base.clone() } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
             }
-            if let Ok(base) = std::env::var("WH_GIT_BASE") {
+            if let Ok(base) = std::env::var("WH_GIT_BASE")
+                && !base.is_empty()
+            {
                 return if base.ends_with(".git") { base } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
             }
         }
@@ -425,6 +427,13 @@ fn is_git_auth_error(combined: &str) -> bool {
         || low.contains("401 unauthorized")
         || low.contains("not logged into")
         || low.contains("gh auth login")
+}
+
+/// Detect missing or inaccessible repository errors during deferred `ls-remote`
+/// so Build drops the retry marker instead of backing off forever (r5-1).
+fn is_repo_access_error(combined: &str) -> bool {
+    let low = combined.to_ascii_lowercase();
+    low.contains("repository not found") || (low.contains("does not appear to be a git repository") && low.contains("correct access rights"))
 }
 
 /// Return the path components under `<WH_STATE>/publisher/` up to `clone_dir` inclusive
@@ -763,6 +772,33 @@ fn is_malformed_bundle_stderr(stderr: &str) -> bool {
         || low.contains("fatal: pack")
 }
 
+/// Stateless `git ls-remote <url> refs/heads/<branch>` using V21's hardened
+/// git/credential environment without touching the publisher's bare clone
+/// (avoids racing with an in-flight push on `<state_dir>/publisher/...`).
+pub async fn ls_remote_stateless_with(repo: &str, branch: &str, env: &GitEnv) -> std::result::Result<Option<GitOid>, ProviderError> {
+    let url = env.remote_url(repo);
+    let full_ref = format!("refs/heads/{branch}");
+    let out = run_git_net(None, &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
+        GitRunError::Spawn(s) => ProviderError::Local(s),
+        GitRunError::Timeout(s) => ProviderError::Transport(s),
+    })?;
+    if out.code != Some(0) {
+        let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
+        if is_git_auth_error(&combined) || is_repo_access_error(&combined) {
+            return Err(ProviderError::Local(combined.trim().to_string()));
+        }
+        return Err(ProviderError::Transport(out.stderr.trim().to_string()));
+    }
+    for line in out.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
+        if r == full_ref {
+            return GitOid::parse(sha).map(Some).map_err(|e| ProviderError::Transport(format!("invalid sha {sha:?} from ls-remote: {e}")));
+        }
+    }
+    Ok(None)
+}
+
 /// `git ls-remote <url> refs/heads/<branch>` using the full ref (§25.5, V20, V21).
 /// Returns `Ok(Some(oid))` if the branch exists, `Ok(None)` if absent.
 pub async fn ls_remote(clone_dir: &Path, repo: &str, branch: &str) -> std::result::Result<Option<GitOid>, ProviderError> {
@@ -776,27 +812,7 @@ pub async fn ls_remote_with(clone_dir: &Path, repo: &str, branch: &str, env: &Gi
             CloneError::AuthExpired(s) | CloneError::Local(s) => ProviderError::Local(s),
         });
     }
-    let url = env.remote_url(repo);
-    let full_ref = format!("refs/heads/{branch}");
-    let out = run_git_net(Some(clone_dir), &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
-        GitRunError::Spawn(s) => ProviderError::Local(s),
-        GitRunError::Timeout(s) => ProviderError::Transport(s),
-    })?;
-    if out.code != Some(0) {
-        let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
-        if is_git_auth_error(&combined) {
-            return Err(ProviderError::Local(combined.trim().to_string()));
-        }
-        return Err(ProviderError::Transport(out.stderr.trim().to_string()));
-    }
-    for line in out.stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
-        if r == full_ref {
-            return GitOid::parse(sha).map(Some).map_err(|e| ProviderError::Transport(format!("invalid sha {sha:?} from ls-remote: {e}")));
-        }
-    }
-    Ok(None)
+    ls_remote_stateless_with(repo, branch, env).await
 }
 
 /// Verify `bundle_bytes` against size cap and `expected_digest`, validate `src_ref` with
@@ -1081,4 +1097,21 @@ pub async fn git_push_with(clone_dir: &Path, repo: &str, branch: &str, local_ref
     }
     // Anything else (connection reset, 5xx, hung up unexpectedly) may have landed -> E8.
     Err(PushError::Lost(combined.trim().to_string()))
+}
+
+#[cfg(test)]
+mod r5_tests {
+    /// r5-1: GitHub's "Repository not found" / missing-repo access error must NOT
+    /// trigger `is_git_auth_error` (which would make `git_push` defer as AuthExpired
+    /// instead of failing as Rejected per §25.5); only `ls-remote` checks
+    /// `is_repo_access_error`.
+    #[test]
+    fn r5_1_push_repo_not_found_is_not_auth_expired() {
+        let gh_stderr = "remote: Repository not found.\nfatal: repository 'https://github.com/acme/private.git/' not found";
+        assert!(!super::is_git_auth_error(gh_stderr), "git_push must not classify GitHub 404 as AuthExpired");
+        assert!(super::is_repo_access_error(gh_stderr), "ls-remote must classify GitHub 404 as repo access error");
+        let missing_local = "fatal: '/nonexistent/x.git' does not appear to be a git repository\nPlease make sure you have the correct access rights";
+        assert!(!super::is_git_auth_error(missing_local), "missing repo must not classify as AuthExpired");
+        assert!(super::is_repo_access_error(missing_local), "ls-remote must classify missing repo as repo access error");
+    }
 }

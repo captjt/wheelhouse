@@ -2417,11 +2417,18 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     let links_hits = scan_non_test_code("review/links.rs", &links_src, true);
     assert!(links_hits.is_empty(), "review/links.rs must not false-positive: {links_hits:?}");
 
+    // M4-E renamed build/address.rs::push -> legacy_push: under its real path it is exempted;
+    // scanned under an unexempted path the scanner still catches the real --force-with-lease push inside it.
     let addr_src = std::fs::read_to_string(root.join("build/address.rs")).unwrap();
-    let addr_hits = scan_non_test_code("build/address.rs", &addr_src, true);
-    assert!(addr_hits.iter().any(|h| h.contains("build/address.rs:841:")), "must catch real --force-with-lease push at build/address.rs:841, got: {addr_hits:?}");
+    let addr_exempt = scan_non_test_code("build/address.rs", &addr_src, true);
+    assert!(addr_exempt.is_empty(), "build/address.rs::legacy_push must be exempted, got: {addr_exempt:?}");
+    let addr_hits = scan_non_test_code("other.rs", &addr_src, true);
+    assert!(
+        addr_hits.iter().any(|h| h.contains("--force-with-lease") || h.contains("git push")),
+        "must catch real --force-with-lease push in build/address.rs without exemptions, got: {addr_hits:?}"
+    );
     // Read-only GraphQL query in build/address.rs:56 must NOT be flagged!
-    assert!(!addr_hits.iter().any(|h| h.contains("build/address.rs:56:")), "read-only GraphQL query must not be flagged: {addr_hits:?}");
+    assert!(!addr_hits.iter().any(|h| h.contains("other.rs:56:")), "read-only GraphQL query must not be flagged: {addr_hits:?}");
 
     // r2-S-2 (probe2_e): every GitHub write spelling is caught, including widened reqwest + graphql rules.
     let sneaks: &[(&str, &str)] = &[
