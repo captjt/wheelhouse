@@ -781,7 +781,8 @@ impl Worker {
             let bytes = match fetched.get(&inp.digest) {
                 Some(cached) => cached,
                 None => {
-                    let b = self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
+                    let b =
+                        self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
                     if crate::execution::ids::Digest::of(&b) != inp.digest {
                         return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
                     }

@@ -891,11 +891,8 @@ fn fake_rex_exec_argv_uses_unique_session_id_chosen_in_lock() {
     let seen = dir.0.join("seen-sid");
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
     let script = format!("printf '%s' \"$REX_SESSION\" > '{}'", seen.display());
-    let out = std::process::Command::new(&fake)
-        .args(["new", "dup", "-c", "/", "--window", "w", "--json", "--", "/bin/sh", "-c", &script])
-        .env("WH_WORLD", &world.0)
-        .output()
-        .unwrap();
+    let out =
+        std::process::Command::new(&fake).args(["new", "dup", "-c", "/", "--window", "w", "--json", "--", "/bin/sh", "-c", &script]).env("WH_WORLD", &world.0).output().unwrap();
     assert!(out.status.success(), "fake-rex new: {}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let returned_sid = v["session_id"].as_str().unwrap();

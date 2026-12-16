@@ -1923,7 +1923,8 @@ async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, agent:
         let l = st.linear.clone().ok_or_else(|| fail(StatusCode::CONFLICT, format!("{id} has no Linear issue")))?;
         let body = l.description.clone().unwrap_or_default();
         let taken_by = if agent.is_some() { from.addr } else { core.owner.clone() };
-        let s = core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": taken_by })).map_err(internal)?;
+        let s =
+            core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": taken_by })).map_err(internal)?;
         return Ok(Json(json!({ "seq": s.seq })));
     }
     // Saved back from a brief: without the files it put beside the images' links.
@@ -3136,12 +3137,7 @@ pub(crate) struct Attach {
 }
 
 /// Keep a file or a link on a docket: `wh attach`, or the app.
-async fn artifacts_attach(
-    State(shared): State<Shared>,
-    Path(id): Path<String>,
-    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
-    Json(req): Json<Attach>,
-) -> ApiResult {
+async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Attach>) -> ApiResult {
     let mut core = shared.lock();
     let from = resolved_caller(&core, req.block.as_deref(), agent.as_deref())?;
     attach_as(&mut core, &id, &from, req)
