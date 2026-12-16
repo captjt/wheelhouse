@@ -243,6 +243,16 @@ until_ "A's run, canceled from B, ends" 30 run_is "$SRUN" ended
 [ "$(on a "$wh" run show "$SRUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1].end')"
 ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A; wh new on B made A's $SN"
 
+step "the laptop pins a run to the Studio by its name"
+r=$(on b "$wh" run start --on studio -C "$t/work" --json "Pinned to the Studio from the laptop") || fail "B's run start --on studio: $r"
+PRUN=$(jq -r .run.run <<<"$r")
+until_ "the pinned run runs" 30 run_is "$PRUN" running
+on a "$wh" run show "$PRUN" --json | jq -e '.attempts[-1].worker_label == "studio"' >/dev/null || fail "not placed on A: $(on a "$wh" run show "$PRUN" --json | jq -c '.attempts[-1]')"
+on b "$wh" workers show studio --json | jq -e '.label == "studio"' >/dev/null || fail "B's wh workers show studio: $(on b "$wh" workers show studio --json 2>&1)"
+on a "$wh" run cancel "$PRUN" --json </dev/null >/dev/null || fail "the cancel"
+until_ "the pinned run ends" 30 run_is "$PRUN" ended
+ok "wh run start --on studio on B ran on A's own worker; B showed A's worker by name"
+
 # --- Remote permission prompt -> attention -> owner answer (M2-finish) -------------
 
 step "a remote pane's permission prompt reaches A's attention and is answered from A's owner API"
