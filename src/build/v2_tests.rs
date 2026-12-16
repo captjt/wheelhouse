@@ -2876,3 +2876,101 @@ async fn r3_2_receiptless_confirmed_after_discard_raises_attention_and_link() {
     let att2 = shared.lock().build.attention.get(&d2).cloned();
     assert!(att2.as_ref().is_some_and(|a| a.kind == "effect-after-discard" && a.text.contains(t2.branch.as_deref().unwrap())), "receipt-less push attention: {att2:?}");
 }
+
+/// r3-3: A failing deferred `ls-remote` must:
+/// 1. back off (recording last_attempt_ms and doubling next_attempt_ms up to a cap)
+///    instead of re-running on every step;
+/// 2. not short-circuit `v2::step` so owner answers (e.g. Discard) still run;
+/// 3. drop the marker and raise attention on an auth or local error.
+#[tokio::test]
+async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-3");
+    let repo = TestRepo::new("r3-3");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r33a").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    let _ = probe2_retry(&shared, push).expect("queue push retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+
+    // 1. Transient failure backs off and skips immediate re-attempts.
+    let transient = crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), "/nonexistent/r3-3-transient.git".into())],
+    };
+    let r1 = befx::process_pending_push_retry_with_env(&shared, &mut t, &transient).await;
+    assert!(r1.is_err(), "first transient ls-remote failure should return Err");
+    let p1 = t.extra.get("v2_pending_push_retry").expect("marker kept on transient failure").clone();
+    assert_eq!(p1["attempts"].as_u64(), Some(1), "attempts should be 1: {p1}");
+    let last1 = p1["last_attempt_ms"].as_i64().expect("last_attempt_ms recorded");
+    let next1 = p1["next_attempt_ms"].as_i64().expect("next_attempt_ms recorded");
+    let wait1 = next1 - last1;
+    assert!(wait1 >= 10_000, "initial backoff should be >= 10s, got {wait1}ms");
+
+    // Immediate second call must skip ls-remote (Ok(None)) and NOT bump attempts.
+    let r2 = befx::process_pending_push_retry_with_env(&shared, &mut t, &transient).await;
+    assert_eq!(r2.unwrap(), None, "during backoff, step must skip ls-remote and return Ok(None)");
+    let p2 = t.extra.get("v2_pending_push_retry").unwrap().clone();
+    assert_eq!(p2["attempts"].as_u64(), Some(1), "attempts must not increment during backoff: {p2}");
+    assert_eq!(p2["last_attempt_ms"].as_i64(), Some(last1));
+
+    // Expire backoff window -> next attempt doubles the wait.
+    {
+        let mut p_mut = p2.clone();
+        p_mut["next_attempt_ms"] = json!(last1 - 1);
+        t.extra.insert("v2_pending_push_retry".into(), p_mut);
+        save(&mut shared.lock(), &mut t).unwrap();
+    }
+    let r3 = befx::process_pending_push_retry_with_env(&shared, &mut t, &transient).await;
+    assert!(r3.is_err(), "attempt 2 should run and fail");
+    let p3 = t.extra.get("v2_pending_push_retry").unwrap().clone();
+    assert_eq!(p3["attempts"].as_u64(), Some(2));
+    let wait2 = p3["next_attempt_ms"].as_i64().unwrap() - p3["last_attempt_ms"].as_i64().unwrap();
+    assert_eq!(wait2, wait1 * 2, "backoff must double on second failure");
+
+    // High attempt count caps the wait.
+    {
+        let mut p_mut = p3.clone();
+        p_mut["attempts"] = json!(20);
+        p_mut["next_attempt_ms"] = json!(0);
+        t.extra.insert("v2_pending_push_retry".into(), p_mut);
+        save(&mut shared.lock(), &mut t).unwrap();
+    }
+    let _ = befx::process_pending_push_retry_with_env(&shared, &mut t, &transient).await;
+    let p_cap = t.extra.get("v2_pending_push_retry").unwrap().clone();
+    let wait_cap = p_cap["next_attempt_ms"].as_i64().unwrap() - p_cap["last_attempt_ms"].as_i64().unwrap();
+    assert!(wait_cap <= 300_000, "backoff must be capped at 300s, got {wait_cap}ms");
+
+    // 2. Failing deferred ls-remote must NOT block owner answers in `v2::step`.
+    {
+        // Reset next_attempt_ms so `v2::step` actually runs the failing ls-remote on this tick.
+        let mut p_mut = t.extra.get("v2_pending_push_retry").unwrap().clone();
+        p_mut["next_attempt_ms"] = json!(0);
+        t.extra.insert("v2_pending_push_retry".into(), p_mut);
+        let ask_id = t.asks.get("open").expect("open ask present").message;
+        save(&mut shared.lock(), &mut t).unwrap();
+        let mut core = shared.lock();
+        let owner = crate::messages::caller(&core, None);
+        crate::messages::reply(&mut core, &owner, ask_id, "Discard", Some("Discard")).unwrap();
+    }
+    befx::with_retry_git_env(transient.clone(), || {});
+    // Use `v2::step` with failing ls-remote via test hook: set retry env across the step.
+    let step_res = befx::run_with_retry_git_env(transient.clone(), v2::step(&shared, &cfg, &mut t)).await;
+    assert!(step_res.is_ok(), "v2::step must succeed while processing owner answer: {step_res:?}");
+    assert_eq!(t.state, "discarded", "owner's Discard answer must not be blocked by failing ls-remote");
+
+    // 3. Auth or local error drops the marker and raises attention asking the owner to retry.
+    let (d2, _t2, push2, _pr2, _rr2, _tip2) = probe2_open_chain(&shared, &repo, "r33b").await;
+    let _ = set_effect_state(&shared, push2, "failed", Some("provider_refused"), None);
+    let _ = probe2_retry(&shared, push2).expect("queue push retry 2");
+    let mut t2 = get(&shared.lock(), &d2).unwrap().unwrap();
+    let local_err = crate::control::publisher::push::GitEnv { gh_bin: Some(PathBuf::from("relative-not-absolute-gh")), gh_config_dir: None, extra_env: vec![] };
+    let r_local = befx::process_pending_push_retry_with_env(&shared, &mut t2, &local_err).await;
+    assert!(r_local.is_err(), "local/auth error should report Err");
+    assert!(!t2.extra.contains_key("v2_pending_push_retry"), "local/auth error must drop v2_pending_push_retry from task");
+    let reloaded = get(&shared.lock(), &d2).unwrap().unwrap();
+    assert!(!reloaded.extra.contains_key("v2_pending_push_retry"), "local/auth error must persist marker removal");
+    let att = shared.lock().build.attention.get(&d2).cloned();
+    assert!(att.as_ref().is_some_and(|a| a.kind == "effect-failed" && a.text.to_ascii_lowercase().contains("retry")), "local/auth error must raise retry attention: {att:?}");
+}

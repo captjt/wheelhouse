@@ -370,6 +370,7 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
         }
         if let Some(ppr) = w.extra.get("v2_pending_push_retry")
             && !t.extra.contains_key("v2_pending_push_retry")
+            && !t.finished()
         {
             // Preserve a concurrently queued push retry unless this step replaced that chain with a newer version.
             let old_eff = ppr.get("old_effect").and_then(Value::as_str);

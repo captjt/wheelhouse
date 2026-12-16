@@ -747,9 +747,11 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
     sync_embedded_worktree(shared, t);
 
     // 0. Process any deferred push retry (reads live lease via stateless ls-remote outside any lock).
-    if let Err(e) = befx::process_pending_push_retry(shared, t).await {
-        return Ok(att("effect-failed", format!("Retrying push failed: {e:#}")));
-    }
+    //    Never short-circuit the rest of the step so owner answers and phase steps still run.
+    let push_retry_att = match befx::process_pending_push_retry(shared, t).await {
+        Ok(_) => befx::pending_push_retry_attention(t),
+        Err(e) => att("effect-failed", format!("Retrying push failed: {e:#}")),
+    };
 
     // 1. Handle owner answers to asks first.
     let answers: Vec<(String, Reply)> = {
@@ -772,17 +774,18 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
     }
 
     let phase = t.phase().to_string();
-    match phase.as_str() {
-        "planning" => step_planning(shared, cfg, t).await,
-        "building" => step_building(shared, cfg, t).await,
-        "addressing" => step_addressing(shared, cfg, t).await,
-        "checking" => step_checking(shared, cfg, t).await,
-        "verifying" => step_verifying(shared, cfg, t).await,
-        "prereview" => step_prereview(shared, cfg, t).await,
-        "opening" => befx::step_opening(shared, cfg, t).await,
-        "pushing" => befx::step_pushing(shared, cfg, t).await,
-        _ => Ok(None),
-    }
+    let phase_att = match phase.as_str() {
+        "planning" => step_planning(shared, cfg, t).await?,
+        "building" => step_building(shared, cfg, t).await?,
+        "addressing" => step_addressing(shared, cfg, t).await?,
+        "checking" => step_checking(shared, cfg, t).await?,
+        "verifying" => step_verifying(shared, cfg, t).await?,
+        "prereview" => step_prereview(shared, cfg, t).await?,
+        "opening" => befx::step_opening(shared, cfg, t).await?,
+        "pushing" => befx::step_pushing(shared, cfg, t).await?,
+        _ => None,
+    };
+    Ok(phase_att.or(push_retry_att))
 }
 
 fn result_sig(r: &ResultRow) -> String {

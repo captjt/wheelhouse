@@ -1426,16 +1426,39 @@ impl EffectHook for BuildEffectHook {
 // ---- `RetryHandler` for `"build"` (§25.4 E14, §25.9) ----
 
 #[cfg(test)]
+tokio::task_local! {
+    static TEST_RETRY_GIT_ENV_TASK: publisher::push::GitEnv;
+}
+
+#[cfg(test)]
+pub(super) async fn run_with_retry_git_env<F: std::future::Future>(env: publisher::push::GitEnv, fut: F) -> F::Output {
+    TEST_RETRY_GIT_ENV_TASK.scope(env, fut).await
+}
+
+#[cfg(test)]
 thread_local! {
     static TEST_RETRY_GIT_ENV: std::cell::RefCell<Option<publisher::push::GitEnv>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn with_retry_git_env<R>(env: publisher::push::GitEnv, f: impl FnOnce() -> R) -> R {
     let prev = TEST_RETRY_GIT_ENV.with(|c| c.borrow_mut().replace(env));
     let out = f();
     TEST_RETRY_GIT_ENV.with(|c| *c.borrow_mut() = prev);
     out
+}
+
+const PUSH_RETRY_INITIAL_BACKOFF_MS: u64 = 15_000;
+const PUSH_RETRY_MAX_BACKOFF_MS: u64 = 300_000;
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+fn push_retry_backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(10);
+    PUSH_RETRY_INITIAL_BACKOFF_MS.saturating_mul(1u64 << shift).min(PUSH_RETRY_MAX_BACKOFF_MS)
 }
 
 /// Deferred push retry recorded by [`BuildRetryHandler`] without running git or
@@ -1451,9 +1474,106 @@ pub struct PendingPushRetry {
     pub rewrite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Attention to keep visible while a deferred push retry is waiting out transient backoff.
+pub fn pending_push_retry_attention(t: &Task) -> Option<Attention> {
+    let req: PendingPushRetry = serde_json::from_value(t.extra.get("v2_pending_push_retry")?.clone()).ok()?;
+    let err = req.last_error?;
+    Some(Attention { kind: "effect-failed".into(), text: format!("Retrying push for {} (waiting to retry): {err}", t.docket) })
+}
+
+fn record_pending_push_retry_backoff(shared: &Shared, t: &mut Task, req: &PendingPushRetry) -> Result<()> {
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let req_val = serde_json::to_value(req)?;
+    core.commit(&[Who::Hub], |tx, _s| {
+        let Some(mut cur): Option<Task> =
+            tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&t.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok())
+        else {
+            return Ok(());
+        };
+        if cur.finished() {
+            t.extra.remove("v2_pending_push_retry");
+            return Ok(());
+        }
+        let still_same =
+            cur.extra.get("v2_pending_push_retry").and_then(|v| serde_json::from_value::<PendingPushRetry>(v.clone()).ok()).is_some_and(|p| p.old_effect == req.old_effect);
+        if !still_same {
+            return Ok(());
+        }
+        let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+        cur.extra.insert("v2_pending_push_retry".into(), req_val.clone());
+        cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+        cur.updated_at = Some(at.clone());
+        let updated = tx.conn().execute(
+            "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+            rusqlite::params![t.docket, serde_json::to_string(&cur)?, at, old_rev as i64],
+        )?;
+        if updated == 1 {
+            t.extra.insert("v2_pending_push_retry".into(), req_val.clone());
+            t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+            t.updated_at = Some(at.clone());
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_effect: EffectId, msg: String) -> Result<()> {
+    let att_item = Attention { kind: "effect-failed".into(), text: msg };
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let eff_hex = old_effect.hex().to_string();
+    let docket = t.docket.clone();
+    let att_text = att_item.text.clone();
+    let att_kind = att_item.kind.clone();
+    core.commit(&[Who::Hub], |tx, s| {
+        if let Some(mut cur) = tx
+            .conn()
+            .query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&docket], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<Task>(&raw).ok())
+            && !cur.finished()
+        {
+            let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+            cur.extra.remove("v2_pending_push_retry");
+            cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+            cur.updated_at = Some(at.clone());
+            let updated = tx.conn().execute(
+                "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+                rusqlite::params![docket, serde_json::to_string(&cur)?, at, old_rev as i64],
+            )?;
+            if updated == 1 {
+                t.extra.remove("v2_pending_push_retry");
+                t.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+                t.updated_at = Some(at.clone());
+            }
+        } else {
+            t.extra.remove("v2_pending_push_retry");
+        }
+        let staged = s.sign(tx, &docket, "observed", &Who::Hub, Some(att_text.clone()), json!({ "what": "build-attention", "kind": att_kind, "effect": eff_hex }), Vec::new())?;
+        tx.append_staged(&staged)?;
+        Ok(())
+    })?;
+    core.build.attention.insert(docket, att_item);
+    core.live_changed();
+    Ok(())
 }
 
 fn default_retry_git_env(shared: &Shared) -> publisher::push::GitEnv {
+    #[cfg(test)]
+    if let Ok(env) = TEST_RETRY_GIT_ENV_TASK.try_with(Clone::clone) {
+        return env;
+    }
     #[cfg(test)]
     if let Some(env) = TEST_RETRY_GIT_ENV.with(|c| c.borrow().clone()) {
         return env;
@@ -1480,21 +1600,63 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
     let Some(raw) = t.extra.get("v2_pending_push_retry").cloned() else {
         return Ok(None);
     };
-    let req: PendingPushRetry = serde_json::from_value(raw).map_err(|e| anyhow!("invalid v2_pending_push_retry: {e}"))?;
+    let mut req: PendingPushRetry = serde_json::from_value(raw).map_err(|e| anyhow!("invalid v2_pending_push_retry: {e}"))?;
     if t.finished() {
         t.extra.remove("v2_pending_push_retry");
         return Ok(None);
     }
-    let head_str = t.checked_head.as_deref().ok_or_else(|| anyhow!("{} has no checked head to push.", t.docket))?.to_string();
-    let fresh_new = GitOid::parse(&head_str).map_err(|e| anyhow!("invalid checked head {head_str:?}: {e}"))?;
-    let rb = v2::built_bundle(t).ok_or_else(|| anyhow!("{} has no verified return bundle for {}.", t.docket, short(&head_str)))?;
+    let now_ms = now_unix_ms();
+    if req.next_attempt_ms.is_some_and(|next| now_ms < next) {
+        return Ok(None);
+    }
+    let Some(head_str) = t.checked_head.clone() else {
+        let msg = format!("Retrying push for {} stopped (no checked head). Fix the Build, then retry the push.", t.docket);
+        let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, msg.clone());
+        bail!("{msg}");
+    };
+    let fresh_new = match GitOid::parse(&head_str) {
+        Ok(oid) => oid,
+        Err(e) => {
+            let msg = format!("Retrying push for {} stopped (invalid checked head {head_str:?}: {e}). Fix the Build, then retry the push.", t.docket);
+            let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, msg.clone());
+            bail!("{msg}");
+        }
+    };
+    let Some(rb) = v2::built_bundle(t) else {
+        let msg = format!("Retrying push for {} stopped (no verified return bundle for {}). Fix the Build, then retry the push.", t.docket, short(&head_str));
+        let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, msg.clone());
+        bail!("{msg}");
+    };
     if !rb.refs.values().any(|oid| oid == &fresh_new) {
-        bail!("{}'s verified bundle does not match checked head {}.", t.docket, short(&head_str));
+        let msg = format!("Retrying push for {} stopped (verified bundle does not match checked head {}). Fix the Build, then retry the push.", t.docket, short(&head_str));
+        let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, msg.clone());
+        bail!("{msg}");
     }
 
     // Stateless `git ls-remote` outside any lock and without touching the publisher's bare clone.
-    let fresh_lease =
-        publisher::push::ls_remote_stateless_with(&req.repo, &req.branch, env).await.map_err(|e| anyhow!("could not read remote tip of {} {}: {e}", req.repo, req.branch))?;
+    let fresh_lease = match publisher::push::ls_remote_stateless_with(&req.repo, &req.branch, env).await {
+        Ok(lease) => lease,
+        Err(publisher::ProviderError::Local(msg)) => {
+            let text = format!("Retrying push for {} stopped ({msg}). Fix GitHub sign-in or repo access, then retry the push.", t.docket);
+            let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, text.clone());
+            bail!("{text}");
+        }
+        Err(publisher::ProviderError::Http(r)) if matches!(r.status, 401 | 403 | 404) => {
+            let text = format!("Retrying push for {} stopped (HTTP {}). Fix GitHub sign-in or repo access, then retry the push.", t.docket, r.status);
+            let _ = drop_pending_push_retry_with_attention(shared, t, req.old_effect, text.clone());
+            bail!("{text}");
+        }
+        Err(e) => {
+            let attempt_ms = now_unix_ms();
+            req.attempts = req.attempts.saturating_add(1);
+            let wait_ms = push_retry_backoff_ms(req.attempts);
+            req.last_attempt_ms = Some(attempt_ms);
+            req.next_attempt_ms = Some(attempt_ms.saturating_add(wait_ms as i64));
+            req.last_error = Some(e.to_string());
+            let _ = record_pending_push_retry_backoff(shared, t, &req);
+            bail!("could not read remote tip of {} {}: {e}", req.repo, req.branch);
+        }
+    };
 
     let push_payload =
         Payload::Push { repo: req.repo.clone(), branch: req.branch.clone(), new: fresh_new.clone(), bundle: rb.digest.clone(), lease: fresh_lease, rewrite: req.rewrite };
@@ -1761,6 +1923,10 @@ impl RetryHandler for BuildRetryHandler {
                 branch: branch.clone(),
                 rewrite: *rewrite,
                 run: old.run,
+                attempts: 0,
+                last_attempt_ms: None,
+                next_attempt_ms: None,
+                last_error: None,
             };
             let old_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
             t.extra.insert("v2_pending_push_retry".into(), serde_json::to_value(&pending)?);
