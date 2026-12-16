@@ -11,7 +11,6 @@ use crate::hub::{Shared, Who};
 const START_BACKOFF: i64 = 300;
 
 pub async fn run(shared: Shared) {
-    super::register_hooks();
     let loaded = super::load(&mut shared.lock());
     if let Err(e) = loaded {
         say!("build: {e:#}");

@@ -1279,8 +1279,8 @@ fn enc(s: &str) -> String {
 /// finds every registered controller. M4-D (`review`) and M4-E (`build::register_hooks()`)
 /// plug in here once merged.
 fn register_effect_hooks() {
-    // M4-D (Review) and M4-E (Build) register their effect hooks and retry handlers here
-    // once merged (for example, `build::register_hooks()` and Review's registration).
+    // M4-D (Review) plugs in alongside M4-E (Build) once merged.
+    build::register_hooks();
 }
 
 /// Start the supervised publisher without delaying `server::serve` binding the
