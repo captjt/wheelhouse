@@ -119,7 +119,7 @@ review_lua mbp ', ["acme/web"] = { checkout = "/nonexistent/web" }'
 review_lua studio ''
 
 # Rounds a few seconds apart: no wait after a post before the next round.
-export WH_GH="$gh7/gh" WH_GH_DIR="$gh7" ORIGIN="$origin7" WH_GIT_BASE="$t/origin7" WH_LOOP_STEP_MS=250 WH_REVIEW_SETTLE=1 WH_REVIEW_COOLDOWN=0
+export WH_GH="$gh7/gh" WH_TEST_PUBLISHER_GH="$gh7/gh" WH_GH_DIR="$gh7" ORIGIN="$origin7" WH_GIT_BASE="$t/origin7" WH_LOOP_STEP_MS=250 WH_REVIEW_SETTLE=1 WH_REVIEW_COOLDOWN=0
 stop mbp
 stop studio
 start mbp || fail "mbp didn't start with Review's stand-ins"
@@ -335,7 +335,7 @@ ok "neither from build.lua alone; mbp's once resumed; the studio's stays off aft
 
 # Back as the steps after this one expect: no Review, no Build, no stand-in gh.
 rm -f "$t/mbp/review.lua" "$t/studio/review.lua" "$t/mbp/build.lua" "$t/studio/build.lua"
-export WH_GH=/usr/bin/false
+export WH_GH=/usr/bin/false WH_TEST_PUBLISHER_GH=/usr/bin/false
 unset GH_DIR ORIGIN WH_GIT_BASE WH_LOOP_STEP_MS WH_REVIEW_SETTLE WH_REVIEW_COOLDOWN
 stop mbp
 stop studio

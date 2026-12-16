@@ -1582,6 +1582,50 @@ async fn r1_3_stale_verified_draft_refused_after_head_move() {
     assert!(h.writes().is_empty(), "no stale draft may reach GitHub");
 }
 
+/// r1-5: `WH_GH` never moves the publisher off V21's fixed `gh` paths or its
+/// own `GH_CONFIG_DIR`; only the test/faults-only `WH_TEST_PUBLISHER_GH` seam
+/// overrides the publisher binary in stand-in e2e runs.
+#[tokio::test]
+async fn r1_5_wh_gh_does_not_move_publisher_off_v21() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let prev_gh = std::env::var_os("WH_GH");
+    let prev_test_gh = std::env::var_os("WH_TEST_PUBLISHER_GH");
+    let prev_state = std::env::var_os("WH_STATE");
+    let state_dir = std::env::temp_dir().join(format!("wh-r1-5-{}", cs::new_id().short()));
+    unsafe {
+        std::env::set_var("WH_STATE", &state_dir);
+        std::env::set_var("WH_GH", "/tmp/evil-gh");
+        std::env::remove_var("WH_TEST_PUBLISHER_GH");
+    }
+    let cred = crate::control::publisher::GhCredential::new();
+    let expected_cfg = crate::control::publisher::push::gh_config_dir(&state_dir);
+
+    // Test-only seam works in test/faults builds when explicitly requested.
+    unsafe {
+        std::env::set_var("WH_TEST_PUBLISHER_GH", "/tmp/fake-gh");
+    }
+    let test_cred = crate::control::publisher::GhCredential::new();
+
+    unsafe {
+        match prev_gh {
+            Some(v) => std::env::set_var("WH_GH", v),
+            None => std::env::remove_var("WH_GH"),
+        }
+        match prev_test_gh {
+            Some(v) => std::env::set_var("WH_TEST_PUBLISHER_GH", v),
+            None => std::env::remove_var("WH_TEST_PUBLISHER_GH"),
+        }
+        match prev_state {
+            Some(v) => std::env::set_var("WH_STATE", v),
+            None => std::env::remove_var("WH_STATE"),
+        }
+    }
+
+    assert!(cred.gh_override.is_none(), "WH_GH must never set publisher gh_override: {:?}", cred.gh_override);
+    assert_eq!(cred.gh_config_dir.as_deref(), Some(expected_cfg.as_path()), "publisher must keep its own GH_CONFIG_DIR even when WH_GH is set");
+    assert_eq!(test_cred.gh_override.as_deref(), Some(std::path::Path::new("/tmp/fake-gh")), "WH_TEST_PUBLISHER_GH seam should work in test/faults builds");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

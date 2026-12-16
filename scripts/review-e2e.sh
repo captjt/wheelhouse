@@ -46,8 +46,12 @@ fail() {
   exit 1
 }
 
-[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
-wh="$root/target/release/wh"
+wh="$root/target/release/faults/wh"
+if [ -z "${WH_E2E_BUILT:-}" ]; then # scripts/e2e.sh builds once
+  cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
+  mkdir -p "${wh%/wh}"
+  cp "$root/target/release/wh" "$wh"
+fi
 command -v luajit >/dev/null || [ -x /opt/homebrew/bin/luajit ] || { echo "review-e2e: needs LuaJIT (brew install luajit)" >&2; exit 1; }
 
 # --- The origin, the PR, a stand-in gh wrapping scripts/fake-gh ---------------
@@ -159,7 +163,7 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTT
   WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME="$runtime" \
   WH_REX="$here/fake-rex" WH_WORLD="$t/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
-  WH_GH="$t/gh/gh" WH_FAKE_GH="$t/fake-gh" WH_GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
+  WH_GH="$t/gh/gh" WH_TEST_PUBLISHER_GH="$t/gh/gh" WH_FAKE_GH="$t/fake-gh" WH_GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
   WH_REVIEW_CONFIG="$t/review.lua" WH_REVIEW_DATA="$t/review" WH_REVIEW_SETTLE=3 \
   WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" \
   WH_LOOP_STEP_MS=250 # Review and publisher step every 250 ms, not every 5 s
