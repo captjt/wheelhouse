@@ -466,3 +466,95 @@ async fn r1_s1_agent_cannot_act_on_effects_or_lineages_on_socket_or_loopback() {
         assert_eq!(st, 403, "{label}: {}", String::from_utf8_lossy(&b));
     }
 }
+
+fn seed_test_effect(shared: &Shared, tag: &str) -> crate::execution::ids::EffectId {
+    use crate::control::effects::{Proposal, propose_at};
+    use crate::execution::effect::{Payload, effect_marker};
+    let mut core = shared.lock();
+    let d = core.open(&crate::hub::Who::Owner, "peer test", json!({})).unwrap();
+    let op = format!("owner:{d}:{tag}:v1");
+    core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+        propose_at(
+            tx,
+            s,
+            &Proposal {
+                op_key: op.clone(),
+                controller: crate::control::hooks::OWNER_CONTROLLER,
+                docket: d.clone(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#1".into(),
+                payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("Hi\n\n{}", effect_marker(&op)) },
+                parent: None,
+            },
+            "2026-12-16T00:00:00.000Z",
+        )
+    })
+    .unwrap()
+    .0
+}
+
+async fn post_http_with(addr: SocketAddr, path: &str, extra_headers: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        addr.port(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// Review r2-P3: the tailnet listener (`127.0.0.1:7501` behind `tailscale serve`)
+/// runs with `peer::serve_http`, so an agent forging `tailscale-user-login` is
+/// refused with 403 while a non-agent caller (standing in for `tailscaled`) passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_p3_tailnet_listener_refuses_forged_login_from_agent_and_allows_non_agent() {
+    // 1. Agent-descended caller forging `tailscale-user-login` on the tailnet listener: 403.
+    let agent_hub = Hub::new(std::process::id()).await;
+    agent_hub.shared.lock().tailnet_owner = Some("you@example.com".into());
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let sh = agent_hub.shared.clone();
+    let task = tokio::spawn(async move {
+        let _ = crate::server::serve_tailnet(tcp, sh).await;
+    });
+
+    let eid = seed_test_effect(&agent_hub.shared, "tailnet-agent");
+    let eff_body = json!({ "command_id": "a1000000000000000000000000000201", "action": "authorize", "expected_revision": 1 }).to_string();
+    let hdr = "tailscale-user-login: you@example.com\r\n";
+
+    let (st, resp) = post_http_with(addr, &format!("/api/v1/effects/{}/commands", eid.hex()), hdr, &eff_body).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on effects: {resp}");
+    assert!(resp.contains(AGENT_OWNER_GATE), "{resp}");
+    assert_eq!(crate::control::effects::get(agent_hub.shared.lock().store.conn(), eid).unwrap().unwrap().state, crate::execution::effect::EffectState::Proposed);
+
+    let (st, resp) = post_http_with(addr, "/api/dockets/D-12/approve", hdr, &seen()).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on approve: {resp}");
+    let (st, resp) = post_http_with(addr, "/api/settings", hdr, &json!({ "review": { "max_rounds": 4 } }).to_string()).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on settings: {resp}");
+    task.abort();
+
+    // 2. Non-agent caller with `tailscale-user-login` (standing in for `tailscaled`): passes and authorizes.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    plain_hub.shared.lock().tailnet_owner = Some("you@example.com".into());
+    let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = tcp2.local_addr().unwrap();
+    let sh2 = plain_hub.shared.clone();
+    let task2 = tokio::spawn(async move {
+        let _ = crate::server::serve_tailnet(tcp2, sh2).await;
+    });
+
+    let eid2 = seed_test_effect(&plain_hub.shared, "tailnet-plain");
+    let eff_body2 = json!({ "command_id": "a1000000000000000000000000000202", "action": "authorize", "expected_revision": 1 }).to_string();
+    let (st, resp) = post_http_with(addr2, &format!("/api/v1/effects/{}/commands", eid2.hex()), hdr, &eff_body2).await;
+    task2.abort();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "non-agent caller (tailscaled) with valid login must pass: {resp}");
+    assert_eq!(crate::control::effects::get(plain_hub.shared.lock().store.conn(), eid2).unwrap().unwrap().state, crate::execution::effect::EffectState::Authorized);
+}

@@ -214,7 +214,6 @@ pub async fn serve(shared: Shared) -> Result<()> {
     let app = router(shared.clone());
     // Vectors and other words the memory search lacks (crate::memory_find).
     crate::memory_find::warm(shared.clone());
-    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
     // The worker's local endpoint is on the socket only (docs/fleet-v2.md
     // §8.1), and an agent's `/agent/v1/*` there goes through its worker,
     // which knows each caller's process (§9.6, §10.7).
@@ -232,14 +231,23 @@ pub async fn serve(shared: Shared) -> Result<()> {
         say!("Wheelhouse on http://{addr}");
         crate::peer::serve_http(tcp, app.clone()).await.context("http")
     };
+    let tailnet_shared = shared.clone();
     let on_tailnet = async {
         let Some(addr) = crate::tailnet::listen_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("tailnet listener on {addr} (wh web publishes it)");
-        axum::serve(tcp, tailnet_app).await.context("tailnet")
+        serve_tailnet(tcp, tailnet_shared).await.context("tailnet")
     };
     tokio::try_join!(on_unix, on_http, on_tailnet)?;
     Ok(())
+}
+
+/// Serve the tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`)
+/// through [`crate::peer::serve_http`] so loopback connections from local agent
+/// processes forging `tailscale-user-login` are refused (r2-P3).
+pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) -> std::io::Result<()> {
+    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared, owner_only));
+    crate::peer::serve_http(tcp, tailnet_app).await
 }
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as

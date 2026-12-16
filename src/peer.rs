@@ -22,8 +22,11 @@
 //!   foreground process and its status records' reporters (checking the
 //!   reporter's process name as well as its pid, so a reused pid doesn't
 //!   refuse an unrelated tree).
-//! - The tailnet listener can't tell which remote process is calling and
-//!   stays as it is (`server::owner_only` checks the Tailscale login).
+//! - The tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`) also
+//!   runs through [`serve_http`]: `tailscaled` isn't descended from an agent
+//!   pane so remote Tailscale calls pass (`server::owner_only` checks the
+//!   Tailscale login), while a local agent forging `tailscale-user-login` over
+//!   loopback is refused (r2-P3).
 //! - Descent is read from the process table (`ps`), at the moment of the
 //!   call. Detached processes, fresh panes started through `rex` or `hc`,
 //!   Herdr terminals (which report no pid), and tailnet calls from a
@@ -486,11 +489,12 @@ pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 /// The words for an agent's effect or lineage command.
 pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
 
-/// The middleware on every listener: a prompt answer or Settings write from a
-/// process descending from an agent pane is refused on both the Unix socket
-/// (fail closed if peer or process table can't be read) and loopback HTTP
-/// (allow and log once if port-to-pid mapping fails). The tailnet listener has
-/// no local peer to read and passes.
+/// The middleware on every listener: guarded routes called from a process
+/// descending from an agent pane are refused on the Unix socket (fail closed
+/// if peer or process table can't be read) and on loopback HTTP (including the
+/// tailnet listener behind `tailscale serve`, where `tailscaled` passes and a
+/// local agent forging `tailscale-user-login` is refused; allow and log once
+/// if port-to-pid mapping fails).
 pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: Next) -> Response {
     let Some(kind) = guarded(req.method(), req.uri().path()) else {
         return next.run(req).await;
@@ -549,7 +553,7 @@ pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: 
         };
     }
 
-    // 3. Tailnet listener (or test router without ConnectInfo): passes.
+    // 3. Non-loopback TCP listener (or test router without ConnectInfo): passes.
     next.run(req).await
 }
 
