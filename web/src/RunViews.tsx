@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchV1, runBook, since, useDocketRuns, useRun } from "./book";
+import { fetchV1, runBook, since, useDocketRuns, useEffects, useRun } from "./book";
 import type { Docket } from "./api";
+import { EffectChip, EffectDetail } from "./EffectViews";
+import { effectKindLabel } from "./effects";
 import { docketFrom } from "./hubs";
 import { ago, go, useClock, useHub, useRoute } from "./live";
 import {
@@ -12,6 +14,9 @@ import {
   commandReady,
   currentAttempt,
   endWords,
+  formatBytes,
+  groupRunsForDocket,
+  runRoleLabel,
   runTone,
   seenNote,
   seenWords,
@@ -21,6 +26,8 @@ import {
   type Action,
   type AttemptState,
   type Command,
+  type EffectView,
+  type ResultView,
   type RunState,
   type Sent,
 } from "./runs";
@@ -62,13 +69,16 @@ function attemptLine(a: AttemptState | undefined): string {
 /** How many ended runs show before "Show more". */
 const ENDED_SHOWN = 5;
 
-/** The docket page's Runs: each run's alias, status, worker, its attempt's phase and why, and when it was asked for. */
+/** The docket page's Runs: roles as runs, grouped by round when rounds exist, with admitted results and produced effects. */
 export function RunsPanel({ d }: { d: Docket }) {
   useClock();
   const route = useRoute();
   // Another Mac's docket (fleet phase 8) has its runs on that Mac's hub, not this one.
-  const { runs, more, resyncing } = useDocketRuns(docketFrom(d.id) ? null : d.id);
+  const isRemote = !!docketFrom(d.id);
+  const { runs, more, resyncing } = useDocketRuns(isRemote ? null : d.id);
+  const { effects } = useEffects(isRemote ? null : d.id);
   const [open, setOpen] = useState<{ id: string; action?: Action } | null>(null);
+  const [openEffect, setOpenEffect] = useState<string | null>(null);
   const [all, setAll] = useState(false);
   // `#/d/D-57/run/r1` opens r1's detail (the workers view and the Inbox link here).
   const routed = route[0] === "d" && route[1] === d.id && route[2] === "run" && route[3] ? runs?.find((r) => r.alias === `${d.id}/${route[3]}`) : undefined;
@@ -80,6 +90,14 @@ export function RunsPanel({ d }: { d: Docket }) {
   const shown = all ? runs : [...live, ...ended.slice(0, ENDED_SHOWN)];
   const hidden = runs.length - shown.length;
   const detail = open ?? (routed ? { id: routed.run } : null);
+  const effectsByRun = new Map<string, EffectView[]>();
+  for (const e of effects ?? []) {
+    if (!e.run) continue;
+    const list = effectsByRun.get(e.run) ?? [];
+    list.push(e);
+    effectsByRun.set(e.run, list);
+  }
+  const groups = groupRunsForDocket(shown);
   return (
     <section className="runs" aria-label="Runs">
       <div className="artifacts-head">
@@ -89,34 +107,71 @@ export function RunsPanel({ d }: { d: Docket }) {
           {runs.length} in all
         </span>
       </div>
-      <ul className="run-list">
-        {shown.map((r) => {
-          const a = currentAttempt(r);
-          const why = attemptLine(a);
-          const qLine = queueLine(r);
-          return (
-            <li key={r.run} className={`run-row run-row-${runTone(r)}`}>
-              <button className="run-line" onClick={() => setOpen({ id: r.run })} title={`${r.alias}: run ${r.run.slice(0, 8)}, revision ${r.revision}`}>
-                <span className="run-top">
-                  <span className="run-alias">{r.alias}</span>
-                  <RunChip r={r} />
-                  <span className="spacer" />
-                  {a?.worker_label && <span className="run-worker">{a.worker_label}</span>}
-                  <span className="run-when" title={`requested ${r.created_at}`}>
-                    {ago(r.created_at)}
-                  </span>
-                </span>
-                {(why || qLine || (r.desired === "cancel" && r.status !== "ended")) && (
-                  <span className="run-why">
-                    {r.desired === "cancel" && r.status !== "ended" ? "canceling · " : ""}
-                    {qLine ?? why}
-                  </span>
-                )}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      {groups.map((g) => (
+        <div key={g.key} className="run-group">
+          {g.label && <div className="run-round-head muted small">{g.label}</div>}
+          <ul className="run-list">
+            {g.runs.map((r) => {
+              const a = currentAttempt(r);
+              const why = attemptLine(a);
+              const qLine = queueLine(r);
+              const roleText = runRoleLabel(r);
+              const runResults = r.results ?? [];
+              const runEffects = effectsByRun.get(r.run) ?? [];
+              return (
+                <li key={r.run} className={`run-row run-row-${runTone(r)}`}>
+                  <div className="run-row-shell">
+                    <button
+                      type="button"
+                      className="run-line"
+                      onClick={() => setOpen({ id: r.run })}
+                      title={`${r.alias}: ${roleText}, run ${r.run.slice(0, 8)}, revision ${r.revision}`}
+                    >
+                      <span className="run-top">
+                        <span className="run-alias">{r.alias}</span>
+                        {roleText !== "agent" && <span className="run-role-tag">{roleText}</span>}
+                        <RunChip r={r} />
+                        {runResults.map((res) => (
+                          <span key={`${res.name}-${res.version}`} className="run-chip run-done run-res-chip" title={res.marker}>
+                            {res.name} v{res.version}
+                          </span>
+                        ))}
+                        <span className="spacer" />
+                        {a?.worker_label && <span className="run-worker">{a.worker_label}</span>}
+                        <span className="run-when" title={`requested ${r.created_at}`}>
+                          {ago(r.created_at)}
+                        </span>
+                      </span>
+                      {(why || qLine || (r.desired === "cancel" && r.status !== "ended")) && (
+                        <span className="run-why">
+                          {r.desired === "cancel" && r.status !== "ended" ? "canceling · " : ""}
+                          {qLine ?? why}
+                        </span>
+                      )}
+                    </button>
+                    {runEffects.length > 0 && (
+                      <div className="run-row-effects">
+                        {runEffects.map((ef) => (
+                          <button
+                            key={ef.effect}
+                            type="button"
+                            className="run-effect-pill"
+                            onClick={() => setOpenEffect(ef.effect)}
+                            title={`${effectKindLabel(ef.kind)} · ${ef.target}`}
+                          >
+                            <span>{effectKindLabel(ef.kind)}</span>
+                            <EffectChip state={ef.state} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
       {(hidden > 0 || all) && ended.length > ENDED_SHOWN && (
         <button className="btn btn-small btn-ghost run-more" onClick={() => setAll(!all)}>
           {all ? "Show the latest only" : `Show ${hidden} more ended run${hidden === 1 ? "" : "s"}`}
@@ -134,6 +189,7 @@ export function RunsPanel({ d }: { d: Docket }) {
           }}
         />
       )}
+      {openEffect && <EffectDetail key={openEffect} id={openEffect} onClose={() => setOpenEffect(null)} />}
     </section>
   );
 }
@@ -204,12 +260,19 @@ function AttemptRow({ a, current, liveState }: { a: AttemptState; current: boole
 export function RunDetail({ id, action, onClose }: { id: string; action?: Action; onClose: () => void }) {
   useClock();
   const { run: r, seq, resyncing, error } = useRun(id);
+  const { effects: docketEffects } = useEffects(r?.docket ?? null);
   const [asking, setAsking] = useState<Action | null>(action ?? null);
+  const [openEffect, setOpenEffect] = useState<string | null>(null);
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
   // Its agent on another Mac, waiting on a permission prompt or blocked without actions (M2-D, r1-N5).
   const { asks: prompts, notices: promptNotices } = runDetailPrompts(r, hub.state?.attention ?? []);
+  const producedEffects = (docketEffects ?? []).filter((e) => e.run === id);
+
+  if (openEffect) {
+    return <EffectDetail key={openEffect} id={openEffect} onClose={() => setOpenEffect(null)} />;
+  }
 
   // Reset explanation when switching runs so a previous run's explanation never lingers.
   useEffect(() => {
@@ -250,10 +313,14 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
         ) : (
           <>
             <p className="run-sub muted small">
-              {r.role.instance ? `${r.role.kind.replace(/_/g, " ")} ${r.role.instance}` : r.role.kind.replace(/_/g, " ")} on {r.docket}
+              {r.role.instance ? `${runRoleLabel(r)} (${r.role.instance})` : runRoleLabel(r)}
+              {typeof r.role.round === "number" ? ` · round ${r.role.round}` : ""} on {r.docket}
               {r.project ? ` · ${r.project}` : ""}
               {r.priority ? ` · ${r.priority}` : ""} · requested {since(r.created_at)} · run <span className="mono-s">{r.run.slice(0, 8)}</span>, revision {r.revision}
             </p>
+            {r.finish_requested_at && (
+              <p className="run-note">Finish requested by controller {since(r.finish_requested_at)}.</p>
+            )}
             {r.desired === "cancel" && r.status !== "ended" && <p className="run-note">Canceling: it stops once its pane is shown closed.</p>}
             {explanation ? (
               <ExplanationBlock x={explanation} open={whyOpen} onToggle={() => setWhyOpen((v) => !v)} />
@@ -275,6 +342,30 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
               })}
               {(r.attempts ?? []).length === 0 && <li className="muted small">No attempt yet.</li>}
             </ul>
+            {(r.results ?? []).length > 0 && <RunResultsBlock results={r.results!} />}
+            {producedEffects.length > 0 && (
+              <div className="run-results">
+                <div className="artifacts-head">
+                  <span className="artifacts-label">Effects produced</span>
+                  <span className="muted small">{producedEffects.length}</span>
+                </div>
+                <div className="run-row-effects">
+                  {producedEffects.map((ef) => (
+                    <button
+                      key={ef.effect}
+                      type="button"
+                      className="run-effect-pill"
+                      onClick={() => setOpenEffect(ef.effect)}
+                      title={ef.op_key}
+                    >
+                      <span>{effectKindLabel(ef.kind)}</span>
+                      <EffectChip state={ef.state} />
+                      <span className="muted small">{ef.target}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {asking ? (
               <CommandForm key={asking} r={r} action={asking} onDone={() => setAsking(null)} />
             ) : (
@@ -284,6 +375,47 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
         )}
       </div>
     </Modal>
+  );
+}
+
+/** Admitted role results (`RunState.results`, §26.6). */
+function RunResultsBlock({ results }: { results: ResultView[] }) {
+  return (
+    <div className="run-results" aria-label="Admitted results">
+      <div className="artifacts-head">
+        <span className="artifacts-label">Results</span>
+        <span className="muted small">{results.length} admitted</span>
+      </div>
+      <ul className="run-result-list">
+        {results.map((res) => (
+          <li key={`${res.attempt.n}:${res.name}:${res.version}`} className="run-result-card">
+            <div className="run-attempt-top">
+              <span className="run-alias">{res.name}</span>
+              <span className="run-chip run-done">v{res.version}</span>
+              <span className="mono-s muted small">{res.marker}</span>
+              <span className="spacer" />
+              <span className="muted small" title={res.at}>
+                {since(res.at)}
+              </span>
+            </div>
+            {res.files.length > 0 && (
+              <ul className="run-result-files">
+                {res.files.map((f) => (
+                  <li key={`${f.path}:${f.digest}`} className="run-result-file">
+                    <span className="mono-s">{f.path}</span>
+                    <span className="spacer" />
+                    <span className="muted small">{formatBytes(f.bytes)}</span>
+                    <span className="mono-s muted small" title={f.digest}>
+                      {f.digest.slice(0, 15)}…
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

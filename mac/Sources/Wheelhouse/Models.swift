@@ -1037,8 +1037,12 @@ struct Evidence: Hashable {
     let j: JSON
     /// The intent has acceptance items, so done needs evidence.
     var needs: Bool { j["needs"].bool }
-    /// What done can rest on, newest first. Empty: only what was said.
+    /// Every evidence line returned by the hub (verified and reported).
     var lines: [EvidenceLine] { j["evidence"].array.map(EvidenceLine.init) }
+    /// Lines that satisfy the done gate (`witnessed` or `checkable`).
+    var verifiedLines: [EvidenceLine] { lines.filter(\.isVerified) }
+    /// Reported lines (`said`), such as unrepeated worker checks.
+    var reportedLines: [EvidenceLine] { lines.filter(\.isReported) }
     /// Each check's latest run.
     var checks: [CheckRun] { j["checks"].array.map(CheckRun.init) }
     var repo: String? { j["repo"].text }
@@ -1070,8 +1074,10 @@ struct Evidence: Hashable {
 
 struct EvidenceLine: Hashable {
     let j: JSON
-    /// `witnessed` or `checkable`.
+    /// `witnessed`, `checkable`, or `said`.
     var how: String { j["how"].str ?? "said" }
+    var isVerified: Bool { how == "witnessed" || how == "checkable" }
+    var isReported: Bool { !isVerified }
     var what: String { j["what"].str ?? "" }
     var seq: Int? { j["seq"].int }
     var at: String? { j["at"].text }
@@ -1098,6 +1104,8 @@ struct CheckRun: Hashable, Identifiable {
     var why: String? { j["why"].text }
     var seq: Int { j["seq"].int ?? 0 }
     var at: String? { j["at"].text }
+    var mark: String? { j["mark"].text }
+    var isVerified: Bool { mark != "said" }
 
     /// How it went, in a few words: passed, failed (exit 1), timed out.
     var outcome: String {
@@ -1135,12 +1143,15 @@ struct Concern: Hashable, Identifiable {
     var id: String {
         if let run, !run.isEmpty { return "at:run:\(run):\(kind)" }
         if let worker, !worker.isEmpty { return "at:worker:\(worker):\(kind)" }
+        if let effect, !effect.isEmpty { return "at:effect:\(effect):\(kind)" }
+        if let alert, !alert.isEmpty { return "at:alert:\(alert):\(kind)" }
+        if let lineage, !lineage.isEmpty { return "at:lineage:\(lineage):\(kind)" }
         if kind == "fleet" { return "at:fleet:\(check ?? title):\(subject ?? title)" }
         return "at:\(docket ?? title):\(kind)"
     }
     var docket: String? { j["docket"].text }
     var title: String { j["title"].str ?? "" }
-    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet.
+    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet, effect, lineage.
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
@@ -1154,6 +1165,16 @@ struct Concern: Hashable, Identifiable {
     var check: String? { j["check"].text }
     /// Fleet item subject (`worker:<id>`, etc.).
     var subject: String? { j["subject"].text }
+    /// M4 effect attention item fields (M4-G).
+    var effect: String? { j["effect"].text }
+    var alert: String? { j["alert"].text }
+    var state: String? { j["state"].text }
+    var effectKind: String? { j["effect_kind"].text }
+    var target: String? { j["target"].text }
+    var permitted: [EffectAction] { j["permitted"].strings.compactMap(EffectAction.init(rawValue:)) }
+    /// M4 lineage attention item fields (M4-G).
+    var lineage: String? { j["lineage"].text }
+    var reason: String? { j["reason"].text }
     /// Suggested CLI actions from the hub.
     var actions: [String] { j["actions"].strings }
     /// Another Mac's, said by it (a build that stopped there): read only here.

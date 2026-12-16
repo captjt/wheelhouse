@@ -38,12 +38,14 @@ struct RunsSection: View {
 
     var body: some View {
         let runs = store.runBook.runs(for: d.id)
+        let docketEffects = store.runBook.effects(for: d.id)
         let hasMore = store.runBook.docketHasMoreRuns(d.id)
         if !runs.isEmpty {
             let live = runs.filter { $0.status != .ended }
             let ended = runs.filter { $0.status == .ended }
             let shown = showAllEnded ? runs : (live + Array(ended.prefix(Self.endedShown)))
             let hidden = runs.count - shown.count
+            let groups = RunState.groupedByRound(shown)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -57,19 +59,33 @@ struct RunsSection: View {
                     Spacer(minLength: 0)
                 }
 
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { idx, run in
-                        if idx > 0 {
-                            Rectangle().fill(K.line).frame(height: 1)
-                        }
-                        RunRowButton(run: run) {
-                            nav.openRun(run.run)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let label = group.label {
+                                Text(label).sectionLabel()
+                                    .padding(.leading, 2)
+                            }
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(group.runs.enumerated()), id: \.element.id) { idx, run in
+                                    if idx > 0 {
+                                        Rectangle().fill(K.line).frame(height: 1)
+                                    }
+                                    let runEffects = docketEffects.filter { $0.run == run.run }
+                                    RunRowButton(
+                                        run: run,
+                                        effects: runEffects,
+                                        onOpen: { nav.openRun(run.run) },
+                                        onOpenEffect: { nav.openEffect($0) }
+                                    )
+                                }
+                            }
+                            .background(K.elev, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(K.line))
                         }
                     }
                 }
-                .background(K.elev, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(K.line))
 
                 if (hidden > 0 || showAllEnded) && ended.count > Self.endedShown {
                     Button(showAllEnded ? "Show the latest only" : "Show \(hidden) more ended run\(hidden == 1 ? "" : "s")") {
@@ -99,48 +115,84 @@ struct RunsSection: View {
 
 private struct RunRowButton: View {
     let run: RunState
+    let effects: [EffectView]
     let onOpen: () -> Void
+    let onOpenEffect: (String) -> Void
     @State private var hover = false
 
     var body: some View {
         let current = run.currentAttempt
         let detail = rowDetail(run: run, current: current)
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(run.alias)
-                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(K.text)
-                        .fixedSize()
-                    RunChip(run: run)
-                    Spacer(minLength: 8)
-                    if let whereLabel = current?.workerLabel, !whereLabel.isEmpty {
-                        Text(whereLabel)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(K.text2)
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(run.alias)
+                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(K.text)
+                            .fixedSize()
+                        RunChip(run: run)
+                        Text(run.role.displayText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(K.muted)
                             .lineLimit(1)
-                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        if let whereLabel = current?.workerLabel, !whereLabel.isEmpty {
+                            Text(whereLabel)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(K.text2)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Text(ago(run.createdAt))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(K.muted)
+                            .fixedSize()
                     }
-                    Text(ago(run.createdAt))
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(K.muted)
-                        .fixedSize()
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(run.tone == .error ? K.error : run.tone == .warn ? K.blocked : K.muted)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let detail {
-                    Text(detail)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(run.tone == .error ? K.error : run.tone == .warn ? K.blocked : K.muted)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !run.results.isEmpty || !effects.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(run.results) { res in
+                        Chip(text: "\(res.name) v\(res.version)", color: K.accent)
+                    }
+                    ForEach(effects) { eff in
+                        Button {
+                            onOpenEffect(eff.effect)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "paperplane")
+                                    .font(.system(size: 9.5))
+                                Text("\(eff.kind.label): \(eff.state.rawValue)")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(K.execution(eff.state.tone))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(K.execution(eff.state.tone).opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Inspect \(eff.kind.label) on \(eff.target)")
+                    }
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hover ? K.hover : .clear)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(hover ? K.hover : .clear)
         .onHover { hover = $0 }
         .help("\(run.alias): run \(run.run.prefix(8)), revision \(run.revision)")
     }
@@ -182,6 +234,7 @@ struct RunDetailView: View {
     var onClose: (() -> Void)? = nil
 
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
     @State private var detail: RunDetailResponse?
     @State private var loadError: String?
     @State private var loading = false
@@ -222,6 +275,14 @@ struct RunDetailView: View {
                             }
                         }
 
+                        if let finishAt = run.finishRequestedAt, run.status != .ended {
+                            Callout(tone: .blocked) {
+                                Text("Finish requested \(agoLong(finishAt)). Waiting for the run to wrap up.")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(K.text)
+                            }
+                        }
+
                         if let q = run.queueWords, detail?.placement == nil {
                             Callout(tone: .blocked) {
                                 Text(q)
@@ -232,6 +293,15 @@ struct RunDetailView: View {
 
                         if let explanation = detail?.placement {
                             ExplanationPanel(explanation: explanation)
+                        }
+
+                        if !run.results.isEmpty {
+                            resultsSection(run.results)
+                        }
+
+                        let producedEffects = store.runBook.effects(for: run.docket).filter { $0.run == run.run }
+                        if !producedEffects.isEmpty {
+                            effectsProducedSection(producedEffects)
                         }
 
                         attemptsSection(run: run)
@@ -301,6 +371,97 @@ struct RunDetailView: View {
             .font(.system(size: 12))
             .foregroundStyle(K.muted)
             .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func resultsSection(_ results: [ResultView]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Admitted results").sectionLabel()
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(results) { res in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(res.name)
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(K.text)
+                            Chip(text: "v\(res.version)", color: K.accent)
+                            Chip(text: res.marker, color: K.working)
+                            Spacer(minLength: 4)
+                            Text("attempt \(res.attempt.n) · \(ago(res.at))")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(K.muted)
+                                .help(stamp(res.at))
+                        }
+                        if !res.files.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(res.files) { file in
+                                    HStack(spacing: 8) {
+                                        Text(file.path)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(K.text2)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 6)
+                                        Text(file.formattedBytes)
+                                            .font(.system(size: 11).monospacedDigit())
+                                            .foregroundStyle(K.muted)
+                                        Text(String(file.digest.prefix(15)))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .help(file.digest)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(K.elev, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func effectsProducedSection(_ effects: [EffectView]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Effects produced").sectionLabel()
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(effects) { eff in
+                    Button {
+                        nav.openEffect(eff.effect)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "paperplane")
+                                .font(.system(size: 11))
+                                .foregroundStyle(K.execution(eff.state.tone))
+                            Text(eff.kind.label)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(K.text)
+                            Chip(text: eff.state.rawValue, color: K.execution(eff.state.tone))
+                            Text(eff.target)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(K.text2)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(K.elev, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 
     @ViewBuilder

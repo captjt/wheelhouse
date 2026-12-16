@@ -28,6 +28,7 @@ struct RootView: View {
                     case .recap: RecapScreen()
                     case .memory: MemoryScreen()
                     case .team: TeamScreen()
+                    case .effects: EffectsScreen()
                     case let .saved(id): SavedViewScreen(id: id)
                     default: DocketsScreen(section: nav.section)
                     }
@@ -60,6 +61,7 @@ struct RootView: View {
         .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
         .sheet(item: $nav.closing) { c in CloseOnWordSheet(closing: c) }
         .sheet(item: $nav.inspectingRun) { target in RunDetailSheet(target: target) }
+        .sheet(item: $nav.inspectingEffect) { target in EffectDetailSheet(target: target) }
         .modifier(AddCallSheets(nav: nav))
         .background(WindowReader { Windows.register($0, nav) })
         // G, then a letter: go there, as in the web app.
@@ -116,6 +118,11 @@ struct RootView: View {
             nav.go(.memory)
         } else if parts.first == "team", store.state?.team?.inOne == true {
             nav.go(.team)
+        } else if parts.first == "effects" {
+            if let id = parts.dropFirst().first {
+                nav.select(id, in: .effects)
+            }
+            nav.go(.effects)
         } else if parts.first == "saved", let id = parts.dropFirst().first {
             nav.go(.saved(id))
         } else if let s = (Place.order + Place.goOnly).first(where: { "\($0.0)" == parts.first })?.0 {
@@ -218,6 +225,8 @@ struct Sidebar: View {
                         row(place, height: rowHeight)
                     }
                 }
+                let effectAlerts = store.runBook.effectAttentionCount
+                row(.effects, count: effectAlerts, alert: effectAlerts > 0, height: rowHeight)
             }
             if !views.isEmpty {
                 Section("Views") {
