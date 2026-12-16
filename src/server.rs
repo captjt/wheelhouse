@@ -2656,6 +2656,9 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
+    if let Some(msg) = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch) {
+        return Err(fail(StatusCode::CONFLICT, msg));
+    }
     if (change.review_enabled == Some(true) || change.build_paused == Some(false))
         && let Some(msg) = crate::control::role::linked_refusal_for_patch(&shared.lock(), &patch)
     {
@@ -2689,6 +2692,7 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -2810,6 +2814,7 @@ async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -5275,5 +5280,103 @@ mod tests {
         }
         let r = set_done().await;
         assert_eq!(r.status(), StatusCode::OK, "witnessed check must satisfy done");
+    }
+
+    /// Review r2-V22: changing `execution.control` (via `POST /api/settings` or
+    /// `POST /api/settings/history/restore`) is refused with 409 naming the
+    /// live v2 Review/Build rounds ("finish or cancel them first"), while v1
+    /// rounds, terminal v2 rounds, and unrelated setting patches still pass.
+    #[tokio::test]
+    async fn r2_v22_live_v2_rounds_refuse_execution_control_change() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r2-v22-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            // Live v2 Review round -> must block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 42, 'D-42', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#42", json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            // Live v2 Build round -> must block.
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-40", json!({ "engine": "v2", "state": "building" }).to_string()],
+            )
+            .unwrap();
+            // Live v1 Review round (no engine=v2) and terminal v2 rounds -> must NOT block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 11, 'D-11', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#11", json!({ "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 12, 'D-12', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#12", json!({ "engine": "v2", "state": "merged" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-13", json!({ "engine": "v2", "state": "discarded" }).to_string()],
+            )
+            .unwrap();
+        }
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. Changing execution.control while live v2 rounds exist -> 409 naming both rounds.
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "V22 must refuse execution.control change: {err}");
+        let msg = err["error"].as_str().unwrap_or("");
+        assert!(msg.contains("acme/api#42") && msg.contains("D-40") && msg.contains("finish or cancel them first"), "V22 error must name live rounds: {msg}");
+        assert!(!msg.contains("acme/api#11") && !msg.contains("acme/api#12") && !msg.contains("D-13"), "must not name v1 or terminal rounds: {msg}");
+
+        // 2. Unrelated setting patch (even under `execution`, without changing `execution.control`) still passes (200).
+        let (st, ok) = post("/api/settings", json!({ "execution": { "publisher": "hold" } })).await;
+        assert_eq!(st, StatusCode::OK, "unrelated patch must pass: {ok}");
+
+        // 3. Restoring a history entry that changes execution.control is also refused 409.
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "V22 must refuse history restore changing execution.control: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("finish or cancel them first"), "{err}");
+
+        // 4. Once both live v2 rounds finish, changing execution.control succeeds (200).
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            c.execute("UPDATE review_prs SET body = ?1 WHERE key = 'acme/api#42'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+            c.execute("UPDATE build_tasks SET body = ?1 WHERE docket = 'D-40'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+        }
+        let (st, ok) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::OK, "changing execution.control must succeed once v2 rounds finish: {ok}");
     }
 }
