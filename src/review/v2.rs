@@ -531,8 +531,11 @@ fn submit_reviewer_run(
 }
 
 #[cfg(test)]
-fn before_start_save_hook() -> &'static std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> {
-    static H: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+type StartSaveHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn before_start_save_hook() -> &'static std::sync::Mutex<Option<StartSaveHook>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<Option<StartSaveHook>>> = std::sync::OnceLock::new();
     H.get_or_init(|| std::sync::Mutex::new(None))
 }
 
