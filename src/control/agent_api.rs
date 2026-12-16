@@ -825,6 +825,9 @@ async fn attach(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     }
     r.block = None;
     let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match crate::server::attach_as(&mut core, &ctx.agent.docket, &ctx.agent.caller(), r) {
         Ok(axum::Json(mut v)) => {
             v["docket"] = json!(ctx.agent.docket);
@@ -842,6 +845,9 @@ async fn images(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) ->
         return r;
     }
     let core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match crate::images::list(&core, &ctx.agent.docket) {
         Ok(list) => (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket, "images": list }))).into_response(),
         Err(e) => failed(e),
@@ -855,6 +861,9 @@ async fn image(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
         return r;
     }
     let core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
     let list = match crate::images::list(&core, &ctx.agent.docket) {
         Ok(l) => l,
         Err(e) => return failed(e),
@@ -893,6 +902,9 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
     let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
     let live = core.live.clone();
     let session = r.payload["session_id"].as_str().map(str::to_string);
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
@@ -937,6 +949,9 @@ async fn share(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axu
     }
     let (title, body, options) = crate::preview::words(r.port, &r.url, r.title, r.ask, r.options);
     let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
     let from = ctx.agent.caller();
     let m = match crate::messages::send_on(&mut core, &from, Some(&ctx.agent.docket), crate::messages::ME, Some(title), &body, options, Value::Null) {
         Ok(m) => m,

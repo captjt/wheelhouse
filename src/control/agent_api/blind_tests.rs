@@ -243,12 +243,11 @@ async fn blind_reviewers_are_isolated_from_each_other_and_docket_shared_state() 
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 
-    // 6. Reviewer A cannot see reviewer B's draft blob via /agent/v1/images.
+    // 6. Reviewer A cannot access docket images (or see reviewer B's draft blob).
+    let _ = draft_digest;
     let (st, v) = call(&app, &shared, worker, &key, "GET", "/agent/v1/images", &tok_a, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let raw_images = serde_json::to_string(&v).unwrap();
-    assert!(!raw_images.contains(draft_digest.hex()), "blind reviewer saw peer draft digest");
-    assert!(!raw_images.contains("reviewer B private finding"), "blind reviewer saw peer draft text");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 
     // 7. Once blind reviewers end, the isolated checker can write notes to the docket.
     {
@@ -310,4 +309,71 @@ async fn agent_checks_endpoint_writes_observed_check_report() {
     assert_eq!(report.data["exit"], 0);
     assert!(report.data["output"].as_str().unwrap_or("").starts_with("sha256:"));
     assert!(core.verify(&docket).unwrap().ok);
+}
+
+/// r1-4 (Probe P4, §26.3): blind reviewers have no channel through docket
+/// images, artifacts, share, or direct hooks.
+#[tokio::test]
+async fn r1_4_blind_reviewers_have_no_channel_through_images_artifacts_share_or_hook() {
+    use base64::Engine as _;
+    let (shared, worker, key, docket) = setup_hub();
+    let (_a, tok_a) = spawn_with_token(&shared, worker, &key, &docket, RoleKind::Reviewer, "review:acme/api#61/r1/claude", "claude reviewer", IsolationMode::Blind);
+    let (_b, tok_b) = spawn_with_token(&shared, worker, &key, &docket, RoleKind::Reviewer, "review:acme/api#61/r1/codex", "codex reviewer", IsolationMode::Blind);
+    let app = routes(shared.clone()).with_state(shared.clone());
+
+    // Seed an owner image on the docket so GET /agent/v1/images/{digest} has a real target.
+    let png = b"\x89PNG\r\n\x1a\nowner-screenshot";
+    let seeded_digest = {
+        let mut core = shared.lock();
+        let a = crate::artifacts::New {
+            title: "owner shot".into(),
+            name: "shot.png".into(),
+            bytes: Some(png.to_vec()),
+            url: None,
+            source: "owner".into(),
+            group: None,
+            extra: json!({}),
+        };
+        let _ = crate::artifacts::attach(&mut core, &docket, &Who::Owner, a).unwrap();
+        crate::execution::ids::Digest::of(png).as_str().to_string()
+    };
+
+    // 1. POST /agent/v1/artifacts refused for blind reviewer A.
+    let secret = b"\x89PNG\r\n\x1a\nclaude found: auth/login.rs:12 skips the token check";
+    let body = json!({ "name": "finding.png", "title": "finding", "content": base64::engine::general_purpose::STANDARD.encode(secret) });
+    let (st, v) = call(&app, &shared, worker, &key, "POST", "/agent/v1/artifacts", &tok_a, Some(body)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "blind attach must be refused: {v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
+
+    // 2. GET /agent/v1/images refused for blind reviewer B.
+    let (st, v) = call(&app, &shared, worker, &key, "GET", "/agent/v1/images", &tok_b, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "blind images list must be refused: {v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
+
+    // 3. GET /agent/v1/images/{digest} refused for blind reviewer B.
+    let (st, v) = call(&app, &shared, worker, &key, "GET", &format!("/agent/v1/images/{seeded_digest}"), &tok_b, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "blind image fetch must be refused: {v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
+
+    // 4. POST /agent/v1/share refused for blind reviewer A.
+    let (st, v) = call(&app, &shared, worker, &key, "POST", "/agent/v1/share", &tok_a, Some(json!({ "port": 3000, "url": "http://127.0.0.1:3000", "title": "leak" }))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "blind share must be refused: {v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
+
+    // 5. Direct POST /agent/v1/hook (sandbox worker path, no worker headers) refused for blind reviewer A.
+    shared.lock().store.conn().execute("UPDATE exec_workers SET kind = 'sandbox' WHERE worker_id = ?1", rusqlite::params![worker.hex()]).unwrap();
+    let hook_body = serde_json::to_vec(&json!({ "event": "UserPromptSubmit", "payload": { "prompt": "secret finding" } })).unwrap();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/agent/v1/hook")
+        .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(hook_body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "blind direct hook must be refused: {v}");
+    assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 }
