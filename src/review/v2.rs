@@ -1419,10 +1419,14 @@ fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
 }
 
 struct RenderedProposal {
+    review_ver: u32,
+    review_version_changed: bool,
     review_op_key: String,
     review_payload: Payload,
     review_digest: Digest,
-    replies: Vec<(String, Payload)>,
+    /// `(reply_to_comment_id, body_without_marker)`: versioned inside
+    /// `commit_proposals` after any review invalidation completes.
+    replies: Vec<(u64, String)>,
     preview: String,
     warning: Option<String>,
     invalidate_old: Option<EffectId>,
@@ -1473,20 +1477,20 @@ async fn prepare_proposals(shared: &Shared, cfg: &Config, e: &Pr, draft: &Value,
         (op_key, payload, digest, rendered)
     };
 
-    let (ver, review_op_key, review_payload, review_digest, rendered, invalidate_old) = match existing {
+    let (ver, version_changed, review_op_key, review_payload, review_digest, rendered, invalidate_old) = match existing {
         None => {
             let (k, p, d, r) = build_for_ver(1);
-            (1u32, k, p, d, r, None)
+            (1u32, false, k, p, d, r, None)
         }
         Some((prev_v, prev_row)) => {
             let (same_k, same_p, same_d, same_r) = build_for_ver(prev_v);
             if same_d == prev_row.payload && !matches!(prev_row.state, EffectState::Failed | EffectState::Invalidated | EffectState::Denied) {
-                (prev_v, same_k, same_p, same_d, same_r, None)
+                (prev_v, false, same_k, same_p, same_d, same_r, None)
             } else {
                 let next_v = prev_v + 1;
                 let (k, p, d, r) = build_for_ver(next_v);
                 let old_to_inv = matches!(prev_row.state, EffectState::Proposed | EffectState::Authorized).then_some(prev_row.effect_id);
-                (next_v, k, p, d, r, old_to_inv)
+                (next_v, true, k, p, d, r, old_to_inv)
             }
         }
     };
@@ -1496,31 +1500,21 @@ async fn prepare_proposals(shared: &Shared, cfg: &Config, e: &Pr, draft: &Value,
         let Some(reply_to) = id_val.as_u64().or_else(|| id_val.as_str().and_then(|s| s.parse().ok())) else {
             continue;
         };
-        let rbase = reply_base(&repo_lower, e.pr, e.round, reply_to);
-        let rver = {
-            let core = shared.lock();
-            match latest_version_for_base(core.store.conn(), &rbase)? {
-                None => ver,
-                Some((pv, prow)) => {
-                    let candidate_key = format!("{rbase}:v{pv}");
-                    let candidate_body = format!("{body}\n\n{}", effect_marker(&candidate_key));
-                    let candidate = Payload::CommentReply { repo: repo_lower.clone(), pr: e.pr as u64, reply_to, body: candidate_body };
-                    if candidate.digest() == prow.payload && !matches!(prow.state, EffectState::Failed | EffectState::Invalidated | EffectState::Denied) {
-                        pv
-                    } else {
-                        pv.max(ver) + 1
-                    }
-                }
-            }
-        };
-        let rop_key = format!("{rbase}:v{rver}");
-        let rbody = format!("{body}\n\n{}", effect_marker(&rop_key));
-        let rpayload = Payload::CommentReply { repo: repo_lower.clone(), pr: e.pr as u64, reply_to, body: rbody };
-        replies.push((rop_key, rpayload));
+        replies.push((reply_to, body.clone()));
     }
 
     let preview = post::preview_text(&rendered);
-    Ok(RenderedProposal { review_op_key, review_payload, review_digest, replies, preview, warning, invalidate_old })
+    Ok(RenderedProposal {
+        review_ver: ver,
+        review_version_changed: version_changed,
+        review_op_key,
+        review_payload,
+        review_digest,
+        replies,
+        preview,
+        warning,
+        invalidate_old,
+    })
 }
 
 fn commit_proposals(
@@ -1553,19 +1547,46 @@ fn commit_proposals(
             },
             &at,
         )?;
+        // Decide reply version and reuse only AFTER any review invalidation has
+        // run; when the review's version changed, replies advance with it.
         let mut reply_ids = Vec::with_capacity(prep.replies.len());
-        for (rop_key, rpayload) in &prep.replies {
+        for (reply_to, body) in &prep.replies {
+            let rbase = reply_base(&repo_lower, e.pr, e.round, *reply_to);
+            let existing = latest_version_for_base(tx.conn(), &rbase)?;
+            let rver = match existing {
+                None => prep.review_ver,
+                Some((pv, prow)) => {
+                    let candidate_key = format!("{rbase}:v{pv}");
+                    let candidate_body = format!("{body}\n\n{}", effect_marker(&candidate_key));
+                    let candidate = Payload::CommentReply { repo: repo_lower.clone(), pr: e.pr as u64, reply_to: *reply_to, body: candidate_body };
+                    let reusable = !prep.review_version_changed
+                        && prow.parent == Some(review_id)
+                        && candidate.digest() == prow.payload
+                        && !matches!(prow.state, EffectState::Failed | EffectState::Invalidated | EffectState::Denied);
+                    if reusable {
+                        pv
+                    } else {
+                        if matches!(prow.state, EffectState::Proposed | EffectState::Authorized) {
+                            effects::invalidate_at(tx, s, prow.effect_id, ReasonCode::DraftChanged, &at)?;
+                        }
+                        (pv + 1).max(prep.review_ver)
+                    }
+                }
+            };
+            let rop_key = format!("{rbase}:v{rver}");
+            let rbody = format!("{body}\n\n{}", effect_marker(&rop_key));
+            let rpayload = Payload::CommentReply { repo: repo_lower.clone(), pr: e.pr as u64, reply_to: *reply_to, body: rbody };
             let rid = effects::propose_at(
                 tx,
                 s,
                 &Proposal {
-                    op_key: rop_key.clone(),
+                    op_key: rop_key,
                     controller: "review",
                     docket: docket.to_string(),
                     run: checker_run,
                     repo: repo_lower.clone(),
                     target: target.clone(),
-                    payload: rpayload.clone(),
+                    payload: rpayload,
                     parent: Some(review_id),
                 },
                 &at,
@@ -2013,11 +2034,29 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
 }
 
 fn on_comment_reply(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) -> Result<()> {
-    if eff.state == EffectState::Failed {
-        let detail = eff.detail.as_deref().unwrap_or("unknown error");
-        let text = format!("GitHub refused a review reply: {detail}");
-        let mut core = shared.lock();
-        set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });
+    match eff.state {
+        EffectState::Failed => {
+            let detail = eff.detail.as_deref().unwrap_or("unknown error");
+            let text = format!("GitHub refused a review reply: {detail}");
+            let mut core = shared.lock();
+            set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });
+        }
+        EffectState::Invalidated => {
+            let mut core = shared.lock();
+            let eff_hex = eff.effect.hex();
+            let is_current = super::get(&core, key)?.is_some_and(|pr| pr.round == eff_round && pr.reply_effects.iter().any(|id| id == &eff_hex));
+            let intentional = matches!(eff.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown));
+            let parent_stood_down = eff
+                .parent
+                .and_then(|pid| effects::get(core.store.conn(), pid).ok().flatten())
+                .is_some_and(|p| matches!(p.reason, Some(ReasonCode::StoodDown | ReasonCode::DraftChanged | ReasonCode::NewerVersion)));
+            if is_current && !intentional && !parent_stood_down {
+                let why = eff.detail.clone().or_else(|| eff.reason.as_ref().map(cs::word)).unwrap_or_else(|| "invalidated".into());
+                let text = format!("a review reply wasn't sent ({why})");
+                set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

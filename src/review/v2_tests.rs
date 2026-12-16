@@ -1470,6 +1470,77 @@ async fn r1_10_prep_and_fetch_context_never_hold_review_lock() {
     assert!(free, "review::lock(key) must not be held during prep / fetch_context");
 }
 
+/// r1-B2 (Probe P3): a re-preview after the checked draft changes (with the
+/// reply text unchanged) bumps both the review and its reply to v2, decides
+/// reply reuse only after invalidation, and publishes both the review and reply.
+#[tokio::test]
+async fn r1_b2_repreview_after_draft_change_posts_both_review_and_reply() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-b2-p3", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let pub_runner = h.publisher().await;
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("first verdict", true));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+
+    // Checker updates its verdict; the reply text is unchanged.
+    h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("second verdict", true));
+    let p2 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e2 = EffectId::parse(p2["effect"].as_str().unwrap()).unwrap();
+    let r2 = EffectId::parse(p2["replies"][0].as_str().unwrap()).unwrap();
+    assert_ne!(r1, r2, "reply must be re-proposed under the new review version");
+    {
+        let core = h.shared.lock();
+        let row = effects::get(core.store.conn(), r2).unwrap().unwrap();
+        assert_eq!(row.state, EffectState::Proposed, "new reply must be Proposed, not Invalidated");
+        assert_eq!(row.parent, Some(e2), "new reply must point to the v2 review");
+        assert!(row.op_key.ends_with(":v2"), "reply version must bump with review version: {}", row.op_key);
+    }
+
+    let digest = p2["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+    for _ in 0..4 {
+        pub_runner.tick().await.unwrap();
+    }
+    let writes = h.writes();
+    assert_eq!(writes.iter().filter(|w| w["kind"] == "review").count(), 1, "expected 1 review write: {writes:?}");
+    assert_eq!(writes.iter().filter(|w| w["kind"] == "reply").count(), 1, "expected 1 reply write: {writes:?}");
+    assert!(h.shared.lock().review.attention.get(key).is_none(), "superseded v1 reply must not leave an error attention after v2 posts");
+}
+
+/// r1-B2: a current reply ending `Invalidated` notifies the owner (not only `Failed`).
+#[tokio::test]
+async fn r1_b2_invalidated_reply_notifies_owner() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-b2-inv", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("verdict", true));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| effects::invalidate_at(tx, s, r1, ReasonCode::PrClosed, &at)).unwrap();
+    }
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), r1).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+    let att = h.shared.lock().review.attention.get(key).cloned();
+    assert!(att.is_some(), "owner must be notified when a current reply ends Invalidated");
+    assert_eq!(att.unwrap().kind, "error");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
