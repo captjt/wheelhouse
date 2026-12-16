@@ -56,17 +56,44 @@ pub(super) fn slug(s: &str, max: usize) -> String {
 
 // ---- Start ----
 
+/// Refuse starting a new Build or v2 Build round under an already-held hub lock
+/// when this hub is linked to another control plane (`execution.control` set) or
+/// settings cannot be read (§25.1, V22).
+pub(crate) fn refuse_if_not_intake_locked(core: &crate::hub::Core) -> Result<()> {
+    if crate::control::role::intake(core) {
+        return Ok(());
+    }
+    let msg = crate::control::role::control_url()
+        .map(|url| format!("Build takes new work on the Studio ({})", crate::control::role::studio_name(core, &url)))
+        .unwrap_or_else(|| "Build takes new work on the Studio".into());
+    bail!("{msg}");
+}
+
 /// Refuse starting a new Build on a hub that is linked to another control plane
 /// (`execution.control` set) or when settings cannot be read (§25.1, `role::intake`).
 pub fn refuse_if_not_intake(shared: &Shared) -> Result<()> {
     let core = shared.lock();
-    if crate::control::role::intake(&core) {
-        return Ok(());
+    refuse_if_not_intake_locked(&core)
+}
+
+/// Insert a newly queued Build task while holding the hub lock, reading
+/// `role::intake` in the same critical section so a concurrent `execution.control`
+/// change can never slip between the check and the insert (V22).
+pub(crate) fn insert_queued_build_locked(core: &mut crate::hub::Core, t: &mut Task) -> Result<Value> {
+    refuse_if_not_intake_locked(core)?;
+    if let Some(old) = super::get(core, &t.docket)?
+        && !old.finished()
+    {
+        bail!("{} already has a Build ({})", t.docket, old.state);
     }
-    let msg = crate::control::role::control_url()
-        .map(|url| format!("Build takes new work on the Studio ({})", crate::control::role::studio_name(&core, &url)))
-        .unwrap_or_else(|| "Build takes new work on the Studio".into());
-    bail!("{msg}");
+    t.state = "queued".into();
+    let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+    t.engine = Some(crate::control::store::effective_engine(None, herdr_spawn).to_string());
+    t.created_at = Some(now());
+    super::save(core, t)?;
+    super::event(core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;
+    core.build.check_now.notify_one();
+    Ok(json!({ "docket": t.docket, "key": t.key, "repo": t.repo, "state": t.state }))
 }
 
 /// Start a Build: from a docket with an intent (`D-12`), a GitHub issue
@@ -132,6 +159,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         let key = format!("{r}#{n}");
         let title = v["title"].as_str().unwrap_or("").to_string();
         let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let d = core.open(&Who::Owner, &format!("Build {}: {title}", key.rsplit('/').next().unwrap_or(&key)), json!({ "protocol": "build", "title_source": "build" }))?;
         core.append(&d, "link", &Who::Owner, None, json!({ "kind": "github-issue", "url": v["url"], "key": key }))?;
         let body = v["body"].as_str().unwrap_or("").trim();
@@ -141,6 +169,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         let i = crate::linear::issue(spec).await?;
         let repo = pick_repo(repo)?;
         let mut core = shared.lock();
+        refuse_if_not_intake_locked(&core)?;
         let d = core.open(&Who::Owner, &format!("Build {}: {}", i.identifier, i.title), json!({ "protocol": "build", "title_source": "build" }))?;
         crate::linear::link(&mut core, &d, &i, &Who::Owner)?;
         crate::linear::apply(&mut core, &d, &i)?;
@@ -162,19 +191,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         bail!("start a Build from a docket (D-12), a GitHub issue (owner/name#45), or a Linear issue (ENG-142)");
     };
     let mut core = shared.lock();
-    if let Some(old) = super::get(&core, &t.docket)?
-        && !old.finished()
-    {
-        bail!("{} already has a Build ({})", t.docket, old.state);
-    }
-    t.state = "queued".into();
-    let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
-    t.engine = Some(crate::control::store::effective_engine(None, herdr_spawn).to_string());
-    t.created_at = Some(now());
-    super::save(&mut core, &mut t)?;
-    super::event(&mut core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;
-    core.build.check_now.notify_one();
-    Ok(json!({ "docket": t.docket, "key": t.key, "repo": t.repo, "state": t.state }))
+    insert_queued_build_locked(&mut core, &mut t)
 }
 
 // ---- Prep ----

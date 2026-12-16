@@ -527,6 +527,7 @@ fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str]) ->
 /// Start a queued v2 Build: fetch `origin/<base>`, check the branch isn't
 /// already on GitHub, and submit the plan builder run on `build:<docket>`.
 pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
+    steps::refuse_if_not_intake(shared)?;
     let repo = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.clone();
     let checkout = repo.checkout.clone();
     let base = t.base.clone().or(repo.base.clone()).unwrap_or_else(|| "main".into());
@@ -556,21 +557,30 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
 
     let login = super::github_login(shared).await;
     let run_id = submit_plan_builder(shared, cfg, t, &login, &base_oid, None).await?;
-    set_extra_run_id(t, "v2_builder_run", run_id);
-    t.builder.agent = cfg.builder.agent.clone();
-    t.state = "active".into();
-    t.phase = Some("planning".into());
-    t.start_error = None;
-    t.start_failed_epoch = None;
-    let mut core = shared.lock();
-    super::save(&mut core, t)?;
-    super::event(
-        &mut core,
-        &t.docket,
-        "started",
-        format!("The builder is planning {} on {}, from {}.", t.key, t.branch.clone().unwrap_or_default(), t.base.clone().unwrap_or_default()),
-        json!({ "branch": t.branch, "base": t.base, "engine": "v2", "run": run_id.hex() }),
-    )?;
+    {
+        let mut core = shared.lock();
+        // V22: read role::intake under the hub lock in the same critical section as
+        // persisting the active v2 Build round so a control change cannot slip in.
+        if let Err(e) = steps::refuse_if_not_intake_locked(&core) {
+            drop(core);
+            cancel_run(shared, run_id, ReasonCode::CanceledByOwner);
+            return Err(e);
+        }
+        set_extra_run_id(t, "v2_builder_run", run_id);
+        t.builder.agent = cfg.builder.agent.clone();
+        t.state = "active".into();
+        t.phase = Some("planning".into());
+        t.start_error = None;
+        t.start_failed_epoch = None;
+        super::save(&mut core, t)?;
+        super::event(
+            &mut core,
+            &t.docket,
+            "started",
+            format!("The builder is planning {} on {}, from {}.", t.key, t.branch.clone().unwrap_or_default(), t.base.clone().unwrap_or_default()),
+            json!({ "branch": t.branch, "base": t.base, "engine": "v2", "run": run_id.hex() }),
+        )?;
+    }
     Ok(())
 }
 
@@ -1629,6 +1639,7 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
 
 /// Start a v2 address round on the writable lineage (§26.2, §26.9).
 pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open) -> Result<()> {
+    steps::refuse_if_not_intake(shared)?;
     let checkout = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
     let (branch, base) = (t.branch.clone().unwrap_or_default(), t.base.clone().unwrap_or_else(|| o.base.clone()));
     fetch(&checkout, &t.repo, &[format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"), format!("+refs/heads/{base}:refs/remotes/origin/{base}")]).await?;
@@ -1645,9 +1656,7 @@ pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open)
         let _ = refresh_live_attempt(shared, old, base_oid.clone(), &format!("refs/wh/base/{base}")).await;
     }
 
-    t.pushed_head = Some(remote.clone());
-    t.rounds += 1;
-    let n = t.rounds;
+    let n = t.rounds + 1;
     let mut ci_logs: Vec<(String, Vec<u8>)> = Vec::new();
     for (i, c) in o.checks.iter().enumerate() {
         let Some(job) = c["url"].as_str().and_then(|u| u.split("/job/").nth(1)).and_then(|j| j.split(['/', '?']).next()) else { continue };
@@ -1659,7 +1668,7 @@ pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open)
     }
     let ids: Vec<String> = o.items().into_iter().map(|(id, _)| id).collect();
     let update = o.base_state.as_ref().map(|_| cfg.update.clone());
-    t.round = Some(json!({
+    let round_val = json!({
         "n": n,
         "items": ids,
         "update": update,
@@ -1668,14 +1677,25 @@ pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open)
         "summary": address::sum(&o),
         "open": o.json(),
         "ci_logs": ci_logs.iter().map(|(name, bytes)| json!({ "name": name, "text": String::from_utf8_lossy(bytes) })).collect::<Vec<_>>(),
-    }));
-    t.fix_used = 0;
-    t.built_head = None;
-    t.checked_head = None;
-    t.approved_head = None;
-    t.extra.remove("verified_head");
-    t.state = "active".into();
-    t.phase = Some("addressing".into());
+    });
+
+    {
+        let mut core = shared.lock();
+        // V22: read role::intake under the hub lock in the same critical section as
+        // inserting the new v2 address round so a control change cannot slip in.
+        steps::refuse_if_not_intake_locked(&core)?;
+        t.pushed_head = Some(remote.clone());
+        t.rounds = n;
+        t.round = Some(round_val);
+        t.fix_used = 0;
+        t.built_head = None;
+        t.checked_head = None;
+        t.approved_head = None;
+        t.extra.remove("verified_head");
+        t.state = "active".into();
+        t.phase = Some("addressing".into());
+        super::save(&mut core, t)?;
+    }
 
     // Submit address builder run (or queue it via pending_builder if previous writer still ending).
     if lineage_free(shared, t) {

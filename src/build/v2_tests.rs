@@ -2254,10 +2254,12 @@ async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
 #[tokio::test]
 async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let (shared, _dir) = test_hub("r1-nit6");
+    let (shared, dir) = test_hub("r1-nit6");
     let repo = TestRepo::new("r1-nit6");
     let git_base = repo._dir.0.join("git");
-    let _env = crate::settings::EnvGuard::set(&[("WH_GIT_BASE", Some(&git_base))]);
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, "{}\n").unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings_path)), ("WH_GIT_BASE", Some(&git_base))]);
     let cfg = test_cfg(&repo.clone);
     let _wid = enroll_worker(&shared, "hub", "embedded", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
     let d = open_build_docket(&shared, "Build R1-Nit6");
@@ -2770,10 +2772,12 @@ fn r2_nit2_save_keeps_newer_step_chain_over_older_retry() {
 #[tokio::test]
 async fn r2_nit3_plan_near_miss_marker_raises_attention_without_advancing_plan_ver() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let (shared, _dir) = test_hub("r2-nit3");
+    let (shared, dir) = test_hub("r2-nit3");
     let repo = TestRepo::new("r2-nit3");
     let git_base = repo._dir.0.join("git");
-    let _env = crate::settings::EnvGuard::set(&[("WH_GIT_BASE", Some(&git_base))]);
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, "{}\n").unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings_path)), ("WH_GIT_BASE", Some(&git_base))]);
     let cfg = test_cfg(&repo.clone);
     let _wid = enroll_worker(&shared, "hub", "embedded", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
     let d = open_build_docket(&shared, "Build R2-Nit3");
@@ -3072,4 +3076,88 @@ async fn r3_nit4_discard_writes_discarded_in_same_tx_as_invalidation() {
     assert_eq!(in_db.state, "discarded", "v2::discard must persist discarded atomically with invalidation");
     let err = probe2_retry(&shared, push).expect_err("retry immediately after discard must be refused");
     assert!(format!("{err:#}").contains("was discarded"), "unexpected error: {err:#}");
+}
+
+/// V22: Where Build inserts a new v2 Build or starts a new v2 round, `role::intake`
+/// (the `execution.control` check) must be read under the hub lock in the same
+/// critical section as the insert, so a concurrent control change cannot slip in.
+#[tokio::test]
+async fn r3_v22_build_round_insert_checks_intake_under_hub_lock() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("r3-v22");
+    let repo = TestRepo::new("r3-v22");
+    let git_base = repo._dir.0.join("git");
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, r#"{ "execution": { "control": "https://studio.ts.net:7500" } }"#).unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings_path)), ("WH_GIT_BASE", Some(&git_base))]);
+    let cfg = test_cfg(&repo.clone);
+    let _wid = enroll_worker(&shared, "hub", "embedded", TrustClass::Owner, v2::WRITABLE_FEATURES, &["acme/api"]);
+
+    // 0. `steps::insert_queued_build_locked` must check role::intake under the hub lock
+    //    in the same critical section as inserting into build_tasks.
+    let d0 = open_build_docket(&shared, "Build V22 Queue");
+    let mut t0 = make_task(&d0, &repo.base);
+    let err0 = super::steps::insert_queued_build_locked(&mut shared.lock(), &mut t0).expect_err("insert_queued_build_locked must refuse when execution.control is set");
+    assert!(format!("{err0:#}").contains("Build takes new work on the Studio"), "unexpected insert error: {err0:#}");
+    assert!(get(&shared.lock(), &d0).unwrap().is_none(), "refused insert must not write a build_tasks row");
+
+    // 1. `v2::start` on a queued v2 Build must refuse when execution.control is set.
+    let d1 = open_build_docket(&shared, "Build V22 Start");
+    let mut t1 = make_task(&d1, &repo.base);
+    t1.state = "queued".into();
+    t1.phase = None;
+    save(&mut shared.lock(), &mut t1).unwrap();
+    let err1 = v2::start(&shared, &cfg, &mut t1).await.expect_err("v2::start must refuse when execution.control is set");
+    assert!(format!("{err1:#}").contains("Build takes new work on the Studio"), "unexpected v2::start error: {err1:#}");
+    assert_eq!(get(&shared.lock(), &d1).unwrap().unwrap().state, "queued");
+    let run_count1: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs WHERE docket = ?1", [&d1], |r| r.get(0)).unwrap();
+    assert_eq!(run_count1, 0, "refused v2::start must leave no active run");
+
+    // 2. `v2::address_start` on an open v2 Build must refuse before inserting a new round.
+    let d2 = open_build_docket(&shared, "Build V22 Address");
+    let branch = format!("wh/{d2}-v22");
+    let origin = repo._dir.0.join("git/acme/api.git");
+    git_cmd(&repo.clone, &repo.env, &["checkout", "-b", &branch, repo.base.as_str()]);
+    std::fs::write(repo.clone.join("v22.txt"), "hello\n").unwrap();
+    git_cmd(&repo.clone, &repo.env, &["add", "v22.txt"]);
+    git_cmd(&repo.clone, &repo.env, &["commit", "-m", "feat: v22"]);
+    let branch_head = git_cmd(&repo.clone, &repo.env, &["rev-parse", "HEAD"]);
+    git_cmd(&origin, &repo.env, &["fetch", repo.clone.to_str().unwrap(), &format!("refs/heads/{branch}:refs/heads/{branch}")]);
+    git_cmd(&repo.clone, &repo.env, &["checkout", "main"]);
+
+    let mut t2 = make_task(&d2, &repo.base);
+    t2.state = "open".into();
+    t2.phase = None;
+    t2.branch = Some(branch);
+    t2.pr_number = Some(99);
+    t2.pushed_head = Some(branch_head.clone());
+    save(&mut shared.lock(), &mut t2).unwrap();
+
+    let open = super::address::Open {
+        state: "OPEN".into(),
+        me: "alice".into(),
+        head: branch_head,
+        base: "main".into(),
+        base_oid: repo.base.as_str().to_string(),
+        threads: vec![json!({ "comment_id": 101, "author": "dana", "path": "v22.txt", "line": 1, "body": "Fix." })],
+        reviews: vec![],
+        comments: vec![],
+        rerequest: vec![],
+        checks: vec![],
+        base_state: None,
+    };
+    let err2 = v2::address_start(&shared, &cfg, &mut t2, open).await.expect_err("v2::address_start must refuse when execution.control is set");
+    assert!(format!("{err2:#}").contains("Build takes new work on the Studio"), "unexpected v2::address_start error: {err2:#}");
+    let after2 = get(&shared.lock(), &d2).unwrap().unwrap();
+    assert_eq!(after2.state, "open");
+    assert_eq!(after2.rounds, 0);
+    assert!(after2.round.is_none());
+    let run_count2: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_runs WHERE docket = ?1", [&d2], |r| r.get(0)).unwrap();
+    assert_eq!(run_count2, 0, "refused v2::address_start must insert no run");
+
+    // 3. Clearing execution.control restores intake under the hub lock and allows insert.
+    std::fs::write(&settings_path, "{}\n").unwrap();
+    let ok = super::steps::insert_queued_build_locked(&mut shared.lock(), &mut t0).expect("unset execution.control allows insert");
+    assert_eq!(ok["state"], json!("queued"));
+    assert_eq!(get(&shared.lock(), &d0).unwrap().unwrap().state, "queued");
 }
