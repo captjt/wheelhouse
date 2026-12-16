@@ -1097,6 +1097,10 @@ pub fn embedded_worker(c: &Connection) -> Result<Option<WorkerId>> {
     v.map(|v| id(&v, WorkerId)).transpose()
 }
 
+/// One-shot migration marker recording that pre-M4-E embedded worker grants
+/// lacking `projects` have been upgraded once without re-widening later owner edits.
+const META_EMBEDDED_PROJECTS_MIGRATED: &str = "exec.embedded_projects_migrated";
+
 /// The control plane enrolls its own embedded worker (§8.2): an
 /// `exec_workers` row, `kind: embedded`, the owner's trust and every role,
 /// and `exec.embedded_worker` naming it. Again with the same worker: its
@@ -1118,18 +1122,26 @@ pub fn enroll_embedded(c: &Connection, worker: WorkerId, label: &str, key: &str,
     c.execute(
         "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
          VALUES (?1, 'embedded', ?2, ?3, 1, 'active', ?4, ?5, ?5)
-         ON CONFLICT (worker_id) DO UPDATE SET
-             label = ?2,
-             key = ?3,
-             grant_json = CASE
-                 WHEN json_type(exec_workers.grant_json, '$.projects') IS NULL
-                   OR json_type(exec_workers.grant_json, '$.projects') = 'null'
-                 THEN json_set(exec_workers.grant_json, '$.projects', json('[\"*\"]'))
-                 ELSE exec_workers.grant_json
-             END,
-             updated_at = ?5",
+         ON CONFLICT (worker_id) DO UPDATE SET label = ?2, key = ?3, updated_at = ?5",
         params![worker.hex(), label, key, grant.to_string(), at],
     )?;
+    let migrated: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_EMBEDDED_PROJECTS_MIGRATED], |r| r.get(0)).optional()?;
+    if migrated.is_none() {
+        c.execute(
+            "UPDATE exec_workers
+             SET grant_json = json_set(
+                     grant_json,
+                     '$.projects', json('[\"*\"]'),
+                     '$.revision', COALESCE(json_extract(grant_json, '$.revision'), 1) + 1
+                 ),
+                 updated_at = ?2
+             WHERE worker_id = ?1
+               AND kind = 'embedded'
+               AND (json_type(grant_json, '$.projects') IS NULL OR json_type(grant_json, '$.projects') = 'null')",
+            params![worker.hex(), at],
+        )?;
+        c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, '1')", [META_EMBEDDED_PROJECTS_MIGRATED])?;
+    }
     c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_EMBEDDED, worker.hex()])?;
     Ok(())
 }

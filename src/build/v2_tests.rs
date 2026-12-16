@@ -1438,6 +1438,7 @@ fn r1_1_existing_embedded_grant_upgraded_with_projects() {
     let g_str: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [wid.hex()], |r| r.get(0)).unwrap();
     let grant: Grant = serde_json::from_str(&g_str).unwrap();
     assert!(grant.projects.contains("*"), "upgraded embedded grant must include projects: [\"*\"], got {g_str}");
+    assert_eq!(grant.revision, 2, "one-shot embedded grant upgrade must bump revision, got {g_str}");
 
     // An explicit custom projects grant must not be overwritten on re-enroll.
     let custom = json!({ "revision": 2, "projects": ["acme/*"], "roles": ["builder"], "max_slots": 4, "trust": "owner" });
