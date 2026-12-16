@@ -2304,19 +2304,6 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: Some("WH_GIT_BASE"),
     },
-    #[cfg(any(test, feature = "faults"))]
-    Setting {
-        key: "internal.test_publisher_gh",
-        store: Store::Env("WH_TEST_PUBLISHER_GH"),
-        kind: Kind::Text { multiline: false },
-        default: None,
-        label: "Test publisher gh",
-        help: "For tests and fault builds only: stand-in gh binary for the publisher. Ignored in release builds.",
-        section: "Hub",
-        access: Access::Hidden,
-        restart: true,
-        env: Some("WH_TEST_PUBLISHER_GH"),
-    },
     Setting {
         key: "internal.label",
         store: Store::Env("WH_LABEL"),

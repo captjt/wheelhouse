@@ -163,7 +163,7 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTT
   WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME="$runtime" \
   WH_REX="$here/fake-rex" WH_WORLD="$t/world.json" \
   WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
-  WH_GH="$t/gh/gh" WH_TEST_PUBLISHER_GH="$t/gh/gh" WH_FAKE_GH="$t/fake-gh" WH_GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
+  WH_GH="$t/gh/gh" WH_FAKE_GH="$t/fake-gh" WH_GH_DIR="$t/gh" ORIGIN="$origin" WH_GIT_BASE="$t/origin" \
   WH_REVIEW_CONFIG="$t/review.lua" WH_REVIEW_DATA="$t/review" WH_REVIEW_SETTLE=3 \
   WH_BUILD_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" \
   WH_LOOP_STEP_MS=250 # Review and publisher step every 250 ms, not every 5 s

@@ -177,14 +177,14 @@ pub struct GhCredential {
 
 impl GhCredential {
     pub fn new() -> Self {
-        // V21: production builds always use fixed `gh` paths and the publisher's
-        // own `GH_CONFIG_DIR`, whatever `WH_GH` says. Only test/faults builds
-        // honor the dedicated `WH_TEST_PUBLISHER_GH` stand-in seam for e2e.
-        #[cfg(any(test, feature = "faults"))]
-        if let Some(p) = std::env::var_os("WH_TEST_PUBLISHER_GH").filter(|v| !v.is_empty()).map(PathBuf::from) {
-            return Self { gh_override: Some(p), gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
-        }
-        Self { gh_override: None, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
+        // V21: production and unit-test builds always use fixed `gh` paths and
+        // the publisher's own `GH_CONFIG_DIR`, whatever `WH_GH` says. Only
+        // `faults` e2e builds honor an absolute `WH_GH` stand-in path.
+        #[cfg(feature = "faults")]
+        let gh_override = std::env::var_os("WH_GH").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+        #[cfg(not(feature = "faults"))]
+        let gh_override = None;
+        Self { gh_override, gh_config_dir: Some(push::gh_config_dir(&crate::paths::state_dir())), owner_gh_dir: None, extra_env: Vec::new() }
     }
 
     fn bin(&self) -> std::result::Result<PathBuf, ProviderError> {

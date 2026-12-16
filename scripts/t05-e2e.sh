@@ -48,7 +48,7 @@ points=(accept.commit dispatch.planned dispatch.commit dispatch.committed reserv
 [ $# -eq 0 ] || points=("$@")
 
 # The release build has none; the faults build has each.
-for p in "${points[@]%@*}" "a fault point aborts the hub here" "WH_TEST_PUBLISHER_GH"; do
+for p in "${points[@]%@*}" "a fault point aborts the hub here"; do
   if grep -q -a -F -- "$p" "$plain"; then echo "FAIL: the release build carries the fault point $p" >&2; exit 1; fi
   grep -q -a -F -- "$p" "$faults" || { echo "FAIL: the faults build has no $p" >&2; exit 1; }
 done
