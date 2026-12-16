@@ -824,8 +824,8 @@ struct Pen {
 
 /// Give a docket's pen to the other Mac, or ask it for the pen: a
 /// person's, from the app or a shell that isn't an agent's (`fleet::pen`).
-async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Pen>) -> ApiResult {
-    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+async fn pen(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Pen>) -> ApiResult {
+    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
     }
     let r = match req.action.as_str() {
@@ -876,8 +876,8 @@ struct WorkRetry {
 
 /// Take a docket's work in now, its pen passed here and the work not yet
 /// (`wh pen work D-12 --retry`): a person's.
-async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<WorkRetry>) -> ApiResult {
-    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<WorkRetry>) -> ApiResult {
+    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person takes a docket's work in: from the app, or a shell that isn't an agent's"));
     }
     match crate::fleet::work::retry_now(&shared, &id).await {
@@ -1914,14 +1914,16 @@ struct IntentReq {
 }
 
 /// A new version of the docket's intent: yours, or an agent's from its pane.
-async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<IntentReq>) -> ApiResult {
+async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<IntentReq>) -> ApiResult {
     let mut core = shared.lock();
+    let agent = agent.as_deref();
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
     if req.take_linear {
         let l = st.linear.clone().ok_or_else(|| fail(StatusCode::CONFLICT, format!("{id} has no Linear issue")))?;
         let body = l.description.clone().unwrap_or_default();
-        let owner = core.owner.clone();
-        let s = core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": owner })).map_err(internal)?;
+        let taken_by = if agent.is_some() { from.addr } else { core.owner.clone() };
+        let s = core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": taken_by })).map_err(internal)?;
         return Ok(Json(json!({ "seq": s.seq })));
     }
     // Saved back from a brief: without the files it put beside the images' links.
@@ -1933,13 +1935,8 @@ async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, Json(r
     if !crate::team::member::may(&core, &id, "intent") {
         return Err(fail(StatusCode::FORBIDDEN, format!("only an owner (or their agents) changes {id}'s intent")));
     }
-    let (who, source) = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
-        Some(p) => (
-            Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) },
-            "agent",
-        ),
-        None => (Who::Owner, "person"),
-    };
+    let source = if matches!(from.who, Who::Agent { .. }) { "agent" } else { "person" };
+    let who = from.who;
     // Its images: every one checked, pinned by the intent's entry, then kept
     // once the intent is on the record (a refused intent keeps none).
     let found = crate::images::intent_images(&core, &body).map_err(bad)?;
@@ -2211,8 +2208,22 @@ async fn traffic_one(State(shared): State<Shared>, Path((kind, n)): Path<(String
     }
 }
 
-async fn messages_done(State(shared): State<Shared>, Path(n): Path<i64>) -> ApiResult {
+async fn messages_done(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>) -> ApiResult {
     let mut core = shared.lock();
+    if let Some(a) = agent.as_deref() {
+        let from = resolved_caller(&core, None, Some(a))?;
+        let Some(msg) = core.store.message(n).map_err(internal)? else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("no message #{n}")));
+        };
+        if msg.to_addr == crate::messages::ME {
+            return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
+        }
+        let is_to = msg.to_block.as_deref() == from.block.as_deref() || msg.to_addr == from.addr;
+        let is_from = msg.from_block.as_deref() == from.block.as_deref() || msg.from_addr == from.addr;
+        if !(is_to || is_from) {
+            return Err(fail(StatusCode::FORBIDDEN, "an agent can close only its own messages"));
+        }
+    }
     core.store.set_message_status(n, "done", None).map_err(internal)?;
     core.live_changed();
     Ok(Json(json!({ "ok": true })))
@@ -3004,8 +3015,8 @@ struct ShareReq {
     block: Option<String>,
 }
 
-async fn share_start(State(shared): State<Shared>, Json(req): Json<ShareReq>) -> ApiResult {
-    let from = crate::messages::caller(&shared.lock(), req.block.as_deref());
+async fn share_start(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ShareReq>) -> ApiResult {
+    let from = resolved_caller(&shared.lock(), req.block.as_deref(), agent.as_deref())?;
     if from.block.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "share from an agent's pane: the preview lives as long as it does"));
     }
@@ -3020,8 +3031,8 @@ struct ShareStop {
     block: Option<String>,
 }
 
-async fn share_stop(State(shared): State<Shared>, Json(req): Json<ShareStop>) -> ApiResult {
-    let from = crate::messages::caller(&shared.lock(), req.block.as_deref());
+async fn share_stop(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ShareStop>) -> ApiResult {
+    let from = resolved_caller(&shared.lock(), req.block.as_deref(), agent.as_deref())?;
     let n = crate::preview::stop(&shared, &from, req.port).await.map_err(internal)?;
     Ok(Json(json!({ "stopped": n })))
 }
@@ -3125,9 +3136,14 @@ pub(crate) struct Attach {
 }
 
 /// Keep a file or a link on a docket: `wh attach`, or the app.
-async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Attach>) -> ApiResult {
+async fn artifacts_attach(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(req): Json<Attach>,
+) -> ApiResult {
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent.as_deref())?;
     attach_as(&mut core, &id, &from, req)
 }
 
