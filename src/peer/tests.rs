@@ -52,7 +52,7 @@ fn a_process_descends_from_its_parents_up_to_launchd() {
         "  1     0 /sbin/launchd\n 400     1 /bin/zsh\n 500   400 /usr/local/bin/claude\n 600   500 /usr/bin/curl\n 700     1 /Applications/Safari.app/Contents/MacOS/Safari\nnot a line\n",
     );
     assert_eq!(t.len(), 5);
-    let agents: BTreeMap<u32, AgentProc> = [(500, AgentProc { pane: "D-12".to_string(), name: None })].into();
+    let agents: BTreeMap<u32, AgentProc> = [(500, AgentProc { pane: "D-12".to_string(), block: "block:91".to_string(), name: None })].into();
     assert_eq!(descends(600, &t, &agents), PeerCheck::Agent("D-12".into()), "a child of the agent");
     assert_eq!(descends(500, &t, &agents), PeerCheck::Agent("D-12".into()), "the agent itself");
     assert_eq!(descends(400, &t, &agents), PeerCheck::Other, "its parent");
@@ -68,8 +68,11 @@ fn a_reused_owner_pid_with_another_name_is_not_refused() {
     let t = table(
         "  1     0 /sbin/launchd\n 500     1 /Applications/Safari.app/Contents/MacOS/Safari\n 600   500 /usr/bin/curl\n 700     1 /usr/local/bin/claude\n 800   700 /usr/bin/curl\n",
     );
-    let agents: BTreeMap<u32, AgentProc> =
-        [(500, AgentProc { pane: "D-12".into(), name: Some("claude".into()) }), (700, AgentProc { pane: "D-13".into(), name: Some("claude".into()) })].into();
+    let agents: BTreeMap<u32, AgentProc> = [
+        (500, AgentProc { pane: "D-12".into(), block: "block:91".into(), name: Some("claude".into()) }),
+        (700, AgentProc { pane: "D-13".into(), block: "block:92".into(), name: Some("claude".into()) }),
+    ]
+    .into();
     assert_eq!(descends(600, &t, &agents), PeerCheck::Other, "pid 500 is Safari now, not claude");
     assert_eq!(descends(800, &t, &agents), PeerCheck::Agent("D-13".into()), "pid 700 is still claude");
 }
@@ -299,7 +302,7 @@ async fn a_loopback_agent_is_refused_and_a_plain_caller_passes() {
 async fn a_loopback_mapping_failure_is_allowed_and_logged() {
     let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let local: SocketAddr = "127.0.0.1:2".parse().unwrap();
-    let agents: BTreeMap<u32, AgentProc> = [(std::process::id(), AgentProc { pane: "D-12".into(), name: None })].into();
+    let agents: BTreeMap<u32, AgentProc> = [(std::process::id(), AgentProc { pane: "D-12".into(), block: "block:91".into(), name: None })].into();
     let mut logged = Vec::new();
     let res = check_loopback_with(peer, local, &agents, |_, _| Err(anyhow::anyhow!("lsof unavailable")), || Ok(BTreeMap::new()), |why| logged.push(why.to_string()));
     assert_eq!(res, None, "mapping failure allows the request");
@@ -659,4 +662,63 @@ fn r2_review_owner_routes_are_guarded_by_owner_gate() {
     ] {
         assert_eq!(guarded(&m, p), want, "{m} {p}");
     }
+}
+
+/// Review r3-1 (probes G3-1 & G3-2 + proposals): an agent-descended caller
+/// cannot answer an owner ask or Build decision through `POST /api/dockets/{id}/compose`
+/// `/decide` or `POST /api/dockets/{id}/proposals/{n}`, on socket or loopback,
+/// while the owner can still `/decide` and an agent can still compose a plain note.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_1_agent_cannot_decide_through_compose_or_proposals() {
+    let want_msg = "An agent can't answer for you; you do";
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (d, ask_id, build_ask_id) = {
+        let mut core = agent_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let id1 = crate::messages::ask(&mut core, &d, "Open PR?", "Open PR authorizes pushing...", vec!["Open PR".into(), "Discard".into()], json!({})).unwrap().id;
+        let id2 =
+            crate::messages::ask(&mut core, &d, "Which store?", "Pick one", vec!["SQLite".into(), "Postgres".into()], json!({ "ask": "D2", "protocol": "build" })).unwrap().id;
+        (d, id1, id2)
+    };
+
+    // G3-1: socket compose `/decide #<n> Open PR` -> 403, ask stays unanswered.
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": format!("/decide #{ask_id} Open PR") }).to_string()).await;
+    assert_eq!(st, 403, "G3-1 socket compose /decide must be refused: {resp}");
+    assert!(resp.contains(want_msg), "{resp}");
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none());
+
+    // G3-2: loopback compose `/decide D2 Postgres` -> 403, Build decision stays unanswered.
+    let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/compose"), &json!({ "text": "/decide D2 Postgres" }).to_string()).await;
+    assert_eq!(st, 403, "G3-2 loopback compose /decide D2 must be refused: {resp}");
+    assert!(resp.contains(want_msg), "{resp}");
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), build_ask_id).is_none());
+
+    // `POST /api/dockets/{id}/proposals/{n}` -> 403 on socket and loopback.
+    for (label, res) in [
+        ("socket", post(&agent_hub.sock, &format!("/api/dockets/{d}/proposals/1"), &json!({ "action": "apply" }).to_string()).await),
+        ("loopback", post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/proposals/1"), &json!({ "action": "apply" }).to_string()).await),
+    ] {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label} proposals must be refused for agents: {resp}");
+        assert!(resp.contains(want_msg), "{label}: {resp}");
+    }
+
+    // Ordinary compose note from an agent is still allowed (not 403).
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "finished checking tests" }).to_string()).await;
+    assert_eq!(st, 200, "agent ordinary compose note must pass: {resp}");
+
+    // Owner's plain shell can still compose `/decide`.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let (pd, pask) = {
+        let mut core = plain_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let id = crate::messages::ask(&mut core, &d, "Open PR?", "body", vec!["Open PR".into(), "Discard".into()], json!({})).unwrap().id;
+        (d, id)
+    };
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/compose"), &json!({ "text": format!("/decide #{pask} Open PR") }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner compose /decide must succeed: {resp}");
+    assert_eq!(crate::messages::answer_to(&plain_hub.shared.lock(), pask).and_then(|m| m.choice), Some("Open PR".into()));
 }

@@ -1372,9 +1372,13 @@ fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// What you typed in a docket's composer (`crate::compose`): a note, an
 /// instruction to its agents, a question for them, a decision, or the
 /// prompt for another agent (the app opens Add an agent with it).
-async fn compose(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<ComposeReq>) -> ApiResult {
+async fn compose(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ComposeReq>) -> ApiResult {
     // Images alone are a note of them.
     let cmd = if req.text.trim().is_empty() && !req.images.is_empty() { crate::compose::Command::Note(String::new()) } else { crate::compose::parse(&req.text).map_err(bad)? };
+    // r3-1: agents cannot answer owner asks or record owner decisions through `/decide`.
+    if agent.is_some() && matches!(cmd, crate::compose::Command::Decide { .. }) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.'), "code": "forbidden" }))));
+    }
     // Every image checked before anything is kept or sent.
     let checked = crate::images::check(&shared.lock(), &req.images).map_err(bad)?;
     run_command_with(&shared, id, cmd, checked).await
