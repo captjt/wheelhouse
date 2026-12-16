@@ -2825,3 +2825,54 @@ async fn r3_1_no_login_seam_panics_instead_of_calling_gh() {
     shared.lock().build.test_login = None;
     let _ = super::github_login(&shared).await;
 }
+
+/// r3-2: A `pr_create` or `push` resolved as confirmed without a receipt after
+/// discard must still fall back to payload fields, raise attention, and write a
+/// `link` entry (once even if the hook is re-driven), without resurrecting Build.
+#[tokio::test]
+async fn r3_2_receiptless_confirmed_after_discard_raises_attention_and_link() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-2");
+    let repo = TestRepo::new("r3-2");
+    let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "r32").await;
+    let v = set_effect_state(&shared, push, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &v).await.unwrap();
+    let _ = set_effect_state(&shared, pr, "unknown", None, None);
+
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    // Owner resolves Unknown pr_create as confirmed WITHOUT a receipt.
+    let late = set_effect_state(&shared, pr, "confirmed", Some("resolved"), None);
+    befx::on_effect(&shared, &late).await.unwrap();
+    befx::on_effect(&shared, &late).await.unwrap();
+
+    let att = shared.lock().build.attention.get(&d).cloned();
+    assert!(att.is_some(), "receipt-less confirmed pr_create after discard must raise attention");
+    let att = att.unwrap();
+    assert_eq!(att.kind, "effect-after-discard");
+    assert!(att.text.contains("acme/api"), "attention should name repo: {}", att.text);
+    assert!(att.text.contains(t.branch.as_deref().unwrap()), "attention should name branch: {}", att.text);
+    assert!(att.text.contains("PR number unknown"), "attention should note PR number unknown: {}", att.text);
+
+    let core = shared.lock();
+    let entries: Vec<_> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).collect();
+    let links: Vec<_> = entries.iter().filter(|e| e.kind == "link").collect();
+    let atts = entries.iter().filter(|e| e.data.get("kind").and_then(Value::as_str) == Some("effect-after-discard")).count();
+    assert_eq!(links.len(), 1, "link entry must be written once: {links:?}");
+    assert_eq!(atts, 1, "attention entry must be written once");
+    assert_eq!(get(&core, &d).unwrap().unwrap().state, "discarded");
+    drop(core);
+
+    // Also verify receipt-less confirmed push after discard.
+    let (d2, _t2, push2, _pr2, _rr2, _tip2) = probe2_open_chain(&shared, &repo, "r32b").await;
+    let _ = set_effect_state(&shared, push2, "unknown", None, None);
+    let mut t2 = get(&shared.lock(), &d2).unwrap().unwrap();
+    super::steps::discard(&shared, &mut t2, "you discarded it").await.unwrap();
+    save(&mut shared.lock(), &mut t2).unwrap();
+    let late_push = set_effect_state(&shared, push2, "confirmed", Some("resolved"), None);
+    befx::on_effect(&shared, &late_push).await.unwrap();
+    let att2 = shared.lock().build.attention.get(&d2).cloned();
+    assert!(att2.as_ref().is_some_and(|a| a.kind == "effect-after-discard" && a.text.contains(t2.branch.as_deref().unwrap())), "receipt-less push attention: {att2:?}");
+}

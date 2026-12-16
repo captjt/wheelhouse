@@ -1031,6 +1031,10 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
         if e.state == EffectState::Confirmed && matches!(e.kind, EffectKind::PrCreate | EffectKind::Push) {
             let after_key = format!("after-finish:{}", e.effect.hex());
             if mark_effect_recorded(&mut t, &after_key) {
+                let payload = {
+                    let core = shared.lock();
+                    effects::payload_of(core.store.conn(), &e.payload).ok()
+                };
                 let (att_item, link_data) = match (&e.kind, &e.receipt) {
                     (EffectKind::PrCreate, Some(ProviderReceipt::Pr { number, url, .. })) => {
                         let msg = if t.state == "discarded" {
@@ -1039,6 +1043,21 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                             format!("PR #{number} opened after {} ended ({}): close it or start the Build again", t.docket, t.state)
                         };
                         (Attention { kind: "effect-after-discard".into(), text: msg }, json!({ "kind": "github-pr", "url": url, "key": format!("{}#{number}", t.repo) }))
+                    }
+                    (EffectKind::PrCreate, _) => {
+                        let (repo, branch) = match &payload {
+                            Some(Payload::PrCreate { repo, branch, .. }) => (repo.clone(), branch.clone()),
+                            _ => (if e.repo.is_empty() { t.repo.clone() } else { e.repo.clone() }, t.branch.clone().unwrap_or_else(|| "unknown".into())),
+                        };
+                        let msg = if t.state == "discarded" {
+                            format!("A PR opened for {repo} ({branch}, PR number unknown) after you discarded {}: close it or start the Build again", t.docket)
+                        } else {
+                            format!("A PR opened for {repo} ({branch}, PR number unknown) after {} ended ({}): close it or start the Build again", t.docket, t.state)
+                        };
+                        (
+                            Attention { kind: "effect-after-discard".into(), text: msg },
+                            json!({ "kind": "github-pr", "url": format!("https://github.com/{repo}/pulls"), "key": format!("{repo}@{branch} (PR number unknown)") }),
+                        )
                     }
                     (EffectKind::Push, Some(ProviderReceipt::Pushed { branch, sha })) => {
                         let msg = if t.state == "discarded" {
@@ -1049,6 +1068,21 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                         (
                             Attention { kind: "effect-after-discard".into(), text: msg },
                             json!({ "kind": "github-branch", "url": format!("https://github.com/{}/tree/{branch}", t.repo), "key": format!("{}@{branch}", t.repo) }),
+                        )
+                    }
+                    (EffectKind::Push, _) => {
+                        let (repo, branch, sha_note) = match &payload {
+                            Some(Payload::Push { repo, branch, new, .. }) => (repo.clone(), branch.clone(), short(new.as_str()).to_string()),
+                            _ => (if e.repo.is_empty() { t.repo.clone() } else { e.repo.clone() }, t.branch.clone().unwrap_or_else(|| "unknown".into()), "commit unknown".into()),
+                        };
+                        let msg = if t.state == "discarded" {
+                            format!("Branch {branch} pushed ({sha_note}) after you discarded {}: delete the branch or start the Build again", t.docket)
+                        } else {
+                            format!("Branch {branch} pushed ({sha_note}) after {} ended ({}): delete the branch or start the Build again", t.docket, t.state)
+                        };
+                        (
+                            Attention { kind: "effect-after-discard".into(), text: msg },
+                            json!({ "kind": "github-branch", "url": format!("https://github.com/{repo}/tree/{branch}"), "key": format!("{repo}@{branch}") }),
                         )
                     }
                     _ => return Ok(()),
