@@ -2304,6 +2304,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: Some("WH_GIT_BASE"),
     },
+    #[cfg(any(test, feature = "faults"))]
     Setting {
         key: "internal.test_publisher_gh",
         store: Store::Env("WH_TEST_PUBLISHER_GH"),
