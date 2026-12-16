@@ -427,8 +427,13 @@ fn is_git_auth_error(combined: &str) -> bool {
         || low.contains("401 unauthorized")
         || low.contains("not logged into")
         || low.contains("gh auth login")
-        || low.contains("repository not found")
-        || (low.contains("does not appear to be a git repository") && low.contains("correct access rights"))
+}
+
+/// Detect missing or inaccessible repository errors during deferred `ls-remote`
+/// so Build drops the retry marker instead of backing off forever (r5-1).
+fn is_repo_access_error(combined: &str) -> bool {
+    let low = combined.to_ascii_lowercase();
+    low.contains("repository not found") || (low.contains("does not appear to be a git repository") && low.contains("correct access rights"))
 }
 
 /// Return the path components under `<WH_STATE>/publisher/` up to `clone_dir` inclusive
@@ -779,7 +784,7 @@ pub async fn ls_remote_stateless_with(repo: &str, branch: &str, env: &GitEnv) ->
     })?;
     if out.code != Some(0) {
         let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
-        if is_git_auth_error(&combined) {
+        if is_git_auth_error(&combined) || is_repo_access_error(&combined) {
             return Err(ProviderError::Local(combined.trim().to_string()));
         }
         return Err(ProviderError::Transport(out.stderr.trim().to_string()));
@@ -1092,4 +1097,21 @@ pub async fn git_push_with(clone_dir: &Path, repo: &str, branch: &str, local_ref
     }
     // Anything else (connection reset, 5xx, hung up unexpectedly) may have landed -> E8.
     Err(PushError::Lost(combined.trim().to_string()))
+}
+
+#[cfg(test)]
+mod r5_tests {
+    /// r5-1: GitHub's "Repository not found" / missing-repo access error must NOT
+    /// trigger `is_git_auth_error` (which would make `git_push` defer as AuthExpired
+    /// instead of failing as Rejected per §25.5); only `ls-remote` checks
+    /// `is_repo_access_error`.
+    #[test]
+    fn r5_1_push_repo_not_found_is_not_auth_expired() {
+        let gh_stderr = "remote: Repository not found.\nfatal: repository 'https://github.com/acme/private.git/' not found";
+        assert!(!super::is_git_auth_error(gh_stderr), "git_push must not classify GitHub 404 as AuthExpired");
+        assert!(super::is_repo_access_error(gh_stderr), "ls-remote must classify GitHub 404 as repo access error");
+        let missing_local = "fatal: '/nonexistent/x.git' does not appear to be a git repository\nPlease make sure you have the correct access rights";
+        assert!(!super::is_git_auth_error(missing_local), "missing repo must not classify as AuthExpired");
+        assert!(super::is_repo_access_error(missing_local), "ls-remote must classify missing repo as repo access error");
+    }
 }
