@@ -1693,6 +1693,155 @@ async fn r1_8_retry_and_check_routes_are_reachable() {
     assert!(pr.checker_run.is_some(), "check route must submit a checker run");
 }
 
+/// r1-9 (§25.9): `ReviewRetryHandler` renders a fresh `v<n+1>` from the
+/// current admitted verified draft and head, never sending a refused payload
+/// unchanged.
+#[tokio::test]
+async fn r1_9_retry_handler_renders_fresh_payload_from_current_draft_and_head() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-9-fresh", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_checking(&h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("refused first draft", true));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+
+    let prev = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
+    // Simulate GitHub refusing v1.
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', detail = '422 line not in diff', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex()],
+            )
+            .unwrap();
+    }
+    // Checker admits a revised verified draft before retry runs.
+    h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("fixed second draft", true));
+
+    let e2 = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
+        new_id
+    };
+    let core = h.shared.lock();
+    let row = effects::get(core.store.conn(), e2).unwrap().unwrap();
+    let payload = effects::payload_of(core.store.conn(), &row.payload).unwrap();
+    match payload {
+        Payload::ReviewPost { review, marker, head, .. } => {
+            let body = review["body"].as_str().unwrap_or("");
+            assert!(body.contains("fixed second draft"), "retry must render current draft, not old refused payload: {body}");
+            assert!(!body.contains("refused first draft"), "old refused draft must not be re-sent: {body}");
+            assert!(marker.contains("v=2"), "marker must carry v=2: {marker}");
+            assert_eq!(head.as_str(), h.head1);
+        }
+        other => panic!("expected ReviewPost, got {other:?}"),
+    }
+}
+
+/// r1-9 / Nit 3: `ReviewRetryHandler` looks up `review_prs` case-insensitively
+/// so mixed-case repo slugs like `Acme/API#61` have their effect pointers updated.
+#[tokio::test]
+async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-9-case", json!({}));
+    let key = "Acme/API#61";
+    let mut pr = Pr::new("Acme/API", 61);
+    pr.state = "reviewing".into();
+    pr.phase = Some("awaiting".into());
+    pr.round = 1;
+    pr.engine = Some("v2".into());
+    pr.round_head = Some(h.head1.clone());
+    pr.head = Some(h.head1.clone());
+    let docket = crate::review::save(&mut h.shared.lock(), &mut pr).unwrap();
+
+    // Seed a checker run matching head1 with an admitted verified draft.
+    let chk_req = RunRequest {
+        v: SPEC_VERSION,
+        request_id: RequestId(cs::new_id()),
+        spec: RawRunSpec {
+            v: SPEC_VERSION,
+            target: RawTarget::Docket { docket: docket.clone() },
+            role: RoleSpec { kind: RoleKind::Checker, instance: Some("review:Acme/API#61/r1/check".into()), label: Some("checker".into()), round: Some(1) },
+            agent: RawAgent { app: "claude".into(), model: None, effort: None },
+            prompt: None,
+            workspace: WorkspaceSpec::Git { repo: "Acme/API".into(), base: None, head: GitOid::parse(&h.head1).unwrap(), mode: IsolationMode::Isolated, lineage: None },
+            placement: None,
+            resources: None,
+            priority: None,
+            title: None,
+        },
+        supersede: None,
+        requires: BTreeSet::new(),
+    };
+    let chk = dispatch::submit(&h.shared, &Submitter::Controller(ControllerKind::Review), chk_req, Origin::Review, PolicyInput::start())
+        .unwrap()
+        .run;
+    h.bind_run(chk, h.w_hub);
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("mixed-case draft", false));
+    {
+        let mut core = h.shared.lock();
+        pr.checker_run = Some(chk.hex());
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+
+    // Propose a lowercase-op_key review_post effect and mark it Failed.
+    let op_key = format!("review:acme/api#61:r1:post:{}:v1", h.head1);
+    let e1 = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let (id, _) = core
+            .commit(&[Who::Hub], |tx, s| {
+                effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: op_key.clone(),
+                        controller: "review",
+                        docket: docket.clone(),
+                        run: Some(chk),
+                        repo: "acme/api".into(),
+                        target: "acme/api#61".into(),
+                        payload: Payload::ReviewPost {
+                            repo: "acme/api".into(),
+                            pr: 61,
+                            head: GitOid::parse(&h.head1).unwrap(),
+                            marker: format!("round=1 head={} v=1", h.head1),
+                            review: json!({ "event": "COMMENT", "body": format!("old\n<!-- pr-review round=1 head={} v=1 -->", h.head1) }),
+                        },
+                        parent: None,
+                    },
+                    &at,
+                )
+            })
+            .unwrap();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'failed', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1", params![id.hex()])
+            .unwrap();
+        pr.review_effect = Some(id.hex());
+        crate::review::save(&mut core, &mut pr).unwrap();
+        id
+    };
+
+    let e2 = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        let (new_id, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at))).unwrap();
+        new_id
+    };
+    let updated = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    assert_eq!(updated.review_effect.as_deref(), Some(e2.hex().as_str()), "mixed-case review_prs row must be updated on retry");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

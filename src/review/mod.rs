@@ -204,7 +204,7 @@ pub fn config(shared: &Shared) -> Result<Arc<Config>> {
 
 /// One PR at a time: the loop and your actions take its lock.
 pub fn lock(shared: &Shared, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    shared.lock().review.locks.entry(key.to_string()).or_default().clone()
+    shared.lock().review.locks.entry(key.to_ascii_lowercase()).or_default().clone()
 }
 
 // ---- The PRs ----

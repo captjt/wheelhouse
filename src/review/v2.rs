@@ -88,6 +88,15 @@ fn put_input_blob(core: &mut Core, name: &str, purpose: &str, bytes: &[u8]) -> R
     Ok(InputRef { digest, bytes: bytes.len() as u64, name: name.to_string(), purpose: purpose.to_string() })
 }
 
+fn read_blob_bytes_conn(c: &rusqlite::Connection, digest: &str) -> Option<Vec<u8>> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [hex], |r| r.get::<_, Vec<u8>>(0)).optional().ok().flatten()
+}
+
+fn read_blob_text_conn(c: &rusqlite::Connection, digest: &str) -> Option<String> {
+    read_blob_bytes_conn(c, digest).and_then(|b| String::from_utf8(b).ok())
+}
+
 fn read_blob_bytes(core: &Core, digest: &str) -> Option<Vec<u8>> {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     core.store.blob(hex).ok().flatten()
@@ -1370,14 +1379,14 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
 
 // ---- Admitted verified draft lookup ----
 
-fn verified_draft(core: &Core, e: &Pr) -> Result<Option<(String, Value, Option<RunId>)>> {
+fn verified_draft_conn(c: &rusqlite::Connection, e: &Pr) -> Result<Option<(String, Value, Option<RunId>)>> {
     let Some(rid) = e.checker_run.as_deref().and_then(|s| RunId::parse(s).ok()) else {
         return Ok(None);
     };
     let Some(round_head) = e.round_head.as_deref() else {
         return Ok(None);
     };
-    let Some(run) = cs::run(core.store.conn(), rid)? else {
+    let Some(run) = cs::run(c, rid)? else {
         return Ok(None);
     };
     let Ok(spec) = run.spec() else {
@@ -1387,17 +1396,21 @@ fn verified_draft(core: &Core, e: &Pr) -> Result<Option<(String, Value, Option<R
         WorkspaceSpec::Git { ref head, .. } if head.as_str() == round_head => {}
         _ => return Ok(None),
     }
-    let Some(res) = results::latest_admitted(core.store.conn(), rid, "verified")? else {
+    let Some(res) = results::latest_admitted(c, rid, "verified")? else {
         return Ok(None);
     };
     let Some(dig) = find_file_digest(&res.files, "review.verified.json") else {
         return Ok(None);
     };
-    let Some(text) = read_blob_text(core, dig) else {
+    let Some(text) = read_blob_text_conn(c, dig) else {
         return Ok(None);
     };
     let draft: Value = serde_json::from_str(&text).with_context(|| format!("admitted review.verified.json ({dig}) isn't valid JSON"))?;
     Ok(Some((text, draft, Some(rid))))
+}
+
+fn verified_draft(core: &Core, e: &Pr) -> Result<Option<(String, Value, Option<RunId>)>> {
+    verified_draft_conn(core.store.conn(), e)
 }
 
 /// Summary of the checked review for `watch::status` on a v2 PR.
@@ -1448,7 +1461,7 @@ fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Optio
     Ok(best)
 }
 
-fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
+fn byline_names_for(e: &Pr, fallback_reviewer: &str) -> (String, Option<String>) {
     let names: Vec<String> = e
         .round_reviewer_list()
         .iter()
@@ -1461,7 +1474,7 @@ fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
             other => other.to_string(),
         })
         .collect();
-    let by = if names.is_empty() { agentcli::dispatched_program(cfg, "claude") } else { agentcli::byline(&names) };
+    let by = if names.is_empty() { fallback_reviewer.to_string() } else { agentcli::byline(&names) };
     let checked_by = e.checker_agent.as_deref().map(|a| match a {
         "claude" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
@@ -1470,6 +1483,10 @@ fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
         other => other.to_string(),
     });
     (by, checked_by)
+}
+
+fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
+    byline_names_for(e, &agentcli::dispatched_program(cfg, "claude"))
 }
 
 struct RenderedProposal {
@@ -1484,6 +1501,7 @@ struct RenderedProposal {
     preview: String,
     warning: Option<String>,
     invalidate_old: Option<EffectId>,
+    login: String,
 }
 
 /// Render the verified draft off the hub lock and build the `review_post` and
@@ -1568,6 +1586,7 @@ async fn prepare_proposals(shared: &Shared, cfg: &Config, e: &Pr, draft: &Value,
         preview,
         warning,
         invalidate_old,
+        login: me,
     })
 }
 
@@ -1654,6 +1673,9 @@ fn commit_proposals(
     })?;
     e.review_effect = Some(review_id.hex());
     e.reply_effects = reply_ids.iter().map(EffectId::hex).collect();
+    if !prep.login.is_empty() {
+        let _ = core.store.meta_set("review.gh_login", &prep.login);
+    }
     super::save(core, e)?;
     Ok((review_id, reply_ids))
 }
@@ -1929,10 +1951,15 @@ fn parse_review_op_key(op_key: &str) -> Option<(String, i64)> {
 }
 
 fn find_pr_key_for_effect(core: &Core, e: &EffectView) -> Option<(String, i64)> {
-    if let Some((k, r)) = parse_review_op_key(&e.op_key)
-        && super::get(core, &k).ok().flatten().is_some()
-    {
-        return Some((k, r));
+    if let Some((k, r)) = parse_review_op_key(&e.op_key) {
+        if super::get(core, &k).ok().flatten().is_some() {
+            return Some((k, r));
+        }
+        if let Ok(prs) = super::all(core)
+            && let Some(p) = prs.into_iter().find(|p| p.key().eq_ignore_ascii_case(&k))
+        {
+            return Some((p.key(), r));
+        }
     }
     let prs = super::all(core).ok()?;
     for p in prs {
@@ -2205,15 +2232,149 @@ fn keep_round_v2(core: &mut Core, e: &Pr, posted: Option<&str>) {
 
 // ---- RetryHandler for `"review"` (§25.4 E14, §25.9) ----
 
-/// Re-proposes `v<n+1>` of a `review_post` or `comment_reply` effect inside
-/// `retry_in`'s transaction (and re-proposes invalidated `comment_reply`
-/// children when retrying a `review_post`).
+/// Look up a `review_prs` row case-insensitively by `op_key`'s PR slug or by
+/// docket, returning `(stored_key, docket, Pr)`.
+fn lookup_pr_conn(c: &rusqlite::Connection, op_key: &str, docket: &str) -> Result<Option<(String, Option<String>, Pr)>> {
+    if let Some((pr_key, _)) = parse_review_op_key(op_key)
+        && let Some((actual_key, d, body)) = c
+            .query_row("SELECT key, docket, body FROM review_prs WHERE lower(key) = lower(?1)", [&pr_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
+            })
+            .optional()?
+        && let Ok(pr) = serde_json::from_str::<Pr>(&body)
+    {
+        return Ok(Some((actual_key, d, pr)));
+    }
+    if let Some((actual_key, d, body)) = c
+        .query_row("SELECT key, docket, body FROM review_prs WHERE docket = ?1", [docket], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
+        })
+        .optional()?
+        && let Ok(pr) = serde_json::from_str::<Pr>(&body)
+    {
+        return Ok(Some((actual_key, d, pr)));
+    }
+    Ok(None)
+}
+
+/// Re-proposes a fresh `v<n+1>` of a `review_post` or `comment_reply` effect
+/// inside `retry_in`'s transaction (§25.4 E14, §25.9): renders fresh from the
+/// current admitted verified draft and head rather than re-sending an unchanged
+/// refused payload.
 pub struct ReviewRetryHandler;
 
 impl RetryHandler for ReviewRetryHandler {
     fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId> {
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
-        let new_payload = effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?;
+        let pr_row = lookup_pr_conn(tx.conn(), &old.op_key, &old.docket)?;
+
+        if old.kind == EffectKind::ReviewPost {
+            let (actual_key, docket, mut pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for review effect {}", old.effect.short()))?;
+            if pr.state != "reviewing" {
+                bail!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short());
+            }
+            let head = pr.round_head.clone().ok_or_else(|| anyhow!("{} has no round head", pr.short()))?;
+            let head_oid = GitOid::parse(&head).map_err(|err| anyhow!("invalid round head {head:?}: {err}"))?;
+            let (_, draft, checker_run) =
+                verified_draft_conn(tx.conn(), &pr)?.ok_or_else(|| anyhow!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))?;
+            let risk = post::check(&draft, false).map_err(|m| anyhow!("{m}"))?;
+            let diff = context_inputs(&pr)
+                .into_iter()
+                .find(|i| i.name == "pr.diff")
+                .and_then(|i| read_blob_text_conn(tx.conn(), i.digest.as_str()))
+                .unwrap_or_default();
+            let lines = post::right_lines(&diff);
+            let me: String = tx.conn().query_row("SELECT v FROM meta WHERE k = 'review.gh_login'", [], |r| r.get(0)).optional()?.unwrap_or_default();
+            let (by, checked_by) = byline_names_for(&pr, "Claude Code");
+
+            let repo_lower = pr.repo.to_ascii_lowercase();
+            let base = review_post_base(&repo_lower, pr.pr, pr.round, &head);
+            let (ver, fresh_op_key) = match effects::parse_op_key(next_op_key) {
+                Some((nb, nv)) if nb == base => {
+                    let latest = latest_version_for_base(tx.conn(), &base)?.map_or(0, |(v, _)| v);
+                    let v = nv.max(latest + 1);
+                    (v, format!("{base}:v{v}"))
+                }
+                _ => {
+                    let v = latest_version_for_base(tx.conn(), &base)?.map_or(1, |(v, _)| v + 1);
+                    (v, format!("{base}:v{v}"))
+                }
+            };
+            let marker = format!("round={} head={} v={ver}", pr.round, head);
+            let byline = Byline { by: &by, checked_by: checked_by.as_deref(), marker: Some(&marker), me: &me };
+            let rendered = post::render(&draft, &byline, &head, &lines, risk.as_deref());
+            let new_payload = Payload::ReviewPost { repo: repo_lower.clone(), pr: pr.pr as u64, head: head_oid, marker, review: rendered.payload };
+            let new_id = effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: fresh_op_key,
+                    controller: "review",
+                    docket: old.docket.clone(),
+                    run: checker_run.or(old.run),
+                    repo: repo_lower.clone(),
+                    target: format!("{repo_lower}#{}", pr.pr),
+                    payload: new_payload,
+                    parent: None,
+                },
+                at,
+            )?;
+
+            // Propose fresh comment_reply children from the newly rendered draft.
+            let mut new_reply_ids = Vec::with_capacity(rendered.replies.len());
+            for (id_val, body) in &rendered.replies {
+                let Some(reply_to) = id_val.as_u64().or_else(|| id_val.as_str().and_then(|x| x.parse().ok())) else {
+                    continue;
+                };
+                let rbase = reply_base(&repo_lower, pr.pr, pr.round, reply_to);
+                let latest = latest_version_for_base(tx.conn(), &rbase)?.map_or(0, |(v, _)| v);
+                let rver = (latest + 1).max(ver);
+                let rop_key = format!("{rbase}:v{rver}");
+                let rbody = format!("{body}\n\n{}", effect_marker(&rop_key));
+                let rpayload = Payload::CommentReply { repo: repo_lower.clone(), pr: pr.pr as u64, reply_to, body: rbody };
+                let cid = effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key: rop_key,
+                        controller: "review",
+                        docket: old.docket.clone(),
+                        run: checker_run.or(old.run),
+                        repo: repo_lower.clone(),
+                        target: format!("{repo_lower}#{}", pr.pr),
+                        payload: rpayload,
+                        parent: Some(new_id),
+                    },
+                    at,
+                )?;
+                new_reply_ids.push(cid.hex());
+            }
+
+            pr.review_effect = Some(new_id.hex());
+            pr.reply_effects = new_reply_ids;
+            let updated = serde_json::to_string(&pr)?;
+            tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
+            return Ok(new_id);
+        }
+
+        // CommentReply: render fresh from the current draft if present, else bump version.
+        let new_payload = match (&old_payload, &pr_row) {
+            (Payload::CommentReply { repo, pr: pr_num, reply_to, .. }, Some((_, _, pr))) => {
+                let fresh_body = verified_draft_conn(tx.conn(), pr).ok().flatten().and_then(|(_, draft, _)| {
+                    let replies = draft.get("replies")?.as_array()?;
+                    replies.iter().find_map(|item| {
+                        let id = item.get("comment_id").or_else(|| item.get("id"))?;
+                        let n = id.as_u64().or_else(|| id.as_str().and_then(|x| x.parse().ok()))?;
+                        (n == *reply_to).then(|| item.get("body").and_then(Value::as_str).map(str::to_string)).flatten()
+                    })
+                });
+                match fresh_body {
+                    Some(body) => Payload::CommentReply { repo: repo.clone(), pr: *pr_num, reply_to: *reply_to, body: format!("{body}\n\n{}", effect_marker(next_op_key)) },
+                    None => effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?,
+                }
+            }
+            _ => effects::bump_payload_version(&old.op_key, next_op_key, &old_payload)?,
+        };
         let new_id = effects::propose_at(
             tx,
             s,
@@ -2229,56 +2390,15 @@ impl RetryHandler for ReviewRetryHandler {
             },
             at,
         )?;
-        let mut new_reply_ids = Vec::new();
-        if old.kind == EffectKind::ReviewPost {
-            // Re-propose any child replies that were invalidated with parent_failed.
-            let children = effects::list_where(tx.conn(), "WHERE parent = ?1 ORDER BY created_at, effect_id", &[&old.effect.hex()])?;
-            for child in children {
-                if child.kind != EffectKind::CommentReply {
-                    continue;
-                }
-                let Some(next_child_key) = effects::next_op_key(&child.op_key) else { continue };
-                let cpayload = effects::payload_of(tx.conn(), &child.payload)?;
-                let bumped = effects::bump_payload_version(&child.op_key, &next_child_key, &cpayload)?;
-                let cid = effects::propose_at(
-                    tx,
-                    s,
-                    &Proposal {
-                        op_key: next_child_key,
-                        controller: "review",
-                        docket: child.docket.clone(),
-                        run: child.run_id,
-                        repo: child.repo.clone(),
-                        target: child.target.clone(),
-                        payload: bumped,
-                        parent: Some(new_id),
-                    },
-                    at,
-                )?;
-                new_reply_ids.push(cid.hex());
-            }
-        }
-        // Keep `review_prs` JSON's effect pointers in sync.
-        if let Some((pr_key, _)) = parse_review_op_key(&old.op_key)
-            && let Some((docket, body)) =
-                tx.conn().query_row("SELECT docket, body FROM review_prs WHERE key = ?1", [&pr_key], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))).optional()?
-            && let Ok(mut pr) = serde_json::from_str::<Pr>(&body)
-        {
-            if old.kind == EffectKind::ReviewPost {
-                pr.review_effect = Some(new_id.hex());
-                if !new_reply_ids.is_empty() {
-                    pr.reply_effects = new_reply_ids;
-                }
-            } else if old.kind == EffectKind::CommentReply {
-                let old_hex = old.effect.hex();
-                if let Some(slot) = pr.reply_effects.iter_mut().find(|x| **x == old_hex) {
-                    *slot = new_id.hex();
-                } else {
-                    pr.reply_effects.push(new_id.hex());
-                }
+        if let Some((actual_key, docket, mut pr)) = pr_row {
+            let old_hex = old.effect.hex();
+            if let Some(slot) = pr.reply_effects.iter_mut().find(|x| **x == old_hex) {
+                *slot = new_id.hex();
+            } else {
+                pr.reply_effects.push(new_id.hex());
             }
             let updated = serde_json::to_string(&pr)?;
-            tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![pr_key, updated, docket])?;
+            tx.conn().execute("UPDATE review_prs SET body = ?2, docket = COALESCE(?3, docket) WHERE key = ?1", params![actual_key, updated, docket])?;
         }
         Ok(new_id)
     }
