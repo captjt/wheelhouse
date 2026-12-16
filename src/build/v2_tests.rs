@@ -1382,3 +1382,36 @@ fn build_sources_pass_25_2_grep_rule() {
         }
     }
 }
+
+// ===================== Round 2 review regression tests =====================
+
+/// r1-1 (P5): an embedded worker enrolled before projects was added keeps its
+/// old grant unless `enroll_embedded` upgrades missing `projects` to `["*"]`,
+/// while preserving an explicit custom `projects` list.
+#[test]
+fn r1_1_existing_embedded_grant_upgraded_with_projects() {
+    let (shared, _dir) = test_hub("r1-1");
+    let core = shared.lock();
+    let c = core.store.conn();
+    let wid = WorkerId(cs::new_id());
+    let old = json!({ "revision": 1, "roles": ["agent", "reviewer", "checker", "builder", "helper"], "max_slots": u32::MAX, "trust": "owner" });
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'embedded', 'hub', 'k', 1, 'active', ?2, 'x', 'x')",
+        params![wid.hex(), old.to_string()],
+    )
+    .unwrap();
+    c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('exec.embedded_worker', ?1)", [wid.hex()]).unwrap();
+
+    cs::enroll_embedded(c, wid, "hub", "k2", "y").unwrap();
+    let g_str: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [wid.hex()], |r| r.get(0)).unwrap();
+    let grant: Grant = serde_json::from_str(&g_str).unwrap();
+    assert!(grant.projects.contains("*"), "upgraded embedded grant must include projects: [\"*\"], got {g_str}");
+
+    // An explicit custom projects grant must not be overwritten on re-enroll.
+    let custom = json!({ "revision": 2, "projects": ["acme/*"], "roles": ["builder"], "max_slots": 4, "trust": "owner" });
+    c.execute("UPDATE exec_workers SET grant_json = ?2 WHERE worker_id = ?1", params![wid.hex(), custom.to_string()]).unwrap();
+    cs::enroll_embedded(c, wid, "hub", "k3", "z").unwrap();
+    let g_after: String = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [wid.hex()], |r| r.get(0)).unwrap();
+    let grant_after: Grant = serde_json::from_str(&g_after).unwrap();
+    assert_eq!(grant_after.projects, ["acme/*".to_string()].into_iter().collect());
+}

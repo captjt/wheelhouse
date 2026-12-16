@@ -1118,7 +1118,16 @@ pub fn enroll_embedded(c: &Connection, worker: WorkerId, label: &str, key: &str,
     c.execute(
         "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
          VALUES (?1, 'embedded', ?2, ?3, 1, 'active', ?4, ?5, ?5)
-         ON CONFLICT (worker_id) DO UPDATE SET label = ?2, key = ?3, updated_at = ?5",
+         ON CONFLICT (worker_id) DO UPDATE SET
+             label = ?2,
+             key = ?3,
+             grant_json = CASE
+                 WHEN json_type(exec_workers.grant_json, '$.projects') IS NULL
+                   OR json_type(exec_workers.grant_json, '$.projects') = 'null'
+                 THEN json_set(exec_workers.grant_json, '$.projects', json('[\"*\"]'))
+                 ELSE exec_workers.grant_json
+             END,
+             updated_at = ?5",
         params![worker.hex(), label, key, grant.to_string(), at],
     )?;
     c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_EMBEDDED, worker.hex()])?;
