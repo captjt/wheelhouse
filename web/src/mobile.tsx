@@ -543,6 +543,7 @@ export function MoreSheet({
           break;
         case "traffic":
           out.push({ path: v.path, label: v.label, icon: <IconTraffic size={18} /> });
+          out.push({ path: "/effects", label: "Effects", icon: <IconPR size={18} /> });
           break;
         case "memory":
           out.push({ path: v.path, label: v.label, icon: <IconMemory size={18} /> });

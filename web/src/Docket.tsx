@@ -97,6 +97,8 @@ import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLive
 import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
+import { DocketEffectsPanel } from "./EffectViews";
+import { DocketLineagesPanel } from "./LineageViews";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
 import {
@@ -1191,7 +1193,9 @@ export function DocketScreen({
                 ))}
               <ReviewPanel d={d} />
               <BuildPanel d={d} />
+              <DocketLineagesPanel d={d} />
               <RunsPanel d={d} />
+              <DocketEffectsPanel d={d} />
               <SubagentsSection d={d} />
 
               {(() => {

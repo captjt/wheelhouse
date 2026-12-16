@@ -14,6 +14,10 @@ import { RecapView } from "./Recap";
 import { MemoryView } from "./Memory";
 import { TrafficView } from "./Traffic";
 import { BuildsView } from "./Builds";
+import { EffectsView } from "./EffectViews";
+import { useBook } from "./book";
+import { runBook } from "./book";
+import { effectNeedsAttention } from "./effects";
 import { HubProvider, LiveProvider, go, useChanges, useClock, useHub, useRoute, useTheme, type Theme } from "./live";
 import { NewDocket, Palette, StartAgent } from "./Palette";
 import { PaneProvider } from "./Pane";
@@ -115,6 +119,7 @@ function RouteView({ route }: { route: string[] }) {
   if (page === "memory") return <MemoryView route={route} />;
   if (page === "traffic") return <TrafficView />;
   if (page === "builds") return <BuildsView />;
+  if (page === "effects") return <EffectsView initialId={route[1]} />;
   if (page === "team") return <TeamView />;
   if (page === "settings") return <SettingsView section={route[1]} target={route[2]} />;
   if (page === "share") return <ShareView staged={route[1]} />;
@@ -162,6 +167,7 @@ function FlavorBadge({ flavor }: { flavor: Flavor }) {
 
 function App() {
   const hub = useHub();
+  useBook();
   // Ages ("4m") move on: the app renders again on the clock (what skips renders reads it itself).
   const clock = useClock();
   const route = useRoute();
@@ -188,6 +194,8 @@ function App() {
   const buildAlerts = (hub.state?.build?.tasks ?? []).filter((t) => t.attention).length;
   const buildCount = (hub.state?.build?.tasks ?? []).filter((t) => t.state === "queued" || t.state === "active").length;
   const reviewCount = (hub.state?.review?.prs ?? []).filter((p) => p.state === "queued" || p.state === "reviewing").length;
+  const effectsList = runBook.effects() ?? [];
+  const effectAlerts = effectsList.filter(effectNeedsAttention).length || (hub.state?.attention ?? []).filter((a) => a.kind === "effect").length;
   const flavor = hub.state?.flavor ?? null;
   const name = flavor ? `Wheelhouse ${flavor.name === "dev" ? "Dev" : flavor.name}` : "Wheelhouse";
   const hasTeamRef = useRef(false);
@@ -227,7 +235,7 @@ function App() {
   useEffect(() => {
     if (page === "d") return;
     const path = effectiveRoute.length ? `/${effectiveRoute.map(encodeURIComponent).join("/")}` : landingPath;
-    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", recap: "Recap", memory: "Memory", agents: "Agents", traffic: "Traffic", team: "Team", settings: "Settings" };
+    const titles: Record<string, string> = { share: "Share", inbox: "Inbox", reviews: "Reviews", builds: "Builds", effects: "Effects", recap: "Recap", memory: "Memory", agents: "Agents", traffic: "Traffic", team: "Team", settings: "Settings" };
     const views: Record<string, string> = { active: "Active", all: "All dockets", done: "Done" };
     const title =
       page === "session"
@@ -455,6 +463,11 @@ function App() {
         </div>
         <nav className="nav">
           {orderedNavIds.filter((id) => !hiddenNavSet.has(id)).map((id) => renderPrimaryNav(id))}
+          <a className={`nav-item${here === "effects" || here.startsWith("effects/") ? " on" : ""}`} href="#/effects">
+            <IconPR size={15} />
+            <span className="nav-label">Effects</span>
+            {effectAlerts > 0 && <span className="nav-count alert">{effectAlerts}</span>}
+          </a>
         </nav>
         {pinnedViews.length > 0 && (
           <>

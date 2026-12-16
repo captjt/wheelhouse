@@ -819,4 +819,209 @@
     min-height: 44px;
     align-items: center;
   }
+  .effects-filter button,
+  .run-effect-pill,
+  .effect-parent-btn,
+  .lineage-err-actions .btn {
+    min-height: 44px;
+  }
+}
+
+/* ---- M4: Effects, Lineages, Run results & rounds (EffectViews.tsx, LineageViews.tsx, RunViews.tsx) ---- */
+
+.effects-view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.effects-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.effects-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.effects-title-row h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.effects-lead {
+  margin: 0;
+}
+.effects-filter {
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+.effect-docket-tag {
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.effect-target {
+  color: var(--text-2);
+  font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.effect-guidance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  margin: 10px 0 12px;
+  font-size: 13px;
+}
+.effect-guidance-warn {
+  background: color-mix(in srgb, var(--blocked) 10%, var(--elev));
+  border-color: color-mix(in srgb, var(--blocked) 35%, var(--line));
+}
+.effect-guidance-error {
+  background: color-mix(in srgb, var(--error) 10%, var(--elev));
+  border-color: color-mix(in srgb, var(--error) 35%, var(--line));
+}
+.effect-guidance-info {
+  background: color-mix(in srgb, var(--accent) 8%, var(--elev));
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.effect-guidance-next {
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.effect-lookups,
+.run-results,
+.lineage-excluded {
+  margin-top: 14px;
+}
+.effect-lookup-list,
+.run-result-list,
+.run-result-files,
+.lineage-excluded-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+.effect-lookup-row,
+.lineage-excluded-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--elev);
+  font-size: 12.5px;
+}
+.effect-lookup-row + .effect-lookup-row,
+.lineage-excluded-row + .lineage-excluded-row,
+.run-result-card + .run-result-card {
+  margin-top: 6px;
+}
+.lineage-excluded-row.warn {
+  border-color: color-mix(in srgb, var(--blocked) 45%, var(--line));
+}
+.effect-lookup-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.effect-pr-fields {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .effect-pr-fields {
+    grid-template-columns: 1fr;
+  }
+}
+.lineage-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lineage-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lineage-state-warn {
+  border-color: color-mix(in srgb, var(--blocked) 45%, var(--line));
+}
+.lineage-loss {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0;
+}
+.lineage-loss-check {
+  margin-top: 4px;
+}
+.lineage-err-actions {
+  margin-top: 8px;
+}
+.run-group + .run-group {
+  margin-top: 10px;
+}
+.run-round-head {
+  font-weight: 600;
+  margin: 0 0 5px 2px;
+}
+.run-role-tag {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.run-res-chip {
+  font-size: 11px;
+}
+.run-row-effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.run-effect-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--main);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.run-effect-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.run-result-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  padding: 8px 10px;
+}
+.run-result-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+.run-result-file + .run-result-file {
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
 }
