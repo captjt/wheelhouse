@@ -56,9 +56,23 @@ pub(super) fn slug(s: &str, max: usize) -> String {
 
 // ---- Start ----
 
+/// Refuse starting a new Build on a hub that is linked to another control plane
+/// (`execution.control` set) or when settings cannot be read (§25.1, `role::intake`).
+pub fn refuse_if_not_intake(shared: &Shared) -> Result<()> {
+    let core = shared.lock();
+    if crate::control::role::intake(&core) {
+        return Ok(());
+    }
+    let msg = crate::control::role::control_url()
+        .map(|url| format!("Build takes new work on the Studio ({})", crate::control::role::studio_name(&core, &url)))
+        .unwrap_or_else(|| "Build takes new work on the Studio".into());
+    bail!("{msg}");
+}
+
 /// Start a Build: from a docket with an intent (`D-12`), a GitHub issue
 /// (`owner/name#45` or its URL), or a Linear issue (`ENG-142`).
 pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Result<Value> {
+    refuse_if_not_intake(shared)?;
     let cfg = super::config(shared)?;
     let spec = spec.trim();
     let pick_repo = |want: Option<&str>| -> Result<String> {

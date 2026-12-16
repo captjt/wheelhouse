@@ -1957,3 +1957,55 @@ async fn r1_7_publisher_env_overrides_require_faults_feature() {
     assert!(!pub_mod.contains("is_test_hub"), "publisher/mod.rs must gate WH_GH on cfg!(feature = \"faults\"), not is_test_hub()");
     assert!(!pub_push.contains("is_test_hub"), "publisher/push.rs must gate WH_GIT_BASE on faults/test, not is_test_hub()");
 }
+
+/// r1-8: `wh build start` (both `POST /api/build/start` and `steps::start_from`)
+/// is refused on a linked hub (`execution.control` set) with
+/// "Build takes new work on the Studio".
+#[tokio::test]
+async fn r1_8_build_start_refused_on_linked_hub() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (shared, dir) = test_hub("r1-8");
+    let repo = TestRepo::new("r1-8");
+    let cfg_path = dir.0.join("build.lua");
+    std::fs::write(&cfg_path, format!("return {{ repos = {{ ['acme/api'] = {{ checkout = {:?} }} }} }}\n", repo.clone.display().to_string())).unwrap();
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+
+    let prev_settings = std::env::var_os("WH_SETTINGS");
+    let prev_build_cfg = std::env::var_os("WH_BUILD_CONFIG");
+    unsafe {
+        std::env::set_var("WH_SETTINGS", &settings_path);
+        std::env::set_var("WH_BUILD_CONFIG", &cfg_path);
+    }
+
+    let d = open_build_docket(&shared, "Build R1-8");
+    let err = super::steps::start_from(&shared, &d, Some("acme/api")).await.err();
+
+    let app = crate::server::router(shared.clone());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/build/start")
+        .header("host", "127.0.0.1")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(json!({ "from": d, "repo": "acme/api" }).to_string()))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let body_str = String::from_utf8_lossy(&body).to_string();
+
+    match prev_settings {
+        Some(v) => unsafe { std::env::set_var("WH_SETTINGS", v) },
+        None => unsafe { std::env::remove_var("WH_SETTINGS") },
+    }
+    match prev_build_cfg {
+        Some(v) => unsafe { std::env::set_var("WH_BUILD_CONFIG", v) },
+        None => unsafe { std::env::remove_var("WH_BUILD_CONFIG") },
+    }
+
+    let err = err.expect("start_from on a linked hub must be refused");
+    assert!(format!("{err:#}").contains("Build takes new work on the Studio"), "unexpected start_from error: {err:#}");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "POST /api/build/start must return 409 on a linked hub, got {status}: {body_str}");
+    assert!(body_str.contains("Build takes new work on the Studio"), "unexpected route body: {body_str}");
+}
