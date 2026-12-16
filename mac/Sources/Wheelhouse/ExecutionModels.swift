@@ -502,7 +502,9 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
 
     /// Why an attempt is where it is, as `wh run show` says it: `create unknown (was starting)`.
     var whyWords: String? {
-        guard let reason, !reason.isEmpty else { return nil }
+        guard let reason, !reason.isEmpty, reason != "other" else {
+            return priorPhase.map { "(was \(words($0.rawValue)))" }
+        }
         let base = words(reason)
         if let prior = priorPhase {
             return "\(base) (was \(words(prior.rawValue)))"
@@ -528,7 +530,7 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
     /// How an attempt ended: `canceled: canceled by owner, exit 0`, or `completed`.
     var endWords: String? {
         guard let end else { return nil }
-        let why = words(end.reason).trimmingCharacters(in: .whitespacesAndNewlines)
+        let why = end.reason == "other" ? "" : words(end.reason).trimmingCharacters(in: .whitespacesAndNewlines)
         let whyPart = why.isEmpty ? "" : ": \(why)"
         let exitPart = end.exit.map { ", exit \($0)" } ?? ""
         return "\(words(end.outcome.rawValue))\(whyPart)\(exitPart)"
