@@ -1513,7 +1513,7 @@ async fn r1_b2_repreview_after_draft_change_posts_both_review_and_reply() {
     let writes = h.writes();
     assert_eq!(writes.iter().filter(|w| w["kind"] == "review").count(), 1, "expected 1 review write: {writes:?}");
     assert_eq!(writes.iter().filter(|w| w["kind"] == "reply").count(), 1, "expected 1 reply write: {writes:?}");
-    assert!(h.shared.lock().review.attention.get(key).is_none(), "superseded v1 reply must not leave an error attention after v2 posts");
+    assert!(!h.shared.lock().review.attention.contains_key(key), "superseded v1 reply must not leave an error attention after v2 posts");
 }
 
 /// r1-B2: a current reply ending `Invalidated` notifies the owner (not only `Failed`).
@@ -1781,9 +1781,7 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
         supersede: None,
         requires: BTreeSet::new(),
     };
-    let chk = dispatch::submit(&h.shared, &Submitter::Controller(ControllerKind::Review), chk_req, Origin::Review, PolicyInput::start())
-        .unwrap()
-        .run;
+    let chk = dispatch::submit(&h.shared, &Submitter::Controller(ControllerKind::Review), chk_req, Origin::Review, PolicyInput::start()).unwrap().run;
     h.bind_run(chk, h.w_hub);
     h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json("mixed-case draft", false));
     {
@@ -1822,10 +1820,7 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
                 )
             })
             .unwrap();
-        core.store
-            .conn()
-            .execute("UPDATE exec_effects SET state = 'failed', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1", params![id.hex()])
-            .unwrap();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'failed', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1", params![id.hex()]).unwrap();
         pr.review_effect = Some(id.hex());
         crate::review::save(&mut core, &mut pr).unwrap();
         id
@@ -1859,10 +1854,7 @@ async fn r1_n1_invalidate_open_effects_refuses_sending_effect() {
     let eff = EffectId::parse(prev["effect"].as_str().unwrap()).unwrap();
     {
         let core = h.shared.lock();
-        core.store
-            .conn()
-            .execute("UPDATE exec_effects SET state = 'sending', revision = revision + 1 WHERE effect_id = ?1", params![eff.hex()])
-            .unwrap();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'sending', revision = revision + 1 WHERE effect_id = ?1", params![eff.hex()]).unwrap();
     }
     let res = {
         let mut core = h.shared.lock();

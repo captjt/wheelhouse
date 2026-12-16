@@ -755,12 +755,7 @@ pub async fn retry_action(shared: &Shared, key: &str, reviewer: Option<&str>) ->
     }
     let name = match target {
         Some(n) => n.to_string(),
-        None => e
-            .round_reviewer_list()
-            .into_iter()
-            .find(|r| r.missing_draft)
-            .map(|r| r.name)
-            .ok_or_else(|| anyhow!("name the reviewer to retry for {key}"))?,
+        None => e.round_reviewer_list().into_iter().find(|r| r.missing_draft).map(|r| r.name).ok_or_else(|| anyhow!("name the reviewer to retry for {key}"))?,
     };
     let run_id = retry_reviewer(shared, key, &name).await?;
     Ok(json!({ "ok": true, "reviewer": name, "run": run_id.hex() }))
@@ -2255,9 +2250,7 @@ fn lookup_pr_conn(c: &rusqlite::Connection, op_key: &str, docket: &str) -> Resul
         return Ok(Some((actual_key, d, pr)));
     }
     if let Some((actual_key, d, body)) = c
-        .query_row("SELECT key, docket, body FROM review_prs WHERE docket = ?1", [docket], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
-        })
+        .query_row("SELECT key, docket, body FROM review_prs WHERE docket = ?1", [docket], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))
         .optional()?
         && let Ok(pr) = serde_json::from_str::<Pr>(&body)
     {
@@ -2284,14 +2277,10 @@ impl RetryHandler for ReviewRetryHandler {
             }
             let head = pr.round_head.clone().ok_or_else(|| anyhow!("{} has no round head", pr.short()))?;
             let head_oid = GitOid::parse(&head).map_err(|err| anyhow!("invalid round head {head:?}: {err}"))?;
-            let (_, draft, checker_run) =
-                verified_draft_conn(tx.conn(), &pr)?.ok_or_else(|| anyhow!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))?;
+            let (_, draft, checker_run) = verified_draft_conn(tx.conn(), &pr)?
+                .ok_or_else(|| anyhow!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))?;
             let risk = post::check(&draft, false).map_err(|m| anyhow!("{m}"))?;
-            let diff = context_inputs(&pr)
-                .into_iter()
-                .find(|i| i.name == "pr.diff")
-                .and_then(|i| read_blob_text_conn(tx.conn(), i.digest.as_str()))
-                .unwrap_or_default();
+            let diff = context_inputs(&pr).into_iter().find(|i| i.name == "pr.diff").and_then(|i| read_blob_text_conn(tx.conn(), i.digest.as_str())).unwrap_or_default();
             let lines = post::right_lines(&diff);
             let me: String = tx.conn().query_row("SELECT v FROM meta WHERE k = 'review.gh_login'", [], |r| r.get(0)).optional()?.unwrap_or_default();
             let (by, checked_by) = byline_names_for(&pr, "Claude Code");

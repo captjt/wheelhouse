@@ -1714,8 +1714,8 @@ fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: boo
         }
         "retry" => {
             let (key, reviewer) = match args {
-                [one] => (pr_key(&[one.clone()])?, None),
-                [one, two] if review::pr::parse_key(one).is_some() => (pr_key(&[one.clone()])?, Some(two.clone())),
+                [one] => (pr_key(std::slice::from_ref(one))?, None),
+                [one, two] if review::pr::parse_key(one).is_some() => (pr_key(std::slice::from_ref(one))?, Some(two.clone())),
                 [repo, n] => (pr_key(&[repo.clone(), n.clone()])?, None),
                 [repo, n, rev] => (pr_key(&[repo.clone(), n.clone()])?, Some(rev.clone())),
                 _ => bail!("give the PR as OWNER/NAME N [REVIEWER], such as: acme/api 12 codex"),
