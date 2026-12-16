@@ -1476,7 +1476,7 @@ export class RunBook {
       let dirty = false;
       for (let page = 0; page < 20; page++) {
         const qs = new URLSearchParams(baseQs);
-        if (cursor) qs.set("cursor", cursor);
+        if (cursor) qs.set("after", cursor);
         const g = await this.f(`/api/v1/effects?${qs.toString()}`);
         if (g.status === 404) return;
         if (g.status !== 200) throw new Error(errorOf(g).message);

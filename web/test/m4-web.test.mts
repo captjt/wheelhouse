@@ -530,21 +530,22 @@ test("RunBook feed remove tombstone blocks late putEffect and putLineage resurre
   assert.equal(book.effect(eff.effect)?.revision, 4);
 });
 
-test("RunBook.readEffects follows next cursor pagination", async () => {
+test("RunBook.readEffects follows next pagination using after= (matching control/effects.rs)", async () => {
   const seenUrls: string[] = [];
   const e1 = sampleEffect({ effect: "eff-p1", created_at: "2026-12-13T12:00:00.000Z" });
   const e2 = sampleEffect({ effect: "eff-p2", created_at: "2026-12-13T11:00:00.000Z" });
   const book = new RunBook(async (url) => {
     seenUrls.push(url);
-    if (!url.includes("cursor=")) {
-      return { status: 200, etag: null, body: { effects: [e1], next: "tok-2" } };
+    if (!url.includes("after=eff-p1")) {
+      return { status: 200, etag: null, body: { effects: [e1], next: "eff-p1" } };
     }
     return { status: 200, etag: null, body: { effects: [e2], next: null } };
   });
 
   const got = await book.readEffects({ docket: "D-40" });
   assert.equal(seenUrls.length, 2, "readEffects should request both pages");
-  assert.ok(seenUrls[1].includes("cursor=tok-2"));
+  assert.ok(seenUrls[1].includes("after=eff-p1"), `expected after=eff-p1, got ${seenUrls[1]}`);
+  assert.equal(seenUrls[1].includes("cursor="), false, "must not send cursor= instead of after=");
   assert.equal(got.effects.length, 2);
   assert.equal(book.effect("eff-p1")?.effect, "eff-p1");
   assert.equal(book.effect("eff-p2")?.effect, "eff-p2");

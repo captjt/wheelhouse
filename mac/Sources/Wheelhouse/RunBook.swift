@@ -891,7 +891,7 @@ final class RunBook {
         var changed = false
         for _ in 0 ..< 20 {
             var path = basePath
-            if let cursorToken { path += "&cursor=\(Self.queryEncode(cursorToken))" }
+            if let cursorToken { path += "&after=\(Self.queryEncode(cursorToken))" }
             guard let res = try? await transport.get(path, longPoll: false),
                   gen == generation,
                   (200 ..< 300).contains(res.status),

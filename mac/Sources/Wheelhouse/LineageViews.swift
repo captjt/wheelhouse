@@ -247,7 +247,7 @@ struct LineageMoveSheet: View {
                                         Task { await loadPreview(keepNotice: false) }
                                     }
                                     .controlSize(.small)
-                                    if err.code == "checkpoint_incomplete" && current.canRestoreFromBranch, let onSwitchToRestore {
+                                    if LineageMoveState.offersRestoreFromBranch(for: current, previewErrorCode: err.code, previewErrorMessage: err.message), let onSwitchToRestore {
                                         Button("Restore from branch…") {
                                             onSwitchToRestore(current)
                                         }

@@ -294,14 +294,15 @@ enum Snapshot {
         Shot(name: "docket-m4", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", optIn: true) { _ in
             docketTab("docket")
         },
-        Shot(name: "docket-m4-review", place: .all, select: "D-42", optIn: true) { _ in
+        Shot(name: "docket-m4-review", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_REVIEW_DOCKET"] ?? "D-42", optIn: true) { _ in
             docketTab("docket")
         },
-        Shot(name: "lineage-move", place: .all, select: "D-40", target: .sheet, optIn: true) { _ in
+        Shot(name: "lineage-move", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", target: .sheet, optIn: true) { _ in
             docketTab("docket")
             Task {
                 try? await Task.sleep(for: .milliseconds(700))
-                NotificationCenter.default.post(name: .snapshotLineageMove, object: "build:D-40")
+                let docket = ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40"
+                NotificationCenter.default.post(name: .snapshotLineageMove, object: "build:\(docket)")
             }
         },
         Shot(name: "settings-pools", place: .inbox, target: .settings, tab: "pools", optIn: true),

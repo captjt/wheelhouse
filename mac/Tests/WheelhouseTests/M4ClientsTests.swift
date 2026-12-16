@@ -664,16 +664,17 @@ private func sampleLineageDict(
     let e1 = sampleEffectDict(effect: "eff-p1", revision: 1)
     let e2 = sampleEffectDict(effect: "eff-p2", revision: 1)
     let transport = M4MockTransport { _, path, _ in
-        if path.contains("cursor=tok-2") {
+        if path.contains("after=eff-p1") {
             return try jsonResponse(200, ["effects": [e2], "next": NSNull()])
         }
-        return try jsonResponse(200, ["effects": [e1], "next": "tok-2"])
+        return try jsonResponse(200, ["effects": [e1], "next": "eff-p1"])
     }
     let book = RunBook(transport: transport, longPollWaitMs: 0)
     await book.loadEffects(docket: "D-40")
     let reqs = await transport.requests
     #expect(reqs.count == 2)
-    #expect(reqs.last?.path.contains("cursor=tok-2") == true)
+    #expect(reqs.last?.path.contains("after=eff-p1") == true)
+    #expect(reqs.last?.path.contains("cursor=") == false)
     #expect(book.effect("eff-p1") != nil)
     #expect(book.effect("eff-p2") != nil)
 }
@@ -786,4 +787,20 @@ private func sampleLineageDict(
     )
     #expect(att.endWords == "completed")
     #expect(att.summaryLine == "r1.1 completed")
+}
+
+@Test func r3_lineageMoveOffersRestoreOnRealServerInvalidStateCheckpointIncomplete() throws {
+    let parked = try decodeValue(LineageView.self, from: sampleLineageDict(state: "parked", revision: 2))
+    let live = try decodeValue(LineageView.self, from: sampleLineageDict(state: "live", revision: 2))
+    // Real server (control/lineages.rs:373) returns code="invalid_state" with message="checkpoint_incomplete: ..."
+    #expect(LineageMoveState.offersRestoreFromBranch(
+        for: parked,
+        previewErrorCode: "invalid_state",
+        previewErrorMessage: "checkpoint_incomplete: build:D-3 has no verified checkpoint to move."
+    ))
+    #expect(!LineageMoveState.offersRestoreFromBranch(
+        for: live,
+        previewErrorCode: "invalid_state",
+        previewErrorMessage: "checkpoint_incomplete: build:D-3 has no verified checkpoint to move."
+    ))
 }

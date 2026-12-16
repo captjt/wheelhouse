@@ -923,6 +923,10 @@ struct LineageMoveState: Equatable, Sendable {
         else { return false }
         return !needsLossAck || acceptLossChecked
     }
+
+    static func offersRestoreFromBranch(for lineage: LineageView, previewErrorCode _: String, previewErrorMessage _: String) -> Bool {
+        lineage.canRestoreFromBranch
+    }
 }
 
 struct LineageRestoreState: Equatable, Sendable {
