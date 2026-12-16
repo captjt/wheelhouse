@@ -230,6 +230,15 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
     }
 }
 
+/// Register Build's effect hook and retry handler for the duration of a test,
+/// serialized under `control::effects::scoped_retry_handler` so no test replaces
+/// or leaks into another test's retry handler mid-assertion (P8).
+async fn scoped_build_hooks() -> cefx::ScopedRetryHandler {
+    let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await;
+    crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
+    guard
+}
+
 fn run_build_retry_opt(shared: &Shared, old_id: EffectId) -> Option<EffectId> {
     let h = cefx::retry_handler("build").expect("build retry handler registered");
     let mut core = shared.lock();
@@ -773,7 +782,7 @@ async fn t13_build_lineage_handoff_between_two_workers() {
 
 #[tokio::test]
 async fn open_effect_chain_e2_checks_whole_chain_approval_and_t12_idempotency() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("open-chain");
     let repo = TestRepo::new("open-chain");
     let cfg = test_cfg(&repo.clone);
@@ -885,7 +894,7 @@ async fn open_effect_chain_e2_checks_whole_chain_approval_and_t12_idempotency() 
 
 #[tokio::test]
 async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("failures-retry");
     let repo = TestRepo::new("failures-retry");
     let cfg = test_cfg(&repo.clone);
@@ -969,7 +978,7 @@ async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
 
 #[tokio::test]
 async fn address_chain_rebase_lease_and_comment_effects() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("addr-rebase");
     let repo = TestRepo::new("addr-rebase");
     let cfg = super::config::from_value(
@@ -1102,9 +1111,9 @@ async fn address_chain_rebase_lease_and_comment_effects() {
     assert!(final_t.seen.contains(&"review:202".to_string()));
 }
 
-#[test]
-fn retry_of_comment_reply_updates_wh_effect_marker() {
-    super::register_hooks();
+#[tokio::test]
+async fn retry_of_comment_reply_updates_wh_effect_marker() {
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("reply-marker");
     let d = open_build_docket(&shared, "Build Reply Marker");
     let old_key = format!("build:{d}:comment_reply:1:101:v1");
@@ -1304,7 +1313,7 @@ async fn t15_disagreement_keeps_gate_closed_and_triggers_fix_round() {
 
 #[tokio::test]
 async fn pr_reuse_and_unknown_recovery_and_nonblocking_reviewers_failure() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("reuse-and-25-9");
     let repo = TestRepo::new("reuse-and-25-9");
     let cfg = test_cfg(&repo.clone);
@@ -1479,7 +1488,7 @@ fn set_effect_state(shared: &Shared, id: EffectId, state: &str, reason: Option<&
 /// runs for a finished/non-current chain.
 #[tokio::test]
 async fn r1_3_discard_mid_chain_invalidates_pr_and_never_resurrects() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-3-p2");
     let repo = TestRepo::new("r1-3-p2");
     let cfg = test_cfg(&repo.clone);
@@ -1528,7 +1537,7 @@ async fn r1_3_discard_mid_chain_invalidates_pr_and_never_resurrects() {
 /// and `on_effect` ignores effects from a chain that is no longer the current one.
 #[tokio::test]
 async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-3-addr");
     let repo = TestRepo::new("r1-3-addr");
     let cfg = test_cfg(&repo.clone);
@@ -1624,7 +1633,7 @@ async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
 /// the retried chain completes the round cleanly.
 #[tokio::test]
 async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-4-p1");
     let repo = TestRepo::new("r1-4-p1");
     let cfg = test_cfg(&repo.clone);
@@ -1722,7 +1731,7 @@ async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
 /// issue_comment, and reviewers_request standing (§25.9).
 #[tokio::test]
 async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-4-sib");
     let repo = TestRepo::new("r1-4-sib");
     let cfg = test_cfg(&repo.clone);
@@ -1806,7 +1815,7 @@ async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
 /// must be refused (those require a new proposal).
 #[tokio::test]
 async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-5-refuse");
     let repo = TestRepo::new("r1-5-refuse");
     let cfg = test_cfg(&repo.clone);
@@ -1843,7 +1852,7 @@ async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
 /// the publisher's hardened path (no `v2_retry_lease`).
 #[tokio::test]
 async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-5-fresh");
     let repo = TestRepo::new("r1-5-fresh");
     let cfg = test_cfg(&repo.clone);
@@ -1923,7 +1932,7 @@ async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
 /// effect stays unhandled and succeeds on the next pass once the lock is released.
 #[tokio::test]
 async fn r1_6_hook_returns_busy_without_stalling_publisher_tick() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-6-p3");
     let repo = TestRepo::new("r1-6-p3");
     let cfg = test_cfg(&repo.clone);
@@ -2038,7 +2047,7 @@ async fn r1_8_build_start_refused_on_linked_hub() {
 /// loop step saving a stale Task snapshot cannot overwrite the retried chain pointers.
 #[tokio::test]
 async fn r1_nit1_stale_loop_save_does_not_overwrite_retried_chain() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-nit1");
     let repo = TestRepo::new("r1-nit1");
     let cfg = test_cfg(&repo.clone);
@@ -2203,7 +2212,7 @@ async fn r1_nit3_embedded_checks_refuse_when_head_mismatches_checked_head() {
 /// entries so a failure/crash before task persistence cannot leave duplicate entries on replay.
 #[tokio::test]
 async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r1-nit4");
     let repo = TestRepo::new("r1-nit4");
     let cfg = test_cfg(&repo.clone);
@@ -2314,17 +2323,22 @@ async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
 }
 
 /// r2-3: after M4-G is merged, `server::router` builds cleanly with M4-G's
-/// effect/lineage routes and `build::register_hooks()` is idempotent.
-#[test]
-fn r2_3_router_builds_and_register_hooks_is_idempotent() {
+/// effect/lineage routes and `build::register_hooks()` is idempotent (guarded
+/// under `scoped_retry_handler` per P8 so the global registry is restored on drop).
+#[tokio::test]
+async fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     let (shared, _dir) = test_hub("r2-3");
     let _app = crate::server::router(shared);
 
     // build::register_hooks() is public and idempotent for M4-G's register_effect_hooks.
+    let guard = scoped_build_hooks().await;
     crate::build::register_hooks();
     crate::build::register_hooks();
     assert!(crate::control::hooks::get("build").is_some());
     assert!(cefx::retry_handler("build").is_some());
+    drop(guard);
+    let _lock = cefx::lock_retry_handlers_for_test().await;
+    assert!(cefx::retry_handler("build").is_none(), "scoped retry guard must restore global registry on drop");
 }
 
 /// r2-1 + r2-nit4: retrying a failed push returns immediately without running git
@@ -2333,7 +2347,7 @@ fn r2_3_router_builds_and_register_hooks_is_idempotent() {
 /// without touching the publisher's bare clone.
 #[tokio::test]
 async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, dir) = test_hub("r2-1");
     let repo = TestRepo::new("r2-1");
     let cfg = test_cfg(&repo.clone);
@@ -2436,7 +2450,7 @@ async fn probe2_open_chain(shared: &Shared, repo: &TestRepo, tag: &str) -> (Stri
 /// `docket_closed` must be refused.
 #[tokio::test]
 async fn probe2_b3_retry_of_docket_closed_pr_create_after_discard_is_refused() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("p2-b3a");
     let repo = TestRepo::new("p2-b3a");
     let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "b3a").await;
@@ -2455,7 +2469,7 @@ async fn probe2_b3_retry_of_docket_closed_pr_create_after_discard_is_refused() {
 /// retry after discard.
 #[tokio::test]
 async fn probe2_b3_retry_of_failed_push_after_discard_is_refused() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("p2-b3b");
     let repo = TestRepo::new("p2-b3b");
     let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "b3b").await;
@@ -2478,7 +2492,7 @@ async fn probe2_b3_retry_of_failed_push_after_discard_is_refused() {
 /// confirms, the owner gets an attention item and a `link` entry while the Build stays discarded.
 #[tokio::test]
 async fn probe2_b3_pr_confirmed_after_discard_mid_send_tells_owner() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("p2-b3c");
     let repo = TestRepo::new("p2-b3c");
     let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "b3c").await;
@@ -2504,7 +2518,7 @@ async fn probe2_b3_pr_confirmed_after_discard_mid_send_tells_owner() {
 /// failed) must be refused or stay under a push, never post free-standing.
 #[tokio::test]
 async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("p2-b4a");
     let repo = TestRepo::new("p2-b4a");
     let cfg = test_cfg(&repo.clone);
@@ -2604,7 +2618,7 @@ fn probe2_b1_remote_worker_grant_untouched() {
 /// and remaining siblings settle, while preserving its `effect-failed` attention.
 #[tokio::test]
 async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_attention() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r2-7");
     let repo = TestRepo::new("r2-7");
     let cfg = test_cfg(&repo.clone);
@@ -2674,7 +2688,7 @@ async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_atten
 /// pagination past 200 rows.
 #[tokio::test]
 async fn r2_8_discard_stops_on_invalidation_error_and_pages_all_effects() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r2-8");
     let repo = TestRepo::new("r2-8");
     let (d, _t, _push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r28").await;
@@ -2825,7 +2839,7 @@ async fn r3_1_no_login_seam_panics_instead_of_calling_gh() {
 /// `link` entry (once even if the hook is re-driven), without resurrecting Build.
 #[tokio::test]
 async fn r3_2_receiptless_confirmed_after_discard_raises_attention_and_link() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-2");
     let repo = TestRepo::new("r3-2");
     let (d, t, push, pr, _rr, tip) = probe2_open_chain(&shared, &repo, "r32").await;
@@ -2878,7 +2892,7 @@ async fn r3_2_receiptless_confirmed_after_discard_raises_attention_and_link() {
 /// 3. drop the marker and raise attention on an auth or local error.
 #[tokio::test]
 async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-3");
     let repo = TestRepo::new("r3-3");
     let cfg = test_cfg(&repo.clone);
@@ -2973,7 +2987,7 @@ async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
 /// points at `old` AND that `old` is still Failed/Invalidated BEFORE proposing `v<n+1>`.
 #[tokio::test]
 async fn r3_nit1_deferred_push_retry_skips_propose_if_chain_or_old_state_moved() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-nit1");
     let repo = TestRepo::new("r3-nit1");
     let env = probe2_git_env(&repo);
@@ -3010,7 +3024,7 @@ async fn r3_nit1_deferred_push_retry_skips_propose_if_chain_or_old_state_moved()
 /// a `v2_task_rev` CAS check instead of blindly overwriting concurrent task edits.
 #[tokio::test]
 async fn r3_nit2_deferred_push_retry_merges_latest_task_with_cas() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-nit2");
     let repo = TestRepo::new("r3-nit2");
     let env = probe2_git_env(&repo);
@@ -3036,7 +3050,7 @@ async fn r3_nit2_deferred_push_retry_merges_latest_task_with_cas() {
 /// (not the old effect ID) and states in the reply that clients should re-read.
 #[tokio::test]
 async fn r3_nit3_push_retry_returns_none_proposed_and_queued_reply() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-nit3");
     let repo = TestRepo::new("r3-nit3");
     let (_d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "n3").await;
@@ -3062,7 +3076,7 @@ async fn r3_nit3_push_retry_returns_none_proposed_and_queued_reply() {
 /// outer `save`) is immediately refused and cannot propose an untracked v2.
 #[tokio::test]
 async fn r3_nit4_discard_writes_discarded_in_same_tx_as_invalidation() {
-    super::register_hooks();
+    let _hooks = scoped_build_hooks().await;
     let (shared, _dir) = test_hub("r3-nit4");
     let repo = TestRepo::new("r3-nit4");
     let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "n4").await;

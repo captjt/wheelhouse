@@ -436,6 +436,49 @@ pub fn retry_handler(controller: &str) -> Option<Arc<dyn RetryHandler>> {
     retry_handlers().read().expect("retry handlers lock poisoned").get(controller).cloned()
 }
 
+#[cfg(test)]
+static RETRY_HANDLER_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Test-only RAII guard for the process-global retry handler registry (P8):
+/// serializes tests that mutate `retry_handlers()` and restores the previous
+/// registration on drop so no test leaks into or overwrites another's handler.
+#[cfg(test)]
+pub struct ScopedRetryHandler {
+    controller: &'static str,
+    prev: Option<Arc<dyn RetryHandler>>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ScopedRetryHandler {
+    fn drop(&mut self) {
+        let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+        match self.prev.take() {
+            Some(h) => {
+                map.insert(self.controller.to_string(), h);
+            }
+            None => {
+                map.remove(self.controller);
+            }
+        }
+    }
+}
+
+/// Register `handler` for `controller` for the lifetime of the returned guard,
+/// serialized under the process-wide test retry-registry lock (P8).
+#[cfg(test)]
+pub async fn scoped_retry_handler(controller: &'static str, handler: Arc<dyn RetryHandler>) -> ScopedRetryHandler {
+    let guard = RETRY_HANDLER_TEST_LOCK.lock().await;
+    let prev = retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
+    ScopedRetryHandler { controller, prev, _guard: guard }
+}
+
+/// Acquire the test retry-registry lock without installing a handler (P8).
+#[cfg(test)]
+pub async fn lock_retry_handlers_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    RETRY_HANDLER_TEST_LOCK.lock().await
+}
+
 // ---- Refusal carrier (for clean rollback + typed ApiError) -------------------------------
 
 #[derive(Debug)]
@@ -2162,6 +2205,7 @@ mod tests {
     /// for review/build effects, keeps fallback for owner effects, and settled() returns Err on unknown ID.
     #[tokio::test]
     async fn r1_open2_retry_handler_and_settled_returns_err() {
+        let _retry_lock = RETRY_HANDLER_TEST_LOCK.lock().await;
         let shared = Shared::new(test_core());
 
         // settled() on unknown effect returns Err instead of panicking.
@@ -2237,15 +2281,9 @@ mod tests {
         assert_eq!(err_r.code, ErrorCode::InvalidState);
         assert!(err_r.message.contains("Review hasn't taken over"));
 
-        if retry_handler("build").is_none() {
-            let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without handler must fail");
-            assert_eq!(err_b.code, ErrorCode::InvalidState);
-            assert!(err_b.message.contains("Build hasn't taken over"));
-        } else {
-            // D-61 has no active Build task, so M4-E's handler refuses with InvalidState (r2-2).
-            let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without an active Build task must be refused");
-            assert_eq!(err_b.code, ErrorCode::InvalidState);
-        }
+        let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without handler must fail");
+        assert_eq!(err_b.code, ErrorCode::InvalidState);
+        assert!(err_b.message.contains("Build hasn't taken over"));
 
         // Owner effect keeps fallback and proposes v2 with bumped marker.
         let out_o = apply_owner_command(&shared, own_id, &make_retry()).unwrap();
