@@ -464,6 +464,9 @@ fn submit_reviewer_run(
         for (name, bytes) in &extra_briefs {
             inputs.push(put_input_blob(&mut core, name, "brief", bytes)?);
         }
+        if r.agent == "pi" {
+            inputs.push(put_input_blob(&mut core, "pi-wall.ts", "brief", agentcli::pi_wall_source().as_bytes())?);
+        }
         let repo_cfg = cfg.repos.get(&e.repo).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
         let placement = resolve_placement(&core, repo_cfg)?;
         (inputs, placement)
@@ -511,7 +514,7 @@ fn submit_reviewer_run(
         results: vec![draft_spec],
         features: review_features(),
         unset: launch_unset(),
-        env: agentcli::dispatched_env(),
+        env: agentcli::dispatched_reviewer_env(&r.agent),
     };
     let accepted = dispatch::submit(shared, &Submitter::Controller(ControllerKind::Review), req, Origin::Review, policy)
         .map_err(|err| anyhow!("submitting {} reviewer run: {} ({:?})", r.name, err.message, err.code))?;
@@ -775,7 +778,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
     let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut v = vars_v2(&cfg, &e, round, None, &admitted, &login, &mut extra_briefs)?;
 
-    let program = |a: &str| agentcli::program(&cfg, a);
+    let program = |a: &str| agentcli::dispatched_program(&cfg, a);
     if admitted.len() <= 1 {
         let r = &admitted[0];
         v.insert(
@@ -821,6 +824,9 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         }
         for (name, bytes) in &extra_briefs {
             inputs.push(put_input_blob(&mut core, name, "brief", bytes)?);
+        }
+        if cfg.checker == "pi" {
+            inputs.push(put_input_blob(&mut core, "pi-wall.ts", "brief", agentcli::pi_wall_source().as_bytes())?);
         }
         // Admitted drafts as `purpose = "draft"` (§26.3).
         for r in &admitted {
@@ -895,7 +901,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         results: vec![verified_spec],
         features: review_features(),
         unset: launch_unset(),
-        env: agentcli::dispatched_env(),
+        env: agentcli::dispatched_checker_env(&cfg.checker),
     };
     let accepted = dispatch::submit(shared, &Submitter::Controller(ControllerKind::Review), req, Origin::Review, policy)
         .map_err(|err| anyhow!("submitting checker run: {} ({:?})", err.message, err.code))?;
@@ -1423,7 +1429,7 @@ fn byline_names(e: &Pr, cfg: &Config) -> (String, Option<String>) {
             other => other.to_string(),
         })
         .collect();
-    let by = if names.is_empty() { agentcli::program(cfg, "claude") } else { agentcli::byline(&names) };
+    let by = if names.is_empty() { agentcli::dispatched_program(cfg, "claude") } else { agentcli::byline(&names) };
     let checked_by = e.checker_agent.as_deref().map(|a| match a {
         "claude" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
