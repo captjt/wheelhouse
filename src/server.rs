@@ -745,15 +745,43 @@ struct Note {
     block: Option<String>,
 }
 
-async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Note>) -> ApiResult {
+/// Resolve who is calling a message, note, or compose route.
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its sender is strictly its classified pane (never `me` /
+/// `Who::Owner`). If that pane is not a live agent pane in the mirror, the
+/// request is refused with 403 `AGENT_NEEDS_PANE` (r3-4).
+fn resolved_caller(
+    core: &crate::hub::Core,
+    block: Option<&str>,
+    agent: Option<&crate::peer::AgentCaller>,
+) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
+    let Some(a) = agent else {
+        return Ok(crate::messages::caller(core, block));
+    };
+    let c = crate::messages::caller(core, Some(a.block.as_str()));
+    if matches!(c.who, Who::Agent { .. }) { Ok(c) } else { Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_NEEDS_PANE, "code": "forbidden" })))) }
+}
+
+async fn note(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Note>) -> ApiResult {
     let body = req.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
     }
-    let missing = shared.lock().store.state(&id).map_err(internal)?.is_none();
+    let agent = agent.as_deref();
+    let missing = {
+        let core = shared.lock();
+        if agent.is_some() {
+            resolved_caller(&core, req.block.as_deref(), agent)?;
+        }
+        core.store.state(&id).map_err(internal)?.is_none()
+    };
     // A docket only the Studio has (one it just made for this Mac, M2-B r1):
-    // the note goes there, as the owner's.
-    if missing && let Some(s) = crate::control::forward::studio(&shared) {
+    // the note goes there, as the owner's (never for an agent caller).
+    if missing
+        && agent.is_none()
+        && let Some(s) = crate::control::forward::studio(&shared)
+    {
         return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
     }
     let (home, by) = {
@@ -761,7 +789,8 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        (core.pen_away(&id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        (core.pen_away(&id), crate::fleet::api::by_of(&core, from.block.as_deref()))
     };
     // A peer's docket: the note goes to it, now, and its hub writes it, as
     // told by this one.
@@ -770,13 +799,8 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
     }
     let mut core = shared.lock();
-    let who = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
-        Some(p) => {
-            Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) }
-        }
-        None => Who::Owner,
-    };
-    let s = core.append(&id, "note", &who, Some(body.to_string()), Value::Null).map_err(internal)?;
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+    let s = core.append(&id, "note", &from.who, Some(body.to_string()), Value::Null).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "id": s.id })))
 }
 
@@ -1176,7 +1200,11 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 
 /// Type a message into the docket's agent and press Enter, if it's between
 /// turns (see `agents::can_send`).
-async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
+async fn send(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendReq>) -> ApiResult {
+    // r3-4: `/send` types into a pane as the owner; an agent uses `wh msg`.
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send as you; use wh msg to message another agent", "code": "forbidden" }))));
+    }
     // Another Mac's agent: typed in by its hub, if it takes that from this one.
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
         return relay(r);
@@ -1375,28 +1403,28 @@ fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 async fn compose(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ComposeReq>) -> ApiResult {
     // Images alone are a note of them.
     let cmd = if req.text.trim().is_empty() && !req.images.is_empty() { crate::compose::Command::Note(String::new()) } else { crate::compose::parse(&req.text).map_err(bad)? };
-    // r3-1: agents cannot answer owner asks or record owner decisions through `/decide`.
-    if agent.is_some() && matches!(cmd, crate::compose::Command::Decide { .. }) {
+    // r3-1 & r3-4: agents cannot run owner-only compose commands (`/decide`, `@agent`, `/task`).
+    if agent.is_some() && matches!(cmd, crate::compose::Command::Decide { .. } | crate::compose::Command::Instruct { .. } | crate::compose::Command::Task { .. }) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.'), "code": "forbidden" }))));
     }
     // Every image checked before anything is kept or sent.
     let checked = crate::images::check(&shared.lock(), &req.images).map_err(bad)?;
-    run_command_with(&shared, id, cmd, checked).await
+    run_command_with(&shared, id, cmd, checked, agent.as_deref()).await
 }
 
 /// Carry out a composer command on a docket: what you typed, or a call's
 /// proposal you applied (`crate::calls`).
 async fn run_command(shared: &Shared, id: String, cmd: crate::compose::Command) -> ApiResult {
-    run_command_with(shared, id, cmd, Vec::new()).await
+    run_command_with(shared, id, cmd, Vec::new(), None).await
 }
 
 /// Keep a command's images on the docket, as References, once the command
 /// went through: one that's refused keeps nothing on the record.
-fn keep_images(core: &mut crate::hub::Core, id: &str, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
+fn keep_images(core: &mut crate::hub::Core, id: &str, who: &Who, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
     if images.is_empty() {
         return Ok(());
     }
-    crate::images::keep(core, id, &Who::Owner, images).map_err(internal)
+    crate::images::keep(core, id, who, images).map_err(internal)
 }
 
 /// A prompt's images: kept like any others, unless you keep your prompts
@@ -1406,7 +1434,7 @@ fn keep_prompt_images(core: &mut crate::hub::Core, id: &str, images: &[crate::im
     if crate::team::member::prompts_private(core, id) {
         return Ok(());
     }
-    keep_images(core, id, images)
+    keep_images(core, id, &Who::Owner, images)
 }
 
 /// What's typed to an agent, with its images' paths.
@@ -1417,7 +1445,7 @@ fn with_images(shared: &Shared, id: &str, text: &str, images: &[crate::images::S
     crate::images::with_block(text, &crate::images::block(&shared.lock(), id, images))
 }
 
-async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>) -> ApiResult {
+async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     use crate::compose::Command;
     if shared.lock().store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
@@ -1430,8 +1458,9 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
             let body =
                 if text.trim().is_empty() { format!("Shared {}", if images.len() == 1 { "an image".to_string() } else { format!("{} images", images.len()) }) } else { text };
             let mut core = shared.lock();
-            let s = core.append_with(&id, "note", &Who::Owner, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
-            keep_images(&mut core, &id, &images)?;
+            let from = resolved_caller(&core, None, agent)?;
+            let s = core.append_with(&id, "note", &from.who, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "note", "seq": s.seq, "images": shown })))
         }
         Command::Task { prompt } => {
@@ -1498,11 +1527,11 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
         }
         Command::Ask { question, options } => {
             let mut core = shared.lock();
-            let me = crate::messages::caller(&core, None);
+            let from = resolved_caller(&core, None, agent)?;
             // A short question is its own subject line.
             let subject = (!question.contains('\n') && question.len() <= crate::compose::MAX_SUBJECT).then(|| question.clone());
-            let m = crate::messages::send_with(&mut core, &me, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
-            keep_images(&mut core, &id, &images)?;
+            let m = crate::messages::send_with(&mut core, &from, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "asked", "message": m.id, "options": m.options, "images": shown })))
         }
         Command::Decide { key, subject, choice, text } => {
@@ -1520,7 +1549,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     let me = crate::messages::caller(&core, None);
                     // Its images on the answer's entry: each hub writes them out as it delivers it.
                     let r = crate::messages::reply_with(&mut core, &me, m.id, &answer, None, crate::images::data_of(&images)).map_err(conflict)?;
-                    keep_images(&mut core, &id, &images)?;
+                    keep_images(&mut core, &id, &Who::Owner, &images)?;
                     // A question you put to several agents: the others hear the answer too.
                     let mut told = Vec::new();
                     if m.from_addr == crate::messages::ME
@@ -1551,7 +1580,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     data["images"] = json!(images);
                 }
                 let s = core.append_with(&id, "decision", &Who::Owner, Some(text), data, pinned).map_err(internal)?;
-                keep_images(&mut core, &id, &images)?;
+                keep_images(&mut core, &id, &Who::Owner, &images)?;
                 let line = match &subject {
                     Some(sub) => format!("Decided on {id}: {sub}: {choice}"),
                     None => format!("Decided on {id}: {choice}"),
@@ -2015,13 +2044,14 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 
-async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
+async fn messages_send(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
     let (peer, by, from) = {
         let core = shared.lock();
-        let by = crate::fleet::api::by_of(&core, req.block.as_deref());
-        let from = crate::messages::caller(&core, req.block.as_deref());
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
         let peer = match req.to.split_once('/') {
             // A local session of that name keeps its own panes' addresses.
             Some((node, rest))
@@ -2050,7 +2080,7 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::send(&mut core, &from, &req.to, req.subject, &req.body, req.options).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }
@@ -2077,15 +2107,15 @@ fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::
     }
 }
 
-async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(req): Json<ReplyMsg>) -> ApiResult {
+async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReplyMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // A reply to a message from another Mac goes back to it now, and is
     // written here only once it took it: asleep, nothing is written.
     let fleet = {
         let core = shared.lock();
-        let from = crate::messages::caller(&core, req.block.as_deref());
-        crate::messages::fleet_reply_to(&core, &from, n)
-            .map_err(bad)?
-            .map(|(node, entry, subject)| (node, entry, subject, from, crate::fleet::api::by_of(&core, req.block.as_deref())))
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
+        crate::messages::fleet_reply_to(&core, &from, n).map_err(bad)?.map(|(node, entry, subject)| (node, entry, subject, from, by))
     };
     if let Some((node, entry, subject, from, by)) = fleet {
         if req.choice.is_some() {
@@ -2122,7 +2152,7 @@ async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(r
         return Ok(Json(view));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }

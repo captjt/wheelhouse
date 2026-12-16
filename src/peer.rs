@@ -209,7 +209,15 @@ pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "dockets", _, "compose"] | ["", "api", "review", "post"])
+    matches!(
+        parts.as_slice(),
+        ["", "api", "dockets", _, "compose"]
+            | ["", "api", "dockets", _, "note"]
+            | ["", "api", "dockets", _, "send"]
+            | ["", "api", "messages"]
+            | ["", "api", "messages", _, "reply"]
+            | ["", "api", "review", "post"]
+    )
 }
 
 /// Whether a request must not come from an agent.
@@ -572,6 +580,8 @@ pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
 /// The words for an agent answering a message addressed to the owner (r2-P4).
 pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
+/// The words when an agent caller has no live agent pane to attribute to (r3-4).
+pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
 
 enum PeerDecision {
     Other,

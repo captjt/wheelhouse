@@ -819,3 +819,125 @@ esac
     assert_eq!(st, 403, "retry must stay gated: {resp}");
     assert!(resp.contains(AGENT_OWNER_GATE.trim_end_matches('.')), "{resp}");
 }
+
+/// Review r3-4 (probe G3-4): an agent caller without `block` (or with a forged
+/// block) is never recorded or obeyed as `me` on `/api/messages`, `/reply`,
+/// `/note`, `/send`, or `/compose` (`/task`, `@agent`, notes, `/ask`). Its
+/// sender is its verified pane, or 403 if it has no live agent pane. An agent
+/// with its block still works as itself, and owner callers are unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_4_agent_cannot_impersonate_owner_on_messages_notes_send_or_compose() {
+    let hub = Hub::new(std::process::id()).await;
+    let (d, orig_from_owner, agent_addr, target_addr) = {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "thread", json!({})).unwrap();
+        // Second live agent pane as a recipient for `/api/messages`.
+        let mut peer_pane = crate::mirror::Pane::new("session:wh", "block:93");
+        peer_pane.label = "D-13".into();
+        peer_pane.records.insert(String::new(), crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() });
+        core.mirror.panes.insert("block:93".into(), peer_pane);
+        let agent_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        let target_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:93"]);
+        let n = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: agent_addr.clone(),
+                to_block: Some("block:91".into()),
+                docket: Some(d.clone()),
+                body: "Which store?".into(),
+                options: vec!["SQLite".into(), "Postgres".into()],
+                status: "delivered".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (d, n, agent_addr, target_addr)
+    };
+
+    // 1. Probe G3-4: agent replies with NO `block` to a message from `me` -> recorded from agent's pane, never `me`.
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{orig_from_owner}/reply"), &json!({ "body": "go with Postgres", "choice": "Postgres" }).to_string()).await;
+    assert_eq!(st, 200, "agent reply with no block must attribute to its pane: {resp}");
+    let r = crate::messages::answer_to(&hub.shared.lock(), orig_from_owner).expect("reply recorded");
+    assert_eq!(r.from_addr, agent_addr, "reply must come from agent's pane, never me: {resp}");
+    assert_eq!(r.to_addr, "me");
+
+    // 2. Agent sends `POST /api/messages` with NO `block` -> recorded from agent's pane, never `me`.
+    let (st, resp) = post(&hub.sock, "/api/messages", &json!({ "to": target_addr, "body": "ping from agent" }).to_string()).await;
+    assert_eq!(st, 200, "agent message with no block must attribute to its pane: {resp}");
+    assert!(resp.contains(&format!("\"from\":\"{agent_addr}\"")), "message must come from agent's pane, not me: {resp}");
+
+    // 3. Agent posts `POST /api/dockets/{id}/note` with NO `block` -> docket entry author is agent, never owner.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/note"), &json!({ "body": "agent note no block" }).to_string()).await;
+    assert_eq!(st, 200, "agent note with no block must attribute to its pane: {resp}");
+    {
+        let core = hub.shared.lock();
+        let entries = core.store.entries(&d).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.body.as_deref(), Some("agent note no block"));
+        assert_eq!(last.actor.typ, "agent", "note must be by agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")), "note must name block:91, got {:?}", last.actor);
+    }
+
+    // 4. Agent composes a plain note -> docket entry author is agent, never owner.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "agent compose note" }).to_string()).await;
+    assert_eq!(st, 200, "agent compose note must attribute to its pane: {resp}");
+    {
+        let core = hub.shared.lock();
+        let entries = core.store.entries(&d).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.body.as_deref(), Some("agent compose note"));
+        assert_eq!(last.actor.typ, "agent", "compose note must be by agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")), "compose note must name block:91, got {:?}", last.actor);
+    }
+
+    // 5. Agent calling `/api/dockets/{id}/send`, compose `/task`, or compose `@D-12` -> refused 403.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/send"), &json!({ "text": "do this" }).to_string()).await;
+    assert_eq!(st, 403, "agent /send must be refused 403: {resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "/task ship it" }).to_string()).await;
+    assert_eq!(st, 403, "agent compose /task must be refused 403: {resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "@D-12 ship it" }).to_string()).await;
+    assert_eq!(st, 403, "agent compose @agent must be refused 403: {resp}");
+
+    // 6. Agent WITH its own block still sends and notes as itself.
+    let (st, resp) = post(&hub.sock, "/api/messages", &json!({ "to": target_addr, "body": "with block", "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "agent message with block must pass: {resp}");
+    assert!(resp.contains(&format!("\"from\":\"{agent_addr}\"")), "{resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/note"), &json!({ "body": "with block", "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "agent note with block must pass: {resp}");
+
+    // 7. Agent classified by process ancestry whose pane no longer has a live agent record -> 403 AGENT_NEEDS_PANE.
+    {
+        let mut core = hub.shared.lock();
+        core.mirror.panes.get_mut("block:91").unwrap().records.clear();
+        core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    }
+    let want_pane = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+    for (label, path, body) in [
+        ("messages", "/api/messages".to_string(), json!({ "to": target_addr, "body": "orphan" }).to_string()),
+        ("reply", format!("/api/messages/{orig_from_owner}/reply"), json!({ "body": "orphan reply" }).to_string()),
+        ("note", format!("/api/dockets/{d}/note"), json!({ "body": "orphan note" }).to_string()),
+        ("compose note", format!("/api/dockets/{d}/compose"), json!({ "text": "orphan compose" }).to_string()),
+    ] {
+        let (st, resp) = post(&hub.sock, &path, &body).await;
+        assert_eq!(st, 403, "{label} without live agent pane must 403: {resp}");
+        assert!(resp.contains(want_pane), "{label}: {resp}");
+    }
+
+    // 8. Owner caller (not under an agent pane) is unchanged: notes and compose /task work as owner.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let pd = plain_hub.shared.lock().open(&crate::hub::Who::Owner, "owner", json!({})).unwrap();
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/note"), &json!({ "body": "owner note" }).to_string()).await;
+    assert_eq!(st, 200, "owner note must succeed: {resp}");
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/compose"), &json!({ "text": "/task build it" }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner compose /task must succeed: {resp}");
+    {
+        let core = plain_hub.shared.lock();
+        let entries = core.store.entries(&pd).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.actor.typ, "person", "owner note must stay person, got {:?}", last.actor);
+    }
+}
