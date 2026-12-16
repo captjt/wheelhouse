@@ -5395,4 +5395,95 @@ mod tests {
         let (st, ok) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
         assert_eq!(st, StatusCode::OK, "changing execution.control must succeed once v2 rounds finish: {ok}");
     }
+
+    /// Review r3-3 (probe G3-7): a live v2 round started between the early
+    /// check in `settings_change` / `settings_history_restore` and the locked
+    /// write in `apply_change_with_hooks` / `restore_history_with_hub` must
+    /// still be refused (409) with `settings.json` unchanged.
+    #[tokio::test]
+    async fn r3_3_v22_round_started_between_check_and_write_is_refused() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r3-3-v22-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}\n").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        shared.lock().store.meta_set("r3_3.race", "1").unwrap();
+        // Simulated race: on the early check this probe sees nothing and inserts
+        // a live v2 round so the second check under `settings_lock` must catch it.
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#77', 'acme/api', 77, 'D-77', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. `POST /api/settings` race (probe G3-7).
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_race");
+        assert_eq!(st, StatusCode::CONFLICT, "V22 race on /api/settings must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("acme/api#77"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged");
+
+        // 2. `POST /api/settings/history/restore` race.
+        {
+            let mut core = shared.lock();
+            core.store.conn().execute("DELETE FROM review_prs WHERE key = 'acme/api#77'", []).unwrap();
+            core.store.meta_set("r3_3.restore_race", "1").unwrap();
+        }
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_restore_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.restore_race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.restore_race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-88', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "running" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_restore_race");
+        assert_eq!(st, StatusCode::CONFLICT, "V22 race on history restore must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("D-88"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged after refused restore");
+    }
 }

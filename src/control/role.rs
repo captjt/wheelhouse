@@ -194,10 +194,26 @@ pub fn live_v2_rounds(c: &Connection) -> Vec<LiveRound> {
     out
 }
 
-fn format_live_rounds_refusal(rounds: &[LiveRound]) -> String {
+pub fn format_live_rounds(rounds: &[LiveRound]) -> String {
     let shown: Vec<String> = rounds.iter().take(6).map(|r| format!("{} {}", r.controller, r.label)).collect();
-    let list = if rounds.len() > 6 { format!("{}, and {} more", shown.join(", "), rounds.len() - 6) } else { shown.join(", ") };
-    format!("Can't change execution.control while v2 rounds are live ({list}): finish or cancel them first")
+    if rounds.len() > 6 { format!("{}, and {} more", shown.join(", "), rounds.len() - 6) } else { shown.join(", ") }
+}
+
+fn format_live_rounds_refusal(rounds: &[LiveRound]) -> String {
+    format!("Can't change execution.control while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(rounds))
+}
+
+/// Warning text when a hand edit to `settings.json` changed `execution.control`
+/// while live v2 rounds are active on this hub (r3-3).
+pub fn control_change_hand_edit_warning(core: &Core, before: &Value, after: &Value) -> Option<String> {
+    if registry::control_from(before) == registry::control_from(after) {
+        return None;
+    }
+    let rounds = live_v2_rounds(core.store.conn());
+    if rounds.is_empty() {
+        return None;
+    }
+    Some(format!("settings: execution.control changed on disk while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(&rounds)))
 }
 
 /// V22 refusal when `next` changes `execution.control` relative to `current`
@@ -227,6 +243,26 @@ pub fn control_change_refusal_for_patch(core: &Core, patch: &Value) -> Option<St
     control_change_refusal(core, &current, &next)
 }
 
+/// In-memory and store check for restoring a parsed `settings.json` history
+/// entry (`restored`), with `current` already read off the hub lock.
+pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, restored: &Value) -> anyhow::Result<()> {
+    if !live_v2_rounds(core.store.conn()).is_empty() {
+        let current = current.ok_or_else(|| anyhow::anyhow!("Settings can't be read, so restoring {id} while v2 rounds are live is refused"))?;
+        if let Some(msg) = control_change_refusal(core, current, restored) {
+            anyhow::bail!("{msg}");
+        }
+    }
+    let Some(msg) = linked_refusal_from(core, restored) else {
+        return Ok(());
+    };
+    let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
+    let on_in_meta = controllers::on(core, Ctl::Review) || (controllers::build_configured(core) && controllers::on(core, Ctl::Build));
+    if turns_on_in_doc || on_in_meta {
+        anyhow::bail!("{msg}");
+    }
+    Ok(())
+}
+
 /// Refuse restoring a `settings.json` history entry when it cannot be read or
 /// parsed (fails closed, r4-nits), when it changes `execution.control` while
 /// live v2 rounds exist (V22), or when the restored settings have
@@ -238,21 +274,8 @@ pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     }
     let text = crate::settings::history::read(id).map_err(|_| anyhow::anyhow!("History entry {id} can't be read, so restoring it is refused"))?;
     let restored: Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("History entry {id} can't be parsed, so restoring it is refused"))?;
-    if !live_v2_rounds(core.store.conn()).is_empty() {
-        let current = crate::settings::load().map_err(|_| anyhow::anyhow!("Settings can't be read, so restoring {id} while v2 rounds are live is refused"))?;
-        if let Some(msg) = control_change_refusal(core, &current, &restored) {
-            anyhow::bail!("{msg}");
-        }
-    }
-    let Some(msg) = linked_refusal_from(core, &restored) else {
-        return Ok(());
-    };
-    let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
-    let on_in_meta = controllers::on(core, Ctl::Review) || (controllers::build_configured(core) && controllers::on(core, Ctl::Build));
-    if turns_on_in_doc || on_in_meta {
-        anyhow::bail!("{msg}");
-    }
-    Ok(())
+    let current = crate::settings::load().ok();
+    refuse_restored_settings(core, id, current.as_ref(), &restored)
 }
 
 /// The full §25.1 intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
