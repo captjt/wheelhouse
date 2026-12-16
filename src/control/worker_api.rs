@@ -862,6 +862,16 @@ impl Links {
         }
     }
 
+    /// `w` exchanged with no inventory: nothing changed since its last one
+    /// (the worker sends one only on a change, §10.4 step 4). If that one
+    /// was complete, it still holds as of now.
+    fn unchanged(&self, w: WorkerId) {
+        let now = self.now();
+        if lock(&self.0.inventories).get(&w).is_some_and(|(_, inv)| complete(inv)) {
+            lock(&self.0.healthy).insert(w, now);
+        }
+    }
+
     /// The embedded worker registered: its capacity is its inventory's
     /// (§23.2). Its link isn't one (`link` stays none).
     pub fn embedded_registered(&self, w: WorkerId, r: &Register) {
@@ -1863,6 +1873,9 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     lock(&links.0.unreachable).remove(&w);
     // The inventory: a snapshot, or a delta on the last revision taken (§10.4 step 4).
     let mut snapshot_wanted = false;
+    if req.inventory.is_none() {
+        links.unchanged(w);
+    }
     if let Some(inv) = &req.inventory {
         match inv.base {
             Some(b) if b as i64 != inv_rev => snapshot_wanted = true,
