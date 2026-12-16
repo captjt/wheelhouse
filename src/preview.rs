@@ -108,22 +108,41 @@ pub fn is_up(shared: &Shared, https_port: u16) -> bool {
     shared.lock().previews.contains_key(&https_port)
 }
 
+/// The first preview port this hub hasn't taken whose loopback backend is
+/// free, with its listener. Another process can hold a backend: another
+/// hub on this Mac (a practice hub beside the live one) or a test, whose
+/// tailnet port is then its, too, so it's skipped rather than refused.
+async fn bind_backend(taken: &[u16]) -> Result<(u16, u16, tokio::net::TcpListener)> {
+    let mut last = None;
+    for https_port in PORTS.clone().filter(|p| !taken.contains(p)) {
+        let backend = https_port + BACKEND_OFFSET;
+        match tokio::net::TcpListener::bind(("127.0.0.1", backend)).await {
+            Ok(l) => return Ok((https_port, backend, l)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = Some(backend),
+            Err(e) => bail!("binding 127.0.0.1:{backend}: {e}"),
+        }
+    }
+    match last {
+        Some(b) => bail!("every preview port is taken (the last, 127.0.0.1:{b}, by another process)"),
+        None => bail!("every preview port is taken"),
+    }
+}
+
 /// Open a preview of `app_port`: its proxy, and its tailnet port.
 pub async fn open(shared: &Shared, app_port: u16) -> Result<Opened> {
     if !answers(app_port).await {
         bail!("nothing answers on 127.0.0.1:{app_port}: start the app first");
     }
-    let (https_port, host) = {
+    let (taken, host) = {
         let core = shared.lock();
         let host = core.tailnet_host.clone().ok_or_else(|| anyhow!("Tailscale isn't running, so there's nowhere to share it"))?;
         if core.previews.values().any(|p| p.app_port == app_port) {
             bail!("{app_port} is already shared; stop it first with `wh share --stop {app_port}`");
         }
         let taken: Vec<u16> = core.previews.keys().copied().collect();
-        (PORTS.clone().find(|p| !taken.contains(p)).ok_or_else(|| anyhow!("every preview port is taken"))?, host)
+        (taken, host)
     };
-    let backend = https_port + BACKEND_OFFSET;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", backend)).await.map_err(|e| anyhow!("binding 127.0.0.1:{backend}: {e}"))?;
+    let (https_port, backend, listener) = bind_backend(&taken).await?;
     let app = axum::Router::new().fallback(proxy).with_state((shared.clone(), app_port));
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -247,5 +266,22 @@ async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) ->
             resp
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("the app on :{app_port} didn't answer: {e}")).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    /// A backend another process holds is skipped, not refused: the
+    /// live hub's share held 127.0.0.1:8510 and a scratch hub's `wh share`
+    /// failed "Address already in use" (the lead, 2026-12-16).
+    #[tokio::test]
+    async fn a_backend_another_process_holds_is_skipped() {
+        let (first, _, held) = bind_backend(&[]).await.unwrap();
+        let (next, backend, _l) = bind_backend(&[]).await.unwrap();
+        assert_ne!(next, first, "the held one is skipped");
+        assert_eq!(backend, next + BACKEND_OFFSET);
+        drop(held);
     }
 }
