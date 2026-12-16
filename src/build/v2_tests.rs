@@ -1572,3 +1572,187 @@ async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
     assert_eq!(cefx::get(shared.lock().store.conn(), reply_id).unwrap().unwrap().state, EffectState::Invalidated);
     assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
 }
+
+/// r1-4 (P1): an address round's push fails -> children invalidated (`parent_failed`);
+/// owner retries the push -> retry handler re-proposes the invalidated replies,
+/// issue_comment, and reviewers_request under the retried push -> confirming
+/// the retried chain completes the round cleanly.
+#[tokio::test]
+async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-4-p1");
+    let repo = TestRepo::new("r1-4-p1");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-4 P1");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r14p1", "fix.txt", "fixed\n", "fix: review feedback");
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(77);
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1, "items": ["thread:101", "review:7"], "update": null, "from": repo.base.as_str(), "summary": "1 thread, 1 review",
+        "open": { "me": "alice", "head": repo.base.as_str(), "base": "main", "base_oid": repo.base.as_str(),
+            "threads": [{ "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "Fix typo.", "comments": [{ "id": 101, "author": "dana", "body": "Fix typo." }] }],
+            "reviews": [{ "id": 7, "url": "https://github.com/acme/api/pull/77#pullrequestreview-7", "author": "dana", "state": "CHANGES_REQUESTED", "body": "Add a test." }],
+            "comments": [], "rerequest": ["dana"], "checks": [], "base_state": null }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(
+            serde_json::to_string(&json!({
+                "replies": [{ "comment_id": 101, "body": "Fixed typo in fix.txt." }],
+                "answers": [{ "url": "https://github.com/acme/api/pull/77#pullrequestreview-7", "label": "dana's review", "body": "Added a test." }],
+                "rerequest": ["dana"],
+                "summary": "x"
+            }))
+            .unwrap()
+        ),
+    );
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let reply_id = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let ic_id = EffectId::parse(chain["issue_comment"].as_str().unwrap()).unwrap();
+    let rr_id = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+
+    // Publisher: push fails; cascade parent_failed to children.
+    let fail_view = set_effect_state(&shared, push_id, "failed", Some("provider_refused"), None);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| cefx::cascade_parent_failed(tx, s, push_id, &at).map(|_| ())).unwrap();
+    }
+    befx::on_effect(&shared, &fail_view).await.unwrap();
+    assert_eq!(cefx::get(shared.lock().store.conn(), reply_id).unwrap().unwrap().state, EffectState::Invalidated);
+    assert_eq!(cefx::get(shared.lock().store.conn(), ic_id).unwrap().unwrap().state, EffectState::Invalidated);
+    assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
+
+    // Owner retries the push: must re-propose invalidated reply, issue_comment, and reviewers_request under v2_push.
+    let v2_push = run_build_retry(&shared, push_id);
+    let children: Vec<_> = {
+        let core = shared.lock();
+        let (all, _) = cefx::list_effects(core.store.conn(), Some(&d), None, 50, None).unwrap();
+        all.into_iter().filter(|e| e.parent == Some(v2_push.effect_id)).collect()
+    };
+    assert_eq!(children.len(), 3, "retried address push must re-propose reply, issue_comment, and reviewers_request as direct children");
+
+    // Owner authorizes the retried push (cascades to all 3 children) and publisher confirms them.
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let basis = crate::execution::effect::Basis { kind: crate::execution::effect::BasisKind::Approval, entry: None, detail: "retry".into() };
+            cefx::authorize_checked(tx, s, v2_push.effect_id, basis, None, &at)
+        })
+        .unwrap();
+    }
+    let ok_push = set_effect_state(&shared, v2_push.effect_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &ok_push).await.unwrap();
+    for ch in &children {
+        assert_eq!(cefx::get(shared.lock().store.conn(), ch.effect).unwrap().unwrap().state, EffectState::Authorized);
+        let receipt = match ch.kind {
+            EffectKind::ReviewersRequest => ProviderReceipt::Requested { reviewers: vec!["dana".into()] },
+            _ => ProviderReceipt::Comment { id: 1, url: "https://github.com/acme/api/pull/77#c1".into() },
+        };
+        let ok_ch = set_effect_state(&shared, ch.effect, "confirmed", None, Some(receipt));
+        befx::on_effect(&shared, &ok_ch).await.unwrap();
+    }
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.state, "open", "retried address round must finish cleanly");
+    assert!(after.round.is_none(), "round must be cleared once retried push and replies confirm");
+}
+
+/// r1-4: replies, issue_comment, and reviewers_request hang directly off the push
+/// (not off each other), so a failed comment_reply leaves sibling replies,
+/// issue_comment, and reviewers_request standing (§25.9).
+#[tokio::test]
+async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-4-sib");
+    let repo = TestRepo::new("r1-4-sib");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-4 Sib");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r14s", "fix.txt", "fixed\n", "fix: two threads");
+    let mut t = make_task(&d, &repo.base);
+    t.pr_number = Some(78);
+    t.pushed_head = Some(repo.base.as_str().to_string());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.rounds = 1;
+    t.round = Some(json!({
+        "n": 1, "items": ["thread:101", "thread:102", "review:7"], "update": null, "from": repo.base.as_str(), "summary": "2 threads",
+        "open": { "me": "alice", "head": repo.base.as_str(), "base": "main", "base_oid": repo.base.as_str(),
+            "threads": [
+                { "comment_id": 101, "author": "dana", "path": "fix.txt", "line": 1, "body": "First.", "comments": [{ "id": 101, "author": "dana", "body": "First." }] },
+                { "comment_id": 102, "author": "dana", "path": "fix.txt", "line": 2, "body": "Second.", "comments": [{ "id": 102, "author": "dana", "body": "Second." }] }
+            ],
+            "reviews": [{ "id": 7, "url": "https://github.com/acme/api/pull/78#pullrequestreview-7", "author": "dana", "state": "CHANGES_REQUESTED", "body": "Fix." }],
+            "comments": [], "rerequest": ["dana"], "checks": [], "base_state": null }
+    }));
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert(
+        "v2_replies_text".into(),
+        json!(
+            serde_json::to_string(&json!({
+                "replies": [
+                    { "comment_id": 101, "body": "Fixed first." },
+                    { "comment_id": 102, "body": "Fixed second." }
+                ],
+                "answers": [{ "url": "https://github.com/acme/api/pull/78#pullrequestreview-7", "label": "dana's review", "body": "Done." }],
+                "rerequest": ["dana"],
+                "summary": "x"
+            }))
+            .unwrap()
+        ),
+    );
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_push(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_push(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_address_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let r1 = EffectId::parse(chain["replies"][0].as_str().unwrap()).unwrap();
+    let r2 = EffectId::parse(chain["replies"][1].as_str().unwrap()).unwrap();
+    let ic = EffectId::parse(chain["issue_comment"].as_str().unwrap()).unwrap();
+    let rr = EffectId::parse(chain["reviewers_request"].as_str().unwrap()).unwrap();
+
+    // Every reply, issue_comment, and reviewers_request must hang directly off push_id.
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        assert_eq!(cefx::get(c, r1).unwrap().unwrap().parent, Some(push_id));
+        assert_eq!(cefx::get(c, r2).unwrap().unwrap().parent, Some(push_id));
+        assert_eq!(cefx::get(c, ic).unwrap().unwrap().parent, Some(push_id));
+        assert_eq!(cefx::get(c, rr).unwrap().unwrap().parent, Some(push_id));
+    }
+
+    // Push confirms; reply 1 fails and cascades parent_failed. Siblings must stay Authorized!
+    let ok_push = set_effect_state(&shared, push_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &ok_push).await.unwrap();
+    let fail_r1 = set_effect_state(&shared, r1, "failed", Some("provider_refused"), None);
+    {
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| cefx::cascade_parent_failed(tx, s, r1, &at).map(|_| ())).unwrap();
+    }
+    befx::on_effect(&shared, &fail_r1).await.unwrap();
+    let core = shared.lock();
+    let c = core.store.conn();
+    assert_eq!(cefx::get(c, r2).unwrap().unwrap().state, EffectState::Authorized, "sibling reply must stay Authorized");
+    assert_eq!(cefx::get(c, ic).unwrap().unwrap().state, EffectState::Authorized, "issue_comment must stay Authorized");
+    assert_eq!(cefx::get(c, rr).unwrap().unwrap().state, EffectState::Authorized, "reviewers_request must stay Authorized");
+}

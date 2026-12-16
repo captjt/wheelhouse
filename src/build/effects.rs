@@ -586,7 +586,6 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                 v = v.max(next_version(tx.conn(), &rb_key)?);
             }
 
-            let mut parent: Option<EffectId> = None;
             let mut root: Option<(EffectId, Digest)> = None;
 
             let push_id = if needs_push {
@@ -608,13 +607,15 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                     },
                     &at,
                 )?;
-                parent = Some(id);
                 root = Some((id, pd));
                 Some(id)
             } else {
                 None
             };
 
+            // Hang every reply, issue_comment, and reviewers_request directly off
+            // the push (never off each other), so one failed reply leaves its
+            // siblings standing (§25.9).
             let mut reply_ids = Vec::new();
             for (cid_str, body) in &replies {
                 let cid: u64 = cid_str.parse().map_err(|_| anyhow!("invalid comment_id {cid_str:?}"))?;
@@ -633,14 +634,13 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                         repo: t.repo.clone(),
                         target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
                         payload,
-                        parent,
+                        parent: push_id,
                     },
                     &at,
                 )?;
                 if root.is_none() {
                     root = Some((id, pd));
                 }
-                parent = Some(id);
                 reply_ids.push(id);
             }
 
@@ -660,14 +660,13 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                         repo: t.repo.clone(),
                         target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
                         payload,
-                        parent,
+                        parent: push_id,
                     },
                     &at,
                 )?;
                 if root.is_none() {
                     root = Some((id, pd));
                 }
-                parent = Some(id);
                 Some(id)
             } else {
                 None
@@ -688,7 +687,7 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
                         repo: t.repo.clone(),
                         target: format!("{}#{pr_num}", t.repo.to_ascii_lowercase()),
                         payload,
-                        parent,
+                        parent: push_id,
                     },
                     &at,
                 )?;
@@ -726,7 +725,7 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
         let at = core.clock.wall();
         core.commit(&[Who::Hub], |tx, s| {
             let basis = Basis { kind: BasisKind::Policy, entry: None, detail: "gates.push = auto in build.lua".into() };
-            effects::authorize_checked(tx, s, chain.root, basis, Some(&chain.root_digest), &at)
+            authorize_address_chain(tx, s, &chain, basis, &at)
         })?;
         drop(core);
         effects::wake_publisher();
@@ -810,13 +809,34 @@ pub async fn authorize_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
             let stored = tx.append_staged(&approval)?;
             let approval_id = stored.id;
             let basis = Basis { kind: BasisKind::Approval, entry: Some(approval_id), detail: format!("you approved pushing round {}", chain.round) };
-            effects::authorize_checked(tx, s, chain.root, basis, Some(&chain.root_digest), &at)?;
+            authorize_address_chain(tx, s, &chain, basis, &at)?;
             Ok(())
         })?;
     }
     effects::wake_publisher();
     t.approved_head = Some(head);
     t.phase = Some("pushing".into());
+    Ok(())
+}
+
+/// Authorize every root in an address chain in one transaction with the same `Basis`.
+/// When `push` is present, authorizing `push` cascades to all replies, `issue_comment`,
+/// and `reviewers_request`. When `push` is absent, each independent sibling is
+/// authorized directly in the same transaction.
+fn authorize_address_chain(tx: &mut Tx<'_>, s: &mut Signer<'_>, chain: &AddressChain, basis: Basis, at: &str) -> Result<()> {
+    effects::authorize_checked(tx, s, chain.root, basis.clone(), Some(&chain.root_digest), at)?;
+    if chain.push.is_none() {
+        for id in chain.all_ids() {
+            if id == chain.root {
+                continue;
+            }
+            if let Ok(Some(row)) = effects::get(tx.conn(), id)
+                && row.state == EffectState::Proposed
+            {
+                effects::authorize_checked(tx, s, id, basis.clone(), None, at)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1304,31 +1324,111 @@ impl RetryHandler for BuildRetryHandler {
                 }
             }
             if let Some(mut ac) = address_chain(t) {
+                let mut ac_changed = false;
                 if ac.root == old.effect {
                     ac.root = new_id;
                     ac.root_digest = new_digest;
-                    changed = true;
+                    ac.version = effects::parse_op_key(next_op_key).map(|(_, v)| v).unwrap_or(ac.version + 1);
+                    ac_changed = true;
                 }
                 if ac.push == Some(old.effect) {
                     ac.push = Some(new_id);
-                    changed = true;
+                    ac.confirmed.remove(&old.effect.hex());
+                    // Re-propose invalidated children hung off the address push (§25.9).
+                    for rid in &mut ac.replies {
+                        if let Ok(Some(old_r)) = effects::get(tx.conn(), *rid)
+                            && old_r.state == EffectState::Invalidated
+                            && let Some(next_r_key) = effects::next_op_key(&old_r.op_key)
+                            && let Ok(r_p) = effects::payload_of(tx.conn(), &old_r.payload)
+                            && let Ok(bumped) = effects::bump_payload_version(&old_r.op_key, &next_r_key, &r_p)
+                            && let Ok(new_r) = effects::propose_at(
+                                tx,
+                                s,
+                                &Proposal {
+                                    op_key: next_r_key,
+                                    controller: "build",
+                                    docket: t.docket.clone(),
+                                    run: old_r.run_id,
+                                    repo: old_r.repo.clone(),
+                                    target: old_r.target.clone(),
+                                    payload: bumped,
+                                    parent: Some(new_id),
+                                },
+                                at,
+                            )
+                        {
+                            ac.confirmed.remove(&rid.hex());
+                            *rid = new_r;
+                        }
+                    }
+                    if let Some(old_ic_id) = ac.issue_comment
+                        && let Ok(Some(old_ic)) = effects::get(tx.conn(), old_ic_id)
+                        && old_ic.state == EffectState::Invalidated
+                        && let Some(next_ic_key) = effects::next_op_key(&old_ic.op_key)
+                        && let Ok(ic_p) = effects::payload_of(tx.conn(), &old_ic.payload)
+                        && let Ok(bumped) = effects::bump_payload_version(&old_ic.op_key, &next_ic_key, &ic_p)
+                        && let Ok(new_ic) = effects::propose_at(
+                            tx,
+                            s,
+                            &Proposal {
+                                op_key: next_ic_key,
+                                controller: "build",
+                                docket: t.docket.clone(),
+                                run: old_ic.run_id,
+                                repo: old_ic.repo.clone(),
+                                target: old_ic.target.clone(),
+                                payload: bumped,
+                                parent: Some(new_id),
+                            },
+                            at,
+                        )
+                    {
+                        ac.confirmed.remove(&old_ic_id.hex());
+                        ac.issue_comment = Some(new_ic);
+                    }
+                    if let Some(old_rr_id) = ac.reviewers_request
+                        && let Ok(Some(old_rr)) = effects::get(tx.conn(), old_rr_id)
+                        && old_rr.state == EffectState::Invalidated
+                        && let Some(next_rr_key) = effects::next_op_key(&old_rr.op_key)
+                        && let Ok(rr_p) = effects::payload_of(tx.conn(), &old_rr.payload)
+                        && let Ok(new_rr) = effects::propose_at(
+                            tx,
+                            s,
+                            &Proposal {
+                                op_key: next_rr_key,
+                                controller: "build",
+                                docket: t.docket.clone(),
+                                run: old_rr.run_id,
+                                repo: old_rr.repo.clone(),
+                                target: old_rr.target.clone(),
+                                payload: rr_p,
+                                parent: Some(new_id),
+                            },
+                            at,
+                        )
+                    {
+                        ac.confirmed.remove(&old_rr_id.hex());
+                        ac.reviewers_request = Some(new_rr);
+                    }
+                    ac_changed = true;
                 }
                 for rid in &mut ac.replies {
                     if *rid == old.effect {
                         *rid = new_id;
-                        changed = true;
+                        ac_changed = true;
                     }
                 }
                 if ac.issue_comment == Some(old.effect) {
                     ac.issue_comment = Some(new_id);
-                    changed = true;
+                    ac_changed = true;
                 }
                 if ac.reviewers_request == Some(old.effect) {
                     ac.reviewers_request = Some(new_id);
-                    changed = true;
+                    ac_changed = true;
                 }
-                if changed {
+                if ac_changed {
                     set_address_chain(t, Some(&ac));
+                    changed = true;
                 }
             }
             if changed {
