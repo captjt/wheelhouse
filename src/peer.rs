@@ -388,6 +388,7 @@ fn owner_matches(expected: Option<&str>, comm: &str) -> bool {
 }
 
 /// What walking `pid` up the process table found.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerCheck {
     /// `pid` itself or an ancestor belongs to this agent pane.
@@ -423,6 +424,7 @@ fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, 
 /// Check whether `pid` descends from an agent pane (itself included): its
 /// parents walked up the table to the first process (launchd's 1). A `pid`
 /// missing from `procs` returns [`PeerCheck::NotFound`].
+#[cfg(test)]
 pub fn descends(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> PeerCheck {
     match descends_agent(pid, procs, agents) {
         Some(Ok(a)) => PeerCheck::Agent(a.pane),
@@ -549,6 +551,7 @@ fn log_loopback_once(why: &str) {
 /// Check a loopback connection with injectable lookup functions (for tests):
 /// returns `Some((pid, pane))` if an agent owns the peer socket, or `None`
 /// (allowing the request, calling `on_fail` if mapping or `ps` failed).
+#[cfg(test)]
 pub(crate) fn check_loopback_with(
     peer: SocketAddr,
     local: SocketAddr,
