@@ -1030,10 +1030,12 @@ fn push_note_v2(e: &Pr, rs: &[Reviewer], head: &str, v: &Vars) -> Option<String>
 
 // ---- Mid-round head moves, Refresh, and checker-only refresh ----
 
-/// Invalidate every still-open (`Proposed` or `Authorized`) review/reply effect
-/// for `e`'s current round (r4-1, Probe R5). Propagates commit errors and bails
-/// before invalidating anything if any `review_post` of the round is `Sending`
-/// or `Unknown`.
+/// Invalidate every still-open (`Proposed` or `Authorized`) `review_post`
+/// for `e`'s current round (r4-1, Probe R5; r5-1, Probe S1). Child replies of
+/// those invalidated posts cascade via `effects::invalidate_at`, while pending
+/// replies of a `Confirmed` review are left alone so the posted review keeps
+/// its replies. Propagates commit errors and bails before invalidating
+/// anything if any `review_post` of the round is `Sending` or `Unknown`.
 fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Result<()> {
     if e.round <= 0 {
         return Ok(());
@@ -1045,26 +1047,13 @@ fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Resu
         }
     }
     let open_posts: Vec<EffectId> = posts.iter().filter(|r| matches!(r.state, EffectState::Proposed | EffectState::Authorized)).map(|r| r.effect_id).collect();
-    let open_post_set: BTreeSet<EffectId> = open_posts.iter().copied().collect();
-    let orphan_replies: Vec<EffectId> = round_reply_effects(core.store.conn(), &e.repo, e.pr, e.round)?
-        .into_iter()
-        .filter(|r| matches!(r.state, EffectState::Proposed | EffectState::Authorized) && r.parent.is_none_or(|p| !open_post_set.contains(&p)))
-        .map(|r| r.effect_id)
-        .collect();
-    if open_posts.is_empty() && orphan_replies.is_empty() {
+    if open_posts.is_empty() {
         return Ok(());
     }
     let at = core.clock.wall();
     core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         for eid in &open_posts {
             effects::invalidate_at(tx, s, *eid, why, &at)?;
-        }
-        for rid in &orphan_replies {
-            if let Some(cur) = effects::get(tx.conn(), *rid)?
-                && matches!(cur.state, EffectState::Proposed | EffectState::Authorized)
-            {
-                effects::invalidate_at(tx, s, *rid, why, &at)?;
-            }
         }
         Ok(())
     })?;

@@ -2988,6 +2988,45 @@ async fn r4_n3_start_save_failure_cancels_submitted_runs() {
     }
 }
 
+/// r5-1 (Probe S1): neither `stand_down` (`HeadMoved`) nor `cleanup`
+/// (`DocketClosed`) may invalidate the pending `Authorized` replies of a round's
+/// `Confirmed` review post.
+#[tokio::test]
+async fn r5_1_s1_stand_down_and_cleanup_keep_confirmed_reviews_pending_replies() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    for mode in ["stand_down", "cleanup"] {
+        let h = ReviewHarness::new(&format!("r5-1-s1-{mode}"), json!({}));
+        let key = "acme/api#61";
+        h.seed_pr(Some("v2"));
+        drive_to_awaiting_with_reply(&h, key, "v1").await;
+        let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+        let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+        let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+        let digest = p1["digest"].as_str().unwrap().to_string();
+        rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+        assert_eq!(effects::get(h.shared.lock().store.conn(), r1).unwrap().unwrap().state, EffectState::Authorized);
+        {
+            let core = h.shared.lock();
+            core.store
+                .conn()
+                .execute(
+                    "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                    params![e1.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"COMMENTED"}"#],
+                )
+                .unwrap();
+        }
+        if mode == "stand_down" {
+            let mut core = h.shared.lock();
+            let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+            invalidate_open_effects(&mut core, &mut pr, ReasonCode::HeadMoved).unwrap();
+        } else {
+            cleanup(&h.shared, key).await.unwrap();
+        }
+        let r1_row = effects::get(h.shared.lock().store.conn(), r1).unwrap().unwrap();
+        assert_eq!(r1_row.state, EffectState::Authorized, "{mode}: confirmed review's pending reply must stay Authorized (got {:?} / {:?})", r1_row.state, r1_row.reason);
+    }
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
