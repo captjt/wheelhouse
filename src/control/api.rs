@@ -1073,7 +1073,15 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
     });
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => error(as_api(e)),
+        Err(e) => {
+            let e = as_api(e);
+            match (e.code, super::forward::studio(&shared)) {
+                // S9: a worker this hub doesn't have is the Studio's to show,
+                // as a run is, so `wh run start --on studio` on the laptop pins.
+                (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/workers/{}", crate::enc(&worker)), None).await,
+                _ => error(e),
+            }
+        }
     }
 }
 
