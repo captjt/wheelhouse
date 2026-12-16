@@ -1929,8 +1929,9 @@ fn resolve_effect_id(raw: &str, json_out: bool) -> Result<String> {
     }
 }
 
-/// Headers tagging a managed-pane or run-token caller so `POST /api/v1/effects/{id}/commands`
-/// refuses it with 403 `forbidden` (§28.4, §29.4).
+/// Caller tags (`block` from the pane environment and any run token) forwarded
+/// so the server refuses agent panes and run tokens with 403 `forbidden` while
+/// allowing the owner's plain shell pane (§28.4, §29.4, r1-S2).
 fn effect_caller_tags() -> (Option<String>, Option<String>) {
     let block = crate::runtime::pane_from_env();
     let token = client::run_token()

@@ -860,14 +860,14 @@ pub async fn handle_command_with(shared: &Shared, settings: &BundleSettings, lin
 
 /// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings and request headers.
 pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSettings, lineage: &str, headers: &HeaderMap, body: &[u8]) -> Response {
-    if super::effects::caller_is_pane_or_token(headers, None) {
+    if super::effects::caller_is_agent_or_token(shared, headers, None) {
         return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let cmd: LineageCommandBody = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => return api_err_resp(api_error(ErrorCode::Malformed, format!("That isn't a lineage command: {e}."))),
     };
-    if super::effects::caller_is_pane_or_token(headers, cmd.block.as_deref()) {
+    if super::effects::caller_is_agent_or_token(shared, headers, cmd.block.as_deref()) {
         return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let subject = format!("lineage:{lineage}");

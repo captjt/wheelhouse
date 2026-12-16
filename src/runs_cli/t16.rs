@@ -316,16 +316,24 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     let (code, v) = wh(&s, &["effect", "show", "deadbeef", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("not_found")), "{v}");
 
-    // §29.4 M4-G: `wh effect authorize` from a managed pane (REX_BLOCK or WH_RUN_TOKEN_FILE) is refused (403 -> exit 2).
+    // §29.4 M4-G & r1-S2: `wh effect authorize` from an agent pane or run token is refused (403 -> exit 2),
+    // while the owner's plain shell in a Rex pane succeeds.
+    {
+        let mut c = shared.lock();
+        c.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&docket, "claude"));
+        let mut shell = crate::mirror::Pane::new("session:wh", "block:owner-shell");
+        shell.process = Some("zsh".into());
+        c.mirror.panes.insert("block:owner-shell".into(), shell);
+    }
     let (code, v) = wh_env(&s, &["effect", "authorize", &e_auth.short(), "--json"], &[("REX_BLOCK", "block:91")]).await;
-    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("forbidden")), "managed pane must be refused: {v}");
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("forbidden")), "agent pane must be refused: {v}");
     let tok_file = dir.0.join("token");
     std::fs::write(&tok_file, "whrun1_testtoken").unwrap();
     let (code, v) = wh_env(&s, &["effect", "authorize", &e_auth.short(), "--json"], &[("WH_RUN_TOKEN_FILE", tok_file.to_str().unwrap())]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("forbidden")), "run token must be refused: {v}");
 
-    // `wh effect authorize` by the owner succeeds.
-    let (code, v) = wh(&s, &["effect", "authorize", &e_auth.short(), "--json"]).await;
+    // `wh effect authorize` by the owner from a plain Rex pane succeeds (r1-S2).
+    let (code, v) = wh_env(&s, &["effect", "authorize", &e_auth.short(), "--json"], &[("REX_BLOCK", "block:owner-shell")]).await;
     assert_eq!((code, v["state"].as_str(), v["basis"]["kind"].as_str()), (0, Some("authorized"), Some("approval")), "{v}");
 
     // `wh effect deny` succeeds on proposed, fails (exit 2) once denied.
