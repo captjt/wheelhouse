@@ -482,21 +482,27 @@ pub fn status(shared: &Shared) -> Value {
     // Under the lock, only what's kept: every PR (parsed once each, when
     // written: `Store::review_parsed`) with its docket, the config, and the
     // protocol's own state. The list is made after, with the files it reads.
+    struct StatusRow {
+        pr: std::sync::Arc<super::Pr>,
+        docket: Option<String>,
+        v2_draft: Value,
+        review_effect: Option<String>,
+    }
     let (prs, cfg, over, attention, top) = {
         let core = shared.lock();
         let rows = core.store.review_parsed().unwrap_or_default();
         // As before: one that doesn't read leaves the list empty.
-        let prs: Vec<(std::sync::Arc<super::Pr>, Option<String>, Value, Option<String>)> = rows
+        let prs: Vec<StatusRow> = rows
             .into_iter()
             .map(|r| {
-                r.pr.map(|p| {
-                    let (draft, review_effect) = if p.is_v2() {
-                        let eff = super::v2::current_review_effect(core.store.conn(), &p).ok().flatten().map(|row| row.effect_id.hex());
-                        (super::v2::draft_summary(&core, &p), eff)
+                r.pr.map(|pr| {
+                    let (v2_draft, review_effect) = if pr.is_v2() {
+                        let eff = super::v2::current_review_effect(core.store.conn(), &pr).ok().flatten().map(|row| row.effect_id.hex());
+                        (super::v2::draft_summary(&core, &pr), eff)
                     } else {
-                        (Value::Null, p.review_effect.clone())
+                        (Value::Null, pr.review_effect.clone())
                     };
-                    (p, r.docket, draft, review_effect)
+                    StatusRow { pr, docket: r.docket, v2_draft, review_effect }
                 })
             })
             .collect::<Result<_, _>>()
@@ -517,12 +523,14 @@ pub fn status(shared: &Shared) -> Value {
     let rule = cfg.as_ref().map(|c| super::post_with(over.clone(), c, None).json());
     let list: Vec<Value> = prs
         .iter()
-        .filter(|(p, _, _, _)| !p.finished() || p.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
-        .filter(|(p, _, _, _)| p.state != "cleaned" || p.history.last().is_some())
-        .map(|(p, docket, v2_draft, review_effect)| {
-            let p = &**p;
+        .filter(|row| !row.pr.finished() || row.pr.cleaned_at.as_deref().and_then(crate::time::secs_since).is_some_and(|s| s < 7 * 86400))
+        .filter(|row| row.pr.state != "cleaned" || row.pr.history.last().is_some())
+        .map(|row| {
+            let p = &*row.pr;
             let mut v = super::summary(p);
-            let docket = docket.clone();
+            let docket = row.docket.clone();
+            let v2_draft = &row.v2_draft;
+            let review_effect = &row.review_effect;
             v["full_key"] = json!(p.key());
             v["engine"] = json!(p.effective_engine());
             v["head"] = json!(p.head);

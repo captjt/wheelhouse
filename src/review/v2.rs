@@ -1354,7 +1354,8 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                     super::save(&mut core, &mut e)?;
                     super::event(&mut core, &e, "awaiting", json!({ "round": round, "head": e.round_head }), &Who::Hub)?;
                 }
-                if let Some(err_att) = effect_attention(&shared.lock(), &e)? {
+                let err_att = effect_attention(&shared.lock(), &e)?;
+                if let Some(err_att) = err_att {
                     return Ok(Some(err_att));
                 }
                 return match auto_or_rule(shared, &key).await? {
