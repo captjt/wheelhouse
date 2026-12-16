@@ -34,14 +34,17 @@ t=$(mktemp -d)
 port=${PORT:-7614}
 base="http://127.0.0.1:$port"
 hub=""
+hub_b=""
 linear=""
+sock_b=""
 cleanup() {
-  for p in "$hub" "${linear:-}"; do
+  for p in "$hub" "${hub_b:-}" "${linear:-}"; do
     [ -n "$p" ] || continue
     kill "$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
-  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t"; fi
+  for s in "${WH_SOCKET:-}" "${sock_b:-}"; do [ -z "$s" ] || pkill -f -- "--socket $s" 2>/dev/null || true; done
+  if [ -n "${KEEP:-}" ]; then echo "kept $t"; else rm -rf "$t" 2>/dev/null || { sleep 1; rm -rf "$t"; }; fi
 }
 trap cleanup EXIT
 
@@ -78,7 +81,7 @@ git clone --quiet "$origin" "$t/checkout" 2>/dev/null
 )
 mkdir -p "$t/home" "$t/gh" "$t/state"
 echo you >"$t/gh/login"
-echo "{\"sessions\": [], \"home\": \"$t/home\"}" >"$t/world.json"
+echo "{\"sessions\": [], \"home\": \"$t/home\", \"host_id\": \"host-a\", \"instance_id\": \"rex-boot-1\"}" >"$t/world.json"
 cat >"$t/build.lua" <<EOF
 return {
   repos = { ["acme/api"] = {
@@ -135,14 +138,21 @@ answer() { # option
 }
 wt="$t/build/worktrees/D-1"
 is_v2() { [ "$runtime" = rex ]; }
-# On v2, find the running attempt's workspace cwd via GET /api/v1/runs + world.json.
-wait_role_cwd() { # role-kind label-substr [input-file]
-  local bid cwd=""
+# On v2, find the running attempt's workspace cwd via GET /api/v1/runs + world.json (or rex-b.json).
+wait_role_cwd() { # role-kind label-substr [input-file] [world-file]
+  local bid cwd="" wfile="${4:-}"
   for _ in $(seq 120); do
     bid=$(api "$base/api/v1/runs?docket=D-1" | jq -r --arg k "$1" --arg l "$2" \
       '[.runs[] | select(.role.kind == $k and (.role.label // "" | contains($l)) and .status == "running")][0].attempts[-1].binding.block // empty' 2>/dev/null || true)
     if [ -n "$bid" ]; then
-      cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$t/world.json" 2>/dev/null || true)
+      if [ -n "$wfile" ]; then
+        cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$wfile" 2>/dev/null || true)
+      else
+        cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$t/world.json" 2>/dev/null || true)
+        if [ -z "$cwd" ] && [ -f "$t/rex-b.json" ]; then
+          cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$t/rex-b.json" 2>/dev/null || true)
+        fi
+      fi
       if [ -n "$cwd" ] && [ -d "$cwd" ] && { [ -z "${3:-}" ] || [ -f "$cwd/$3" ]; }; then
         printf '%s\n' "$cwd"
         return 0
@@ -157,7 +167,7 @@ wait_delivery() { # text-substring
     if [ -f "$wt/.tmp/inputs/context/feedback.md" ] && grep -q "$1" "$wt/.tmp/inputs/context/feedback.md"; then
       return 0
     fi
-    python3 - "$t/state/record.db" "$1" <<'PY' 2>/dev/null && return 0
+    python3 - "$t/state/wheelhouse.db" "$1" <<'PY' 2>/dev/null && return 0
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 rows = c.execute("SELECT b.bytes FROM exec_deliveries d JOIN blobs b ON b.digest = replace(d.text_digest, 'sha256:', '')").fetchall()
@@ -495,6 +505,110 @@ until_ "round 2 is pushed" '.state == "open" and .round == null and .rounds == 2
 git --git-dir="$origin" merge-base --is-ancestor "$main2" "$branch" || fail "the pushed branch doesn't have main in it"
 git --git-dir="$origin" merge-base --is-ancestor "$head1" "$branch" || fail "the push rewrote the branch"
 ok "main merged in and pushed, fast-forward"
+
+# --- Round 3 (v2): two-worker lineage handoff (T13) + rebase lease push -------
+
+if is_v2; then
+  step "two-worker lineage handoff (T13) and rebase round with force-with-lease"
+  head2=$(git --git-dir="$origin" rev-parse "$branch")
+  port_b=$((port + 2))
+  b_url="http://127.0.0.1:$port_b"
+  sock_b=$(mktemp -u /tmp/wh-be2e-b.XXXX).sock
+  mkdir -p "$t/b/state"
+  echo '{"fleet": {"node": "mbp", "prefix": "M"}}' >"$t/b/settings.json"
+  echo "{\"sessions\": [], \"home\": \"$t/home\", \"host_id\": \"host-b\", \"instance_id\": \"rex-boot-1\"}" >"$t/rex-b.json"
+  WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" WH_SETTINGS="$t/b/settings.json" \
+    WH_WORLD="$t/rex-b.json" WH_BUILD_CONFIG="$t/none.lua" WH_REVIEW_CONFIG="$t/none.lua" WH_LINEAR_OFF=1 \
+    "$wh" serve >"$t/hub-b.log" 2>&1 &
+  hub_b=$!
+  for _ in $(seq 60); do api "$b_url/api/state" >/dev/null 2>&1 && break; sleep 0.25; done
+  api "$b_url/api/state" >/dev/null || fail "worker hub B didn't start"
+
+  inv=$("$wh" workers invite mbp --projects '*' --roles builder,checker,reviewer,agent --json) || fail "workers invite mbp: $inv"
+  code=$(jq -r .code <<<"$inv")
+  printf '%s\n' "$code" | WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" \
+    WH_SETTINGS="$t/b/settings.json" WH_WORLD="$t/rex-b.json" WH_BUILD_CONFIG="$t/none.lua" WH_REVIEW_CONFIG="$t/none.lua" \
+    "$wh" worker enroll --server "$base" --code - --name mbp >/dev/null || fail "worker enroll mbp failed"
+  for _ in $(seq 80); do
+    "$wh" workers show mbp --json 2>/dev/null | jq -e '.observation.quality == "current" and .state == "active"' >/dev/null 2>&1 && break
+    sleep 0.25
+  done
+  mbp_id=$("$wh" workers show mbp --json | jq -r .worker)
+  [ -n "$mbp_id" ] && [ "$mbp_id" != "null" ] || fail "worker mbp did not register"
+
+  # Wait until Round 2's builder run has ended and lineage build:D-1 has a verified checkpoint.
+  for _ in $(seq 80); do
+    api "$base/api/v1/runs?docket=D-1" | jq -e '[.runs[] | select(.role.kind == "builder" and .status != "ended")] | length == 0' >/dev/null 2>&1 \
+      && api "$base/api/v1/lineages/build:D-1" | jq -e '.checkpoint != null' >/dev/null 2>&1 && break
+    sleep 0.25
+  done
+  prev=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/v1/lineages/build:D-1/commands" \
+    -d '{"command_id":"00000000000000000000000000000098","action":"preview_move"}')
+  cp_digest=$(jq -r '.checkpoint // empty' <<<"$prev")
+  [ -n "$cp_digest" ] || fail "preview_move returned no checkpoint digest: $prev (lineage: $(api "$base/api/v1/lineages/build:D-1"))"
+  mv_out=$(curl -sS -H 'x-wheelhouse: 1' -H 'content-type: application/json' -X POST "$base/api/v1/lineages/build:D-1/commands" \
+    -d "$(jq -nc --arg cp "$cp_digest" '{command_id:"00000000000000000000000000000099",action:"move",expected_checkpoint:$cp,reason:"e2e two-worker handoff"}')")
+  api "$base/api/v1/lineages/build:D-1" | jq -e '.state == "moving" and .generation == 2' >/dev/null ||
+    fail "lineage build:D-1 did not transition to moving at generation 2 (move resp: $mv_out; lineage: $(api "$base/api/v1/lineages/build:D-1"))"
+  ok "prepared writable lineage build:D-1 for handoff to worker mbp (generation 2, checkpoint ${cp_digest:0:19})"
+
+  # Switch Build update mode to rebase and pin acme/api to worker mbp, then start Round 3.
+  api -X POST "$base/api/settings" -d '{"build": {"update": "rebase", "repos": {"acme/api": {"placement": "pin:mbp"}}}}' >/dev/null
+  (
+    cd "$t/checkout"
+    git pull --quiet origin main 2>/dev/null || true
+    printf 'v1\n' >CHANGELOG.md
+    git add CHANGELOG.md && git commit --quiet -m "docs: add changelog"
+    git push --quiet origin HEAD:main
+  )
+  main3=$(git --git-dir="$origin" rev-parse main)
+  pr_json OPEN "[$(jq -c '.[0]' <<<"$answered_thread")]" "$review" "$mine" "$passing" BEHIND "$main3"
+  until_ "falling behind triggers rebase round ask" '.asks | index("address")'
+  answer "Address it"
+  until_ "round 3 (rebase) starts" '.phase == "addressing" and .round.n == 3 and .round.update == "rebase"'
+
+  wt_b=$(wait_role_cwd builder "builder" ".tmp/inputs/brief/address.md" "$t/rex-b.json")
+  api "$base/api/v1/lineages/build:D-1" | jq -e --arg to "$mbp_id" '.state == "live" and .worker == $to and .generation == 2' >/dev/null ||
+    fail "lineage build:D-1 did not become live on mbp at generation 2: $(api "$base/api/v1/lineages/build:D-1")"
+  [ -f "$wt_b/deliver.ts" ] && [ -f "$wt_b/README.md" ] || fail "worker B did not restore prior commits from checkpoint ($wt_b)"
+  for _ in $(seq 60); do [ "$(git -C "$wt_b" rev-parse refs/wh/base/main 2>/dev/null || true)" = "$main3" ] && break; sleep 0.25; done
+  [ "$(git -C "$wt_b" rev-parse refs/wh/base/main 2>/dev/null || true)" = "$main3" ] || fail "dispatch::refresh did not update refs/wh/base/main on worker B to $main3"
+  git -C "$wt_b" rebase --quiet refs/wh/base/main
+  mkdir -p "$wt_b/.tmp/address/round-3"
+  echo '{"replies": [], "answers": [], "rerequest": []}' >"$wt_b/.tmp/address/round-3/replies.json"
+  say_in "$wt_b" BUILT status.txt
+  until_ "round 3 is checked" '.phase == "checking"'
+  checked "Rebase onto main is clean."
+  until_ "round 3 reaches its push gate (after remote report + control-plane repeat)" '.phase == "push_gate"'
+  answer "Push and reply"
+  until_ "round 3 rebased branch is pushed" '.state == "open" and .round == null and .rounds == 3'
+
+  # Verify the rebased branch landed on origin via force-with-lease (rewrite: true, lease: head2).
+  rebased_head=$(git -C "$wt_b" rev-parse HEAD)
+  [ "$(git --git-dir="$origin" rev-parse "$branch")" = "$rebased_head" ] || fail "origin doesn't have the rebased head"
+  git --git-dir="$origin" merge-base --is-ancestor "$main3" "$branch" || fail "rebased branch doesn't contain main3"
+  if git --git-dir="$origin" merge-base --is-ancestor "$head2" "$branch"; then
+    fail "rebased branch still has old pre-rebase head2 as ancestor"
+  fi
+  python3 - "$t/state/wheelhouse.db" "$head2" "$rebased_head" <<'PY' || fail "round 3 push payload did not carry rewrite=true and lease=head2"
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+head2, new_head = sys.argv[2], sys.argv[3]
+rows = c.execute(
+    "SELECT b.bytes FROM exec_effects e JOIN blobs b ON b.digest = replace(e.payload, 'sha256:', '') "
+    "WHERE e.docket = 'D-1' AND e.kind = 'push' AND e.state = 'confirmed'"
+).fetchall()
+ok = False
+for (raw,) in rows:
+    p = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+    if p.get("new") == new_head and p.get("rewrite") is True and p.get("lease") == head2:
+        ok = True
+sys.exit(0 if ok else 1)
+PY
+  ok "worker B restored checkpoint, rebased onto main3, passed remote+repeated checks, and force-with-lease pushed (lease=${head2:0:7}, rewrite=true)"
+  api -X POST "$base/api/settings" -d '{"build": {"update": "merge", "repos": {"acme/api": {"placement": "auto"}}}}' >/dev/null
+  main2="$main3"
+fi
 
 # --- The merge ----------------------------------------------------------------
 

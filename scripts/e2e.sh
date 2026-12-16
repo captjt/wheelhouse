@@ -26,7 +26,7 @@ suites=(
   "runtimes-1|7634|0 1|env RUNTIMES_SHARD=1 scripts/runtimes-e2e.sh"
   "runtimes-2|7684|0 1|env RUNTIMES_SHARD=2 scripts/runtimes-e2e.sh"
   "team|7710|0 1 2 10 11|scripts/team-e2e.sh"
-  "build-rex|7614|0 1|scripts/build-e2e.sh rex"
+  "build-rex|7614|0 1 2|scripts/build-e2e.sh rex"
   # Herdr is on its way out as a runtime; its Build and Review suites are
   # off on this branch. scripts/build-e2e.sh herdr and WH_RUNTIME=herdr
   # scripts/review-e2e.sh still run them by hand.
