@@ -398,6 +398,32 @@ fn split_op_key_version(op_key: &str) -> Option<(&str, u32)> {
     Some((base, ver))
 }
 
+const EFFECT_VERSION_SQL: &str = "SELECT op_key FROM exec_effects WHERE op_key >= ?1 AND op_key < ?2";
+
+fn max_versions_for_bases<'a>(c: &rusqlite::Connection, bases: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, u32> {
+    let mut max_ver = std::collections::HashMap::new();
+    let Ok(mut st) = c.prepare(EFFECT_VERSION_SQL) else {
+        return max_ver;
+    };
+    for base in bases {
+        let lo = format!("{base}:v");
+        let hi = format!("{base}:w");
+        if let Ok(iter) = st.query_map([&lo, &hi], |r| r.get::<_, String>(0)) {
+            for key in iter.flatten() {
+                if let Some((kbase, v)) = split_op_key_version(&key)
+                    && kbase == base
+                {
+                    let entry = max_ver.entry(base.to_string()).or_insert(0);
+                    if v > *entry {
+                        *entry = v;
+                    }
+                }
+            }
+        }
+    }
+    max_ver
+}
+
 /// M4-G (§25.6, §25.9, M4r1-S12): publisher-level alerts (sign-in expired,
 /// rate-limited, gh socket refusal, persistent local failure), stuck `sending`
 /// rows past the 60 s deadline, `unknown` effects older than 10 min (or at
@@ -459,20 +485,11 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
         return out;
     }
 
-    // Track highest version seen per op_key base so superseded failed/invalidated rows don't nag.
-    let mut max_ver: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    if let Ok(mut st) = c.prepare("SELECT op_key FROM exec_effects")
-        && let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0))
-    {
-        for key in iter.flatten() {
-            if let Some((base, v)) = split_op_key_version(&key) {
-                let entry = max_ver.entry(base.to_string()).or_insert(0);
-                if v > *entry {
-                    *entry = v;
-                }
-            }
-        }
-    }
+    // Track highest version only for bases of failed/invalidated rows (bounded
+    // index range lookup, no full-table scan under lock; r1-N2).
+    let version_bases: std::collections::HashSet<&str> =
+        rows.iter().filter(|r| matches!(r.5.as_str(), "failed" | "invalidated")).filter_map(|r| split_op_key_version(&r.1).map(|(base, _)| base)).collect();
+    let max_ver = if version_bases.is_empty() { std::collections::HashMap::new() } else { max_versions_for_bases(c, version_bases) };
 
     let proposed_ids: std::collections::HashSet<&str> = rows.iter().filter(|r| r.5 == "proposed").map(|r| r.0.as_str()).collect();
 
@@ -1205,5 +1222,55 @@ mod tests {
                 "mode {mode} missing {want_substr} in doctor: {doctor_checks:?}"
             );
         }
+    }
+
+    /// Review r1-N2: `effect_attention` never runs an unbounded scan over
+    /// `exec_effects` under the hub lock; its version lookup uses an indexed
+    /// range search restricted to the bases of failed and invalidated rows.
+    #[test]
+    fn r1_n2_effect_attention_version_lookup_uses_bounded_index_search() {
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        let plan_sql = format!("EXPLAIN QUERY PLAN {EFFECT_VERSION_SQL}");
+        let mut st = c.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = if st.parameter_count() == 2 {
+            st.query_map(["build:D-1:push:v", "build:D-1:push:w"], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+        } else {
+            st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+        };
+        let joined = details.join("\n");
+        assert!(joined.contains("SEARCH exec_effects") && !joined.contains("SCAN exec_effects"), "effect_attention version lookup must use bounded index SEARCH, got:\n{joined}");
+
+        // Verify scoping and prefix-collision safety (`:v1:sub:v2` must not match base without `:v1:sub`).
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&crate::hub::Who::Owner, "Scoped versions", json!({})).unwrap();
+        let seed = |core: &mut Core, op_key: &str, state: &str, reason: Option<&str>| {
+            let id = crate::control::store::new_id().hex();
+            let payload_d = crate::execution::ids::Digest::of(op_key.as_bytes());
+            let receipt = (state == "confirmed").then_some(r#"{"kind":"comment","id":1,"url":"https://github.com/acme/api/pull/1"}"#);
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, receipt, reason, revision, created_at, updated_at)
+                     VALUES (?1, ?2, 'build', 'issue_comment', ?3, 'acme/api', 'acme/api#1', ?4, ?5, 1, ?6, ?7, 1, '2026-12-16T10:00:00.000Z', '2026-12-16T10:00:00.000Z')",
+                    rusqlite::params![id, op_key, docket, payload_d.as_str(), state, receipt, reason],
+                )
+                .unwrap();
+        };
+        seed(&mut core, "build:D-1:push:v1", "failed", Some("provider_refused"));
+        seed(&mut core, "build:D-1:push:v2", "confirmed", None);
+        seed(&mut core, "build:D-1:pr:v1", "failed", Some("provider_refused"));
+        seed(&mut core, "build:D-1:pr:v1:sub:v2", "confirmed", None);
+        seed(&mut core, "build:D-99:unrelated:v9", "confirmed", None);
+
+        let mv = max_versions_for_bases(core.store.conn(), ["build:D-1:push", "build:D-1:pr"]);
+        assert_eq!(mv.get("build:D-1:push"), Some(&2));
+        assert_eq!(mv.get("build:D-1:pr"), Some(&1), "nested :v1:sub:v2 must not supersede build:D-1:pr");
+        assert!(!mv.contains_key("build:D-99:unrelated"), "unrelated bases must not be scanned");
+
+        let states = core.store.states().unwrap();
+        let items = attention(&core, &states);
+        assert!(!items.iter().any(|i| i["op_key"] == "build:D-1:push:v1"), "superseded failed row suppressed");
+        assert!(items.iter().any(|i| i["op_key"] == "build:D-1:pr:v1"), "non-superseded failed row surfaces despite nested :v1:sub:v2");
     }
 }
