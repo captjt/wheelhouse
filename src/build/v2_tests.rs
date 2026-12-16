@@ -236,6 +236,7 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
 async fn scoped_build_hooks() -> cefx::RetryHandlerGuard {
     let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await;
     crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
+    cefx::register_owner_command("build", std::sync::Arc::new(befx::BuildOwnerCommandHook));
     guard
 }
 
