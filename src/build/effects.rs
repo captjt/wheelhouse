@@ -886,8 +886,91 @@ pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result
     Ok(())
 }
 
+/// Invalidate all pending Build effects for `t` AND write `t.state = "discarded"`
+/// (clearing any pending push retry) in the same SQLite transaction, eliminating
+/// any window where a concurrent retry could propose an untracked `v2` (r3-nit4).
+pub fn invalidate_all_and_discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let ended_at = steps::now();
+    let docket = t.docket.clone();
+    let why_s = why.to_string();
+    core.commit(&[Who::Hub], |tx, s| {
+        let mut ids: Vec<EffectId> = Vec::new();
+        let mut seen: BTreeSet<EffectId> = BTreeSet::new();
+        let cur: Option<Task> =
+            tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&docket], |r| r.get::<_, String>(0)).optional()?.and_then(|raw| serde_json::from_str(&raw).ok());
+        for src in [Some(&*t), cur.as_ref()].into_iter().flatten() {
+            if let Some(c) = open_chain(src) {
+                for id in c.all_ids() {
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if let Some(c) = address_chain(src) {
+                for id in c.all_ids() {
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        let mut cursor: Option<EffectId> = None;
+        loop {
+            let (rows, next) = effects::list_effects(tx.conn(), Some(&docket), None, 200, cursor)?;
+            for r in rows {
+                if r.controller == "build" && matches!(r.state, EffectState::Proposed | EffectState::Authorized) && seen.insert(r.effect) {
+                    ids.push(r.effect);
+                }
+            }
+            match next {
+                Some(c) if cursor != Some(c) => cursor = Some(c),
+                _ => break,
+            }
+        }
+        for id in &ids {
+            if let Some(row) = effects::get(tx.conn(), *id)?
+                && matches!(row.state, EffectState::Proposed | EffectState::Authorized)
+            {
+                effects::invalidate_at(tx, s, *id, ReasonCode::DocketClosed, &at)?;
+            }
+        }
+
+        let db_rev = cur.as_ref().and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
+        t.state = "discarded".into();
+        t.phase = None;
+        t.why = Some(why_s.clone());
+        t.ended_at = Some(ended_at.clone());
+        t.extra.remove("v2_pending_push_retry");
+        t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
+        t.updated_at = Some(at.clone());
+        tx.conn().execute(
+            "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
+            rusqlite::params![docket, serde_json::to_string(&t)?, at],
+        )?;
+        let discarded_staged =
+            s.sign(tx, &docket, "observed", &Who::Hub, Some(format!("Discarded: {why_s}. Its branch stays.")), json!({ "what": "build-event", "event": "discarded" }), Vec::new())?;
+        tx.append_staged(&discarded_staged)?;
+        let obs_staged = s.sign(tx, &docket, "observed", &Who::Hub, None, json!({ "what": "build", "build": super::summary(t) }), Vec::new())?;
+        tx.append_staged(&obs_staged)?;
+        if let Some(st) = tx.state(&docket)?
+            && st.status != "dropped"
+        {
+            let set_staged = s.sign(tx, &docket, "set", &Who::Hub, None, json!({ "status": "dropped" }), Vec::new())?;
+            tx.append_staged(&set_staged)?;
+        }
+        Ok(())
+    })?;
+    super::refresh_panes(&mut core, t);
+    core.live_changed();
+    Ok(())
+}
+
 /// Invalidate every non-terminal Build effect for `t.docket` (open chain,
 /// address chain, and every paginated Proposed/Authorized row) on discard.
+#[allow(dead_code)]
 pub fn invalidate_all_for_docket(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result<()> {
     let mut ids: Vec<EffectId> = Vec::new();
     let mut seen: BTreeSet<EffectId> = BTreeSet::new();
@@ -1667,16 +1750,40 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
         let mut core = shared.lock();
         let at = core.clock.wall();
         let (nid, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
-            // Re-load current task inside the transaction to verify it was not discarded concurrently.
-            let cur: Option<Task> = tx
+            // Re-load current task inside the transaction; verify it is not finished,
+            // the current chain STILL points at `req.old_effect`, and `req.old_effect`
+            // is STILL in a retryable state BEFORE proposing `v<n+1>` (r3-nit1, r3-nit2).
+            let Some(mut cur): Option<Task> = tx
                 .conn()
                 .query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&t.docket], |r| r.get::<_, String>(0))
                 .optional()?
-                .and_then(|s| serde_json::from_str(&s).ok());
-            if cur.as_ref().is_some_and(Task::finished) {
+                .and_then(|s| serde_json::from_str(&s).ok())
+            else {
                 t.extra.remove("v2_pending_push_retry");
                 return Ok(None);
+            };
+            let chain_matches = if req.chain == "open" {
+                open_chain(&cur).is_some_and(|oc| oc.push == req.old_effect)
+            } else if req.chain == "address" {
+                address_chain(&cur).is_some_and(|ac| ac.push == Some(req.old_effect))
+            } else {
+                false
+            };
+            let old_retryable = effects::get(tx.conn(), req.old_effect)?.is_some_and(|row| matches!(row.state, EffectState::Failed | EffectState::Invalidated));
+            if cur.finished() || !chain_matches || !old_retryable {
+                if cur.extra.remove("v2_pending_push_retry").is_some() {
+                    let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+                    cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+                    cur.updated_at = Some(at.clone());
+                    let _ = tx.conn().execute(
+                        "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+                        rusqlite::params![t.docket, serde_json::to_string(&cur)?, at, old_rev as i64],
+                    )?;
+                }
+                *t = cur;
+                return Ok(None);
             }
+
             let new_id = effects::propose_at(
                 tx,
                 s,
@@ -1694,7 +1801,7 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
             )?;
 
             if req.chain == "open"
-                && let Some(mut oc) = open_chain(t)
+                && let Some(mut oc) = open_chain(&cur)
                 && oc.push == req.old_effect
             {
                 oc.push = new_id;
@@ -1750,9 +1857,9 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
                         }
                     }
                 }
-                set_open_chain(t, Some(&oc));
+                set_open_chain(&mut cur, Some(&oc));
             } else if req.chain == "address"
-                && let Some(mut ac) = address_chain(t)
+                && let Some(mut ac) = address_chain(&cur)
                 && ac.push == Some(req.old_effect)
             {
                 ac.root = new_id;
@@ -1836,17 +1943,20 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
                     ac.confirmed.remove(&old_rr_id.hex());
                     ac.reviewers_request = Some(new_rr);
                 }
-                set_address_chain(t, Some(&ac));
+                set_address_chain(&mut cur, Some(&ac));
             }
-            t.extra.remove("v2_pending_push_retry");
-            let db_rev = cur.as_ref().and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
-            t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
-            t.updated_at = Some(at.clone());
-            tx.conn().execute(
-                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
-                rusqlite::params![t.docket, serde_json::to_string(t)?, at],
+            cur.extra.remove("v2_pending_push_retry");
+            let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+            cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+            cur.updated_at = Some(at.clone());
+            let updated = tx.conn().execute(
+                "UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1 AND COALESCE(json_extract(body, '$.v2_task_rev'), 0) = ?4",
+                rusqlite::params![t.docket, serde_json::to_string(&cur)?, at, old_rev as i64],
             )?;
+            if updated != 1 {
+                return Err(effects::refused(ErrorCode::StaleRevision, format!("{} changed while proposing push retry; will retry on next step.", t.docket)));
+            }
+            *t = cur;
             Ok(Some(new_id))
         })?;
         nid
@@ -1863,7 +1973,7 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
 pub struct BuildRetryHandler;
 
 impl RetryHandler for BuildRetryHandler {
-    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId> {
+    fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<Option<EffectId>> {
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
         let mut task: Option<Task> =
             tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&old.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok());
@@ -1939,7 +2049,7 @@ impl RetryHandler for BuildRetryHandler {
             if updated != 1 {
                 return Err(effects::refused(ErrorCode::StaleRevision, format!("{} changed while retrying its effect; retry again.", t.docket)));
             }
-            return Ok(old.effect);
+            return Ok(None);
         }
 
         // Resolve parent for non-push child effects (r2-5): never drop a failed push
@@ -2063,7 +2173,7 @@ impl RetryHandler for BuildRetryHandler {
             }
         }
 
-        Ok(new_id)
+        Ok(Some(new_id))
     }
 }
 

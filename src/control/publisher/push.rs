@@ -805,27 +805,7 @@ pub async fn ls_remote_with(clone_dir: &Path, repo: &str, branch: &str, env: &Gi
             CloneError::AuthExpired(s) | CloneError::Local(s) => ProviderError::Local(s),
         });
     }
-    let url = env.remote_url(repo);
-    let full_ref = format!("refs/heads/{branch}");
-    let out = run_git_net(Some(clone_dir), &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
-        GitRunError::Spawn(s) => ProviderError::Local(s),
-        GitRunError::Timeout(s) => ProviderError::Transport(s),
-    })?;
-    if out.code != Some(0) {
-        let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
-        if is_git_auth_error(&combined) {
-            return Err(ProviderError::Local(combined.trim().to_string()));
-        }
-        return Err(ProviderError::Transport(out.stderr.trim().to_string()));
-    }
-    for line in out.stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
-        if r == full_ref {
-            return GitOid::parse(sha).map(Some).map_err(|e| ProviderError::Transport(format!("invalid sha {sha:?} from ls-remote: {e}")));
-        }
-    }
-    Ok(None)
+    ls_remote_stateless_with(repo, branch, env).await
 }
 
 /// Verify `bundle_bytes` against size cap and `expected_digest`, validate `src_ref` with

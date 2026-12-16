@@ -230,14 +230,16 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
     }
 }
 
-fn run_build_retry(shared: &Shared, old_id: EffectId) -> cefx::EffectRow {
+fn run_build_retry_opt(shared: &Shared, old_id: EffectId) -> Option<EffectId> {
     let h = cefx::retry_handler("build").expect("build retry handler registered");
-    let new_id = {
-        let mut core = shared.lock();
-        let at = core.clock.wall();
-        let (nid, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).unwrap();
-        nid
-    };
+    let mut core = shared.lock();
+    let at = core.clock.wall();
+    let (nid, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in_opt(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).unwrap();
+    nid
+}
+
+fn run_build_retry(shared: &Shared, old_id: EffectId) -> cefx::EffectRow {
+    let new_id = run_build_retry_opt(shared, old_id).expect("synchronous retry must return new effect id");
     cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
 }
 
@@ -247,13 +249,13 @@ async fn run_build_retry_with_repo(shared: &Shared, repo: &TestRepo, old_id: Eff
         gh_config_dir: None,
         extra_env: vec![("WH_GIT_BASE".into(), repo._dir.0.join("git").display().to_string())],
     };
-    let row = run_build_retry(shared, old_id);
-    if row.effect_id == old_id {
-        let mut t = get(&shared.lock(), &row.docket).unwrap().unwrap();
-        let new_id = befx::process_pending_push_retry_with_env(shared, &mut t, &git_env).await.unwrap().expect("pending push retry must propose v<n+1>");
+    if let Some(new_id) = run_build_retry_opt(shared, old_id) {
         cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
     } else {
-        row
+        let docket = cefx::get(shared.lock().store.conn(), old_id).unwrap().unwrap().docket;
+        let mut t = get(&shared.lock(), &docket).unwrap().unwrap();
+        let new_id = befx::process_pending_push_retry_with_env(shared, &mut t, &git_env).await.unwrap().expect("pending push retry must propose v<n+1>");
+        cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
     }
 }
 
@@ -1830,7 +1832,7 @@ async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
         let res = {
             let mut core = shared.lock();
             let at = core.clock.wall();
-            core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in_opt(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
         };
         assert!(res.is_err(), "retry must be refused for push invalidated by {reason}");
     }
@@ -1964,21 +1966,8 @@ async fn r1_6_hook_returns_busy_without_stalling_publisher_tick() {
 #[tokio::test]
 async fn r1_7_publisher_env_overrides_require_faults_feature() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
-    let prev_state = std::env::var_os("WH_STATE");
-    let prev_gh = std::env::var_os("WH_GH");
-    unsafe {
-        std::env::set_var("WH_STATE", "/tmp/wh-r1-7-test-hub");
-        std::env::set_var("WH_GH", "/usr/bin/true");
-    }
+    let _env = crate::settings::EnvGuard::set(&[("WH_GH", Some(Path::new("/usr/bin/true")))]);
     let cred = crate::control::publisher::GhCredential::new();
-    match prev_state {
-        Some(v) => unsafe { std::env::set_var("WH_STATE", v) },
-        None => unsafe { std::env::remove_var("WH_STATE") },
-    }
-    match prev_gh {
-        Some(v) => unsafe { std::env::set_var("WH_GH", v) },
-        None => unsafe { std::env::remove_var("WH_GH") },
-    }
 
     if cfg!(feature = "faults") {
         assert_eq!(cred.gh_override, Some(PathBuf::from("/usr/bin/true")));
@@ -2376,7 +2365,7 @@ async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
         let h = cefx::retry_handler("build").unwrap();
         let mut core = shared.lock();
         let at = core.clock.wall();
-        core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in_opt(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
     });
     assert!(retry_res.is_ok(), "push retry must return without running git under the hub lock: {:?}", retry_res.err());
     assert!(started.elapsed() < Duration::from_millis(500), "push retry must not block under the hub lock");
@@ -2401,11 +2390,11 @@ async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
 
 // ===================== Round 3 review probes & regression tests =====================
 
-fn probe2_retry(shared: &Shared, old_id: EffectId) -> anyhow::Result<EffectId> {
+fn probe2_retry(shared: &Shared, old_id: EffectId) -> anyhow::Result<Option<EffectId>> {
     let h = cefx::retry_handler("build").expect("build retry handler registered");
     let mut core = shared.lock();
     let at = core.clock.wall();
-    core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).map(|(id, _)| id)
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in_opt(tx, s, old_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))).map(|(id, _)| id)
 }
 
 fn probe2_git_env(repo: &TestRepo) -> crate::control::publisher::push::GitEnv {
@@ -2558,10 +2547,11 @@ async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
     let res = probe2_retry(&shared, reply);
     match res {
         Err(_) => {}
-        Ok(id) => {
+        Ok(Some(id)) => {
             let row = cefx::get(shared.lock().store.conn(), id).unwrap().unwrap();
             assert!(row.parent.is_some(), "a retried reply whose push never landed must stay under a push (or be refused), not post free-standing");
         }
+        Ok(None) => panic!("reply retry must not defer asynchronously"),
     }
 }
 
@@ -2973,4 +2963,113 @@ async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
     assert!(!reloaded.extra.contains_key("v2_pending_push_retry"), "local/auth error must persist marker removal");
     let att = shared.lock().build.attention.get(&d2).cloned();
     assert!(att.as_ref().is_some_and(|a| a.kind == "effect-failed" && a.text.to_ascii_lowercase().contains("retry")), "local/auth error must raise retry attention: {att:?}");
+}
+
+/// r3-nit1: `process_pending_push_retry_with_env` must check that the chain still
+/// points at `old` AND that `old` is still Failed/Invalidated BEFORE proposing `v<n+1>`.
+#[tokio::test]
+async fn r3_nit1_deferred_push_retry_skips_propose_if_chain_or_old_state_moved() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-nit1");
+    let repo = TestRepo::new("r3-nit1");
+    let env = probe2_git_env(&repo);
+
+    // Case A: chain moved on in DB before deferred step commits.
+    let (d1, _t1, push1, _pr1, _rr1, _tip1) = probe2_open_chain(&shared, &repo, "n1a").await;
+    let _ = set_effect_state(&shared, push1, "failed", Some("provider_refused"), None);
+    let _ = probe2_retry(&shared, push1).expect("queue retry 1");
+    let mut stale_t1 = get(&shared.lock(), &d1).unwrap().unwrap();
+    {
+        let mut fresh = get(&shared.lock(), &d1).unwrap().unwrap();
+        let other_push = EffectId(cs::new_id());
+        fresh.extra["v2_open_chain"]["push"] = json!(other_push.hex());
+        save(&mut shared.lock(), &mut fresh).unwrap();
+    }
+    let res1 = befx::process_pending_push_retry_with_env(&shared, &mut stale_t1, &env).await.unwrap();
+    assert_eq!(res1, None, "must not propose v2 when chain no longer points at old push");
+    let v2_count1: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_effects WHERE docket = ?1 AND op_key LIKE '%:v2'", [&d1], |r| r.get(0)).unwrap();
+    assert_eq!(v2_count1, 0, "no orphan v2 effect may be proposed when chain moved");
+
+    // Case B: old push state changed to Confirmed before deferred step commits.
+    let (d2, _t2, push2, _pr2, _rr2, tip2) = probe2_open_chain(&shared, &repo, "n1b").await;
+    let _ = set_effect_state(&shared, push2, "failed", Some("provider_refused"), None);
+    let _ = probe2_retry(&shared, push2).expect("queue retry 2");
+    let mut t2 = get(&shared.lock(), &d2).unwrap().unwrap();
+    let _ = set_effect_state(&shared, push2, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t2.branch.clone().unwrap(), sha: tip2 }));
+    let res2 = befx::process_pending_push_retry_with_env(&shared, &mut t2, &env).await.unwrap();
+    assert_eq!(res2, None, "must not propose v2 when old push is no longer Failed/Invalidated");
+    let v2_count2: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_effects WHERE docket = ?1 AND op_key LIKE '%:v2'", [&d2], |r| r.get(0)).unwrap();
+    assert_eq!(v2_count2, 0, "no orphan v2 effect may be proposed when old push confirmed");
+}
+
+/// r3-nit2: `process_pending_push_retry_with_env` must update the live DB task with
+/// a `v2_task_rev` CAS check instead of blindly overwriting concurrent task edits.
+#[tokio::test]
+async fn r3_nit2_deferred_push_retry_merges_latest_task_with_cas() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-nit2");
+    let repo = TestRepo::new("r3-nit2");
+    let env = probe2_git_env(&repo);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "n2").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    let _ = probe2_retry(&shared, push).expect("queue retry");
+    let mut stale_t = get(&shared.lock(), &d).unwrap().unwrap();
+
+    // Concurrent edit to task in DB while ls-remote is in flight.
+    {
+        let mut live = get(&shared.lock(), &d).unwrap().unwrap();
+        live.outbox.push("concurrent-note".into());
+        save(&mut shared.lock(), &mut live).unwrap();
+    }
+
+    let v2_id = befx::process_pending_push_retry_with_env(&shared, &mut stale_t, &env).await.unwrap();
+    assert!(v2_id.is_some(), "deferred push retry must still propose v2");
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(after.outbox.contains(&"concurrent-note".to_string()), "deferred push retry must not clobber concurrent task updates: {:?}", after.outbox);
+}
+
+/// r3-nit3: Retrying a Build push through `apply_owner_command` returns `proposed: None`
+/// (not the old effect ID) and states in the reply that clients should re-read.
+#[tokio::test]
+async fn r3_nit3_push_retry_returns_none_proposed_and_queued_reply() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-nit3");
+    let repo = TestRepo::new("r3-nit3");
+    let (_d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "n3").await;
+    let view = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    let cmd = cefx::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "retry".into(),
+        expected_revision: view.revision,
+        resolve_as: None,
+        receipt: None,
+        reason: None,
+        block: None,
+    };
+    let out = cefx::apply_owner_command(&shared, push, &cmd).expect("push retry queued");
+    assert_eq!(out.proposed, None, "deferred push retry must not report old push as proposed");
+    let body: Value = serde_json::from_str(&out.body).expect("json body");
+    assert_eq!(body["retry_queued"], json!(true), "reply should mark retry_queued: {body}");
+    assert!(body["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("re-read")), "reply should tell clients to re-read: {body}");
+}
+
+/// r3-nit4: `v2::discard` writes `state = "discarded"` in the same transaction as
+/// invalidating pending effects, so a retry right after `discard` (before any
+/// outer `save`) is immediately refused and cannot propose an untracked v2.
+#[tokio::test]
+async fn r3_nit4_discard_writes_discarded_in_same_tx_as_invalidation() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r3-nit4");
+    let repo = TestRepo::new("r3-nit4");
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "n4").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    // Call `v2::discard` directly WITHOUT calling an outer `save()` afterward.
+    v2::discard(&shared, &mut t, "you discarded it").await.unwrap();
+
+    let in_db = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(in_db.state, "discarded", "v2::discard must persist discarded atomically with invalidation");
+    let err = probe2_retry(&shared, push).expect_err("retry immediately after discard must be refused");
+    assert!(format!("{err:#}").contains("was discarded"), "unexpected error: {err:#}");
 }

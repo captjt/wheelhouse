@@ -1952,20 +1952,18 @@ pub fn cancel_live_runs(shared: &Shared, t: &Task, reason: ReasonCode) {
     }
 }
 
-/// Discard a v2 Build: cancel runs, invalidate open effects, end the writable
-/// lineage via `control::lineages::end`, and clean up the control-plane ref.
+/// Discard a v2 Build: atomically invalidate open effects and persist `discarded`
+/// in one transaction, then cancel runs, close asks, end the writable lineage, and
+/// clean up the control-plane ref (r3-nit4).
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
-    befx::invalidate_all_for_docket(shared, t, ReasonCode::DocketClosed)?;
+    befx::invalidate_all_and_discard(shared, t, why)?;
     cancel_live_runs(shared, t, ReasonCode::DocketClosed);
     steps::close_asks(shared, t);
+    {
+        let mut core = shared.lock();
+        let _ = lineages::end(&mut core, &t.lineage());
+    }
     cleanup_control_ref(shared, t).await;
-    t.state = "discarded".into();
-    t.phase = None;
-    t.why = Some(why.to_string());
-    t.ended_at = Some(steps::now());
-    let mut core = shared.lock();
-    let _ = lineages::end(&mut core, &t.lineage());
-    super::event(&mut core, &t.docket, "discarded", format!("Discarded: {why}. Its branch stays."), json!({}))?;
     Ok(())
 }
 
