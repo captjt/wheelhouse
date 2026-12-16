@@ -485,6 +485,17 @@ export type Attention = {
   check?: string | null;
   /** Fleet attention item subject (`worker:<id>` or `run:<id>`; M3-F). */
   subject?: string | null;
+  /** M4 effect attention item fields (M4-G `evidence::attention`). */
+  effect?: string | null;
+  alert?: "auth_expired" | "rate_limit" | "local_failure" | string | null;
+  state?: string | null;
+  op_key?: string | null;
+  effect_kind?: string | null;
+  target?: string | null;
+  permitted?: string[] | null;
+  /** M4 lineage attention item fields (M4-G `evidence::attention`). */
+  lineage?: string | null;
+  reason?: string | null;
   /** The commands that settle it, as `wh attention` prints them. */
   actions?: string[] | null;
 };

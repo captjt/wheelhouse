@@ -101,11 +101,16 @@ export function independence(v: Pick<VerdictView, "independent">): string | null
 /** An ask the Inbox shows, as far as attention needs to know. */
 export type AskKey = { docket: string; kind: string };
 
-/** Stable deduplication key for an attention item (quarantined runs, workers, and fleet checks). */
-export function attentionKey(a: Pick<Attention, "docket" | "title" | "kind" | "run" | "worker" | "check" | "subject" | "text">): string {
+/** Stable deduplication key for an attention item (quarantined runs, workers, effects, lineages, and fleet checks). */
+export function attentionKey(
+  a: Pick<Attention, "docket" | "title" | "kind" | "run" | "worker" | "effect" | "alert" | "lineage" | "check" | "subject" | "text">,
+): string {
   const parts = [a.docket ?? a.title, a.kind];
   if (a.run) parts.push(a.run);
   if (a.worker) parts.push(a.worker);
+  if (a.effect) parts.push(a.effect);
+  if (a.alert) parts.push(a.alert);
+  if (a.lineage) parts.push(a.lineage);
   if (a.check) parts.push(a.check);
   if (a.subject) parts.push(a.subject);
   if (a.kind === "fleet" && a.text) parts.push(a.text);
@@ -164,4 +169,21 @@ export function fleetAttentionTarget(a: Pick<Attention, "kind" | "worker" | "sub
     href: workerHref,
     primaryLabel: workerId ? "Open worker" : "Open workers",
   };
+}
+
+/** Route for an M4 effect or lineage attention item (M4-G `evidence::attention`). */
+export function m4AttentionTarget(a: Pick<Attention, "kind" | "docket" | "effect" | "alert" | "lineage">): { href: string; primaryLabel: string } | null {
+  if (a.kind === "effect") {
+    if (a.effect) {
+      return { href: `/effects/${encodeURIComponent(a.effect)}`, primaryLabel: "Inspect effect" };
+    }
+    return { href: "/effects", primaryLabel: "Open effects" };
+  }
+  if (a.kind === "lineage") {
+    if (a.docket) {
+      return { href: `/d/${encodeURIComponent(a.docket)}`, primaryLabel: "Inspect lineage" };
+    }
+    return null;
+  }
+  return null;
 }
