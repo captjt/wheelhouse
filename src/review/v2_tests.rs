@@ -2692,6 +2692,133 @@ async fn r3_n3_effect_failure_attention_preserved_while_head_settling() {
     assert!(after.as_ref().is_some_and(|a| a.text.contains("GitHub refused")), "effect failure attention must stay during settle window: {after:?}");
 }
 
+/// r4-1 (Probe R2): previewing a changed draft while round 1 already has a
+/// Confirmed (hook-deferred) or Sending review_post must be refused, and if an
+/// orphan Proposed review_post exists when `on_review_post(Confirmed)` runs,
+/// the hook invalidates it as `NewerVersion` while preserving the confirmed
+/// review's own reply.
+#[tokio::test]
+async fn r4_1_r2_preview_refused_after_confirmed_and_hook_invalidates_orphans() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r4-1-r2", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"COMMENTED"}"#],
+            )
+            .unwrap();
+    }
+    h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("v2", true));
+
+    // 1. Preview while v1 is Confirmed (hook deferred) must be refused (R2).
+    let p2 = rounds::post(&h.shared, key, true, Asker::Owner, None).await;
+    assert!(p2.is_err(), "preview must refuse when round already has a Confirmed review_post: {p2:?}");
+
+    // 2. Even if an orphan Proposed v2 exists in round 1 (e.g. from a race),
+    // `on_review_post(Confirmed)` for e1 invalidates it as NewerVersion and keeps r1 intact.
+    let orphan_v2 = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let e1_row = effects::get(core.store.conn(), e1).unwrap().unwrap();
+        let e1_payload = effects::payload_of(core.store.conn(), &e1_row.payload).unwrap();
+        let v2_key = e1_row.op_key.replace(":v1", ":v2");
+        let v2_payload = effects::bump_payload_version(&e1_row.op_key, &v2_key, &e1_payload).unwrap();
+        core.commit(&[Who::Hub], |tx, s| {
+            effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: v2_key,
+                    controller: "review",
+                    docket: e1_row.docket.clone(),
+                    run: e1_row.run_id,
+                    repo: e1_row.repo.clone(),
+                    target: e1_row.target.clone(),
+                    payload: v2_payload,
+                    parent: None,
+                },
+                &at,
+            )
+        })
+        .unwrap()
+        .0
+    };
+    let reg = crate::control::hooks::Registry::new();
+    reg.register("review", Arc::new(ReviewEffectHook));
+    reg.drive_unhandled(&h.shared).await.unwrap();
+
+    let v2_row = effects::get(h.shared.lock().store.conn(), orphan_v2).unwrap().unwrap();
+    assert_eq!(v2_row.state, EffectState::Invalidated, "Confirmed hook must invalidate orphan v2");
+    assert_eq!(v2_row.reason, Some(ReasonCode::NewerVersion));
+    let r1_row = effects::get(h.shared.lock().store.conn(), r1).unwrap().unwrap();
+    assert_ne!(r1_row.state, EffectState::Invalidated, "Confirmed review's own reply must remain intact");
+}
+
+/// r4-1 (Probe R5): `invalidate_open_effects` walks every open review_post in
+/// the round, not only `current_review_effect`, so a Confirmed v1 never hides
+/// an open Proposed v2 sibling from `stand_down` / `dismiss`.
+#[tokio::test]
+async fn r4_1_r5_invalidate_open_effects_clears_open_sibling_alongside_confirmed() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r4-1-r5", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    let orphan_v2 = {
+        let mut core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e1.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"COMMENTED"}"#],
+            )
+            .unwrap();
+        let at = core.clock.wall();
+        let e1_row = effects::get(core.store.conn(), e1).unwrap().unwrap();
+        let e1_payload = effects::payload_of(core.store.conn(), &e1_row.payload).unwrap();
+        let v2_key = e1_row.op_key.replace(":v1", ":v2");
+        let v2_payload = effects::bump_payload_version(&e1_row.op_key, &v2_key, &e1_payload).unwrap();
+        core.commit(&[Who::Hub], |tx, s| {
+            effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: v2_key,
+                    controller: "review",
+                    docket: e1_row.docket.clone(),
+                    run: e1_row.run_id,
+                    repo: e1_row.repo.clone(),
+                    target: e1_row.target.clone(),
+                    payload: v2_payload,
+                    parent: None,
+                },
+                &at,
+            )
+        })
+        .unwrap()
+        .0
+    };
+    {
+        let mut core = h.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        invalidate_open_effects(&mut core, &mut pr, ReasonCode::HeadMoved).unwrap();
+    }
+    let v2_row = effects::get(h.shared.lock().store.conn(), orphan_v2).unwrap().unwrap();
+    assert_eq!(v2_row.state, EffectState::Invalidated, "invalidate_open_effects must invalidate open v2 even when v1 is Confirmed");
+    assert_eq!(v2_row.reason, Some(ReasonCode::HeadMoved));
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

@@ -1002,21 +1002,44 @@ fn push_note_v2(e: &Pr, rs: &[Reviewer], head: &str, v: &Vars) -> Option<String>
 
 // ---- Mid-round head moves, Refresh, and checker-only refresh ----
 
-/// Invalidate any still-open (`Proposed` or `Authorized`) review/reply effect for `e`.
-/// Propagates commit errors and refuses if the effect already moved to `Sending` or `Unknown`.
+/// Invalidate every still-open (`Proposed` or `Authorized`) review/reply effect
+/// for `e`'s current round (r4-1, Probe R5). Propagates commit errors and bails
+/// before invalidating anything if any `review_post` of the round is `Sending`
+/// or `Unknown`.
 fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Result<()> {
-    let Some(row) = current_review_effect(core.store.conn(), e)? else { return Ok(()) };
-    let eid = row.effect_id;
-    let at = core.clock.wall();
-    match row.state {
-        EffectState::Proposed | EffectState::Authorized => {
-            core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, eid, why, &at))?;
-        }
-        EffectState::Sending | EffectState::Unknown => {
-            bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it", e.round, eid.short(), row.state);
-        }
-        _ => {}
+    if e.round <= 0 {
+        return Ok(());
     }
+    let posts = round_post_effects(core.store.conn(), &e.repo, e.pr, e.round)?;
+    for row in &posts {
+        if matches!(row.state, EffectState::Sending | EffectState::Unknown) {
+            bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it", e.round, row.effect_id.short(), row.state);
+        }
+    }
+    let open_posts: Vec<EffectId> = posts.iter().filter(|r| matches!(r.state, EffectState::Proposed | EffectState::Authorized)).map(|r| r.effect_id).collect();
+    let open_post_set: BTreeSet<EffectId> = open_posts.iter().copied().collect();
+    let orphan_replies: Vec<EffectId> = round_reply_effects(core.store.conn(), &e.repo, e.pr, e.round)?
+        .into_iter()
+        .filter(|r| matches!(r.state, EffectState::Proposed | EffectState::Authorized) && r.parent.is_none_or(|p| !open_post_set.contains(&p)))
+        .map(|r| r.effect_id)
+        .collect();
+    if open_posts.is_empty() && orphan_replies.is_empty() {
+        return Ok(());
+    }
+    let at = core.clock.wall();
+    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        for eid in &open_posts {
+            effects::invalidate_at(tx, s, *eid, why, &at)?;
+        }
+        for rid in &orphan_replies {
+            if let Some(cur) = effects::get(tx.conn(), *rid)?
+                && matches!(cur.state, EffectState::Proposed | EffectState::Authorized)
+            {
+                effects::invalidate_at(tx, s, *rid, why, &at)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1491,6 +1514,28 @@ fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Optio
     Ok(best)
 }
 
+fn round_post_effects(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Vec<effects::EffectRow>> {
+    let pat = format!("review:{}#{pr}:r{round}:post:%", repo.to_ascii_lowercase());
+    effects::list_where(c, "WHERE kind = 'review_post' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])
+}
+
+fn round_reply_effects(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Vec<effects::EffectRow>> {
+    let pat = format!("review:{}#{pr}:r{round}:reply:%", repo.to_ascii_lowercase());
+    effects::list_where(c, "WHERE kind = 'comment_reply' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])
+}
+
+/// Return a blocking `review_post` for this PR's round if one is already
+/// `Confirmed`, `Sending`, or `Unknown` (r3-1(b), r4-1(a)).
+fn blocking_round_review_post(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Option<effects::EffectRow>> {
+    let rows = round_post_effects(c, repo, pr, round)?;
+    for wanted in [EffectState::Confirmed, EffectState::Sending, EffectState::Unknown] {
+        if let Some(row) = rows.iter().find(|r| r.state == wanted) {
+            return Ok(Some(row.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve the current `review_post` effect for `e`'s current round and head
 /// directly from `exec_effects` (r2-S5, r3-1), preferring any `Confirmed`
 /// review for the round over a newer `Proposed` one.
@@ -1499,8 +1544,7 @@ pub(crate) fn current_review_effect(c: &rusqlite::Connection, e: &Pr) -> Result<
         return Ok(None);
     }
     let repo_lower = e.repo.to_ascii_lowercase();
-    let round_pat = format!("review:{repo_lower}#{}:r{}:post:%", e.pr, e.round);
-    let round_rows = effects::list_where(c, "WHERE kind = 'review_post' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&round_pat])?;
+    let round_rows = round_post_effects(c, &repo_lower, e.pr, e.round)?;
     if let Some(confirmed) = round_rows.iter().filter(|r| r.state == EffectState::Confirmed).max_by_key(|r| effects::parse_op_key(&r.op_key).map_or(0, |(_, v)| v)) {
         return Ok(Some(confirmed.clone()));
     }
@@ -1715,6 +1759,11 @@ fn commit_proposals(
     let repo_lower = e.repo.to_ascii_lowercase();
     let target = format!("{repo_lower}#{}", e.pr);
     let ((review_id, reply_ids), _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+        // r4-1(a): refuse proposing another review_post when this round already has
+        // a Confirmed, Sending, or Unknown review_post.
+        if let Some(blocker) = blocking_round_review_post(tx.conn(), &e.repo, e.pr, e.round)? {
+            bail!("round {} already has a {:?} review post ({}); cannot propose another", e.round, blocker.state, blocker.effect_id.short());
+        }
         if let Some(old_id) = prep.invalidate_old {
             effects::invalidate_at(tx, s, old_id, ReasonCode::DraftChanged, &at)?;
         }
@@ -1815,6 +1864,11 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
             && seen_head != round_head
         {
             bail!("{} moved to {} after this review was checked at {}; wait for Wheelhouse to follow it before previewing", e.short(), short(seen_head), short(round_head));
+        }
+        // r4-1(a): refuse preview when this round already has a Confirmed, Sending, or Unknown review_post.
+        let blocker = blocking_round_review_post(shared.lock().store.conn(), &e.repo, e.pr, e.round)?;
+        if let Some(blocker) = blocker {
+            bail!("round {} already has a {:?} review post ({}); cannot preview another", e.round, blocker.state, blocker.effect_id.short());
         }
         let (raw_text, draft, checker_run) = {
             let core = shared.lock();
@@ -2156,7 +2210,37 @@ fn on_review_post(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView) 
             {
                 let mut core = shared.lock();
                 let Some(mut pr) = super::get(&core, key)? else { return Ok(()) };
-                // Idempotency: if this round was already recorded as posted, do nothing.
+                // Idempotency: if this round was already recorded as posted, still clean up
+                // any stray open sibling effects before returning.
+                let at = core.clock.wall();
+                let stray_posts: Vec<EffectId> = round_post_effects(core.store.conn(), &pr.repo, pr.pr, eff_round)?
+                    .into_iter()
+                    .filter(|r| r.effect_id != eff.effect && matches!(r.state, EffectState::Proposed | EffectState::Authorized))
+                    .map(|r| r.effect_id)
+                    .collect();
+                let stray_post_set: BTreeSet<EffectId> = stray_posts.iter().copied().collect();
+                let stray_replies: Vec<EffectId> = round_reply_effects(core.store.conn(), &pr.repo, pr.pr, eff_round)?
+                    .into_iter()
+                    .filter(|r| {
+                        r.parent != Some(eff.effect) && matches!(r.state, EffectState::Proposed | EffectState::Authorized) && r.parent.is_none_or(|p| !stray_post_set.contains(&p))
+                    })
+                    .map(|r| r.effect_id)
+                    .collect();
+                if !stray_posts.is_empty() || !stray_replies.is_empty() {
+                    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                        for eid in &stray_posts {
+                            effects::invalidate_at(tx, s, *eid, ReasonCode::NewerVersion, &at)?;
+                        }
+                        for rid in &stray_replies {
+                            if let Some(cur) = effects::get(tx.conn(), *rid)?
+                                && matches!(cur.state, EffectState::Proposed | EffectState::Authorized)
+                            {
+                                effects::invalidate_at(tx, s, *rid, ReasonCode::NewerVersion, &at)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
                 if pr.state == "posted" && pr.round == eff_round {
                     return Ok(());
                 }
@@ -2472,15 +2556,12 @@ impl RetryHandler for ReviewRetryHandler {
             if pr.state != "reviewing" {
                 return Err(effects::refused(ErrorCode::InvalidState, format!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short())));
             }
-            // r3-1(b): refuse when any review_post for this round is already Confirmed, Sending, or Unknown.
-            let round_post_pat = format!("review:{}#{}:r{}:post:%", pr.repo.to_ascii_lowercase(), pr.pr, pr.round);
-            for row in effects::list_where(tx.conn(), "WHERE kind = 'review_post' AND op_key LIKE ?1", &[&round_post_pat])? {
-                if matches!(row.state, EffectState::Confirmed | EffectState::Sending | EffectState::Unknown) {
-                    return Err(effects::refused(
-                        ErrorCode::InvalidState,
-                        format!("cannot retry {}: round {} already has a {:?} review post ({})", old.effect.short(), pr.round, row.state, row.effect_id.short()),
-                    ));
-                }
+            // r3-1(b), r4-1(a): refuse when any review_post for this round is already Confirmed, Sending, or Unknown.
+            if let Some(row) = blocking_round_review_post(tx.conn(), &pr.repo, pr.pr, pr.round)? {
+                return Err(effects::refused(
+                    ErrorCode::InvalidState,
+                    format!("cannot retry {}: round {} already has a {:?} review post ({})", old.effect.short(), pr.round, row.state, row.effect_id.short()),
+                ));
             }
             let head = pr.round_head.clone().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no round head", pr.short())))?;
             // r3-1(c): refuse when the old payload was rendered for a different head than the round's current head.
