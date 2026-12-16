@@ -588,6 +588,7 @@ fn effects(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
             AlertKind::RateLimit => (Level::Warn, "wait for GitHub's rate limit to reset; wh effect ls shows waiting effects".to_string()),
             AlertKind::LocalFailure if a.text.contains("socket") => (Level::Bad, "unset http_unix_socket in gh config (gh config set http_unix_socket '')".to_string()),
             AlertKind::LocalFailure => (Level::Bad, "wh logs | grep 'publisher:' says why".to_string()),
+            AlertKind::BootFailed => (Level::Bad, "wh logs | grep 'publisher:' says why; fix the issue or restart the hub (wh up)".to_string()),
         };
         out.push(Check::new("effects", level, a.text.clone(), Some(fix)).since(Some(a.since.clone())));
     }

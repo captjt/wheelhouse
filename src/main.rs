@@ -1276,63 +1276,20 @@ fn enc(s: &str) -> String {
 
 /// Register controller effect hooks and retry handlers at boot (docs/fleet-v2.md §25.8, M4r1-S12).
 /// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
-/// finds every registered controller. M4-D (`review`) and M4-E (`build`) plug in here once merged.
+/// finds every registered controller. M4-D (`review`) and M4-E (`build::register_hooks()`)
+/// plug in here once merged.
 fn register_effect_hooks() {
-    // M4-D (Review):
-    //   control::hooks::register("review", std::sync::Arc::new(review::EffectHandler));
-    //   control::effects::register_retry("review", std::sync::Arc::new(review::EffectHandler));
-    // M4-E (Build):
-    //   control::hooks::register("build", std::sync::Arc::new(build::EffectHandler));
-    //   control::effects::register_retry("build", std::sync::Arc::new(build::EffectHandler));
+    // M4-D (Review) and M4-E (Build) register their effect hooks and retry handlers here
+    // once merged (for example, `build::register_hooks()` and Review's registration).
 }
 
-/// Boot the publisher before controllers start proposing effects (M4-B note N1, §25.6),
-/// then supervise its tick loop. If the hub is its own control plane (`control::role::intake`),
-/// `Publisher::boot` finishes synchronously here so `exec.publisher_authority` and the boot
-/// sweeps commit before Review or Build can propose any first-boot effect. On a supervisor
-/// restart after a panic, `control::publisher::run` boots a fresh generation.
-async fn boot_and_supervise_publisher(shared: hub::Shared) {
-    let is_control = {
-        let core = shared.lock();
-        control::role::intake(&core)
-    };
-    let initial = if is_control {
-        match control::publisher::Publisher::boot(shared.clone(), std::sync::Arc::new(control::publisher::GhCredential::new())).await {
-            Ok(p) => Some(p),
-            Err(e) => {
-                say!("publisher: failed to boot: {e:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(initial));
-    supervise("the publisher", shared, move |shared| {
-        let slot = slot.clone();
-        async move {
-            let booted = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(publisher) = booted {
-                let wake = control::effects::publisher_notify();
-                let step_ms: u64 = std::env::var("WH_LOOP_STEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000).max(50);
-                loop {
-                    let is_control = {
-                        let core = shared.lock();
-                        control::role::intake(&core)
-                    };
-                    if is_control && let Err(e) = publisher.tick().await {
-                        say!("publisher: tick error: {e:#}");
-                    }
-                    tokio::select! {
-                        _ = wake.notified() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(step_ms)) => {}
-                    }
-                }
-            } else {
-                control::publisher::run(shared).await;
-            }
-        }
-    });
+/// Start the supervised publisher without delaying `server::serve` binding the
+/// socket (r1-N1). Marks the control plane as requiring a publisher boot before
+/// controllers propose effects (M4-B note N1, §25.6), including when
+/// `execution.control` changes at runtime.
+fn boot_and_supervise_publisher(shared: hub::Shared) {
+    control::publisher::require_boot(&shared);
+    supervise("the publisher", shared, control::publisher::run);
 }
 
 /// Run one of the hub's loops, and start it again if it panics: a bug in
@@ -1600,12 +1557,19 @@ fn serve() -> Result<()> {
         supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
-        // Register controller effect hooks and boot the publisher before
-        // Review and Build start proposing effects (M4-B note N1, §25.6).
+        // Register controller effect hooks and supervise the publisher without
+        // blocking `server::serve` from binding the socket. Review and Build
+        // wait until the publisher has booted before starting (M4-B note N1, r1-N1).
         register_effect_hooks();
-        boot_and_supervise_publisher(shared.clone()).await;
-        supervise("Review", shared.clone(), review::watch::run);
-        supervise("Build", shared.clone(), build::watch::run);
+        boot_and_supervise_publisher(shared.clone());
+        supervise("Review", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            review::watch::run(s).await;
+        });
+        supervise("Build", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            build::watch::run(s).await;
+        });
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
@@ -2577,9 +2541,10 @@ mod cli_tests {
         }
 
         register_effect_hooks();
-        boot_and_supervise_publisher(shared.clone()).await;
+        boot_and_supervise_publisher(shared.clone());
+        control::publisher::wait_for_boot_if_control(&shared).await;
 
-        // Immediately on return (before any controller runs), generation == 1 and
+        // Immediately once wait_for_boot_if_control returns (before any controller runs),
         // publisher_authority == 1 are already committed.
         {
             let core = shared.lock();

@@ -418,6 +418,7 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
                 AlertKind::RateLimit => (1u8, "rate_limit", vec!["wh effect ls".to_string()]),
                 AlertKind::LocalFailure if alert.text.contains("socket") => (0u8, "local_failure", vec!["gh config set http_unix_socket ''".to_string()]),
                 AlertKind::LocalFailure => (0u8, "local_failure", vec!["wh logs".to_string()]),
+                AlertKind::BootFailed => (0u8, "boot_failed", vec!["wh logs".to_string(), "wh up".to_string()]),
             };
             out.push((
                 rank,

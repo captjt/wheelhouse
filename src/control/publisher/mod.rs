@@ -331,6 +331,7 @@ pub enum AlertKind {
     AuthExpired,
     RateLimit,
     LocalFailure,
+    BootFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -356,9 +357,87 @@ fn raise_alert(control_id: ControlId, kind: AlertKind, text: String, at: &str) {
     entry.text = text;
 }
 
+fn clear_alert(control_id: ControlId, kind: AlertKind) {
+    alerts_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&(control_id, kind));
+}
+
 fn clear_alerts(control_id: ControlId) {
     alerts_store().lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _), _| *cid != control_id);
     local_fail_since().lock().unwrap_or_else(|e| e.into_inner()).remove(&control_id);
+}
+
+// ---- Boot readiness gate (M4-B note N1, r1-N1) ------------------------------------------
+
+fn required_boots() -> &'static Mutex<HashSet<ControlId>> {
+    static R: OnceLock<Mutex<HashSet<ControlId>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn booted_controls() -> &'static Mutex<HashSet<ControlId>> {
+    static B: OnceLock<Mutex<HashSet<ControlId>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn boot_notify() -> &'static Arc<tokio::sync::Notify> {
+    static N: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+    N.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+/// Mark this hub's control plane as managed by the publisher supervisor: while
+/// `role::intake` is true and the publisher has not finished booting,
+/// controllers cannot propose effects (M4-B note N1, r1-N1).
+pub fn require_boot(shared: &Shared) {
+    if let Ok(cid) = cs::control_id(shared.lock().store.conn()) {
+        required_boots().lock().unwrap_or_else(|e| e.into_inner()).insert(cid);
+        booted_controls().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
+    }
+}
+
+/// True when this hub's publisher supervisor is active and `Publisher::boot`
+/// has not yet completed for the control plane (false in standalone unit tests
+/// that never started the publisher supervisor).
+pub fn boot_pending(c: &rusqlite::Connection) -> bool {
+    let Ok(cid) = cs::control_id(c) else { return false };
+    let required = required_boots().lock().unwrap_or_else(|e| e.into_inner()).contains(&cid);
+    if !required {
+        return false;
+    }
+    !booted_controls().lock().unwrap_or_else(|e| e.into_inner()).contains(&cid)
+}
+
+/// Whether `Publisher::boot` has completed for `control_id` in this process.
+pub fn is_booted(control_id: ControlId) -> bool {
+    booted_controls().lock().unwrap_or_else(|e| e.into_inner()).contains(&control_id)
+}
+
+fn mark_booted(control_id: ControlId) {
+    booted_controls().lock().unwrap_or_else(|e| e.into_inner()).insert(control_id);
+    boot_notify().notify_waiters();
+}
+
+fn clear_booted(control_id: ControlId) {
+    booted_controls().lock().unwrap_or_else(|e| e.into_inner()).remove(&control_id);
+}
+
+/// Wait until the publisher finishes booting if this hub is its own control
+/// plane (`role::intake`). Returns immediately when `execution.control` is set
+/// so a linked laptop's in-flight work keeps going.
+pub async fn wait_for_boot_if_control(shared: &Shared) {
+    let notify = boot_notify();
+    loop {
+        let notified = notify.notified();
+        let ready = {
+            let core = shared.lock();
+            !role::intake(&core) || !boot_pending(core.store.conn())
+        };
+        if ready {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
 }
 
 fn note_local_failure(control_id: ControlId, detail: &str, at: &str) {
@@ -764,6 +843,8 @@ impl Publisher {
             say!("publisher: boot hook redrive failed: {e:#}");
         }
 
+        clear_alert(pub_inst.control_id, AlertKind::BootFailed);
+        mark_booted(pub_inst.control_id);
         Ok(pub_inst)
     }
 
@@ -2058,44 +2139,97 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
 
 /// The supervised publisher loop spawned by `wh serve` (M4-G's boot line, §25.2, §25.6).
 /// Runs only when `control::role::intake` is true (this hub is its own control plane).
+/// Retries a failed boot with exponential backoff while raising an attention item,
+/// and re-boots if `execution.control` toggles at runtime (r1-N1).
 pub async fn run(shared: Shared) {
-    let wake = effects::publisher_notify();
     let step_ms: u64 = std::env::var("WH_LOOP_STEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000).max(50);
+    let boot_shared = shared.clone();
+    run_with(shared, Duration::from_millis(step_ms), Duration::from_secs(1), Duration::from_secs(60), move || {
+        let s = boot_shared.clone();
+        async move { Publisher::boot(s, Arc::new(GhCredential::new())).await }
+    })
+    .await;
+}
 
-    // Wait until this hub is its own control plane (execution.control unset).
-    loop {
-        let is_control = {
-            let core = shared.lock();
-            role::intake(&core)
+/// Testable core of [`run`]: waits for `role::intake`, retries failed boots
+/// with exponential backoff while raising `AlertKind::BootFailed`, and ticks
+/// while `role::intake` holds.
+pub async fn run_with<F, Fut>(shared: Shared, step: Duration, base_backoff: Duration, max_backoff: Duration, mut boot: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Publisher>>,
+{
+    let wake = effects::publisher_notify();
+    require_boot(&shared);
+
+    'outer: loop {
+        // Wait until this hub is its own control plane (`execution.control` unset).
+        loop {
+            let (is_control, cid) = {
+                let core = shared.lock();
+                (role::intake(&core), cs::control_id(core.store.conn()).ok())
+            };
+            if is_control {
+                break;
+            }
+            if let Some(cid) = cid {
+                clear_booted(cid);
+                clear_alert(cid, AlertKind::BootFailed);
+            }
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(step) => {}
+            }
+        }
+
+        let mut backoff = base_backoff;
+        let publisher = loop {
+            let (is_control, cid, at) = {
+                let core = shared.lock();
+                (role::intake(&core), cs::control_id(core.store.conn()).ok(), core.clock.wall())
+            };
+            if !is_control {
+                if let Some(cid) = cid {
+                    clear_alert(cid, AlertKind::BootFailed);
+                }
+                continue 'outer;
+            }
+            if let Some(cid) = cid {
+                required_boots().lock().unwrap_or_else(|e| e.into_inner()).insert(cid);
+            }
+            match boot().await {
+                Ok(p) => {
+                    clear_alert(p.control_id, AlertKind::BootFailed);
+                    mark_booted(p.control_id);
+                    break p;
+                }
+                Err(e) => {
+                    say!("publisher: failed to boot (retrying in {}s): {e:#}", backoff.as_secs().max(1));
+                    if let Some(cid) = cid {
+                        raise_alert(cid, AlertKind::BootFailed, format!("Publisher failed to boot: {e:#}"), &at);
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+            }
         };
-        if is_control {
-            break;
-        }
-        tokio::select! {
-            _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
-        }
-    }
 
-    let publisher = match Publisher::boot(shared.clone(), Arc::new(GhCredential::new())).await {
-        Ok(p) => p,
-        Err(e) => {
-            say!("publisher: failed to boot: {e:#}");
-            return;
-        }
-    };
-
-    loop {
-        let is_control = {
-            let core = shared.lock();
-            role::intake(&core)
-        };
-        if is_control && let Err(e) = publisher.tick().await {
-            say!("publisher: tick error: {e:#}");
-        }
-        tokio::select! {
-            _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
+        loop {
+            let is_control = {
+                let core = shared.lock();
+                role::intake(&core)
+            };
+            if !is_control {
+                clear_booted(publisher.control_id);
+                continue 'outer;
+            }
+            if let Err(e) = publisher.tick().await {
+                say!("publisher: tick error: {e:#}");
+            }
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(step) => {}
+            }
         }
     }
 }

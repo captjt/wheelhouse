@@ -755,6 +755,9 @@ pub fn propose(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal) -> Result<Effe
 
 /// E1 at an explicit timestamp `at` (for deterministic tests and `FakeClock`).
 pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -> Result<EffectId> {
+    if super::publisher::boot_pending(tx.conn()) {
+        return Err(refused(ErrorCode::Unavailable, "Publisher has not finished booting yet; try again shortly."));
+    }
     // 1. Validate op_key ends in :v<n>, repo is strictly owner/name, branches pass
     //    git check-ref-format, and payloads carry their required markers (r1-S6).
     let Some((base, ver)) = parse_op_key(&p.op_key) else {
