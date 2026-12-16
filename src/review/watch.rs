@@ -72,15 +72,18 @@ async fn integrate_next(shared: &Shared) {
     let Some(p) = next else { return };
     let key = p.key();
     shared.lock().review.integrate_tried.insert(key.clone(), Instant::now());
-    let lock = super::lock(shared, &key);
-    let _g = lock.lock().await;
-    let done = async {
-        let f = super::links::Facts::fetch(&p.repo, p.pr).await?;
-        super::links::integrate(shared, &key, &f, None).await
-    }
-    .await;
+    let done = match super::links::Facts::fetch(&p.repo, p.pr).await {
+        Ok(f) => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            super::links::integrate(shared, &key, &f, None).await
+        }
+        Err(err) => Err(err),
+    };
     match done {
         Ok(()) => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
             let mut core = shared.lock();
             if let Ok(Some(mut e)) = super::get(&core, &key) {
                 e.integrated_at = Some(crate::time::now());
@@ -185,8 +188,6 @@ pub async fn advance(shared: &Shared, cfg: &Config) {
         if held {
             continue;
         }
-        let lock = super::lock(shared, &key);
-        let _g = lock.lock().await;
         let Ok(Some(e)) = super::get(&shared.lock(), &key) else { continue };
         let att = match step(shared, cfg, e, paused, &mut active).await {
             Ok(a) => a,
@@ -251,17 +252,20 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             *active += 1;
             set_doing(shared, Some(format!("Starting round {} of {}", e.round + 1, e.short())));
             let v2 = e.is_v2();
-            let started = async {
-                if v2 {
-                    super::v2::prep(shared, &key).await?;
-                    super::v2::start(shared, &key).await
-                } else {
-                    rounds::prep(shared, &key).await?;
-                    rounds::start(shared, &key).await
+            // `prep` (git fetch + `fetch_context`) runs outside `review::lock` so
+            // effect hooks taking `try_lock` never contend with slow I/O.
+            let prepped = if v2 { super::v2::prep(shared, &key).await } else { rounds::prep(shared, &key).await };
+            let started = match prepped {
+                Ok(()) => {
+                    let lock = super::lock(shared, &key);
+                    let _g = lock.lock().await;
+                    if v2 { super::v2::start(shared, &key).await } else { rounds::start(shared, &key).await }
                 }
-            }
-            .await;
+                Err(err) => Err(err),
+            };
             if let Err(err) = started {
+                let lock = super::lock(shared, &key);
+                let _g = lock.lock().await;
                 let mut core = shared.lock();
                 if let Ok(Some(mut e)) = super::get(&core, &key) {
                     e.start_error = Some(format!("{err:#}"));
@@ -275,6 +279,12 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
         "reviewing" => {
             if e.is_v2() {
                 return super::v2::step_reviewing(shared, cfg, e).await;
+            }
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if e.state != "reviewing" {
+                return Ok(None);
             }
             let round = e.round;
             match e.phase() {
@@ -406,6 +416,12 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
         }
         "posted" => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if e.state != "posted" {
+                return Ok(None);
+            }
             if e.is_v2() {
                 super::v2::close_runs(shared, &e, "round posted");
                 return Ok(None);
@@ -419,6 +435,12 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             Ok(None)
         }
         "merged" | "closed" => {
+            let lock = super::lock(shared, &key);
+            let _g = lock.lock().await;
+            let Some(e) = super::get(&shared.lock(), &key)? else { return Ok(None) };
+            if !matches!(e.state.as_str(), "merged" | "closed") {
+                return Ok(None);
+            }
             set_doing(shared, Some(format!("Cleaning up {}", e.short())));
             if e.is_v2() {
                 super::v2::cleanup(shared, &key).await?;

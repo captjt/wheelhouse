@@ -388,18 +388,31 @@ pub async fn prep(shared: &Shared, key: &str) -> Result<()> {
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let lock = super::lock(shared, key);
+    let _g = lock.lock().await;
     let mut core = shared.lock();
+    let Some(mut latest) = super::get(&core, key)? else { return Ok(()) };
+    if latest.finished() {
+        return Ok(());
+    }
     let mut ctx_refs = Vec::with_capacity(entries.len());
     for (name, bytes) in entries {
         ctx_refs.push(put_input_blob(&mut core, &name, "context", &bytes)?);
     }
-    set_context_inputs(&mut e, &ctx_refs);
-    e.worktree = None;
-    e.head = Some(head.clone());
-    e.round_head = Some(head);
-    e.base_head = base_head;
-    e.prepared_round = Some(round);
-    super::save(&mut core, &mut e)?;
+    set_context_inputs(&mut latest, &ctx_refs);
+    latest.base = e.base;
+    latest.additions = e.additions;
+    latest.deletions = e.deletions;
+    latest.changed_files = e.changed_files;
+    if e.integrated_at.is_some() {
+        latest.integrated_at = e.integrated_at;
+    }
+    latest.worktree = None;
+    latest.head = Some(head.clone());
+    latest.round_head = Some(head);
+    latest.base_head = base_head;
+    latest.prepared_round = Some(round);
+    super::save(&mut core, &mut latest)?;
     Ok(())
 }
 
@@ -970,22 +983,28 @@ fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
 /// or reviewer deltas via `Command::Refresh` + `Deliver`.
 pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
     let cfg = super::config(shared)?;
-    let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
-    let old = e.round_head.clone().unwrap_or_default();
-    let phase = e.phase().to_string();
-    let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
-    if phase != "reviewer" {
-        stand_down(shared, &mut e, &old)?;
-    }
-    for n in e.round_reviewers.clone() {
-        if let Some(r) = e.reviewers.get_mut(&n)
-            && r.head.is_none()
-        {
-            r.head = Some(old.clone());
+    let (old, phase, checkout) = {
+        let lock = super::lock(shared, key);
+        let _g = lock.lock().await;
+        let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
+        let old = e.round_head.clone().unwrap_or_default();
+        let phase = e.phase().to_string();
+        let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
+        if phase != "reviewer" {
+            stand_down(shared, &mut e, &old)?;
         }
-    }
-    super::save(&mut shared.lock(), &mut e)?;
+        for n in e.round_reviewers.clone() {
+            if let Some(r) = e.reviewers.get_mut(&n)
+                && r.head.is_none()
+            {
+                r.head = Some(old.clone());
+            }
+        }
+        super::save(&mut shared.lock(), &mut e)?;
+        (old, phase, checkout)
+    };
 
+    // `prep`, `pr_diff`, and `write_push_blobs` run outside `review::lock`.
     prep(shared, key).await?;
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
     let head = e.round_head.clone().unwrap_or_default();
@@ -1006,6 +1025,11 @@ pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
             Err(err) => say!("review: {key}: what's new since {}: {err:#}", short(f)),
         }
     }
+    let extra_ctx = e.context_blobs.clone();
+    let lock = super::lock(shared, key);
+    let _g = lock.lock().await;
+    let Some(mut e) = super::get(&shared.lock(), key)? else { return Ok("delta") };
+    e.context_blobs = extra_ctx;
     let mut data = json!({ "round": e.round, "head": head, "from": old, "phase": phase });
     if same {
         for n in e.round_reviewers.clone() {

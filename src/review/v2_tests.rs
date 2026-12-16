@@ -1411,6 +1411,65 @@ async fn r1_b1_head_moved_invalidation_hook_makes_no_network_call() {
     assert!(!marker.exists(), "on_effect must never invoke gh / github::live_head inline");
 }
 
+/// r1-10: `watch::advance` / `step` never holds `review::lock(key)` across
+/// `prep` or `fetch_context`, so an effect hook taking `try_lock` succeeds
+/// immediately while context fetching is in flight.
+#[tokio::test]
+async fn r1_10_prep_and_fetch_context_never_hold_review_lock() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r1-10-lock", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    // Unpause Review so `watch::advance` steps the queued PR into `prep`.
+    h.shared.lock().store.meta_set("review.paused", "0").unwrap();
+
+    // Wrap the harness gh script so `pr view` (called inside `fetch_context`)
+    // signals entry and waits until the test releases it.
+    let real_gh = h.fake_gh_script.clone();
+    let entered = h.root.join("fetch-entered");
+    let release = h.root.join("fetch-release");
+    let gate_gh = h.root.join("gate-gh");
+    std::fs::write(
+        &gate_gh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nexec \"{}\" \"$@\"\n",
+            entered.display(),
+            release.display(),
+            real_gh.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gate_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe { std::env::set_var("WH_GH", &gate_gh) };
+
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let shared_bg = h.shared.clone();
+    let cfg_bg = cfg.clone();
+    let adv = tokio::spawn(async move {
+        watch::advance(&shared_bg, &cfg_bg).await;
+    });
+
+    // Wait for `prep` -> `fetch_context` to enter `gh pr view`.
+    for _ in 0..100 {
+        if entered.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(entered.exists(), "watch::advance did not reach prep/fetch_context");
+
+    // While `prep`/`fetch_context` is running, the per-PR hook lock MUST be free.
+    let lock = crate::review::lock(&h.shared, key);
+    let free = lock.try_lock().is_ok();
+    std::fs::write(&release, "go\n").unwrap();
+    adv.await.unwrap();
+    assert!(free, "review::lock(key) must not be held during prep / fetch_context");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
