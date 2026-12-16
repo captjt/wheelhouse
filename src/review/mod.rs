@@ -18,7 +18,11 @@ pub mod posting;
 pub mod pr;
 pub mod rounds;
 pub mod rules;
+pub mod v2;
 pub mod watch;
+
+#[allow(unused_imports)]
+pub use v2::{ReviewEffectHook, ReviewRetryHandler, on_effect, register_hooks};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -130,6 +134,9 @@ pub struct Hub {
     pub panes: BTreeMap<String, (String, String)>,
     /// When the hub last tried to read what each PR is for.
     pub integrate_tried: HashMap<String, std::time::Instant>,
+    /// PR keys whose review effect was invalidated with `HeadMoved` so the next
+    /// `step_reviewing` reads the PR head live off the hook.
+    pub head_check_needed: std::collections::HashSet<String>,
 }
 
 // ---- Settings ----
@@ -197,7 +204,7 @@ pub fn config(shared: &Shared) -> Result<Arc<Config>> {
 
 /// One PR at a time: the loop and your actions take its lock.
 pub fn lock(shared: &Shared, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    shared.lock().review.locks.entry(key.to_string()).or_default().clone()
+    shared.lock().review.locks.entry(key.to_ascii_lowercase()).or_default().clone()
 }
 
 // ---- The PRs ----

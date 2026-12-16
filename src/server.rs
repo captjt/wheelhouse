@@ -123,6 +123,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
         .route("/api/review/dismiss", post(review_native_dismiss))
+        .route("/api/review/retry", post(review_native_retry))
+        .route("/api/review/check-now", post(review_native_check_now))
         .route("/api/share", post(share_start))
         .route("/api/share/stop", post(share_stop))
         .route("/api/hook", post(hook))
@@ -2608,7 +2610,13 @@ async fn review_status(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(crate::review::watch::status(&shared)))
 }
 
-async fn review_check(State(shared): State<Shared>) -> ApiResult {
+async fn review_check(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, body: Option<Json<Value>>) -> ApiResult {
+    if let Some(Json(v)) = body
+        && v.get("key").and_then(Value::as_str).is_some_and(|k| !k.trim().is_empty())
+    {
+        let req: ReviewAct = serde_json::from_value(v).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e}")))?;
+        return review_act(shared, req, "check", agent.as_deref()).await;
+    }
     shared.lock().review.check_now.notify_one();
     Ok(Json(json!({ "ok": true })))
 }
@@ -2899,6 +2907,9 @@ struct ReviewAct {
     /// The digest of the draft the asker saw: a post refuses a changed one.
     #[serde(default)]
     digest: Option<String>,
+    /// Optional reviewer name for `retry` (§26.6).
+    #[serde(default)]
+    reviewer: Option<String>,
 }
 
 /// Who's asking to post: you, the PR's checker, or another agent.
@@ -2937,8 +2948,8 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str, agent: Option<&c
         return Err(fail(StatusCode::BAD_REQUEST, format!("{key}: give the PR as owner/name#n")));
     }
     let who = asker(&shared, &key, req.block.as_deref(), agent);
-    if what == "dismiss" && who != crate::review::rounds::Asker::Owner {
-        return Err(fail(StatusCode::FORBIDDEN, "only you can dismiss a review"));
+    if matches!(what, "dismiss" | "retry" | "check") && who != crate::review::rounds::Asker::Owner {
+        return Err(fail(StatusCode::FORBIDDEN, format!("only you can {what} a review")));
     }
     // In a task of its own: a client that stops waiting (the app gives up
     // after a while; a post with many replies takes longer) doesn't cut a
@@ -2950,6 +2961,8 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str, agent: Option<&c
         match what.as_str() {
             "preview" => crate::review::rounds::post(&shared, &key, true, who, None).await,
             "post" => crate::review::rounds::post(&shared, &key, false, who, req.digest.as_deref()).await,
+            "retry" => crate::review::v2::retry_action(&shared, &key, req.reviewer.as_deref()).await,
+            "check" => crate::review::v2::check_now_action(&shared, &key).await,
             _ => crate::review::rounds::dismiss(&shared, &key).await,
         }
     });
@@ -2965,8 +2978,16 @@ async fn review_native_post(State(shared): State<Shared>, agent: Option<axum::Ex
     review_act(shared, req, "post", agent.as_deref()).await
 }
 
-async fn review_native_dismiss(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "dismiss", None).await
+async fn review_native_dismiss(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "dismiss", agent.as_deref()).await
+}
+
+async fn review_native_retry(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "retry", agent.as_deref()).await
+}
+
+async fn review_native_check_now(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "check", agent.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -3769,7 +3790,7 @@ mod tests {
         // gives up meanwhile (as it did on a post with many replies).
         let lock = crate::review::lock(&shared, key);
         let held = lock.lock().await;
-        let req = ReviewAct { key: key.into(), block: None, digest: None };
+        let req = ReviewAct { key: key.into(), block: None, digest: None, reviewer: None };
         assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss", None)).await.is_err());
         drop(held);
         let mut state = String::new();

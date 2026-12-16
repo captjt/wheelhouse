@@ -39,14 +39,25 @@ request7() { sleep 1; date -u +%Y-%m-%dT%H:%M:%SZ >"$gh7/requested"; }
 : >"$gh7/posts.jsonl"
 cat >"$gh7/gh" <<'EOF'
 #!/bin/bash
-# The calls Review makes, answered for acme/api#45 from $GH_DIR; a review
-# posted is kept in posts.jsonl with the Mac that posted it.
+# The calls Review and the publisher make, answered for acme/api#45 from
+# $WH_GH_DIR; a review posted is kept in posts.jsonl with the Mac that posted it.
 set -euo pipefail
-d=$GH_DIR
+d=$WH_GH_DIR
 h=$(cat "$d/head")
 node=$(basename "$(dirname "$HOME")")
+emit() {
+  local include=$1 status=$2 body=$3
+  if [ "$include" = 1 ]; then
+    printf 'HTTP/2 %s\r\ncontent-type: application/json\r\n\r\n%s\n' "$status" "$body"
+  else
+    printf '%s\n' "$body"
+  fi
+}
 case "$*" in
   'auth git-credential'*) cat >/dev/null || true ;;
+  'config get'*) ;;
+  'api --include -X GET user'* | 'api --include user'*)
+    emit 1 200 '{"login":"you"}' ;;
   'api user'*) echo you ;;
   'api graphql'*viewer*)
     at=$(cat "$d/requested" 2>/dev/null || true)
@@ -55,12 +66,25 @@ case "$*" in
       timelineItems: {nodes: (if $at == "" then [] else [{createdAt: $at, requestedReviewer: {login: "you"}}] end)}} as $p
       | {data: {viewer: {login: "you"}, search: {nodes: (if $at == "" then [] else [$p] end)}, r1: {p45: ($p | del(.repository, .timelineItems))}}}' ;;
   'api graphql'*) echo '{"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}' ;;
+  'api --include -X GET repos/acme/api/pulls/45/reviews'*)
+    body=$(jq -sc '.' "$d/posts.jsonl")
+    emit 1 200 "$body" ;;
+  'api --include -X GET repos/acme/api/pulls/45'*)
+    body=$(jq -nc --arg h "$h" '{number: 45, state: "open", head: {sha: $h}}')
+    emit 1 200 "$body" ;;
   'api --paginate repos/acme/api/pulls/45/reviews'*) cat "$d/posts.jsonl" ;;
   'api --paginate'*) echo '[]' ;;
+  'api --include -X POST repos/acme/api/pulls/45/reviews --input -')
+    n=$(($(wc -l <"$d/posts.jsonl") + 1))
+    jq -c --argjson id "$n" --arg node "$node" '{id: $id, state: (if .event == "APPROVE" then "APPROVED" elif .event == "REQUEST_CHANGES" then "CHANGES_REQUESTED" else "COMMENTED" end),
+      html_url: "https://github.com/acme/api/pull/45#pullrequestreview-\($id)", body: .body, user: {login: "you"}, node: $node}' >>"$d/posts.jsonl"
+    rm -f "$d/requested"
+    body=$(tail -1 "$d/posts.jsonl" | jq -c '{id, state, html_url}')
+    emit 1 200 "$body" ;;
   'api -X POST repos/acme/api/pulls/45/reviews --input -')
     n=$(($(wc -l <"$d/posts.jsonl") + 1))
     jq -c --argjson id "$n" --arg node "$node" '{id: $id, state: (if .event == "APPROVE" then "APPROVED" elif .event == "REQUEST_CHANGES" then "CHANGES_REQUESTED" else "COMMENTED" end),
-      html_url: "https://github.com/acme/api/pull/45#pullrequestreview-\($id)", body: .body, user: "you", node: $node}' >>"$d/posts.jsonl"
+      html_url: "https://github.com/acme/api/pull/45#pullrequestreview-\($id)", body: .body, user: {login: "you"}, node: $node}' >>"$d/posts.jsonl"
     rm -f "$d/requested"
     tail -1 "$d/posts.jsonl" | jq -c '{id, state, html_url}' ;;
   'pr view 45 -R acme/api --json headRefOid --jq .headRefOid') echo "$h" ;;
@@ -95,12 +119,25 @@ review_lua mbp ', ["acme/web"] = { checkout = "/nonexistent/web" }'
 review_lua studio ''
 
 # Rounds a few seconds apart: no wait after a post before the next round.
-export WH_GH="$gh7/gh" GH_DIR="$gh7" ORIGIN="$origin7" WH_GIT_BASE="$t/origin7" WH_LOOP_STEP_MS=250 WH_REVIEW_SETTLE=1 WH_REVIEW_COOLDOWN=0
+export WH_GH="$gh7/gh" WH_GH_DIR="$gh7" ORIGIN="$origin7" WH_GIT_BASE="$t/origin7" WH_LOOP_STEP_MS=250 WH_REVIEW_SETTLE=1 WH_REVIEW_COOLDOWN=0
 stop mbp
 stop studio
 start mbp || fail "mbp didn't start with Review's stand-ins"
 start studio || fail "the studio didn't start with Review's stand-ins"
 until_ "the two Macs don't hear each other" sh -c "curl -fsS $(base mbp)/api/fleet/controllers -H 'x-wheelhouse: 1' | jq -e '.controllers[0].peers[0].awake == true'"
+
+grant_embedded7() { # hub
+  local h=$1 lbl=""
+  for _ in $(seq 60); do
+    lbl=$(api "$(base "$h")/api/v1/workers" 2>/dev/null | jq -r '.workers[] | select(.kind == "embedded" and .state == "active" and .observation.quality == "current") | .label' | head -1)
+    [ -n "$lbl" ] && break
+    sleep 0.25
+  done
+  [ -n "$lbl" ] || fail "$h's embedded worker never became active"
+  as "$h" "$wh" workers grant "$lbl" --projects '*' --json >/dev/null || fail "granting projects on $h ($lbl)"
+}
+grant_embedded7 mbp
+grant_embedded7 studio
 
 row7() { api "$(base "$1")/api/review" | jq -c '.prs[] | select(.full_key == "acme/api#45")'; }
 until_row() { # what hub jq-filter
@@ -111,23 +148,38 @@ until_row() { # what hub jq-filter
   done
   fail "$what: $(row7 "$hub")"
 }
-wt7() { echo "$t/$1/review/worktrees/acme/api/pr-45"; } # hub
-# A round on a hub: its reviewer finishes, its checker checks, you post.
+until_run7() { # what hub run_id jq-filter
+  local what=$1 hub=$2 rid=$3 f=$4
+  for _ in $(seq 120); do
+    api "$(base "$hub")/api/v1/runs/$rid" 2>/dev/null | jq -e "$f" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  fail "$what: $(api "$(base "$hub")/api/v1/runs/$rid" 2>/dev/null)"
+}
+# A round on a hub (v2): its reviewer finishes, its checker checks, you post through the publisher.
 round7() { # hub round head
-  local wt
-  wt=$(wt7 "$1")
-  as "$1" "$wh" review check >/dev/null
-  until_row "round $2 doesn't start on $1" "$1" ".state == \"reviewing\" and .round == $2 and .phase == \"reviewer\""
-  for _ in $(seq 40); do [ -f "$wt/.tmp/rounds/$2/task.md" ] && break; sleep 0.25; done
-  [ "$(git -C "$wt" rev-parse HEAD)" = "$3" ] || fail "$1's worktree isn't at the PR's head for round $2"
-  echo "READY_TO_POST ${3:0:7}" >"$wt/.tmp/status.txt"
-  until_row "$1's checker doesn't start round $2" "$1" '.phase == "checking"'
-  echo '{"event": "APPROVE", "verdict": "Looks right.", "findings": []}' >"$wt/.tmp/rounds/$2/review.verified.json"
+  local hub=$1 rnd=$2 head=$3 rrun crun wt
+  as "$hub" "$wh" review check >/dev/null
+  until_row "round $rnd doesn't start on $hub" "$hub" ".state == \"reviewing\" and .round == $rnd and .phase == \"reviewer\""
+  rrun=$(row7 "$hub" | jq -r '.reviewers[0].run')
+  until_run7 "$hub's reviewer didn't reach running for round $rnd" "$hub" "$rrun" '.status == "running"'
+  wt="$t/$hub/state/worker/ws/$rrun.1"
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$head" ] || fail "$hub's reviewer workspace isn't at $head for round $rnd"
+  mkdir -p "$wt/.tmp/rounds/$rnd"
+  echo '{"event": "APPROVE", "verdict": "Looks right.", "findings": []}' >"$wt/.tmp/rounds/$rnd/review.json"
+  echo '# Report' >"$wt/.tmp/rounds/$rnd/report.md"
+  echo "READY_TO_POST ${head:0:7}" >"$wt/.tmp/status.txt"
+  until_row "$hub's checker doesn't start round $rnd" "$hub" '.phase == "checking" and (.checker_run != null)'
+  crun=$(row7 "$hub" | jq -r '.checker_run')
+  until_run7 "$hub's checker didn't reach running for round $rnd" "$hub" "$crun" '.status == "running"'
+  wt="$t/$hub/state/worker/ws/$crun.1"
+  mkdir -p "$wt/.tmp/rounds/$rnd"
+  echo '{"event": "APPROVE", "verdict": "Looks right.", "findings": []}' >"$wt/.tmp/rounds/$rnd/review.verified.json"
   echo AWAITING_APPROVAL >"$wt/.tmp/status.txt"
-  until_row "round $2 doesn't wait for you on $1" "$1" '.phase == "awaiting"'
-  as "$1" "$wh" review preview acme/api#45 >"$t/post7" 2>&1 || fail "previewing round $2 on $1: $(cat "$t/post7")"
-  as "$1" "$wh" review post acme/api#45 >"$t/post7" 2>&1 || fail "posting round $2 on $1: $(cat "$t/post7")"
-  until_row "round $2 isn't posted on $1" "$1" ".state == \"posted\" and .round == $2"
+  until_row "round $rnd doesn't wait for you on $hub" "$hub" '.phase == "awaiting"'
+  as "$hub" "$wh" review preview acme/api#45 >"$t/post7" 2>&1 || fail "previewing round $rnd on $hub: $(cat "$t/post7")"
+  as "$hub" "$wh" review post acme/api#45 >"$t/post7" 2>&1 || fail "posting round $rnd on $hub: $(cat "$t/post7")"
+  until_row "round $rnd isn't posted on $hub" "$hub" ".state == \"posted\" and .round == $rnd"
 }
 posts7() { jq -sc '[.[] | {node, marker: (.body | capture("<!-- pr-review (?<m>[^>]*) -->").m)}]' "$gh7/posts.jsonl"; }
 
@@ -151,7 +203,7 @@ ok "$(grep -o "not safe to move here now: this Mac's Build has no intake" "$t/ct
 step "phase 7: round 1 on mbp, posted once"
 request7
 round7 mbp 1 "$c71"
-[ "$(posts7)" = "[{\"node\":\"mbp\",\"marker\":\"round=1 head=$c71\"}]" ] || fail "the posts after round 1: $(posts7)"
+[ "$(posts7)" = "[{\"node\":\"mbp\",\"marker\":\"round=1 head=$c71 v=1\"}]" ] || fail "the posts after round 1: $(posts7)"
 D7=$(row7 mbp | jq -r .docket)
 ok "posted from mbp on $D7"
 
@@ -181,7 +233,7 @@ stop mbp
 c72=$(push7 "fix: cap the retries")
 request7
 round7 studio 2 "$c72"
-[ "$(posts7 | jq -c 'map(.marker)')" = "[\"round=1 head=$c71\",\"round=2 head=$c72\"]" ] && [ "$(posts7 | jq -r '.[1].node')" = studio ] || fail "the posts after round 2: $(posts7)"
+[ "$(posts7 | jq -c 'map(.marker)')" = "[\"round=1 head=$c71 v=1\",\"round=2 head=$c72 v=1\"]" ] && [ "$(posts7 | jq -r '.[1].node')" = studio ] || fail "the posts after round 2: $(posts7)"
 S7=$(row7 studio | jq -r .docket)
 case $S7 in S-*) ;; *) fail "round 2 isn't on a studio docket: $S7" ;; esac
 api "$(base studio)/api/dockets/$S7" | jq -e --arg d "$D7" '[.entries[].body] | index("Continues the review on \($d) (mbp): round 1 there.") != null' >/dev/null ||
@@ -201,7 +253,7 @@ api "$(base mbp)/api/dockets/$D7" | jq -e --arg s "$S7" '[.entries[].body] | ind
 c73=$(push7 "docs: note the cap")
 request7
 round7 mbp 3 "$c73"
-posts7 | jq -e --arg a "$c71" --arg b "$c72" --arg c "$c73" 'map(.marker) == ["round=1 head=\($a)", "round=2 head=\($b)", "round=3 head=\($c)"] and map(.node) == ["mbp", "studio", "mbp"]' >/dev/null ||
+posts7 | jq -e --arg a "$c71" --arg b "$c72" --arg c "$c73" 'map(.marker) == ["round=1 head=\($a) v=1", "round=2 head=\($b) v=1", "round=3 head=\($c) v=1"] and map(.node) == ["mbp", "studio", "mbp"]' >/dev/null ||
   fail "the posts: $(posts7)"
 ok "three rounds, three posts, one each: $(posts7 | jq -r 'map(.node) | join(", ")')"
 

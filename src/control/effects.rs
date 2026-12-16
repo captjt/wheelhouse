@@ -430,9 +430,83 @@ pub fn register_retry(controller: &'static str, handler: Arc<dyn RetryHandler>) 
     retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
 }
 
+#[cfg(test)]
+type RetryOverrideMap = HashMap<String, Option<Arc<dyn RetryHandler>>>;
+
+#[cfg(test)]
+fn scoped_retry_overrides() -> &'static RwLock<RetryOverrideMap> {
+    static O: OnceLock<RwLock<RetryOverrideMap>> = OnceLock::new();
+    O.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// Look up a controller's registered retry handler.
 pub fn retry_handler(controller: &str) -> Option<Arc<dyn RetryHandler>> {
+    #[cfg(test)]
+    if let Some(over) = scoped_retry_overrides().read().expect("retry overrides lock poisoned").get(controller) {
+        return over.clone();
+    }
     retry_handlers().read().expect("retry handlers lock poisoned").get(controller).cloned()
+}
+
+#[cfg(test)]
+fn retry_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+pub(crate) struct RetryHandlerGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    controller: String,
+    prev: Option<Option<Arc<dyn RetryHandler>>>,
+}
+
+#[cfg(test)]
+impl Drop for RetryHandlerGuard {
+    fn drop(&mut self) {
+        let mut map = scoped_retry_overrides().write().expect("retry overrides lock poisoned");
+        match self.prev.take() {
+            Some(v) => {
+                map.insert(self.controller.clone(), v);
+            }
+            None => {
+                map.remove(&self.controller);
+            }
+        }
+    }
+}
+
+/// Register a test-scoped controller retry handler that takes precedence over
+/// the process-global registry (immune to concurrent unguarded `register_retry`
+/// calls) and restores the previous override on drop.
+#[cfg(test)]
+pub(crate) async fn scoped_retry_handler(controller: &str, handler: Arc<dyn RetryHandler>) -> RetryHandlerGuard {
+    let lock = retry_test_lock().lock().await;
+    let prev = scoped_retry_overrides().write().expect("retry overrides lock poisoned").insert(controller.to_string(), Some(handler));
+    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev }
+}
+
+/// Serialize a test that calls boot-time registration (`register_effect_hooks`,
+/// `register_hooks`) and restore the process-global retry registry on drop.
+#[cfg(test)]
+pub(crate) struct RetryRegistryGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    snapshot: HashMap<String, Arc<dyn RetryHandler>>,
+}
+
+#[cfg(test)]
+impl Drop for RetryRegistryGuard {
+    fn drop(&mut self) {
+        let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+        *map = std::mem::take(&mut self.snapshot);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn guard_retry_registry() -> RetryRegistryGuard {
+    let lock = retry_test_lock().lock().await;
+    let snapshot = retry_handlers().read().expect("retry handlers lock poisoned").clone();
+    RetryRegistryGuard { _lock: lock, snapshot }
 }
 
 // ---- Refusal carrier (for clean rollback + typed ApiError) -------------------------------
@@ -1483,6 +1557,27 @@ pub struct CommandOutcome {
 
 /// Apply `POST /api/v1/effects/{effect}/commands` synchronously under the hub lock.
 pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -> std::result::Result<CommandOutcome, ApiError> {
+    apply_owner_command_with_retry_lookup(shared, id, req, retry_handler)
+}
+
+/// Test helper: apply an owner command using an explicit `Option<Arc<dyn RetryHandler>>`
+/// instead of reading the process-global retry registry (r3-2).
+#[cfg(test)]
+pub(crate) fn apply_owner_command_with_retry(
+    shared: &Shared,
+    id: EffectId,
+    req: &EffectCommand,
+    handler: Option<Arc<dyn RetryHandler>>,
+) -> std::result::Result<CommandOutcome, ApiError> {
+    apply_owner_command_with_retry_lookup(shared, id, req, |_| handler.clone())
+}
+
+fn apply_owner_command_with_retry_lookup(
+    shared: &Shared,
+    id: EffectId,
+    req: &EffectCommand,
+    lookup: impl Fn(&str) -> Option<Arc<dyn RetryHandler>>,
+) -> std::result::Result<CommandOutcome, ApiError> {
     if !matches!(req.action.as_str(), "authorize" | "deny" | "resolve" | "lookup" | "retry") {
         return Err(api_error(ErrorCode::InvalidSpec, format!("Unknown effect action {:?}: expected authorize, deny, resolve, lookup or retry.", req.action)));
     }
@@ -1562,7 +1657,7 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
             }
             "retry" => {
                 let ctrl = row.controller.clone();
-                let handler = retry_handler(&ctrl);
+                let handler = lookup(&ctrl);
                 if let Some(h) = handler {
                     let new_id = retry_in(tx, s, id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at))?;
                     proposed = Some(new_id);
@@ -2206,17 +2301,18 @@ mod tests {
         let make_retry =
             || EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: 1, resolve_as: None, receipt: None, reason: None, block: None };
 
-        // Review and build without a registered RetryHandler answer 409 invalid_state.
-        let err_r = apply_owner_command(&shared, rev_id, &make_retry()).err().expect("review retry without handler must fail");
+        // Review and build without a RetryHandler answer 409 invalid_state (tested
+        // via explicit `None` so this never depends on global registry state, r3-2).
+        let err_r = apply_owner_command_with_retry(&shared, rev_id, &make_retry(), None).err().expect("review retry without handler must fail");
         assert_eq!(err_r.code, ErrorCode::InvalidState);
         assert!(err_r.message.contains("Review hasn't taken over"));
 
-        let err_b = apply_owner_command(&shared, bld_id, &make_retry()).err().expect("build retry without handler must fail");
+        let err_b = apply_owner_command_with_retry(&shared, bld_id, &make_retry(), None).err().expect("build retry without handler must fail");
         assert_eq!(err_b.code, ErrorCode::InvalidState);
         assert!(err_b.message.contains("Build hasn't taken over"));
 
         // Owner effect keeps fallback and proposes v2 with bumped marker.
-        let out_o = apply_owner_command(&shared, own_id, &make_retry()).unwrap();
+        let out_o = apply_owner_command_with_retry(&shared, own_id, &make_retry(), None).unwrap();
         let new_id = out_o.proposed.expect("owner retry must propose v2");
         let new_row = get(shared.lock().store.conn(), new_id).unwrap().unwrap();
         assert_eq!(new_row.op_key, "owner:D-61:note:v2");

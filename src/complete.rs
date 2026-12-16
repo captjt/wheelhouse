@@ -130,6 +130,7 @@ pub const REVIEW: Words = &[
     ("preview", "see a round's checked review"),
     ("post", "post a round's checked review"),
     ("dismiss", "drop a round's checked review"),
+    ("retry", "retry a reviewer or checker in a round"),
 ];
 const POST_MODE: Words = &[("ask", "you post it"), ("auto", "the checker posts it"), ("config", "your rules, from Settings and review.lua")];
 pub const BUILD: Words = &[

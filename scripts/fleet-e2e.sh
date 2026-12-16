@@ -46,8 +46,12 @@ fail() {
   exit 1
 }
 
-[ -n "${WH_E2E_BUILT:-}" ] || cargo build --release --quiet --manifest-path "$root/Cargo.toml" # scripts/e2e.sh builds once
-wh="$root/target/release/wh"
+wh="$root/target/release/faults/wh"
+if [ -z "${WH_E2E_BUILT:-}" ]; then # scripts/e2e.sh builds once
+  cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
+  mkdir -p "${wh%/wh}"
+  cp "$root/target/release/wh" "$wh"
+fi
 
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS
 export USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \

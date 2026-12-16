@@ -38,6 +38,10 @@ pub struct Repo {
     pub notes: String,
     /// This repo's own `post`, over the config's.
     pub post: Option<Post>,
+    /// Placement mode for v2 roles (`auto`, `pool:<name>`, or `pin:<label>`, §26.2).
+    pub placement: String,
+    /// Required worker tools/labels/tags for v2 roles (§26.2).
+    pub requires: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,7 +178,19 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         }
         let checkout = r["checkout"].as_str().ok_or_else(|| anyhow!("repos[\"{slug}\"].checkout is required"))?;
         let post = posting::parse(&r["post"], &format!("repos[\"{slug}\"].post"))?;
-        repos.insert(slug.clone(), Repo { checkout: crate::paths::expand(checkout), notes: r["notes"].as_str().unwrap_or("").to_string(), post });
+        let placement = match r["placement"].as_str() {
+            Some(p) if !p.trim().is_empty() => {
+                let p = p.trim();
+                if !crate::settings::registry::placement_setting_ok(p) {
+                    bail!("repos[\"{slug}\"].placement: {p:?} isn't a placement: use auto, pool:<name>, or pin:<label>");
+                }
+                p.to_string()
+            }
+            None | Some(_) if r["placement"].is_null() => "auto".to_string(),
+            _ => bail!("repos[\"{slug}\"].placement must be a string (auto, pool:<name>, or pin:<label>)"),
+        };
+        let requires = strings(&r["requires"]);
+        repos.insert(slug.clone(), Repo { checkout: crate::paths::expand(checkout), notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
     }
     if repos.is_empty() {
         bail!("the config lists no repos");

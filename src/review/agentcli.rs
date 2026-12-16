@@ -59,6 +59,15 @@ pub fn program(cfg: &Config, agent: &str) -> String {
     cfg.agent(agent).program.map(|p| crate::paths::expand(&p).to_string_lossy().into_owned()).unwrap_or_else(|| agent.to_string())
 }
 
+/// Agent binary name for a dispatched run (embedded or remote worker): never
+/// sends the control plane's expanded local path to a remote worker.
+pub fn dispatched_program(cfg: &Config, agent: &str) -> String {
+    match cfg.agent(agent).program {
+        Some(p) if !p.is_empty() && !p.contains('/') && !p.starts_with('~') => p,
+        _ => agent.to_string(),
+    }
+}
+
 fn base_args(cfg: &Config, agent: &str, extra: &[String]) -> Vec<String> {
     let a = cfg.agent(agent);
     let mut args: Vec<String> = match (a.args, agent) {
@@ -280,6 +289,156 @@ pub fn env_wrapper(wt: &Path, path: &[String]) -> Vec<String> {
     }
     v.push(format!("CARGO_HOME={}", super::cache_dir().join("cargo").display()));
     v
+}
+
+/// Environment wrapper for dispatched Fleet v2 runs (§25.2, §26.2): strips
+/// credentials and blocks `git push` without baking control-plane-local PATH or
+/// worktree paths into `argv` (the worker sets its own PATH and workspace cwd).
+/// Wall environment variables applied via `Launch.env` for v2 dispatched
+/// reviewers and checkers (§25.2, §26.2): blocks git pushes and disables
+/// interactive credential prompts without wrapping `argv[0]` in `env` or
+/// leaking hub-local paths.
+pub fn dispatched_env() -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    let instead = format!("url.{NEVER}.pushInsteadOf");
+    let git: Vec<(String, String)> = vec![
+        ("remote.origin.pushurl".into(), NEVER.into()),
+        ("credential.helper".into(), String::new()),
+        (instead.clone(), "https://".into()),
+        (instead.clone(), "git@".into()),
+        (instead, "ssh://".into()),
+    ];
+    env.insert("GH_CONFIG_DIR".into(), ".tmp/gh-empty".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_SSH_COMMAND".into(), "false".into());
+    env.insert("GIT_CONFIG_COUNT".into(), git.len().to_string());
+    for (i, (k, val)) in git.iter().enumerate() {
+        env.insert(format!("GIT_CONFIG_KEY_{i}"), k.clone());
+        env.insert(format!("GIT_CONFIG_VALUE_{i}"), val.clone());
+    }
+    env
+}
+
+/// Workspace-relative path where `pi-wall.ts` is materialized for dispatched Pi runs.
+pub const PI_WALL_INPUT_PATH: &str = ".tmp/inputs/brief/pi-wall.ts";
+
+/// Source text of Pi's wall extension (`src/pi-wall.ts`) for input blob materialization.
+pub fn pi_wall_source() -> &'static str {
+    PI_WALL
+}
+
+/// Wall environment for a dispatched agent (`Launch.env`), adding `WH_PI_DENY`
+/// for Pi runs (§25.2, §26.2).
+pub fn dispatched_env_for(agent: &str, deny: &[&str]) -> std::collections::BTreeMap<String, String> {
+    let mut env = dispatched_env();
+    if agent == "pi" {
+        env.insert("WH_PI_DENY".into(), json!(deny).to_string());
+    }
+    env
+}
+
+/// Wall environment for a dispatched v2 blind reviewer.
+pub fn dispatched_reviewer_env(agent: &str) -> std::collections::BTreeMap<String, String> {
+    dispatched_env_for(agent, &["wh review dismiss", "wh review post"])
+}
+
+/// Wall environment for a dispatched v2 checker (the publisher posts through effects).
+pub fn dispatched_checker_env(agent: &str) -> std::collections::BTreeMap<String, String> {
+    dispatched_env_for(agent, &["wh review dismiss", "wh review post"])
+}
+
+/// Build the argv for a dispatched v2 blind reviewer (§25.2, §26.2): runs in the
+/// worker's prepared blind workspace with `argv[0]` as the agent name and
+/// the wall applied through `Launch.env` / `Launch.unset` and CLI flags.
+pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> Vec<String> {
+    let args = with_effort(agent, &base_args(cfg, agent, extra_args), effort);
+    let mut argv = vec![dispatched_program(cfg, agent)];
+    match agent {
+        "claude" => {
+            argv.extend(["--session-id".to_string(), uuid_v4()]);
+            argv.extend(args);
+            argv.push("--disallowedTools".into());
+            argv.push("Bash(wh review dismiss:*)".into());
+            argv.push("Bash(wh review post:*)".into());
+            argv.push("--strict-mcp-config".into());
+            argv.extend(["-n".to_string(), title.to_string()]);
+        }
+        "agy" => {
+            argv.extend(args);
+            argv.extend(["--settings".to_string(), json!({ "permissions": { "deny": ["command(wh review dismiss)", "command(wh review post)", "mcp(*)"] } }).to_string()]);
+        }
+        "pi" => {
+            argv.extend(args);
+            argv.extend([
+                "--no-session".to_string(),
+                "--no-extensions".to_string(),
+                "--no-approve".to_string(),
+                "--no-mcp".to_string(),
+                "-e".to_string(),
+                PI_WALL_INPUT_PATH.to_string(),
+                "--name".to_string(),
+                title.to_string(),
+            ]);
+        }
+        _ => {
+            argv.extend(args);
+            argv.extend(codex_mcp_off(&program(cfg, agent)));
+        }
+    }
+    argv
+}
+
+/// Build the argv for a dispatched v2 fresh checker (§25.2, §26.2, §26.3): runs in its
+/// own isolated workspace reading admitted drafts from `.tmp/inputs/draft/`,
+/// with no cross-worktree access and no `wh review post` permission (the
+/// publisher posts through effects).
+pub fn dispatched_checker(cfg: &Config, effort: Option<&str>, title: &str) -> Vec<String> {
+    let agent = cfg.checker.as_str();
+    let mut extra = Vec::new();
+    if agent == "codex" {
+        extra.extend(["-c".to_string(), "sandbox_workspace_write.network_access=true".to_string()]);
+    }
+    extra.extend(cfg.checker_extra_args.iter().cloned());
+    let args = with_effort(agent, &base_args(cfg, agent, &extra), effort);
+    let mut argv = vec![dispatched_program(cfg, agent)];
+    match agent {
+        "claude" => {
+            argv.extend(["--session-id".to_string(), uuid_v4()]);
+            argv.extend(args);
+            argv.push("--allowedTools".into());
+            argv.push("Bash(wh review preview:*)".into());
+            argv.push("--disallowedTools".into());
+            argv.push("Bash(wh review dismiss:*)".into());
+            argv.push("Bash(wh review post:*)".into());
+            argv.push("--strict-mcp-config".into());
+            argv.extend(["-n".to_string(), title.to_string()]);
+        }
+        "agy" => {
+            argv.extend(args);
+            argv.extend([
+                "--settings".to_string(),
+                json!({ "permissions": { "allow": ["command(wh review preview)"], "deny": ["command(wh review dismiss)", "command(wh review post)", "mcp(*)"] } }).to_string(),
+            ]);
+        }
+        "pi" => {
+            argv.extend(args);
+            argv.extend([
+                "--no-session".to_string(),
+                "--no-extensions".to_string(),
+                "--no-approve".to_string(),
+                "--no-mcp".to_string(),
+                "-e".to_string(),
+                PI_WALL_INPUT_PATH.to_string(),
+                "--name".to_string(),
+                title.to_string(),
+            ]);
+        }
+        _ => {
+            argv.extend(args);
+            argv.extend(codex_mcp_off(&program(cfg, agent)));
+        }
+    }
+    argv
 }
 
 /// Antigravity's `--settings` for a session Wheelhouse starts in
@@ -1318,6 +1477,67 @@ mod tests {
         assert_eq!(deny(&c), ["wh review dismiss", "wh review post"]);
         assert!(c.session.is_some(), "a checker's session is known up front");
         assert_eq!(deny(&checker(&cfg, &wt, &[], None, true, "t")), ["wh review dismiss"], "on auto, it posts");
+    }
+
+    #[test]
+    fn r1_7_dispatched_pi_and_other_apps_keep_wall_and_program_name() {
+        let raw = json!({
+            "repos": { "o/api": { "checkout": "/r" } },
+            "reviewers": ["pi", "claude", "agy", "codex"],
+            "checker": "pi",
+            "agents": {
+                "pi": { "program": "~/hub-only/bin/pi", "extra_args": ["--model", "anthropic/claude-opus-5-5"] },
+                "claude": { "program": "/opt/hub-only/bin/claude" },
+                "agy": { "program": "~/hub-only/bin/agy" },
+                "codex": { "program": "/opt/hub-only/bin/codex" }
+            }
+        });
+        let cfg = super::super::config::from_value("/x".into(), raw).unwrap();
+
+        // Pi dispatched reviewer keeps its full wall and sends agent name, not hub path.
+        let pi_rev = dispatched_reviewer(&cfg, "pi", &[], Some("high"), "wheelhouse review o/api#7 pi");
+        assert_eq!(pi_rev[0], "pi", "dispatched argv[0] must be agent name, not hub path: {pi_rev:?}");
+        assert!(pi_rev.contains(&"--no-extensions".to_string()), "{pi_rev:?}");
+        assert!(pi_rev.contains(&"--no-approve".to_string()), "{pi_rev:?}");
+        assert!(pi_rev.contains(&"--no-mcp".to_string()), "{pi_rev:?}");
+        assert!(pi_rev.windows(2).any(|w| w[0] == "-e" && w[1].ends_with("pi-wall.ts")), "{pi_rev:?}");
+        assert!(pi_rev.windows(2).any(|w| w[0] == "--name" && w[1] == "wheelhouse review o/api#7 pi"), "{pi_rev:?}");
+
+        // Pi dispatched checker keeps its full wall.
+        let pi_chk = dispatched_checker(&cfg, Some("high"), "wheelhouse review o/api#7 check");
+        assert_eq!(pi_chk[0], "pi", "{pi_chk:?}");
+        assert!(pi_chk.contains(&"--no-extensions".to_string()), "{pi_chk:?}");
+        assert!(pi_chk.contains(&"--no-approve".to_string()), "{pi_chk:?}");
+        assert!(pi_chk.contains(&"--no-mcp".to_string()), "{pi_chk:?}");
+        assert!(pi_chk.windows(2).any(|w| w[0] == "-e" && w[1].ends_with("pi-wall.ts")), "{pi_chk:?}");
+
+        // Other apps keep disallowed tools and send agent names, not hub paths.
+        let claude_rev = dispatched_reviewer(&cfg, "claude", &[], Some("high"), "t");
+        assert_eq!(claude_rev[0], "claude", "{claude_rev:?}");
+        assert!(claude_rev.contains(&"--disallowedTools".to_string()), "{claude_rev:?}");
+        assert!(claude_rev.contains(&"Bash(wh review post:*)".to_string()), "{claude_rev:?}");
+        assert!(claude_rev.contains(&"Bash(wh review dismiss:*)".to_string()), "{claude_rev:?}");
+        assert!(claude_rev.contains(&"--strict-mcp-config".to_string()), "{claude_rev:?}");
+
+        let agy_rev = dispatched_reviewer(&cfg, "agy", &[], None, "t");
+        assert_eq!(agy_rev[0], "agy", "{agy_rev:?}");
+        let agy_settings = agy_rev.windows(2).find_map(|w| (w[0] == "--settings").then(|| w[1].as_str())).unwrap();
+        assert!(agy_settings.contains("command(wh review post)") && agy_settings.contains("command(wh review dismiss)") && agy_settings.contains("mcp(*)"), "{agy_settings}");
+
+        let codex_rev = dispatched_reviewer(&cfg, "codex", &[], None, "t");
+        assert_eq!(codex_rev[0], "codex", "{codex_rev:?}");
+
+        // Dispatched env carries WH_PI_DENY for Pi and wall env for all apps.
+        let pi_rev_env = dispatched_reviewer_env("pi");
+        assert_eq!(pi_rev_env.get("GH_CONFIG_DIR").map(String::as_str), Some(".tmp/gh-empty"));
+        assert_eq!(pi_rev_env.get("GIT_SSH_COMMAND").map(String::as_str), Some("false"));
+        let rev_deny: Vec<String> = serde_json::from_str(pi_rev_env.get("WH_PI_DENY").expect("WH_PI_DENY on Pi reviewer")).unwrap();
+        assert!(rev_deny.contains(&"wh review post".to_string()) && rev_deny.contains(&"wh review dismiss".to_string()), "{rev_deny:?}");
+
+        let pi_chk_env = dispatched_checker_env("pi");
+        let chk_deny: Vec<String> = serde_json::from_str(pi_chk_env.get("WH_PI_DENY").expect("WH_PI_DENY on Pi checker")).unwrap();
+        assert!(chk_deny.contains(&"wh review post".to_string()) && chk_deny.contains(&"wh review dismiss".to_string()), "{chk_deny:?}");
+        assert!(!dispatched_reviewer_env("claude").contains_key("WH_PI_DENY"));
     }
 
     #[test]

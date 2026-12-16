@@ -465,6 +465,103 @@ fn grant(ctx: &Ctx, g: AgentGrant) -> std::result::Result<(), Response> {
     ctx.may(g).map_err(error)
 }
 
+/// §26.3 (M4r1-S13): blind reviewers in a round don't see each other's work.
+const BLIND_REFUSAL: &str = "reviewers in a round don't see each other's work";
+
+fn blind_info(c: &Connection, run: crate::execution::ids::RunId) -> Option<(bool, Option<u32>)> {
+    let spec = cs::run(c, run).ok().flatten()?.spec().ok()?;
+    let blind = matches!(spec.workspace, crate::execution::spec::WorkspaceSpec::Git { mode: crate::execution::spec::IsolationMode::Blind, .. });
+    Some((blind, spec.role.round))
+}
+
+fn has_live_blind_in_round(c: &Connection, docket: &str, exclude: crate::execution::ids::RunId, round: Option<u32>) -> bool {
+    let Ok(mut st) = c.prepare("SELECT run_id, spec FROM exec_runs WHERE docket = ?1 AND run_id <> ?2 AND status <> 'ended'") else {
+        return false;
+    };
+    let rows = st.query_map(params![docket, exclude.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+    let Ok(rows) = rows else { return false };
+    for row in rows.flatten() {
+        let Ok(spec) = serde_json::from_str::<crate::execution::spec::RunSpec>(&row.1) else { continue };
+        let blind = matches!(spec.workspace, crate::execution::spec::WorkspaceSpec::Git { mode: crate::execution::spec::IsolationMode::Blind, .. });
+        if blind && (round.is_none() || spec.role.round == round) {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_of_block(c: &Connection, block: &str) -> Option<crate::execution::ids::RunId> {
+    if let Some(hex) = block.strip_prefix("binding:") {
+        let bid = BindingId::parse(hex).ok()?;
+        return cs::binding(c, bid).ok().flatten().map(|b| b.run_id);
+    }
+    let hex: String = c.query_row("SELECT run_id FROM exec_bindings WHERE block = ?1 ORDER BY created_at DESC LIMIT 1", [block], |r| r.get(0)).optional().ok().flatten()?;
+    crate::execution::ids::RunId::parse(&hex).ok()
+}
+
+fn check_blind_read(c: &Connection, ctx: &Ctx) -> std::result::Result<(), ApiError> {
+    let Some((is_blind, _)) = blind_info(c, ctx.agent.run) else { return Ok(()) };
+    if is_blind {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    Ok(())
+}
+
+fn check_blind_note(c: &Connection, ctx: &Ctx) -> std::result::Result<(), ApiError> {
+    let Some((is_blind, round)) = blind_info(c, ctx.agent.run) else { return Ok(()) };
+    if is_blind || has_live_blind_in_round(c, &ctx.agent.docket, ctx.agent.run, round) {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    Ok(())
+}
+
+fn check_blind_message(core: &crate::hub::Core, ctx: &Ctx, to: &str) -> std::result::Result<(), ApiError> {
+    let to = to.trim();
+    if to == crate::messages::ME {
+        return Ok(());
+    }
+    let c = core.store.conn();
+    let Some((is_blind, round)) = blind_info(c, ctx.agent.run) else { return Ok(()) };
+    if is_blind {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    if to.starts_with('@') {
+        if has_live_blind_in_round(c, &ctx.agent.docket, ctx.agent.run, round) {
+            return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+        }
+        return Ok(());
+    }
+    if let Ok(p) = crate::messages::resolve(core, to, None)
+        && let Some(target_run) = run_of_block(c, &p.block_id)
+        && let Some((true, target_round)) = blind_info(c, target_run)
+        && (round.is_none() || target_round == round)
+    {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    Ok(())
+}
+
+fn check_blind_reply(c: &Connection, ctx: &Ctx, m: &crate::store::Message) -> std::result::Result<(), ApiError> {
+    let key = live::message_key(ctx.agent.binding);
+    let (other_who, other_block) =
+        if m.from_block.as_deref() == Some(key.as_str()) { (m.to_addr.as_str(), m.to_block.as_deref()) } else { (m.from_addr.as_str(), m.from_block.as_deref()) };
+    if other_who == crate::messages::ME && other_block.is_none() {
+        return Ok(());
+    }
+    let Some((is_blind, round)) = blind_info(c, ctx.agent.run) else { return Ok(()) };
+    if is_blind {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    if let Some(ob) = other_block
+        && let Some(other_run) = run_of_block(c, ob)
+        && let Some((true, other_round)) = blind_info(c, other_run)
+        && (round.is_none() || other_round == round)
+    {
+        return Err(api_error(ErrorCode::Forbidden, BLIND_REFUSAL));
+    }
+    Ok(())
+}
+
 /// `GET /agent/v1/brief`: the brief for the token's docket, as its pane
 /// reads it (the other agents on it are the others).
 async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> Response {
@@ -472,6 +569,9 @@ async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> 
         return r;
     }
     let core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match crate::brief::brief(&core, &ctx.agent.docket, Some(&ctx.agent.block)) {
         Ok(t) => ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], t).into_response(),
         Err(e) => error(api_error(ErrorCode::NotFound, format!("{e:#}"))),
@@ -587,6 +687,9 @@ async fn note(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
         return error(api_error(ErrorCode::Malformed, "An empty note."));
     }
     let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match core.append(&ctx.agent.docket, "note", &ctx.agent.who(), Some(body.to_string()), Value::Null) {
         Ok(s) => (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "id": s.id, "docket": ctx.agent.docket }))).into_response(),
         Err(e) => bad(e),
@@ -613,6 +716,9 @@ async fn send(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
         return slow(ms);
     }
     let mut core = shared.lock();
+    if let Err(e) = check_blind_message(&core, &ctx, &r.to) {
+        return error(e);
+    }
     if let Err(e) = may_message(&core, &ctx, &r.to) {
         return error(e);
     }
@@ -655,9 +761,12 @@ async fn reply(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
     let mut core = shared.lock();
     // Its own messages, by its binding's key, never by the address it shows (B3).
     let key = live::message_key(ctx.agent.binding);
-    let mine = core.store.message(n).ok().flatten().is_some_and(|m| m.to_block.as_deref() == Some(key.as_str()) || m.from_block.as_deref() == Some(key.as_str()));
-    if !mine {
+    let msg = core.store.message(n).ok().flatten();
+    let Some(msg) = msg.filter(|m| m.to_block.as_deref() == Some(key.as_str()) || m.from_block.as_deref() == Some(key.as_str())) else {
         return error(api_error(ErrorCode::NotFound, format!("#{n} isn't to or from this run's agent.")));
+    };
+    if let Err(e) = check_blind_reply(core.store.conn(), &ctx, &msg) {
+        return error(e);
     }
     let from = ctx.agent.caller();
     match crate::messages::reply(&mut core, &from, n, &r.body, r.choice.as_deref()) {
@@ -716,6 +825,9 @@ async fn attach(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     }
     r.block = None;
     let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match crate::server::attach_as(&mut core, &ctx.agent.docket, &ctx.agent.caller(), r) {
         Ok(axum::Json(mut v)) => {
             v["docket"] = json!(ctx.agent.docket);
@@ -733,6 +845,9 @@ async fn images(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) ->
         return r;
     }
     let core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
     match crate::images::list(&core, &ctx.agent.docket) {
         Ok(list) => (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket, "images": list }))).into_response(),
         Err(e) => failed(e),
@@ -746,6 +861,9 @@ async fn image(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
         return r;
     }
     let core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
     let list = match crate::images::list(&core, &ctx.agent.docket) {
         Ok(l) => l,
         Err(e) => return failed(e),
@@ -892,19 +1010,16 @@ async fn share_down(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>
 /// One check the worker ran, as it reports it.
 #[derive(Deserialize)]
 struct CheckReq {
-    run: String,
     name: String,
     command: String,
-    #[serde(default)]
-    required: bool,
-    #[serde(default)]
-    repo: Option<String>,
     head: String,
     #[serde(default)]
     dirty: bool,
     #[serde(default)]
     exit: Option<i32>,
     ms: u64,
+    #[serde(default)]
+    timeout_s: Option<u32>,
     /// The output's end, base64 (at most 256 KiB of it).
     #[serde(default)]
     output: String,
@@ -936,19 +1051,10 @@ async fn checks(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
         return failed(e);
     }
     let out = format!("sha256:{hex}");
-    let short: String = head.chars().take(7).collect();
-    let body = format!(
-        "{name}: `{command}` · {} at {short}{} · reported by {}",
-        if ok { "passed".to_string() } else { r.exit.map(|c| format!("failed, exit {c}")).unwrap_or_else(|| "timed out".into()) },
-        if r.dirty { " (with uncommitted changes)" } else { "" },
-        ctx.agent.worker_label
-    );
-    let data = json!({
-        "name": name, "command": command, "required": r.required, "repo": r.repo, "head": head, "base": null, "dirty": r.dirty, "patch": null,
-        "exit": r.exit, "ok": ok, "ms": r.ms, "output": out, "run": one_line(&r.run, 80), "why": "asked",
-        "reported_by": { "worker": worker, "label": ctx.agent.worker_label }, "attempt": ctx.agent.attempt.to_string(),
-    });
-    match core.append_with(&ctx.agent.docket, "check", &Who::Hub, Some(body), data, vec![out]) {
+    let out_digest = crate::execution::ids::Digest::parse(&out).expect("valid sha256 digest");
+    let (body, data) =
+        crate::control::checks::agent_check_report(&name, &command, r.timeout_s.unwrap_or(1200), &head, r.dirty, ok, r.exit, r.ms, &out_digest, worker, &ctx.agent.worker_label);
+    match core.append_with(&ctx.agent.docket, "observed", &Who::Hub, Some(body), data, vec![out]) {
         Ok(s) => {
             core.live_changed();
             (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "id": s.id }))).into_response()
@@ -957,6 +1063,8 @@ async fn checks(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     }
 }
 
+#[cfg(test)]
+mod blind_tests;
 #[cfg(test)]
 mod r2;
 #[cfg(test)]

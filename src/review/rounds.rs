@@ -128,12 +128,12 @@ pub(crate) async fn fetch(checkout: &Path, repo: &str, refspecs: &[String]) -> R
     git(checkout, &args).await.map(|_| ())
 }
 
-fn ref_for(pr: i64, round: i64) -> String {
+pub(super) fn ref_for(pr: i64, round: i64) -> String {
     format!("refs/wheelhouse/pr-{pr}/round-{round}")
 }
 
 /// A round's ref: Wheelhouse's, or rex-reviewer's for an imported PR.
-async fn existing_ref(checkout: &Path, pr: i64, round: i64) -> Option<String> {
+pub(super) async fn existing_ref(checkout: &Path, pr: i64, round: i64) -> Option<String> {
     for r in [ref_for(pr, round), format!("refs/rex-reviewer/pr-{pr}/round-{round}")] {
         if git(checkout, &["rev-parse", "--verify", "--quiet", &r]).await.is_ok() {
             return Some(r);
@@ -407,7 +407,7 @@ fn prefix(repo: &str) -> String {
     if p.starts_with(|c: char| c.is_ascii_lowercase()) { p } else { format!("pr-{p}") }
 }
 
-fn label(e: &Pr, cfg: &Config, suffix: Option<&str>) -> String {
+pub(super) fn label(e: &Pr, cfg: &Config, suffix: Option<&str>) -> String {
     let longest = cfg.reviewers.iter().map(|r| r.name.len()).chain(std::iter::once("check".len())).max().unwrap_or(5);
     let room = 32usize.saturating_sub(format!("-{}-", e.pr).len() + longest).max(1);
     let mut p = prefix(&e.repo);
@@ -420,7 +420,7 @@ fn label(e: &Pr, cfg: &Config, suffix: Option<&str>) -> String {
     }
 }
 
-fn port(index: i64, pr: i64) -> i64 {
+pub(super) fn port(index: i64, pr: i64) -> i64 {
     20000 + 10000 * (index.max(1) - 1) + pr % 10000
 }
 
@@ -458,7 +458,7 @@ fn round_reviewers(e: &Pr, cfg: &Config) -> Vec<Reviewer> {
 
 // ---- What the policy and briefs see ----
 
-fn delta_lines(diff: &str) -> i64 {
+pub(super) fn delta_lines(diff: &str) -> i64 {
     let mut n = 0;
     let mut in_hunk = false;
     for l in diff.lines() {
@@ -512,7 +512,7 @@ pub fn effort_view(e: &Pr, round: i64, drafts: Option<&[Reviewer]>) -> Value {
     v
 }
 
-fn one_line(s: &str) -> String {
+pub(super) fn one_line(s: &str) -> String {
     s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
@@ -980,7 +980,7 @@ fn secs_since_rex(at: Option<&str>) -> Option<i64> {
 /// Whether a reviewer's status says it's done. Sent the commits up to a
 /// head mid-round, it's done only when it says so for that head: a
 /// `READY_TO_POST` it wrote before the message arrived doesn't count.
-fn ready_for(st: &str, r: &Reviewer) -> bool {
+pub(super) fn ready_for(st: &str, r: &Reviewer) -> bool {
     let mut w = st.split_whitespace();
     if w.next() != Some("READY_TO_POST") {
         return false;
@@ -1273,7 +1273,7 @@ pub async fn head_now(shared: &Shared, e: &Pr, confirm: bool) -> Result<Head> {
 
 /// The PR's own diff (against where it branched from the base), without
 /// index lines, so a merge of the base into it compares equal.
-async fn pr_diff(checkout: &Path, base: &str, sha: &str) -> Result<String> {
+pub(super) async fn pr_diff(checkout: &Path, base: &str, sha: &str) -> Result<String> {
     let mb = git(checkout, &["merge-base", &format!("origin/{base}"), sha]).await?;
     let d = git(checkout, &["diff", "--no-ext-diff", "--no-textconv", mb.trim(), sha]).await?;
     Ok(d.lines().filter(|l| !l.starts_with("index ")).collect::<Vec<_>>().join("\n"))
@@ -1281,7 +1281,7 @@ async fn pr_diff(checkout: &Path, base: &str, sha: &str) -> Result<String> {
 
 /// The paths a diff touches, from its `diff --git a/X b/Y` lines (both
 /// sides, for a rename).
-fn diff_paths(diff: &str) -> std::collections::BTreeSet<String> {
+pub(super) fn diff_paths(diff: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     for l in diff.lines() {
         if let Some(rest) = l.strip_prefix("diff --git a/")
@@ -1296,7 +1296,7 @@ fn diff_paths(diff: &str) -> std::collections::BTreeSet<String> {
 
 /// The parts of `diff` that touch `paths`: what a push changed in the PR's
 /// own files, without what a merge of the base brought into others.
-fn diff_within(diff: &str, paths: &std::collections::BTreeSet<String>) -> String {
+pub(super) fn diff_within(diff: &str, paths: &std::collections::BTreeSet<String>) -> String {
     let mut out = String::new();
     let mut keep = false;
     for l in diff.lines() {
@@ -1794,6 +1794,9 @@ pub fn draft_digest(text: &str) -> String {
 /// the digest of the draft you looked at: if the file changed since, it
 /// doesn't post.
 pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Option<&str>) -> Result<Value> {
+    if super::get(&shared.lock(), key)?.is_some_and(|e| e.is_v2()) {
+        return super::v2::post(shared, key, dry, asker, seen).await;
+    }
     post_as(shared, key, dry, asker, seen, true).await
 }
 
@@ -1867,7 +1870,7 @@ async fn post_as(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opti
         }
     }
     let args = super::post::Args { repo: &e.repo, pr: e.pr, head: head.as_deref(), by: &by, checked_by: checked_by.as_deref(), marker: Some(&marker), require_risk, dry };
-    let res = match super::post::run(&args, &draft).await {
+    let res = match super::post::legacy_run(&args, &draft).await {
         Ok(res) => res,
         Err(super::post::Refusal::HeadMoved { live, .. }) => {
             saw_head(shared, key, &live)?;
@@ -2085,6 +2088,9 @@ fn keep_round(core: &mut crate::hub::Core, e: &Pr, posted: Option<&str>) {
 /// Drop the round's review: nothing goes to GitHub.
 pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
+    if e.is_v2() {
+        return super::v2::dismiss(shared, key).await;
+    }
     if e.state != "reviewing" {
         bail!("{} has no round in progress", e.short());
     }
@@ -2226,6 +2232,10 @@ pub async fn cleanup(shared: &Shared, key: &str) -> Result<()> {
 
 /// Review a PR that didn't ask you: you picked it up.
 pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
+    let linked = crate::control::role::linked_refusal(&shared.lock());
+    if let Some(msg) = linked {
+        bail!("{msg}");
+    }
     let cfg = super::config(shared)?;
     if !cfg.repos.contains_key(repo) {
         bail!("{repo} isn't in the review config ({})", cfg.repo_list().join(", "));
@@ -2242,11 +2252,21 @@ pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
         bail!("{repo}#{n} is {state}");
     }
     let mut core = shared.lock();
+    // V22 (r3-3): re-check `role::intake` under the hub lock in the same critical
+    // section as saving the queued PR so a control change during `pr_view` cannot slip in.
+    if !crate::control::role::intake(&core) {
+        let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
+        bail!("{msg}");
+    }
+    let default_engine = crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string();
     let mut e = super::get(&core, &key)?.unwrap_or_else(|| {
         let mut p = Pr::new(repo, n);
         p.created_at = Some(now());
+        p.engine = Some(default_engine.clone());
         p
     });
+    // Starting a new round (new PR, finished PR, or posted PR): stamp the hub's effective engine.
+    e.engine = Some(default_engine);
     e.state = "queued".into();
     e.trigger = Some("manual".into());
     e.requested_at = Some(now());
@@ -2298,6 +2318,7 @@ mod tests {
             additions: Some(30),
             deletions: Some(4),
             checker_post: Some("rule".into()),
+            engine: Some("legacy".into()),
             ..Default::default()
         };
         let d = super::super::save(&mut shared.lock(), &mut e).unwrap();
@@ -2383,6 +2404,7 @@ esac
             round_head: Some("532aff7".into()),
             head: Some("532aff7".into()),
             worktree: Some(wt.display().to_string()),
+            engine: Some("legacy".into()),
             ..Default::default()
         };
         let d = super::super::save(&mut shared.lock(), &mut e).unwrap();
