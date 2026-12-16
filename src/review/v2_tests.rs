@@ -1966,6 +1966,103 @@ async fn r1_n4_reopened_and_rerequested_legacy_pr_stamped_v2_and_refused_when_li
     assert_eq!(p72.engine.as_deref(), Some("v2"), "re-requested PR must be stamped v2");
 }
 
+async fn drive_to_awaiting_with_reply(h: &ReviewHarness, key: &str, verdict: &str) -> RunId {
+    let chk = drive_to_checking(h, key).await;
+    h.admit_verified(chk, h.w_hub, 1, 1, &sample_verified_json(verdict, true));
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
+    step_reviewing(&h.shared, &cfg, pr).await.unwrap();
+    chk
+}
+
+/// r2-S3 (Probe Q2): retrying a `draft_changed`, `newer_version`, `stood_down`,
+/// or stale-round review effect is refused with a plain explanation.
+#[tokio::test]
+async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s3-q2", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    let chk = drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("v2", true));
+    let p2 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e2 = EffectId::parse(p2["effect"].as_str().unwrap()).unwrap();
+    assert_eq!(effects::get(h.shared.lock().store.conn(), e1).unwrap().unwrap().reason, Some(ReasonCode::DraftChanged));
+
+    // 1. Retrying DraftChanged v1 must be refused and leave v2 intact.
+    let res = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+    };
+    assert!(res.is_err(), "retry of a draft_changed chain must be refused");
+    assert_eq!(effects::get(h.shared.lock().store.conn(), e2).unwrap().unwrap().state, EffectState::Proposed, "v2 must stay Proposed");
+
+    // 2. StoodDown and NewerVersion are also refused.
+    for reason in [ReasonCode::StoodDown, ReasonCode::NewerVersion] {
+        {
+            let core = h.shared.lock();
+            core.store
+                .conn()
+                .execute("UPDATE exec_effects SET reason = ?2 WHERE effect_id = ?1", params![e1.hex(), cs::word(&reason)])
+                .unwrap();
+        }
+        let res = {
+            let mut core = h.shared.lock();
+            let at = core.clock.wall();
+            let handler = ReviewRetryHandler;
+            core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+        };
+        assert!(res.is_err(), "retry of {reason:?} chain must be refused");
+    }
+
+    // 3. Stale round (effect from round 1 while PR is on round 2) is refused.
+    {
+        let mut core = h.shared.lock();
+        core.store
+            .conn()
+            .execute("UPDATE exec_effects SET state = 'failed', reason = 'provider_refused' WHERE effect_id = ?1", params![e1.hex()])
+            .unwrap();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.round = 2;
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+    let res = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, e1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+    };
+    assert!(res.is_err(), "retry of an older round's effect must be refused");
+}
+
+/// r2-S3 (Probe Q3): retrying a `docket_closed` reply chain is refused.
+#[tokio::test]
+async fn r2_s3_retry_refuses_docket_closed_reply() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s3-q3", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let r1 = EffectId::parse(p1["replies"][0].as_str().unwrap()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, r1, ReasonCode::DocketClosed, &at)).unwrap();
+    }
+    let res = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let handler = ReviewRetryHandler;
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
+    };
+    assert!(res.is_err(), "retry of a docket_closed chain must be refused");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

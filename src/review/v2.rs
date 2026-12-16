@@ -2268,8 +2268,25 @@ pub struct ReviewRetryHandler;
 
 impl RetryHandler for ReviewRetryHandler {
     fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<EffectId> {
+        // S3: refuse dead chains whose reason says the effect was superseded or
+        // abandoned, and refuse effects from older rounds.
+        if let Some(reason) = old.reason
+            && matches!(reason, ReasonCode::DraftChanged | ReasonCode::DocketClosed | ReasonCode::NewerVersion | ReasonCode::StoodDown)
+        {
+            bail!(
+                "cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed",
+                old.effect.short(),
+                cs::word(&reason)
+            );
+        }
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
         let pr_row = lookup_pr_conn(tx.conn(), &old.op_key, &old.docket)?;
+        if let Some((_, _, ref pr)) = pr_row
+            && let Some((_, eff_round)) = parse_review_op_key(&old.op_key)
+            && eff_round != pr.round
+        {
+            bail!("cannot retry {}: it belongs to round {eff_round}, not current round {}", old.effect.short(), pr.round);
+        }
 
         if old.kind == EffectKind::ReviewPost {
             let (actual_key, docket, mut pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for review effect {}", old.effect.short()))?;
