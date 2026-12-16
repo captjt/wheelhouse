@@ -2507,15 +2507,17 @@ mod cli_tests {
         assert_eq!(enc("é"), "%C3%A9");
     }
 
-    /// M4-G (§25.6, M4-B note N1): `boot_and_supervise_publisher` boots the
-    /// publisher synchronously before controllers propose, persisting
-    /// `exec.publisher_gen` and `exec.publisher_authority` so first-boot
-    /// effects are never treated as restored. Also checks that `server::router`
-    /// serves `/api/v1/effects` and `/api/v1/lineages/{lineage}`.
+    /// M4-G (§25.6, M4-B note N1, r1-N1, r1-N7): `boot_and_supervise_publisher`
+    /// starts the publisher without delaying `server::serve`, while
+    /// `wait_for_boot_if_control` gates controllers until `exec.publisher_gen`
+    /// and `exec.publisher_authority` commit. Also checks that `server::router`
+    /// serves `/api/v1/effects` and `/api/v1/lineages/{lineage}`, and restores
+    /// env vars via `settings::EnvGuard` under `ENV_LOCK`.
     #[tokio::test]
     async fn publisher_boots_before_controllers_and_router_merges_m4_routes() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
+        use std::path::Path;
         use tower::ServiceExt;
 
         let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -2523,14 +2525,8 @@ mod cli_tests {
         std::fs::create_dir_all(&dir.0).unwrap();
         let settings_file = dir.0.join("settings.json");
         std::fs::write(&settings_file, "{}").unwrap();
-        let prev_state = std::env::var_os("WH_STATE");
-        let prev_settings = std::env::var_os("WH_SETTINGS");
-        let prev_step = std::env::var_os("WH_LOOP_STEP_MS");
-        unsafe {
-            std::env::set_var("WH_STATE", &dir.0);
-            std::env::set_var("WH_SETTINGS", &settings_file);
-            std::env::set_var("WH_LOOP_STEP_MS", "60000");
-        }
+        let _env =
+            crate::settings::EnvGuard::set(&[("WH_STATE", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path())), ("WH_LOOP_STEP_MS", Some(Path::new("60000")))]);
 
         let shared = hub::Shared::new(hub::test_core());
         // Seed control_id as `Store::open` / `control::embedded::install_booted` does.
@@ -2545,7 +2541,7 @@ mod cli_tests {
         control::publisher::wait_for_boot_if_control(&shared).await;
 
         // Immediately once wait_for_boot_if_control returns (before any controller runs),
-        // publisher_authority == 1 are already committed.
+        // generation == 1 and publisher_authority == 1 are already committed.
         {
             let core = shared.lock();
             assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_GEN).unwrap().as_deref(), Some("1"));
@@ -2563,20 +2559,5 @@ mod cli_tests {
 
         let res = app.oneshot(Request::builder().uri("/api/v1/lineages/build:D-99").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-        unsafe {
-            match prev_state {
-                Some(v) => std::env::set_var("WH_STATE", v),
-                None => std::env::remove_var("WH_STATE"),
-            }
-            match prev_settings {
-                Some(v) => std::env::set_var("WH_SETTINGS", v),
-                None => std::env::remove_var("WH_SETTINGS"),
-            }
-            match prev_step {
-                Some(v) => std::env::set_var("WH_LOOP_STEP_MS", v),
-                None => std::env::remove_var("WH_LOOP_STEP_MS"),
-            }
-        }
     }
 }
