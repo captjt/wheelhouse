@@ -1880,3 +1880,46 @@ async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
         other => panic!("expected PrCreate payload, got {other:?}"),
     }
 }
+
+/// r1-6 (P3): while the Build loop holds the per-docket lock, `build::on_effect`
+/// must not block the publisher's tick; it returns an error immediately so the
+/// effect stays unhandled and succeeds on the next pass once the lock is released.
+#[tokio::test]
+async fn r1_6_hook_returns_busy_without_stalling_publisher_tick() {
+    super::register_hooks();
+    let (shared, _dir) = test_hub("r1-6-p3");
+    let repo = TestRepo::new("r1-6-p3");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R1-6 P3");
+    let (tip, rb, rb_bytes) = repo.make_bundle("wh/D-r16", "f.txt", "hello\n", "feat: add f");
+    let mut t = make_task(&d, &repo.base);
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add retry backoff", "body": "Adds retry backoff." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let chain = t.extra.get("v2_open_chain").unwrap().clone();
+    let push_id = EffectId::parse(chain["push"].as_str().unwrap()).unwrap();
+    let v = set_effect_state(&shared, push_id, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+
+    let lock = super::lock(&shared, &d);
+    let held = lock.lock().await;
+    let r = tokio::time::timeout(Duration::from_millis(500), crate::control::hooks::drive_one(&shared, &v)).await;
+    assert!(r.is_ok(), "hook must return immediately instead of stalling the publisher tick");
+    assert!(r.unwrap().is_err(), "hook must return an error when the docket lock is busy");
+    assert!(cefx::get(shared.lock().store.conn(), push_id).unwrap().unwrap().handled_at.is_none(), "busy hook must leave effect unhandled for the next pass");
+    drop(held);
+
+    // Next pass succeeds and marks handled_at.
+    let v2 = cviews::effect_view(shared.lock().store.conn(), push_id).unwrap().unwrap();
+    let marked = crate::control::hooks::drive_one(&shared, &v2).await.unwrap();
+    assert!(marked, "next pass after lock release must mark effect handled");
+    assert_eq!(get(&shared.lock(), &d).unwrap().unwrap().pushed_head.as_deref(), Some(tip.as_str()));
+}

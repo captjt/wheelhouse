@@ -958,7 +958,9 @@ fn finish_address_round_in_task(shared: &Shared, t: &mut Task, record_key: &str)
 /// settles (`Confirmed`, `Failed`, `Invalidated`, `Denied`), with no hub lock held.
 pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
     let lock = super::lock(shared, &e.docket);
-    let _g = lock.lock().await;
+    let Ok(_g) = lock.try_lock() else {
+        bail!("build docket {} is busy; will retry effect hook on next pass", e.docket);
+    };
 
     let mut t = {
         let core = shared.lock();
