@@ -2178,6 +2178,103 @@ async fn r2_s5_retry_resolves_current_effect_from_ledger_without_stale_cache() {
     assert_eq!(pr_after["review_effect"].as_str(), Some(e2.hex().as_str()), "stale save must not clobber retried effect");
 }
 
+/// r2-S6 (Probe Q6): GitHub refusal attention on a review_post or comment_reply
+/// is derived from the ledger and survives `watch::advance`.
+#[tokio::test]
+async fn r2_s6_effect_failure_attention_survives_watch_advance() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s6-q6", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let rev = EffectId::parse(p["effect"].as_str().unwrap()).unwrap();
+    let rep = EffectId::parse(p["replies"][0].as_str().unwrap()).unwrap();
+    let digest = p["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422 line not part of the diff', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rev.hex()],
+            )
+            .unwrap();
+    }
+    let view = crate::control::views::effect_view(h.shared.lock().store.conn(), rev).unwrap().unwrap();
+    on_effect(&h.shared, &view).await.unwrap();
+
+    // One watch::advance pass in `awaiting` must preserve GitHub's refusal.
+    h.shared.lock().store.meta_set("review.paused", "0").unwrap();
+    let cfg = crate::review::config(&h.shared).unwrap();
+    watch::advance(&h.shared, &cfg).await;
+    let after_rev = h.shared.lock().review.attention.get(key).cloned();
+    assert!(after_rev.as_ref().is_some_and(|a| a.text.contains("GitHub refused the review")), "GitHub refusal vanished after watch::advance: {after_rev:?}");
+
+    // Also when review is Confirmed (`state = "posted"`) and its reply is Failed,
+    // `watch::advance` must preserve the reply refusal attention.
+    {
+        let core = h.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rev.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '404 comment gone', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rep.hex()],
+            )
+            .unwrap();
+    }
+    let rev_view = crate::control::views::effect_view(h.shared.lock().store.conn(), rev).unwrap().unwrap();
+    on_effect(&h.shared, &rev_view).await.unwrap();
+    let rep_view = crate::control::views::effect_view(h.shared.lock().store.conn(), rep).unwrap().unwrap();
+    on_effect(&h.shared, &rep_view).await.unwrap();
+    watch::advance(&h.shared, &cfg).await;
+    let after_rep = h.shared.lock().review.attention.get(key).cloned();
+    assert!(after_rep.as_ref().is_some_and(|a| a.text.contains("GitHub refused a review reply")), "reply refusal vanished after watch::advance: {after_rep:?}");
+}
+
+/// r2-S6 (Probe Q1): a `parent_failed` reply never overwrites the parent
+/// review's refusal attention even when the reply hook runs after the review hook.
+#[tokio::test]
+async fn r2_s6_parent_failed_reply_never_overwrites_review_refusal() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s6-q1", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let rev = EffectId::parse(p["effect"].as_str().unwrap()).unwrap();
+    let rep = EffectId::parse(p["replies"][0].as_str().unwrap()).unwrap();
+    let digest = p["digest"].as_str().unwrap().to_string();
+    rounds::post(&h.shared, key, false, Asker::Owner, Some(&digest)).await.unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422 line not part of the diff', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![rev.hex()],
+            )
+            .unwrap();
+        core.commit(&[Who::Hub], |tx, s| effects::cascade_parent_failed(tx, s, rev, &at)).unwrap();
+    }
+    // Explicitly drive review hook first, then reply hook second (worst-case order).
+    let rev_view = crate::control::views::effect_view(h.shared.lock().store.conn(), rev).unwrap().unwrap();
+    let rep_view = crate::control::views::effect_view(h.shared.lock().store.conn(), rep).unwrap().unwrap();
+    on_effect(&h.shared, &rev_view).await.unwrap();
+    on_effect(&h.shared, &rep_view).await.unwrap();
+    let att = h.shared.lock().review.attention.get(key).cloned().unwrap();
+    assert!(att.text.contains("GitHub refused the review"), "parent_failed reply overwrote review refusal: {}", att.text);
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }

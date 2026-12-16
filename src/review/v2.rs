@@ -1353,6 +1353,9 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                     super::save(&mut core, &mut e)?;
                     super::event(&mut core, &e, "awaiting", json!({ "round": round, "head": e.round_head }), &Who::Hub)?;
                 }
+                if let Some(err_att) = effect_attention(&shared.lock(), &e)? {
+                    return Ok(Some(err_att));
+                }
                 return match auto_or_rule(shared, &key).await? {
                     Decided::Posted => Ok(None),
                     Decided::Waits(why) => Ok(att("ready", format!("the checked review is ready to post; it waits for you because {why}"), round)),
@@ -1506,6 +1509,35 @@ pub(crate) fn current_reply_effects(c: &rusqlite::Connection, e: &Pr, parent_rev
         }
     }
     Ok(by_base.into_values().map(|(_, r)| r).collect())
+}
+
+/// Derive owner attention from the current round's review and reply effects in
+/// the ledger (r2-S6, §25.9) so hook-raised refusals survive `watch::advance`.
+pub(crate) fn effect_attention(core: &Core, e: &Pr) -> Result<Option<Attention>> {
+    let c = core.store.conn();
+    let Some(rev) = current_review_effect(c, e)? else { return Ok(None) };
+    if rev.state == EffectState::Failed {
+        let detail = rev.detail.as_deref().unwrap_or("unknown error");
+        return Ok(Some(Attention { kind: "error".into(), text: format!("GitHub refused the review: {detail}"), round: e.round }));
+    }
+    for rep in current_reply_effects(c, e, Some(rev.effect_id))? {
+        match rep.state {
+            EffectState::Failed => {
+                let detail = rep.detail.as_deref().unwrap_or("unknown error");
+                return Ok(Some(Attention { kind: "error".into(), text: format!("GitHub refused a review reply: {detail}"), round: e.round }));
+            }
+            EffectState::Invalidated => {
+                let skip = matches!(rep.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown | ReasonCode::ParentFailed));
+                let parent_stood_down = matches!(rev.reason, Some(ReasonCode::StoodDown | ReasonCode::DraftChanged | ReasonCode::NewerVersion));
+                if !skip && !parent_stood_down {
+                    let why = rep.detail.clone().or_else(|| rep.reason.as_ref().map(cs::word)).unwrap_or_else(|| "invalidated".into());
+                    return Ok(Some(Attention { kind: "error".into(), text: format!("a review reply wasn't sent ({why})"), round: e.round }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 fn byline_names_for(e: &Pr, fallback_reviewer: &str) -> (String, Option<String>) {
@@ -2186,12 +2218,12 @@ fn on_comment_reply(shared: &Shared, key: &str, eff_round: i64, eff: &EffectView
                 let parent = current_review_effect(core.store.conn(), &pr).ok().flatten().map(|r| r.effect_id);
                 current_reply_effects(core.store.conn(), &pr, parent).ok().is_some_and(|rs| rs.iter().any(|r| r.effect_id == eff.effect))
             });
-            let intentional = matches!(eff.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown));
+            let skip = matches!(eff.reason, Some(ReasonCode::DraftChanged | ReasonCode::NewerVersion | ReasonCode::StoodDown | ReasonCode::ParentFailed));
             let parent_stood_down = eff
                 .parent
                 .and_then(|pid| effects::get(core.store.conn(), pid).ok().flatten())
                 .is_some_and(|p| matches!(p.reason, Some(ReasonCode::StoodDown | ReasonCode::DraftChanged | ReasonCode::NewerVersion)));
-            if is_current && !intentional && !parent_stood_down {
+            if is_current && !skip && !parent_stood_down {
                 let why = eff.detail.clone().or_else(|| eff.reason.as_ref().map(cs::word)).unwrap_or_else(|| "invalidated".into());
                 let text = format!("a review reply wasn't sent ({why})");
                 set_attention(&mut core, key, Attention { kind: "error".into(), text, round: eff_round });

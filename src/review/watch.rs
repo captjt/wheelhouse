@@ -424,7 +424,7 @@ async fn step(shared: &Shared, cfg: &Config, e: Pr, paused: bool, active: &mut u
             }
             if e.is_v2() {
                 super::v2::close_runs(shared, &e, "round posted");
-                return Ok(None);
+                return super::v2::effect_attention(&shared.lock(), &e);
             }
             if e.pane.is_some() || e.checker_pane.is_some() {
                 let checker = e.checker_block.clone().and_then(|b| super::panes::state(shared, &b)).map(|s| s.0);
