@@ -30,8 +30,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-step() { printf '\n== %s\n' "$*"; }
-ok() { printf '   ok: %s\n' "$*"; }
+# shellcheck source=scripts/m4-e2e-lib.sh
+. "$here/m4-e2e-lib.sh"
+
 fail() {
   printf '\nFAIL: %s\n' "$*" >&2
   # `pr` is defined below; failing before it, this mustn't run /usr/bin/pr.
@@ -95,31 +96,7 @@ push() {
 }
 c1=$(push)
 
-cat >"$t/gh/gh" <<EOF
-#!/bin/bash
-# Answers Review's read calls for acme/api#45 from \$WH_GH_DIR/\$WH_FAKE_GH and
-# delegates all REST API calls (including publisher writes and lookups) to
-# scripts/fake-gh.
-set -euo pipefail
-d=\$WH_GH_DIR
-h=\$(cat "\$d/head")
-case "\$*" in
-  'auth git-credential'*) cat >/dev/null || true ;;
-  'api graphql'*viewer*)
-    jq -nc --arg h "\$h" '{data: {viewer: {login: "you"}, search: {nodes: []},
-      r1: {p45: {number: 45, title: "Retry with backoff", url: "https://github.com/acme/api/pull/45", state: "OPEN", isDraft: false, headRefOid: \$h, author: {login: "dana"}}}}}' ;;
-  'api graphql'*) echo '{"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}' ;;
-  'pr view 45 -R acme/api --json headRefOid --jq .headRefOid') echo "\$h" ;;
-  'pr view'*)
-    jq -nc --arg h "\$h" '{number: 45, title: "Retry with backoff", url: "https://github.com/acme/api/pull/45", state: "OPEN",
-      body: "", author: {login: "dana"}, baseRefName: "main", headRefName: "retries", headRefOid: \$h, isDraft: false,
-      labels: [], files: [{path: "src/app.rs"}], commits: [], additions: 30, deletions: 0, changedFiles: 1}' ;;
-  'pr diff'*) git --git-dir="\$ORIGIN" diff "main...\$h" ;;
-  'pr checks'*) echo '[]' ;;
-  *) exec "$here/fake-gh" "\$@" ;;
-esac
-EOF
-chmod +x "$t/gh/gh"
+m4_write_review_gh "$t/gh/gh" "$here/fake-gh"
 
 # --- The hub ------------------------------------------------------------------
 
@@ -171,9 +148,7 @@ unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!
 
-api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
-for _ in $(seq 60); do api "$base/api/state" >/dev/null 2>&1 && break; sleep 0.25; done
-api "$base/api/state" >/dev/null || fail "the hub didn't start"
+m4_wait_hub "$base" 60 || fail "the hub didn't start"
 
 pr() { api "$base/api/review" | jq -c '.prs[] | select(.full_key == "acme/api#45")'; }
 docket() { pr | jq -r '.docket // empty'; }
@@ -206,30 +181,16 @@ pasted() { # label: what was typed into that pane, one text a line
     jq -r --arg b "$(block_of "$1")" '.pasted[]? | select(.block == $b) | .text' "$t/world.json"
   fi
 }
-at() { git -C "$1" rev-parse HEAD; }
-s7() { printf '%s' "${1:0:7}"; }
 
 # ==============================================================================
 # Fleet v2 path on Rex (dispatcher + worker workspaces + single publisher)
 # ==============================================================================
 if [ "$runtime" = rex ]; then
-  until_run() { # what run_id jq-filter
-    for _ in $(seq 120); do
-      api "$base/api/v1/runs/$2" 2>/dev/null | jq -e "$3" >/dev/null 2>&1 && return 0
-      sleep 0.5
-    done
-    fail "$1"
-  }
+  until_run() { m4_wait_run "$base" "$1" "$2" "$3"; }
   ws_of() { printf '%s/worker/ws/%s.1' "$t/state" "$1"; }
 
   step "embedded worker registers and receives project grant for acme/api"
-  emb_label=""
-  for _ in $(seq 60); do
-    emb_label=$(api "$base/api/v1/workers" 2>/dev/null | jq -r '.workers[] | select(.kind == "embedded" and .state == "active" and .observation.quality == "current") | .label' | head -1)
-    [ -n "$emb_label" ] && break
-    sleep 0.25
-  done
-  [ -n "$emb_label" ] || fail "embedded worker never became active"
+  emb_label=$(m4_wait_embedded_worker "$base" 60) || fail "embedded worker never became active"
   "$wh" workers grant "$emb_label" --projects '*' --json >/dev/null || fail "granting projects to $emb_label"
   ok "embedded worker $emb_label active and granted projects=*"
 
