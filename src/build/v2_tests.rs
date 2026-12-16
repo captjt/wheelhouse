@@ -125,7 +125,8 @@ fn test_hub(tag: &str) -> (Shared, TestDir) {
     std::fs::create_dir_all(&dir.0).unwrap();
     let store = Store::open(&dir.0.join("wh.db")).expect("open store");
     let keys = Keyring::open(&dir.0.join("keys")).expect("open keys");
-    let core = Core::new(store, keys, "alice").expect("new core");
+    let mut core = Core::new(store, keys, "alice").expect("new core");
+    core.build.test_login = Some("alice".into());
     (Shared::new(core), dir)
 }
 
@@ -2811,4 +2812,16 @@ async fn r2_nit3_plan_near_miss_marker_raises_attention_without_advancing_plan_v
     assert!(att.as_ref().is_some_and(|a| a.kind == "plan-marker"), "near-miss marker must raise plan-marker attention, got {att:?}");
     assert_eq!(t.extra.get("v2_plan_ver").and_then(Value::as_u64).unwrap_or(0), 0, "near-miss marker must not advance v2_plan_ver");
     assert_eq!(t.phase(), "planning");
+}
+
+/// r3-1: A Build unit test with no test login seam and no `WH_GH` stand-in must
+/// panic loudly instead of invoking the real `gh` binary or calling GitHub.
+#[tokio::test]
+#[should_panic(expected = "WH_GH")]
+async fn r3_1_no_login_seam_panics_instead_of_calling_gh() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_GH", None::<&Path>)]);
+    let (shared, _dir) = test_hub("r3-1-panic");
+    shared.lock().build.test_login = None;
+    let _ = super::github_login(&shared).await;
 }

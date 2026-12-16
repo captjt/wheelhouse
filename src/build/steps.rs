@@ -474,7 +474,7 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     prep(shared, cfg, t).await?;
     let taken: Vec<i64> = super::all(&shared.lock())?.iter().filter(|x| !x.finished() && x.docket != t.docket).filter_map(|x| x.port).collect();
     t.port = (4310..4400).find(|p| !taken.contains(p));
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let w = wt(t);
     let v = vars(cfg, t, &login);
     let render = |n: &str| crate::review::briefs::render(&brief(n), &v);
@@ -1341,7 +1341,7 @@ pub async fn legacy_open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
     }
     git(&w, &["-c", "credential.helper=", "-c", &helper, "push", "--quiet", &url, &format!("HEAD:refs/heads/{branch}")]).await?;
     t.pushed_head = Some(head.clone());
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let names = [(&t.builder, "builder"), (&t.checker, "checker")].map(|(a, _)| agentcli::display_name(&a.agent, &w, a.session.as_deref()));
     let mode = cfg.repos.get(&t.repo).and_then(|r| r.plan.clone()).unwrap_or_else(|| "full".into());
     let mut full = String::new();

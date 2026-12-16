@@ -33,7 +33,6 @@ use crate::execution::codes::{ErrorCode, ReasonCode};
 use crate::execution::effect::{Basis, BasisKind, EffectKind, EffectState, EffectView, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
 use crate::execution::ids::{Digest, EffectId, GitOid, RunId};
 use crate::hub::{Shared, Signer, Who};
-use crate::review::github;
 use crate::store::Tx;
 
 /// Tracked open-PR effect chain stored in `Task.extra["v2_open_chain"]`.
@@ -280,7 +279,7 @@ pub async fn propose_and_ask_open(shared: &Shared, cfg: &Config, t: &mut Task) -
         bail!("the PR draft speaks in the first person ({}); nothing was proposed", fp.join(" · "));
     }
 
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let full_body = render_pr_body(shared, cfg, t, &draft_body, &login)?;
     let pr_body_bytes = full_body.as_bytes().to_vec();
     let pr_body_digest = Digest::of(&pr_body_bytes);

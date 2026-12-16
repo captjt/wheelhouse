@@ -554,7 +554,7 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     t.branch = Some(branch);
     t.base_head = Some(base_head);
 
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let run_id = submit_plan_builder(shared, cfg, t, &login, &base_oid, None).await?;
     set_extra_run_id(t, "v2_builder_run", run_id);
     t.builder.agent = cfg.builder.agent.clone();
@@ -613,7 +613,7 @@ async fn submit_build_builder(shared: &Shared, cfg: &Config, t: &mut Task, note:
     let base_head = t.base_head.clone().unwrap_or_default();
     let base_oid = GitOid::parse(&base_head).map_err(|e| anyhow!("invalid base head {base_head:?}: {e}"))?;
     let head_oid = t.built_head.as_deref().and_then(|s| GitOid::parse(s).ok()).unwrap_or_else(|| base_oid.clone());
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let mut inputs = collect_context_inputs(shared, cfg, t).await?;
     inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "build.md"]));
     if let Some(p) = &t.plan {
@@ -665,7 +665,7 @@ async fn submit_build_builder(shared: &Shared, cfg: &Config, t: &mut Task, note:
 pub async fn start_check(shared: &Shared, cfg: &Config, t: &mut Task, rb: &ReturnBundle, head: &GitOid) -> Result<RunId> {
     let base_head = t.base_head.clone().unwrap_or_default();
     let base_oid = GitOid::parse(&base_head).map_err(|e| anyhow!("invalid base head {base_head:?}: {e}"))?;
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     t.check_n += 1;
     t.built_head = Some(head.as_str().to_string());
     let n = t.check_n;
@@ -806,7 +806,7 @@ async fn step_planning(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Op
             return Ok(None);
         }
         let base_oid = GitOid::parse(t.base_head.as_deref().unwrap_or("")).map_err(|e| anyhow!("base head: {e}"))?;
-        let login = github::login().await.unwrap_or_else(|_| "you".into());
+        let login = super::github_login(shared).await;
         let run_id = submit_plan_builder(shared, cfg, t, &login, &base_oid, Some(&pb.note)).await?;
         set_extra_run_id(t, "v2_builder_run", run_id);
         set_extra_u32(t, "v2_plan_ver", 0);
@@ -1348,7 +1348,7 @@ async fn start_prereview(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<
     let base_oid = GitOid::parse(t.base_head.as_deref().unwrap_or("")).map_err(|e| anyhow!("base head: {e}"))?;
     let head_oid = GitOid::parse(t.checked_head.as_deref().unwrap_or("")).map_err(|e| anyhow!("checked head: {e}"))?;
     let n = t.prereview.as_ref().and_then(|p| p["n"].as_i64()).unwrap_or(0) + 1;
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let names = prereview::names(cfg);
     {
         let p = t.prereview.get_or_insert_with(|| json!({ "n": 0, "reviewers": {} }));
@@ -1696,7 +1696,7 @@ async fn submit_address_builder(shared: &Shared, cfg: &Config, t: &mut Task, rem
     let n = t.rounds;
     let base_head = t.base_head.clone().unwrap_or_else(|| remote_oid.as_str().to_string());
     let base_oid = GitOid::parse(&base_head).unwrap_or_else(|_| remote_oid.clone());
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let mut v = steps::vars(cfg, t, &login);
     v.insert("ROUND", n.to_string());
     v.insert("PR", t.pr_number.unwrap_or(0).to_string());

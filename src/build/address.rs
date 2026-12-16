@@ -440,7 +440,7 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open) -> Resu
             crate::review::write_atomic(&dir.join(format!("ci-{}.log", i + 1)), &tail)?;
         }
     }
-    let login = github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let mut v = steps::vars(cfg, t, &login);
     v.insert("ROUND", n.to_string());
     v.insert("PR", t.pr_number.unwrap_or(0).to_string());

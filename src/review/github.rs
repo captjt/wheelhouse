@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(not(test))]
 use std::sync::OnceLock;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -82,10 +83,29 @@ async fn gh_run(args: &[&str], stdin: Option<String>, partial: bool) -> Result<S
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(not(test))]
 static LOGIN: OnceLock<String> = OnceLock::new();
+
+#[cfg(test)]
+fn assert_test_gh_standin() {
+    let Some(raw) = std::env::var_os("WH_GH").filter(|v| !v.is_empty()) else {
+        panic!("review::github::login() called in a unit test without a WH_GH test stand-in");
+    };
+    let p = PathBuf::from(&raw);
+    let real_gh = crate::paths::which("gh");
+    if p == Path::new("gh") || real_gh.as_ref().is_some_and(|r| r == &p) || matches!(p.to_str(), Some("/opt/homebrew/bin/gh" | "/usr/local/bin/gh" | "/usr/bin/gh")) {
+        panic!("review::github::login() called in a unit test with real gh ({}); set WH_GH to a test stand-in", p.display());
+    }
+    if !p.exists() {
+        panic!("review::github::login() called in a unit test with missing WH_GH stand-in ({})", p.display());
+    }
+}
 
 /// The signed-in GitHub account.
 pub async fn login() -> Result<String> {
+    #[cfg(test)]
+    assert_test_gh_standin();
+    #[cfg(not(test))]
     if let Some(l) = LOGIN.get() {
         return Ok(l.clone());
     }
@@ -93,6 +113,7 @@ pub async fn login() -> Result<String> {
     if l.is_empty() {
         bail!("gh returned no signed-in user; run gh auth login");
     }
+    #[cfg(not(test))]
     let _ = LOGIN.set(l.clone());
     Ok(l)
 }
@@ -128,6 +149,7 @@ pub async fn scan(repos: &[String], tracked: &[(String, i64)]) -> Result<(String
     let v: Value = serde_json::from_str(&out).context("reading GitHub's answer")?;
     let data = &v["data"];
     let login = data["viewer"]["login"].as_str().ok_or_else(|| anyhow!("gh returned no signed-in user; run gh auth login"))?.to_string();
+    #[cfg(not(test))]
     let _ = LOGIN.set(login.clone());
 
     let mut obs: BTreeMap<(String, i64), Obs> = BTreeMap::new();

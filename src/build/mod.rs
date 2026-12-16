@@ -251,6 +251,19 @@ pub struct Hub {
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Build panes by label: their docket and role.
     pub panes: BTreeMap<String, (String, String)>,
+    /// Test-only login override so Build unit tests never invoke `gh` or touch
+    /// GitHub's login cache.
+    #[cfg(test)]
+    pub test_login: Option<String>,
+}
+
+/// The signed-in GitHub login, using Build's `#[cfg(test)]` override when set.
+pub async fn github_login(shared: &Shared) -> String {
+    #[cfg(test)]
+    if let Some(login) = shared.lock().build.test_login.clone() {
+        return login;
+    }
+    crate::review::github::login().await.unwrap_or_else(|_| "you".into())
 }
 
 pub fn paused(core: &Core) -> bool {
