@@ -427,16 +427,18 @@ export type VerdictView = {
   mark: Mark;
 };
 
+export type EvidenceLine = {
+  how: "witnessed" | "checkable" | "said";
+  what: string;
+  seq?: number | null;
+  at?: string | null;
+};
+
 /** What a docket's done rests on, and what checks it (src/evidence.rs). */
 export type Evidence = {
   /** Its intent has acceptance items, so done needs evidence. */
   needs: boolean;
-  evidence: {
-    how: "witnessed" | "checkable";
-    what: string;
-    seq?: number | null;
-    at?: string | null;
-  }[];
+  evidence: EvidenceLine[];
   checks: CheckRun[];
   repo?: string | null;
   configured: { name: string; run: string; required: boolean }[];

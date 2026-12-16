@@ -1037,8 +1037,12 @@ struct Evidence: Hashable {
     let j: JSON
     /// The intent has acceptance items, so done needs evidence.
     var needs: Bool { j["needs"].bool }
-    /// What done can rest on, newest first. Empty: only what was said.
+    /// Every evidence line returned by the hub (verified and reported).
     var lines: [EvidenceLine] { j["evidence"].array.map(EvidenceLine.init) }
+    /// Lines that satisfy the done gate (`witnessed` or `checkable`).
+    var verifiedLines: [EvidenceLine] { lines.filter(\.isVerified) }
+    /// Reported lines (`said`), such as unrepeated worker checks.
+    var reportedLines: [EvidenceLine] { lines.filter(\.isReported) }
     /// Each check's latest run.
     var checks: [CheckRun] { j["checks"].array.map(CheckRun.init) }
     var repo: String? { j["repo"].text }
@@ -1070,8 +1074,10 @@ struct Evidence: Hashable {
 
 struct EvidenceLine: Hashable {
     let j: JSON
-    /// `witnessed` or `checkable`.
+    /// `witnessed`, `checkable`, or `said`.
     var how: String { j["how"].str ?? "said" }
+    var isVerified: Bool { how == "witnessed" || how == "checkable" }
+    var isReported: Bool { !isVerified }
     var what: String { j["what"].str ?? "" }
     var seq: Int? { j["seq"].int }
     var at: String? { j["at"].text }

@@ -44,7 +44,7 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
     let verifyBadge: String? = {
         if ev.checks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
         if !ev.checks.isEmpty { return "\(ev.checks.count)" }
-        if ev.needs && ev.lines.isEmpty { return "Needs" }
+        if ev.needs && ev.verifiedLines.isEmpty { return "Needs" }
         return nil
     }()
 

@@ -2,7 +2,35 @@
 // witnessed check went, how long it took, whether a docket's Verify section
 // has anything to say, and which attention items aren't already asks. Pure,
 // so `npm test` runs it without a browser.
-import type { Attention, CheckRun, Evidence, VerdictView } from "./api";
+import type { Attention, CheckRun, Evidence, EvidenceLine, VerdictView } from "./api";
+
+/** Whether an evidence line satisfies the done gate (`witnessed` or `checkable`, never `said`). */
+export function isVerifiedEvidence(e: Pick<EvidenceLine, "how">): boolean {
+  return e.how === "witnessed" || e.how === "checkable";
+}
+
+/** Evidence lines that can satisfy done (`witnessed` or `checkable`). */
+export function verifiedEvidence(ev?: Pick<Evidence, "evidence"> | null): EvidenceLine[] {
+  return (ev?.evidence ?? []).filter(isVerifiedEvidence);
+}
+
+/** Evidence lines that are only reported (`said`), such as unrepeated worker checks. */
+export function reportedEvidence(ev?: Pick<Evidence, "evidence"> | null): EvidenceLine[] {
+  return (ev?.evidence ?? []).filter((e) => !isVerifiedEvidence(e));
+}
+
+/** Badge label for an evidence line's `how` mark. */
+export function evidenceMarkLabel(how: string): string {
+  if (how === "witnessed" || how === "checkable") return how;
+  return "reported";
+}
+
+/** Tooltip text for an evidence line's `how` mark. */
+export function evidenceTooltip(how: string): string {
+  if (how === "witnessed") return "Wheelhouse saw it happen and wrote it down";
+  if (how === "checkable") return "Read from a source anyone can read again";
+  return "Reported by a worker or agent; not witnessed here yet";
+}
 
 /** How a check went, in a few words: "passed", "failed, exit 1", "timed out". */
 export function checkWord(c: Pick<CheckRun, "ok" | "exit">): string {

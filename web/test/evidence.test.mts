@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { attentionShown, cantRun, checkState, checkWord, duration, independence, notRun, shortSha, verifyShown, whyWord } from "../src/evidence.ts";
+import { attentionShown, cantRun, checkState, checkWord, duration, evidenceMarkLabel, evidenceTooltip, independence, isVerifiedEvidence, notRun, reportedEvidence, shortSha, verifiedEvidence, verifyShown, whyWord } from "../src/evidence.ts";
 import type { Attention, Evidence } from "../src/api.ts";
 
 const ev = (e: Partial<Evidence> = {}): Evidence => ({ needs: false, evidence: [], checks: [], repo: "acme/api", configured: [], running: false, verdicts: [], hold: null, closed_on: null, ...e });
@@ -93,4 +93,26 @@ test("two quarantined runs on one docket are two attention items", () => {
   // stalled.json's item, as the hub sends it.
   const stalled = JSON.parse(readFileSync(new URL("../../tests/fixtures/execution/v1/api/stalled.json", import.meta.url), "utf8"));
   assert.equal(attentionShown([stalled.steps[1].attention], []).length, 1);
+});
+
+test("said lines stay reported and never count as witnessed or checkable evidence", () => {
+  const mixed = ev({
+    needs: true,
+    evidence: [
+      { how: "witnessed", what: "`test` passed at 2222222" },
+      { how: "checkable", what: "PR #88 merged" },
+      { how: "said", what: "`lint` passed on mbp at 2222222, not repeated here yet" },
+    ],
+  });
+  assert.equal(isVerifiedEvidence(mixed.evidence[0]), true);
+  assert.equal(isVerifiedEvidence(mixed.evidence[1]), true);
+  assert.equal(isVerifiedEvidence(mixed.evidence[2]), false);
+  assert.equal(verifiedEvidence(mixed).length, 2);
+  assert.equal(reportedEvidence(mixed).length, 1);
+  assert.equal(evidenceMarkLabel("witnessed"), "witnessed");
+  assert.equal(evidenceMarkLabel("checkable"), "checkable");
+  assert.equal(evidenceMarkLabel("said"), "reported");
+  assert.match(evidenceTooltip("witnessed"), /Wheelhouse saw it/);
+  assert.match(evidenceTooltip("checkable"), /anyone can read again/);
+  assert.match(evidenceTooltip("said"), /Reported by a worker or agent/);
 });

@@ -295,6 +295,35 @@ private func waitUntil(
     #expect(tabs.first(where: { $0.tab == .artifacts })?.badge == "1")
 }
 
+@Test func saidOnlyEvidenceKeepsNeedsBadgeAndDoesNotSatisfyDone() throws {
+    let page = DocketPage(try JSON.parse(Data("""
+    {
+      "docket": {
+        "id": "D-40",
+        "title": "Reported check only",
+        "status": "in_progress",
+        "protocol": "build"
+      },
+      "entries": [],
+      "decisions": [],
+      "evidence": {
+        "needs": true,
+        "evidence": [
+          {"how": "said", "what": "`test` passed on mbp at 2222222, not repeated here yet"}
+        ],
+        "checks": [],
+        "verdicts": []
+      }
+    }
+    """.utf8)))
+
+    let tabs = docketTabs(for: page)
+    #expect(tabs.first(where: { $0.tab == .verify })?.badge == "Needs")
+    #expect(page.evidence.verifiedLines.isEmpty)
+    #expect(page.evidence.reportedLines.count == 1)
+    #expect(VerifySection.subtitle(page.evidence) == "done needs evidence")
+}
+
 @MainActor
 @Test func notifierCountsAndReconcilesAgainstSingleNeedsYouCount() throws {
     let suite = "dev.wheelhouse.tests.notifier.\(UUID().uuidString)"

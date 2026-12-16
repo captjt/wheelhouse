@@ -176,7 +176,10 @@ export function docketTabCounts(
   const checks = ev?.checks ?? [];
   const verdicts = ev?.verdicts ?? [];
   const evidence = ev?.evidence ?? [];
-  const verify = checks.length + verdicts.length || evidence.length;
+  const verified = evidence.filter(
+    (e) => e.how === "witnessed" || e.how === "checkable",
+  );
+  const verify = checks.length + verdicts.length || verified.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
   if (ev?.running) verifyStatus = "running";
   else if (
@@ -186,7 +189,7 @@ export function docketTabCounts(
     verifyStatus = "fail";
   else if (
     (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
-    evidence.length > 0 ||
+    verified.length > 0 ||
     (!!ev?.closed_on && page?.docket?.status === "done")
   )
     verifyStatus = "pass";

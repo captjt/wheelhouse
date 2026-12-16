@@ -146,7 +146,7 @@ enum Snapshot {
         // The real refusal: D-1 has acceptance items and nothing behind them.
         Shot(name: "closing", place: .active, select: "D-1", target: .sheet) { nav in
             Task {
-                if let p = try? await Store.shared.page("D-1"), p.evidence.needs, p.evidence.lines.isEmpty, p.docket.status != .done {
+                if let p = try? await Store.shared.page("D-1"), p.evidence.needs, p.evidence.verifiedLines.isEmpty, p.docket.status != .done {
                     Store.shared.setStatus("D-1", .done)
                 } else {
                     nav.closing = Closing(id: "D-1", why: "", from: .in_progress)
