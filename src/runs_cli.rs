@@ -2130,11 +2130,22 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
                 Some(w) => Some(worker_id(w, json_out)?),
                 None => None,
             };
+            let (block_tag, token_tag) = effect_caller_tags();
             let mut body = json!({ "command_id": new_id(), "action": "preview_move" });
             if let Some(w) = to_id {
                 body["to"] = json!(w);
             }
-            let a = ask("POST", &format!("/api/v1/lineages/{}/commands", seg(&lineage)), &[], Some(&body), json_out, "")?;
+            if let Some(ref b) = block_tag {
+                body["block"] = json!(b);
+            }
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
+            let a = ask("POST", &format!("/api/v1/lineages/{}/commands", seg(&lineage)), &hdrs, Some(&body), json_out, "")?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }
@@ -2154,11 +2165,22 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
             let cmd_path = format!("/api/v1/lineages/{}/commands", seg(&lineage));
 
             // Always preview first (§26.5 step 3, §28.4).
+            let (block_tag, token_tag) = effect_caller_tags();
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
             let mut preview_body = json!({ "command_id": new_id(), "action": "preview_move" });
             if let Some(ref w) = to_id {
                 preview_body["to"] = json!(w);
             }
-            let prev = ask("POST", &cmd_path, &[], Some(&preview_body), json_out, "")?;
+            if let Some(ref b) = block_tag {
+                preview_body["block"] = json!(b);
+            }
+            let prev = ask("POST", &cmd_path, &hdrs, Some(&preview_body), json_out, "")?;
             if !prev.ok() {
                 return Err(refused(&prev, json_out));
             }
@@ -2233,7 +2255,10 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
             if let Some(ref al) = accept_loss_obj {
                 move_body["accept_loss"] = al.clone();
             }
-            let a = ask("POST", &cmd_path, &[], Some(&move_body), json_out, &format!("wh lineage show {lineage}"))?;
+            if let Some(ref b) = block_tag {
+                move_body["block"] = json!(b);
+            }
+            let a = ask("POST", &cmd_path, &hdrs, Some(&move_body), json_out, &format!("wh lineage show {lineage}"))?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }
@@ -2275,6 +2300,14 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
                     return Err(exit(1, Some("left as it is".into())));
                 }
             }
+            let (block_tag, token_tag) = effect_caller_tags();
+            let mut hdrs: Vec<(&str, &str)> = Vec::new();
+            if let Some(ref b) = block_tag {
+                hdrs.push(("x-wh-block", b.as_str()));
+            }
+            if let Some(ref t) = token_tag {
+                hdrs.push(("x-wh-run-token", t.as_str()));
+            }
             let mut body = json!({
                 "command_id": new_id(),
                 "action": "restore_from_branch",
@@ -2287,7 +2320,10 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
             if let Some(ref l) = lost {
                 body["accept_loss"] = json!({ "lost_attempt": l });
             }
-            let a = ask("POST", &cmd_path, &[], Some(&body), json_out, &format!("wh lineage show {lineage}"))?;
+            if let Some(ref b) = block_tag {
+                body["block"] = json!(b);
+            }
+            let a = ask("POST", &cmd_path, &hdrs, Some(&body), json_out, &format!("wh lineage show {lineage}"))?;
             if !a.ok() {
                 return Err(refused(&a, json_out));
             }

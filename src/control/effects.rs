@@ -1290,7 +1290,7 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
 
 /// Refuse any effect command arriving from a managed pane (`block`) or carrying
 /// a run token (M4r1 notes, §25.4 E2, §28.4).
-fn caller_is_pane_or_token(headers: &HeaderMap, block: Option<&str>) -> bool {
+pub(crate) fn caller_is_pane_or_token(headers: &HeaderMap, block: Option<&str>) -> bool {
     if block.is_some_and(|b| !b.trim().is_empty()) {
         return true;
     }
