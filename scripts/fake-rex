@@ -536,10 +536,16 @@ case "${1:-}" in
     else
       pane=$(pane_json "$bid" "$first" "$cwd" "$@")
     fi
-    edit '.sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)
+    # A session's ID is unique, as Rex's is: a second session with a name
+    # in use gets one of its own, decided under the world's lock (two runs
+    # started at once on one Mac made two sessions with one ID, and
+    # `session.view` answered both).
+    edit '(if any((.sessions // [])[]; .session_id == $s) then $s2 else $s end) as $s
+      | .sessions += [{session_id: $s, label: $n, windows: [{window_id: $wi, label: $l, blocks: [$p]}]}] | .creates = ((.creates // 0) + 1)
       | .block_event_seq = ((.block_event_seq // 0) + 1)
       | .block_events = (((.block_events // []) + [{seq: .block_event_seq, type: "block_created", s: $s, b: $b}])[-200:])' \
-      --arg s "$sid" --arg n "$name" --arg wi "$wid" --arg l "$label" --arg b "$bid" --argjson p "$pane"
+      --arg s "$sid" --arg s2 "$sid-$n" --arg n "$name" --arg wi "$wid" --arg l "$label" --arg b "$bid" --argjson p "$pane"
+    sid=$(q '[$w.sessions[] | select(any(.windows[].blocks[]; .block_id == $b)) | .session_id][0]' --arg b "$bid" | jq -r .)
     [ -n "$pane_pid" ] && follow_argv "$sid" "$bid"
     [ -n "$played" ] && play_wrapper "$sid" "$bid" "$played" "$@"
     open_reply "$(jq -nc --arg s "$sid" --arg wi "$wid" --arg b "$bid" '{session_id: $s, initial_windows: [{window_id: $wi, block_ids: [$b]}]}')"

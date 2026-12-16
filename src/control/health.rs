@@ -108,6 +108,7 @@ pub struct Facts {
     pub skew: BTreeMap<WorkerId, i64>,
     pub unreadable: Vec<String>,
     pub below_floor: u64,
+    pub publisher_alerts: Vec<crate::control::publisher::PublisherAlert>,
 }
 
 impl Facts {
@@ -124,11 +125,12 @@ impl Facts {
         let skew = skew_lately();
         let unreadable = crate::control::changes::unreadable_lately();
         let below_floor = crate::control::compact::below_floor_seen();
-        let (now, links, linked, worker) = {
+        let (now, links, linked, worker, control_id) = {
             let core = shared.lock();
-            (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone())
+            (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone(), cs::control_id(core.store.conn()).ok())
         };
-        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor }
+        let publisher_alerts = control_id.map(crate::control::publisher::attention_for).unwrap_or_default();
+        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor, publisher_alerts }
     }
 }
 
@@ -197,6 +199,8 @@ pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     event_store(c, &mut out)?;
     disk(&ws, f, &mut out);
     invites(c, f, &mut out)?;
+    effects(c, f, &mut out)?;
+    lineages(c, f, &mut out)?;
     Ok(out)
 }
 
@@ -573,6 +577,105 @@ fn invites(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     Ok(())
 }
 
+/// Effects (§23.3, §25.6, M4-G): publisher alerts (auth expired, rate limited,
+/// gh socket refusal / local failure), kill switch held, stuck Sending rows
+/// past the 60 s deadline, and Unknown effects over 10 min.
+fn effects(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
+    use crate::control::publisher::AlertKind;
+    for a in &f.publisher_alerts {
+        let (level, fix) = match a.kind {
+            AlertKind::AuthExpired => (Level::Bad, "gh auth login".to_string()),
+            AlertKind::RateLimit => (Level::Warn, "wait for GitHub's rate limit to reset; wh effect ls shows waiting effects".to_string()),
+            AlertKind::GhSocket => {
+                let dir = crate::paths::tilde(&crate::control::publisher::push::gh_config_dir(&crate::paths::state_dir()).to_string_lossy());
+                (Level::Bad, format!("restart the hub (wh up) so it rewrites {dir}, or inspect that folder"))
+            }
+            AlertKind::LocalFailure => (Level::Bad, "wh logs | grep 'publisher:' says why".to_string()),
+            AlertKind::BootFailed => (Level::Bad, "wh logs | grep 'publisher:' says why; fix the issue or restart the hub (wh up)".to_string()),
+        };
+        out.push(Check::new("effects", level, a.text.clone(), Some(fix)).since(Some(a.since.clone())));
+    }
+    if !f.settings.publisher_on {
+        out.push(Check::new(
+            "effects",
+            Level::Note,
+            "publisher is held (execution.publisher = hold): authorized effects wait until it's on",
+            Some("wh settings set execution.publisher on".into()),
+        ));
+    }
+    let mut st = c.prepare(
+        "SELECT effect_id, kind, docket, target, state, COALESCE(sent_at, updated_at)
+         FROM exec_effects
+         WHERE state IN ('unknown', 'sending')
+         ORDER BY created_at, effect_id",
+    )?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, kind, docket, target, state, since) in rows {
+        let Some(age) = age_ms(&since, &f.now) else { continue };
+        let short = &id[..id.len().min(8)];
+        let kind_words = kind.replace('_', " ");
+        if state == "sending" && age >= 2 * 60 * 1000 {
+            out.push(
+                Check::new(
+                    "effects",
+                    Level::Bad,
+                    format!("effect {short} ({docket} {kind_words} on {target}) has been sending for {} (past the 60 s deadline)", span(age)),
+                    Some(format!("wh effect show {short}; restart the hub (wh up) so the publisher moves it to unknown")),
+                )
+                .about(format!("effect:{id}"))
+                .since(Some(since)),
+            );
+        } else if state == "unknown" && age >= 10 * 60 * 1000 {
+            out.push(
+                Check::new(
+                    "effects",
+                    Level::Bad,
+                    format!("effect {short} ({docket} {kind_words} on {target}) has been unknown for {}", span(age)),
+                    Some(format!("wh effect show {short}, then wh effect resolve {short} --as confirmed|failed --reason TEXT")),
+                )
+                .about(format!("effect:{id}"))
+                .since(Some(since)),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Lineages (§23.5, §26.5, M4-G): parked lineages or moving lineages stuck
+/// over 10 min without restoring on a worker.
+fn lineages(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
+    let mut st = c.prepare("SELECT lineage, docket, state, reason, updated_at FROM exec_lineages WHERE state IN ('parked', 'moving') ORDER BY updated_at, lineage")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (lineage, docket, state, reason, updated_at) in rows {
+        if state == "parked" {
+            let why = reason.as_deref().map(|r| r.replace('_', " ")).unwrap_or_else(|| "checkpoint incomplete".into());
+            out.push(
+                Check::new("lineages", Level::Warn, format!("{lineage} ({docket}) is parked ({why})"), Some(format!("wh lineage show {lineage}")))
+                    .about(format!("lineage:{lineage}"))
+                    .since(Some(updated_at)),
+            );
+        } else if state == "moving"
+            && let Some(age) = age_ms(&updated_at, &f.now).filter(|a| *a >= 10 * 60 * 1000)
+        {
+            out.push(
+                Check::new(
+                    "lineages",
+                    Level::Warn,
+                    format!("{lineage} ({docket}) has been moving for {} without restoring", span(age)),
+                    Some(format!("wh lineage show {lineage}")),
+                )
+                .about(format!("lineage:{lineage}"))
+                .since(Some(updated_at)),
+            );
+        }
+    }
+    Ok(())
+}
+
 // ---- the route and the attention list ----------------------------------------------------
 
 /// Every check, the facts taken under the lock and the store read on a
@@ -621,6 +724,7 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
         skew: BTreeMap::new(),
         unreadable: Vec::new(),
         below_floor: 0,
+        publisher_alerts: Vec::new(),
     };
     let c = core.store.conn();
     let read = || -> Result<Vec<Check>> {
