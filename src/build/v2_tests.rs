@@ -2295,3 +2295,25 @@ async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
     assert_eq!(t.phase(), "plan_gate", "exact PLAN_READY marker must advance to plan_gate");
     assert_eq!(t.plan_version, 1);
 }
+
+/// r1-2 (P4): `server::router` leaves `effects::routes()` and `lineages::routes()`
+/// to M4-G so merging M4-G's routes builds without panicking, `main.rs` does not
+/// start a duplicate publisher, and `build::register_hooks()` is exposed for M4-G.
+#[test]
+fn r1_2_router_accepts_m4g_effect_and_lineage_routes_without_panic() {
+    let (shared, _dir) = test_hub("r1-2");
+    // Simulates M4-G mounting effects::routes() and lineages::routes() alongside server::router.
+    let _app = crate::server::router(shared.clone())
+        .merge(crate::control::effects::routes().with_state(shared.clone()))
+        .merge(crate::control::lineages::routes().with_state(shared));
+
+    // main.rs must not start a duplicate publisher loop (M4-G owns it).
+    let main_src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    assert!(!main_src.contains("control::publisher::run"), "main.rs must leave publisher supervision to M4-G");
+
+    // build::register_hooks() is public and idempotent for M4-G's register_effect_hooks.
+    crate::build::register_hooks();
+    crate::build::register_hooks();
+    assert!(crate::control::hooks::get("build").is_some());
+    assert!(cefx::retry_handler("build").is_some());
+}
