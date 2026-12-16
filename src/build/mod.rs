@@ -260,9 +260,14 @@ pub struct Hub {
 /// The signed-in GitHub login, using Build's `#[cfg(test)]` override when set.
 pub async fn github_login(shared: &Shared) -> String {
     #[cfg(test)]
-    if let Some(login) = shared.lock().build.test_login.clone() {
-        return login;
+    {
+        let override_login = shared.lock().build.test_login.clone();
+        if let Some(login) = override_login {
+            return login;
+        }
     }
+    #[cfg(not(test))]
+    let _ = shared;
     crate::review::github::login().await.unwrap_or_else(|_| "you".into())
 }
 
