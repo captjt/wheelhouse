@@ -1610,7 +1610,12 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
     });
 
     match res {
-        Ok((out, _)) => Ok(out),
+        Ok((out, _)) => {
+            if !out.replayed && req.action == "retry" {
+                core.build.check_now.notify_one();
+            }
+            Ok(out)
+        }
         Err(e) => Err(as_api("effect command", e)),
     }
 }

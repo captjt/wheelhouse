@@ -746,6 +746,11 @@ pub async fn start_check(shared: &Shared, cfg: &Config, t: &mut Task, rb: &Retur
 pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
     sync_embedded_worktree(shared, t);
 
+    // 0. Process any deferred push retry (reads live lease via stateless ls-remote outside any lock).
+    if let Err(e) = befx::process_pending_push_retry(shared, t).await {
+        return Ok(att("effect-failed", format!("Retrying push failed: {e:#}")));
+    }
+
     // 1. Handle owner answers to asks first.
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();

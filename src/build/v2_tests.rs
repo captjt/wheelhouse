@@ -240,13 +240,20 @@ fn run_build_retry(shared: &Shared, old_id: EffectId) -> cefx::EffectRow {
     cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
 }
 
-fn run_build_retry_with_repo(shared: &Shared, repo: &TestRepo, old_id: EffectId) -> cefx::EffectRow {
+async fn run_build_retry_with_repo(shared: &Shared, repo: &TestRepo, old_id: EffectId) -> cefx::EffectRow {
     let git_env = crate::control::publisher::push::GitEnv {
         gh_bin: Some(PathBuf::from("/usr/bin/true")),
         gh_config_dir: None,
         extra_env: vec![("WH_GIT_BASE".into(), repo._dir.0.join("git").display().to_string())],
     };
-    befx::with_retry_git_env(git_env, || run_build_retry(shared, old_id))
+    let row = run_build_retry(shared, old_id);
+    if row.effect_id == old_id {
+        let mut t = get(&shared.lock(), &row.docket).unwrap().unwrap();
+        let new_id = befx::process_pending_push_retry_with_env(shared, &mut t, &git_env).await.unwrap().expect("pending push retry must propose v<n+1>");
+        cefx::get(shared.lock().store.conn(), new_id).unwrap().unwrap()
+    } else {
+        row
+    }
 }
 
 #[test]
@@ -930,7 +937,7 @@ async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
     drop(core_after);
 
     // 2. BuildRetryHandler proposes v2 for push AND re-proposes its pr_create child in one transaction!
-    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id).await;
     assert_ne!(v2_push.effect_id, push_id);
     assert!(v2_push.op_key.ends_with(":v2"), "expected :v2 op_key, got {}", v2_push.op_key);
     assert_eq!(v2_push.state, EffectState::Proposed);
@@ -1648,7 +1655,7 @@ async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
     assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
 
     // Owner retries the push: must re-propose invalidated reply, issue_comment, and reviewers_request under v2_push.
-    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id).await;
     let children: Vec<_> = {
         let core = shared.lock();
         let (all, _) = cefx::list_effects(core.store.conn(), Some(&d), None, 50, None).unwrap();
@@ -1862,7 +1869,7 @@ async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
         save(&mut core, &mut t).unwrap();
     }
 
-    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id).await;
     let p = cefx::payload_of(shared.lock().store.conn(), &v2_push.payload).unwrap();
     match p {
         Payload::Push { new, bundle, lease, .. } => {
@@ -2041,7 +2048,7 @@ async fn r1_nit1_stale_loop_save_does_not_overwrite_retried_chain() {
     let mut stale_snapshot = get(&shared.lock(), &d).unwrap().unwrap();
 
     // Owner retries the push -> BuildRetryHandler updates v2_open_chain to v2_push.
-    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id);
+    let v2_push = run_build_retry_with_repo(&shared, &repo, push_id).await;
 
     // Loop step finishes and saves its stale snapshot.
     stale_snapshot.extra.insert("step_note".into(), json!("touched"));
@@ -2301,4 +2308,67 @@ fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     crate::build::register_hooks();
     assert!(crate::control::hooks::get("build").is_some());
     assert!(cefx::retry_handler("build").is_some());
+}
+
+/// r2-1 + r2-nit4: retrying a failed push returns immediately without running git
+/// under the hub lock (even when git/gh is trapped), recording a pending push retry
+/// that Build's async step processes outside any lock using stateless `ls-remote`
+/// without touching the publisher's bare clone.
+#[tokio::test]
+async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
+    super::register_hooks();
+    let (shared, dir) = test_hub("r2-1");
+    let repo = TestRepo::new("r2-1");
+    let cfg = test_cfg(&repo.clone);
+    let d = open_build_docket(&shared, "Build R2-1");
+    let branch = format!("wh/{d}-r21");
+    let (tip, rb, rb_bytes) = repo.make_bundle(&branch, "f.txt", "hello\n", "feat: f");
+    let mut t = make_task(&d, &repo.base);
+    t.branch = Some(branch.clone());
+    t.built_head = Some(tip.as_str().to_string());
+    t.checked_head = Some(tip.as_str().to_string());
+    t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+    t.extra.insert("v2_pr_json_text".into(), json!(serde_json::to_string(&json!({ "title": "Add f", "body": "Adds f." })).unwrap()));
+    {
+        let mut core = shared.lock();
+        put_blob(&mut core, &rb_bytes);
+        save(&mut core, &mut t).unwrap();
+    }
+    befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+    save(&mut shared.lock(), &mut t).unwrap();
+    let push_id = EffectId::parse(t.extra["v2_open_chain"]["push"].as_str().unwrap()).unwrap();
+    let _ = set_effect_state(&shared, push_id, "failed", Some("provider_refused"), None);
+
+    // Trap GitEnv: if retry tries to run git/ls-remote under the hub lock, it fails immediately.
+    let trap_env = crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("trap-relative-gh-must-not-run")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), "/nonexistent/trap-must-not-run".into())],
+    };
+    let started = std::time::Instant::now();
+    let retry_res = befx::with_retry_git_env(trap_env, || {
+        let h = cefx::retry_handler("build").unwrap();
+        let mut core = shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| cefx::retry_in(tx, s, push_id, &at, |tx, s, old, next_key| h.retry(tx, s, old, next_key, &at)))
+    });
+    assert!(retry_res.is_ok(), "push retry must return without running git under the hub lock: {:?}", retry_res.err());
+    assert!(started.elapsed() < Duration::from_millis(500), "push retry must not block under the hub lock");
+
+    let mut t_after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(t_after.extra.get("v2_pending_push_retry").is_some(), "push retry must mark v2_pending_push_retry for Build's async step");
+    assert!(!dir.0.join("publisher/acme/api.git").exists(), "push retry must not touch publisher bare clone");
+
+    // Now Build's async step runs stateless ls-remote OUTSIDE any hub lock and proposes v2!
+    let real_env = crate::control::publisher::push::GitEnv {
+        gh_bin: Some(PathBuf::from("/usr/bin/true")),
+        gh_config_dir: None,
+        extra_env: vec![("WH_GIT_BASE".into(), repo._dir.0.join("git").display().to_string())],
+    };
+    let v2_id = befx::process_pending_push_retry_with_env(&shared, &mut t_after, &real_env).await.unwrap().expect("async step must propose v2 push");
+    assert_ne!(v2_id, push_id);
+    assert!(t_after.extra.get("v2_pending_push_retry").is_none(), "pending push retry must clear after proposal");
+    assert!(!dir.0.join("publisher/acme/api.git").exists(), "stateless ls-remote must not touch publisher bare clone");
+    let v2_row = cefx::get(shared.lock().store.conn(), v2_id).unwrap().unwrap();
+    assert_eq!(v2_row.state, EffectState::Proposed);
 }

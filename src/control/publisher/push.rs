@@ -765,6 +765,33 @@ fn is_malformed_bundle_stderr(stderr: &str) -> bool {
         || low.contains("fatal: pack")
 }
 
+/// Stateless `git ls-remote <url> refs/heads/<branch>` using V21's hardened
+/// git/credential environment without touching the publisher's bare clone
+/// (avoids racing with an in-flight push on `<state_dir>/publisher/...`).
+pub async fn ls_remote_stateless_with(repo: &str, branch: &str, env: &GitEnv) -> std::result::Result<Option<GitOid>, ProviderError> {
+    let url = env.remote_url(repo);
+    let full_ref = format!("refs/heads/{branch}");
+    let out = run_git_net(None, &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
+        GitRunError::Spawn(s) => ProviderError::Local(s),
+        GitRunError::Timeout(s) => ProviderError::Transport(s),
+    })?;
+    if out.code != Some(0) {
+        let combined = format!("{}\n{}", out.stderr.trim(), out.stdout.trim());
+        if is_git_auth_error(&combined) {
+            return Err(ProviderError::Local(combined.trim().to_string()));
+        }
+        return Err(ProviderError::Transport(out.stderr.trim().to_string()));
+    }
+    for line in out.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(sha), Some(r)) = (parts.next(), parts.next()) else { continue };
+        if r == full_ref {
+            return GitOid::parse(sha).map(Some).map_err(|e| ProviderError::Transport(format!("invalid sha {sha:?} from ls-remote: {e}")));
+        }
+    }
+    Ok(None)
+}
+
 /// `git ls-remote <url> refs/heads/<branch>` using the full ref (§25.5, V20, V21).
 /// Returns `Ok(Some(oid))` if the branch exists, `Ok(None)` if absent.
 pub async fn ls_remote(clone_dir: &Path, repo: &str, branch: &str) -> std::result::Result<Option<GitOid>, ProviderError> {
