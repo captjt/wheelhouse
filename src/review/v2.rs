@@ -530,6 +530,25 @@ fn submit_reviewer_run(
     Ok(accepted.run)
 }
 
+#[cfg(test)]
+fn before_start_save_hook() -> &'static std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn set_before_start_save_hook(f: impl FnOnce() + Send + 'static) {
+    *before_start_save_hook().lock().unwrap() = Some(Box::new(f));
+}
+
+#[cfg(test)]
+fn run_before_start_save_hook() {
+    let hook = before_start_save_hook().lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 /// Start a v2 round by submitting one blind reviewer run per configured
 /// reviewer through the dispatcher (§26.1, §26.2, §26.3).
 pub async fn start(shared: &Shared, key: &str) -> Result<()> {
@@ -620,23 +639,29 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
         if rs.len() == 1 { "" } else { "s" },
         rs.iter().map(|r| format!("{}{}", r.name, r.effort.as_deref().map(|x| format!(" ({x})")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
     );
-    let refused_msg = {
+    #[cfg(test)]
+    run_before_start_save_hook();
+    let finish_err: Option<(&'static str, anyhow::Error)> = {
         let mut core = shared.lock();
         // V22 (r3-3): re-check `role::intake` under the hub lock in the same
         // critical section as saving the live v2 round.
         if !crate::control::role::intake(&core) {
-            Some(crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into()))
+            let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
+            Some(("control plane changed", anyhow!("{msg}")))
         } else {
-            super::save(&mut core, &mut e)?;
-            super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub)?;
-            None
+            match super::save(&mut core, &mut e)
+                .and_then(|_| super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub))
+            {
+                Ok(()) => None,
+                Err(err) => Some(("round start failed", err)),
+            }
         }
     };
-    if let Some(msg) = refused_msg {
+    if let Some((why, err)) = finish_err {
         for run_id in submitted {
-            cancel_run(shared, run_id, "control plane changed");
+            cancel_run(shared, run_id, why);
         }
-        bail!("{msg}");
+        return Err(err);
     }
     Ok(())
 }
@@ -1499,9 +1524,20 @@ fn reply_base(repo: &str, pr: i64, round: i64, reply_to: u64) -> String {
     format!("review:{}#{pr}:r{round}:reply:{reply_to}", repo.to_ascii_lowercase())
 }
 
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Option<(u32, effects::EffectRow)>> {
-    let pat = format!("{base}:v%");
-    let rows = effects::list_where(c, "WHERE op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])?;
+    let pat = format!("{}:v%", escape_like(base));
+    let rows = effects::list_where(c, "WHERE op_key LIKE ?1 ESCAPE '\\' ORDER BY created_at, effect_id", &[&pat])?;
     let mut best: Option<(u32, effects::EffectRow)> = None;
     for row in rows {
         if let Some((b, v)) = effects::parse_op_key(&row.op_key)
@@ -1515,13 +1551,17 @@ fn latest_version_for_base(c: &rusqlite::Connection, base: &str) -> Result<Optio
 }
 
 fn round_post_effects(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Vec<effects::EffectRow>> {
-    let pat = format!("review:{}#{pr}:r{round}:post:%", repo.to_ascii_lowercase());
-    effects::list_where(c, "WHERE kind = 'review_post' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])
+    let prefix = format!("review:{}#{pr}:r{round}:post:", repo.to_ascii_lowercase());
+    let pat = format!("{}%", escape_like(&prefix));
+    let rows = effects::list_where(c, "WHERE kind = 'review_post' AND op_key LIKE ?1 ESCAPE '\\' ORDER BY created_at, effect_id", &[&pat])?;
+    Ok(rows.into_iter().filter(|r| effects::parse_op_key(&r.op_key).is_some_and(|(b, _)| b.starts_with(&prefix))).collect())
 }
 
 fn round_reply_effects(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Vec<effects::EffectRow>> {
-    let pat = format!("review:{}#{pr}:r{round}:reply:%", repo.to_ascii_lowercase());
-    effects::list_where(c, "WHERE kind = 'comment_reply' AND op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])
+    let prefix = format!("review:{}#{pr}:r{round}:reply:", repo.to_ascii_lowercase());
+    let pat = format!("{}%", escape_like(&prefix));
+    let rows = effects::list_where(c, "WHERE kind = 'comment_reply' AND op_key LIKE ?1 ESCAPE '\\' ORDER BY created_at, effect_id", &[&pat])?;
+    Ok(rows.into_iter().filter(|r| effects::parse_op_key(&r.op_key).is_some_and(|(b, _)| b.starts_with(&prefix))).collect())
 }
 
 /// Return a blocking `review_post` for this PR's round if one is already
@@ -1570,8 +1610,8 @@ pub(crate) fn current_reply_effects(c: &rusqlite::Connection, e: &Pr, parent_rev
         return Ok(Vec::new());
     }
     let prefix = format!("review:{}#{}:r{}:reply:", e.repo.to_ascii_lowercase(), e.pr, e.round);
-    let pat = format!("{prefix}%");
-    let rows = effects::list_where(c, "WHERE op_key LIKE ?1 ORDER BY created_at, effect_id", &[&pat])?;
+    let pat = format!("{}%", escape_like(&prefix));
+    let rows = effects::list_where(c, "WHERE op_key LIKE ?1 ESCAPE '\\' ORDER BY created_at, effect_id", &[&pat])?;
     let mut by_base: std::collections::BTreeMap<String, (u32, effects::EffectRow)> = std::collections::BTreeMap::new();
     for row in rows {
         if let Some(pid) = parent_review

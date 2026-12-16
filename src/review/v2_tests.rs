@@ -2819,6 +2819,175 @@ async fn r4_1_r5_invalidate_open_effects_clears_open_sibling_alongside_confirmed
     assert_eq!(v2_row.reason, Some(ReasonCode::HeadMoved));
 }
 
+/// r4-nits (Nit 1): SQL LIKE wildcard `_` in a repo name (`acme/my_api` vs
+/// `acme/my-api`) must never cause one repo's round effects to match another's.
+#[tokio::test]
+async fn r4_n1_like_wildcard_does_not_collide_underscore_and_hyphen_repos() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r4-n1-like", json!({}));
+    let docket = {
+        let mut core = h.shared.lock();
+        let mut pr_hyphen = Pr::new("acme/my-api", 61);
+        pr_hyphen.state = "reviewing".into();
+        pr_hyphen.phase = Some("awaiting".into());
+        pr_hyphen.round = 1;
+        pr_hyphen.engine = Some("v2".into());
+        pr_hyphen.round_head = Some(h.head1.clone());
+        let d = crate::review::save(&mut core, &mut pr_hyphen).unwrap();
+
+        let mut pr_under = Pr::new("acme/my_api", 61);
+        pr_under.state = "reviewing".into();
+        pr_under.phase = Some("awaiting".into());
+        pr_under.round = 1;
+        pr_under.engine = Some("v2".into());
+        pr_under.round_head = Some(h.head1.clone());
+        let _ = crate::review::save(&mut core, &mut pr_under).unwrap();
+        d
+    };
+
+    // Propose and confirm a review_post and comment_reply for `acme/my-api#61`.
+    let hyphen_post_id = {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let op_key = format!("review:acme/my-api#61:r1:post:{}:v1", h.head1);
+        let marker = format!("round=1 head={} v=1", h.head1);
+        let payload = Payload::ReviewPost {
+            repo: "acme/my-api".into(),
+            pr: 61,
+            head: GitOid::parse(&h.head1).unwrap(),
+            marker: marker.clone(),
+            review: json!({ "commit_id": h.head1, "event": "APPROVE", "body": format!("ok\n<!-- pr-review {marker} -->") }),
+        };
+        let pid = core
+            .commit(&[Who::Hub], |tx, s| {
+                effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal {
+                        op_key,
+                        controller: "review",
+                        docket: docket.clone(),
+                        run: None,
+                        repo: "acme/my-api".into(),
+                        target: "acme/my-api#61".into(),
+                        payload,
+                        parent: None,
+                    },
+                    &at,
+                )
+            })
+            .unwrap()
+            .0;
+        let rop_key = "review:acme/my-api#61:r1:reply:9001:v1".to_string();
+        let rpayload = Payload::CommentReply { repo: "acme/my-api".into(), pr: 61, reply_to: 9001, body: format!("ack\n\n{}", effect_marker(&rop_key)) };
+        core.commit(&[Who::Hub], |tx, s| {
+            effects::propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: rop_key,
+                    controller: "review",
+                    docket: docket.clone(),
+                    run: None,
+                    repo: "acme/my-api".into(),
+                    target: "acme/my-api#61".into(),
+                    payload: rpayload,
+                    parent: Some(pid),
+                },
+                &at,
+            )
+        })
+        .unwrap();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'confirmed', receipt = ?2, settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![pid.hex(), r#"{"kind":"review","id":77,"url":"https://x/77","state":"APPROVED"}"#],
+            )
+            .unwrap();
+        pid
+    };
+
+    let core = h.shared.lock();
+    let pr_hyphen = crate::review::get(&core, "acme/my-api#61").unwrap().unwrap();
+    let pr_under = crate::review::get(&core, "acme/my_api#61").unwrap().unwrap();
+    assert_eq!(current_review_effect(core.store.conn(), &pr_hyphen).unwrap().map(|r| r.effect_id), Some(hyphen_post_id));
+    assert!(current_review_effect(core.store.conn(), &pr_under).unwrap().is_none(), "acme/my_api#61 must not match acme/my-api#61's review_post through LIKE wildcard `_`");
+    assert!(blocking_round_review_post(core.store.conn(), "acme/my_api", 61, 1).unwrap().is_none(), "blocking_round_review_post for acme/my_api#61 must not match acme/my-api#61");
+    assert!(round_reply_effects(core.store.conn(), "acme/my_api", 61, 1).unwrap().is_empty(), "round_reply_effects for acme/my_api#61 must not match acme/my-api#61");
+}
+
+/// r4-nits (Nit 2): V22 final locked re-check in `v2::start` refuses and cancels
+/// all submitted reviewer runs when `execution.control` flips between submit and
+/// the final locked save block.
+#[tokio::test]
+async fn r4_n2_v22_start_final_locked_recheck_cancels_submitted_runs() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r4-n2-v22-final", json!({}));
+    let key = "acme/api#61";
+    let checkout = h.root.join("checkout");
+    std::fs::write(
+        h.root.join("wh-config/review.lua"),
+        format!(
+            "return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }}, reviewers = {{ {{ name = \"claude\", agent = \"claude\" }}, {{ name = \"codex\", agent = \"codex\" }} }}, checker = \"claude\", post = \"ask\", guides = {{ review = \"Review it.\" }} }}\n",
+            checkout.display().to_string()
+        ),
+    )
+    .unwrap();
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+
+    let settings_path = h.root.join("wh-config/settings.json");
+    let sp = settings_path.clone();
+    set_before_start_save_hook(move || {
+        std::fs::write(&sp, r#"{"execution":{"control":"https://studio.example.ts.net"}}"#).unwrap();
+    });
+
+    let res = start(&h.shared, key).await;
+    assert!(res.is_err(), "v2::start must refuse in final locked re-check when execution.control flipped mid-start");
+    let core = h.shared.lock();
+    let pr = crate::review::get(&core, key).unwrap().unwrap();
+    assert_eq!(pr.state, "queued", "pr must remain queued when final locked V22 check refuses");
+    let docket = crate::review::docket_of(&core, key).unwrap();
+    let mut stmt = core.store.conn().prepare("SELECT run_id, status FROM exec_runs WHERE docket = ?1").unwrap();
+    let runs: Vec<(String, String)> = stmt.query_map([&docket], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(runs.len(), 2, "two reviewer runs were submitted before the final locked check");
+    for (rid, st) in runs {
+        assert!(matches!(st.as_str(), "stopping" | "ended"), "submitted run {rid} must be canceled, got {st}");
+    }
+}
+
+/// r4-nits (Nit 3): if `super::save` fails inside `v2::start`'s final locked
+/// block, all already-submitted reviewer runs must be canceled rather than leaked.
+#[tokio::test]
+async fn r4_n3_start_save_failure_cancels_submitted_runs() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r4-n3-save-fail", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+
+    let sh = h.shared.clone();
+    set_before_start_save_hook(move || {
+        let core = sh.lock();
+        core.store
+            .conn()
+            .execute_batch("CREATE TEMP TRIGGER fail_review_prs_update BEFORE UPDATE ON review_prs BEGIN SELECT RAISE(ABORT, 'simulated save failure'); END;")
+            .unwrap();
+    });
+
+    let res = start(&h.shared, key).await;
+    assert!(res.is_err(), "v2::start must return error when super::save fails");
+    let core = h.shared.lock();
+    let docket = crate::review::docket_of(&core, key).unwrap();
+    let mut stmt = core.store.conn().prepare("SELECT run_id, status FROM exec_runs WHERE docket = ?1").unwrap();
+    let runs: Vec<(String, String)> = stmt.query_map([&docket], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(runs.len(), 2, "two reviewer runs were submitted before save failed");
+    for (rid, st) in runs {
+        assert!(matches!(st.as_str(), "stopping" | "ended"), "submitted run {rid} must be canceled when super::save fails, got {st}");
+    }
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
