@@ -1,6 +1,6 @@
 //! Who's calling on the hub's local listeners, and the rule that follows
-//! from it: an agent can't answer a permission prompt or change Settings
-//! (S-30's security follow-up, the lead's decision in M3-F).
+//! from it: an agent never acts as the owner (S-30's security follow-up, the
+//! lead's decision in M3-F, and M4-G).
 //!
 //! - On the Unix socket, the kernel gives each connection's peer
 //!   (`LOCAL_PEERPID` and `getpeereid` on macOS, `SO_PEERCRED` on Linux),
@@ -13,17 +13,37 @@
 //!   the same way. If that mapping fails, the request is allowed and the
 //!   failure is logged once, so browsers and the Mac app are never locked
 //!   out.
-//! - Checked routes: prompt answers (a docket's approve, deny and pick,
-//!   and an answer by binding) and Settings writes (`/api/settings*`,
-//!   `/api/build/settings`, `/api/review/settings`). Any caller descending
-//!   from one of this Mac's agent panes is refused with 403.
+//! - Checked routes:
+//!   - Guarded (refused with 403 in middleware for any caller descending from
+//!     one of this Mac's agent panes): prompt answers (a docket's approve, deny
+//!     and pick, and an answer by binding), Settings writes (`/api/settings*`,
+//!     `/api/build/settings`, `/api/review/settings`), owner-gated actions
+//!     (`POST` to `/api/v1/effects/{effect}/commands`,
+//!     `/api/v1/lineages/{lineage}/commands`, `/api/v1/workers/invites`,
+//!     `/api/v1/workers/{worker}/commands`,
+//!     `/api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
+//!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), and owner
+//!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
+//!     `POST /api/fleet/reply`, and `POST /api/dockets/{id}/proposals/{n}`).
+//!   - Classified (middleware attaches [`AgentCaller`] so handlers refuse
+//!     owner-only actions or attribute the caller strictly to its verified
+//!     pane, never `me`): `POST /api/dockets/{id}/compose` (refuses `/decide`,
+//!     `/task`, `@agent`; attributes notes and `/ask`), `POST /api/dockets/{id}/send`
+//!     (refused for agents), `POST /api/dockets/{id}/note`, `POST /api/messages`,
+//!     `POST /api/messages/{n}/reply` (non-owner threads), and
+//!     `POST /api/review/post` (allows only the PR's checker under `auto`).
+//!   - `POST /api/v1/runs/{run}/commands` stays open so agents can cancel their
+//!     own runs.
 //! - Agent panes are the mirror's on this Mac: those the tracker follows,
 //!   those this Mac's worker holds, and any where an agent runs; each one's
 //!   foreground process and its status records' reporters (checking the
 //!   reporter's process name as well as its pid, so a reused pid doesn't
 //!   refuse an unrelated tree).
-//! - The tailnet listener can't tell which remote process is calling and
-//!   stays as it is (`server::owner_only` checks the Tailscale login).
+//! - The tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`) also
+//!   runs through [`serve_http`]: `tailscaled` isn't descended from an agent
+//!   pane so remote Tailscale calls pass (`server::owner_only` checks the
+//!   Tailscale login), while a local agent forging `tailscale-user-login` over
+//!   loopback is refused (r2-P3).
 //! - Descent is read from the process table (`ps`), at the moment of the
 //!   call. Detached processes, fresh panes started through `rex` or `hc`,
 //!   Herdr terminals (which report no pid), and tailnet calls from a
@@ -100,6 +120,7 @@ pub enum Guarded {
     Prompt,
     Settings,
     OwnerGate,
+    OwnerReply,
 }
 
 impl Guarded {
@@ -108,6 +129,7 @@ impl Guarded {
             Guarded::Prompt => AGENT_ANSWER,
             Guarded::Settings => AGENT_SETTINGS,
             Guarded::OwnerGate => AGENT_OWNER_GATE,
+            Guarded::OwnerReply => AGENT_OWNER_REPLY,
         }
     }
 
@@ -116,6 +138,7 @@ impl Guarded {
             Guarded::Prompt => "answer",
             Guarded::Settings => "Settings change",
             Guarded::OwnerGate => "effect or workspace command",
+            Guarded::OwnerReply => "reply to your message",
         }
     }
 }
@@ -149,14 +172,84 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
     )
 }
 
-/// Whether a request acts on an outward effect or a workspace lineage:
-/// `POST` to `/api/v1/effects/{effect}/commands` or `/api/v1/lineages/{lineage}/commands`.
+/// Whether a request acts on an owner-gated route:
+/// - `POST /api/v1/effects/{effect}/commands`
+/// - `POST /api/v1/lineages/{lineage}/commands`
+/// - `PUT` / `DELETE /api/v1/pools/{name}` (r3-5)
+/// - `POST /api/v1/workers/invites` (r3-5)
+/// - `POST /api/v1/workers/{worker}/commands` (r3-5)
+/// - `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve` (r3-5)
+/// - `POST /api/review/retry`
+///
+/// `/api/review/post` is handled in `review_native_post` via caller classification
+/// and `asker`, so a PR's checker can still post when posting is `auto`.
+/// `POST /api/v1/runs/{run}/commands` stays open so agents can cancel their own runs.
 pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match *method {
+        Method::POST => matches!(
+            parts.as_slice(),
+            ["", "api", "v1", "effects", _, "commands"]
+                | ["", "api", "v1", "lineages", _, "commands"]
+                | ["", "api", "v1", "workers", "invites"]
+                | ["", "api", "v1", "workers", _, "commands"]
+                | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
+                | ["", "api", "review", "retry"]
+        ),
+        Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        _ => false,
+    }
+}
+
+/// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
+pub fn replies_via_fleet(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"])
+    matches!(parts.as_slice(), ["", "api", "fleet", "reply"])
+}
+
+/// If a request is `POST /api/messages/{n}/reply`, return message id `n` so
+/// `no_agent_answers` can guard replies to messages addressed to `me` (r2-P4).
+pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
+    if method != Method::POST {
+        return None;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match parts.as_slice() {
+        ["", "api", "messages", n, "reply"] => n.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Whether a request applies a call proposal on a docket:
+/// `POST /api/dockets/{id}/proposals/{n}` (r3-1).
+pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["", "api", "dockets", _, "proposals", _])
+}
+
+/// Whether a request needs the middleware to classify an agent caller and
+/// attach [`AgentCaller`] so the handler can refuse owner-only actions or
+/// attribute the caller to its own pane (never `me`).
+pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "dockets", _, "compose"]
+            | ["", "api", "dockets", _, "note"]
+            | ["", "api", "dockets", _, "send"]
+            | ["", "api", "messages"]
+            | ["", "api", "messages", _, "reply"]
+            | ["", "api", "review", "post"]
+    )
 }
 
 /// Whether a request must not come from an agent.
@@ -167,6 +260,8 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
         Some(Guarded::Settings)
     } else if acts_on_owner_gate(method, path) {
         Some(Guarded::OwnerGate)
+    } else if replies_via_fleet(method, path) || applies_a_proposal(method, path) {
+        Some(Guarded::OwnerReply)
     } else {
         None
     }
@@ -178,7 +273,16 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentProc {
     pub pane: String,
+    pub block: String,
     pub name: Option<String>,
+}
+
+/// Attached to a request when [`no_agent_answers`] traces the caller to one of
+/// this Mac's agent panes, so route handlers never treat that caller as `me`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCaller {
+    pub pane: String,
+    pub block: String,
 }
 
 /// This Mac's agent panes' processes, by pid, each with its pane: what a
@@ -196,12 +300,12 @@ pub fn agent_pids(core: &crate::hub::Core) -> BTreeMap<u32, AgentProc> {
         }
         let label = if pane.label.is_empty() { block.clone() } else { pane.label.clone() };
         if let Some(pid) = pane.pid {
-            out.insert(pid, AgentProc { pane: label.clone(), name: None });
+            out.insert(pid, AgentProc { pane: label.clone(), block: block.clone(), name: None });
         }
         for r in pane.records.values() {
             if let Some(o) = &r.owner {
                 let name = (!o.name.is_empty()).then(|| o.name.clone());
-                out.entry(o.pid).or_insert_with(|| AgentProc { pane: label.clone(), name });
+                out.entry(o.pid).or_insert_with(|| AgentProc { pane: label.clone(), block: block.clone(), name });
             }
         }
     }
@@ -284,6 +388,7 @@ fn owner_matches(expected: Option<&str>, comm: &str) -> bool {
 }
 
 /// What walking `pid` up the process table found.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerCheck {
     /// `pid` itself or an ancestor belongs to this agent pane.
@@ -294,27 +399,38 @@ pub enum PeerCheck {
     Other,
 }
 
-/// Check whether `pid` descends from an agent pane (itself included): its
-/// parents walked up the table to the first process (launchd's 1). A `pid`
-/// missing from `procs` returns [`PeerCheck::NotFound`].
-pub fn descends(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> PeerCheck {
+/// Check whether `pid` descends from an agent pane, returning the matching
+/// [`AgentProc`] when it does.
+fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> Option<Result<AgentProc, ()>> {
     if pid == 0 || !procs.contains_key(&pid) {
-        return PeerCheck::NotFound;
+        return Some(Err(()));
     }
     let mut p = pid;
     for _ in 0..256 {
         if let Some(agent) = agents.get(&p) {
             let comm = procs.get(&p).map_or("", |x| x.comm.as_str());
             if owner_matches(agent.name.as_deref(), comm) {
-                return PeerCheck::Agent(agent.pane.clone());
+                return Some(Ok(agent.clone()));
             }
         }
         match procs.get(&p) {
             Some(proc) if proc.ppid > 1 && proc.ppid != p => p = proc.ppid,
-            _ => return PeerCheck::Other,
+            _ => return None,
         }
     }
-    PeerCheck::Other
+    None
+}
+
+/// Check whether `pid` descends from an agent pane (itself included): its
+/// parents walked up the table to the first process (launchd's 1). A `pid`
+/// missing from `procs` returns [`PeerCheck::NotFound`].
+#[cfg(test)]
+pub fn descends(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> PeerCheck {
+    match descends_agent(pid, procs, agents) {
+        Some(Ok(a)) => PeerCheck::Agent(a.pane),
+        Some(Err(())) => PeerCheck::NotFound,
+        None => PeerCheck::Other,
+    }
 }
 
 // ---- loopback TCP port -> pid ------------------------------------------------------------
@@ -435,6 +551,7 @@ fn log_loopback_once(why: &str) {
 /// Check a loopback connection with injectable lookup functions (for tests):
 /// returns `Some((pid, pane))` if an agent owns the peer socket, or `None`
 /// (allowing the request, calling `on_fail` if mapping or `ps` failed).
+#[cfg(test)]
 pub(crate) fn check_loopback_with(
     peer: SocketAddr,
     local: SocketAddr,
@@ -443,6 +560,17 @@ pub(crate) fn check_loopback_with(
     read_procs: impl FnOnce() -> anyhow::Result<BTreeMap<u32, Proc>>,
     on_fail: impl FnOnce(&str),
 ) -> Option<(u32, String)> {
+    check_loopback_agent_with(peer, local, agents, map, read_procs, on_fail).map(|(pid, a)| (pid, a.pane))
+}
+
+fn check_loopback_agent_with(
+    peer: SocketAddr,
+    local: SocketAddr,
+    agents: &BTreeMap<u32, AgentProc>,
+    map: impl FnOnce(SocketAddr, SocketAddr) -> anyhow::Result<Vec<u32>>,
+    read_procs: impl FnOnce() -> anyhow::Result<BTreeMap<u32, Proc>>,
+    on_fail: impl FnOnce(&str),
+) -> Option<(u32, AgentProc)> {
     let pids = match map(peer, local) {
         Ok(p) if !p.is_empty() => p,
         Ok(_) => {
@@ -462,8 +590,8 @@ pub(crate) fn check_loopback_with(
         }
     };
     for pid in pids {
-        if let PeerCheck::Agent(pane) = descends(pid, &procs, agents) {
-            return Some((pid, pane));
+        if let Some(Ok(agent)) = descends_agent(pid, &procs, agents) {
+            return Some((pid, agent));
         }
     }
     None
@@ -485,72 +613,115 @@ pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you d
 pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 /// The words for an agent's effect or lineage command.
 pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
+/// The words for an agent answering a message addressed to the owner (r2-P4).
+pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
+/// The words when an agent caller has no live agent pane to attribute to (r3-4).
+pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
 
-/// The middleware on every listener: a prompt answer or Settings write from a
-/// process descending from an agent pane is refused on both the Unix socket
-/// (fail closed if peer or process table can't be read) and loopback HTTP
-/// (allow and log once if port-to-pid mapping fails). The tailnet listener has
-/// no local peer to read and passes.
-pub async fn no_agent_answers(State(shared): State<Shared>, req: Request, next: Next) -> Response {
-    let Some(kind) = guarded(req.method(), req.uri().path()) else {
-        return next.run(req).await;
-    };
-    let path = req.uri().path().to_string();
-    let on_socket = req.extensions().get::<OnSocket>().is_some();
+enum PeerDecision {
+    Other,
+    Agent { pid: u32, loopback: bool, caller: AgentCaller },
+    SocketFail(&'static str),
+}
 
+async fn classify_peer(shared: &Shared, on_socket: bool, unix_peer: Option<Peer>, tcp_peer: Option<TcpPeer>, noun: &str) -> PeerDecision {
     // 1. Unix socket: kernel peer credentials, fail closed.
-    if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<Peer>>().copied() {
+    if let Some(peer) = unix_peer {
         let Some(pid) = peer.pid.and_then(|p| u32::try_from(p).ok()) else {
-            return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+            return PeerDecision::SocketFail("Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
         };
         let agents = agent_pids(&shared.lock());
-        let found = tokio::task::spawn_blocking(move || processes().map(|t| descends(pid, &t, &agents))).await;
+        let found = tokio::task::spawn_blocking(move || processes().map(|t| descends_agent(pid, &t, &agents))).await;
         return match found {
-            Ok(Ok(PeerCheck::Other)) => next.run(req).await,
-            Ok(Ok(PeerCheck::Agent(pane))) => {
-                say!("prompts: refused a {} from process {pid}, which runs under {pane}'s agent", kind.noun());
-                refuse(&path, kind.agent_message())
-            }
-            Ok(Ok(PeerCheck::NotFound)) => {
-                say!("prompts: refused a {} from process {pid}, which is no longer in the process table", kind.noun());
-                refuse(&path, "Wheelhouse can't find the process that connected on its socket, so it doesn't take this request: try again, or use the app.")
+            Ok(Ok(None)) => PeerDecision::Other,
+            Ok(Ok(Some(Ok(agent)))) => PeerDecision::Agent { pid, loopback: false, caller: AgentCaller { pane: agent.pane, block: agent.block } },
+            Ok(Ok(Some(Err(())))) => {
+                say!("prompts: refused a {noun} from process {pid}, which is no longer in the process table");
+                PeerDecision::SocketFail("Wheelhouse can't find the process that connected on its socket, so it doesn't take this request: try again, or use the app.")
             }
             Ok(Err(e)) => {
                 say!("prompts: couldn't read the processes to check who asks: {e:#}");
-                refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+                PeerDecision::SocketFail("Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
             }
             Err(e) => {
                 say!("prompts: the check of who asks stopped: {e}");
-                refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+                PeerDecision::SocketFail("Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
             }
         };
     }
 
     if on_socket {
-        return refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+        return PeerDecision::SocketFail("Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
     }
 
-    // 2. Loopback HTTP: map peer TCP port to pid; allow and log once if mapping fails.
-    if let Some(ConnectInfo(tcp)) = req.extensions().get::<ConnectInfo<TcpPeer>>().copied()
+    // 2. Loopback HTTP (including tailnet listener behind `tailscale serve`):
+    //    map peer TCP port to pid; allow and log once if mapping fails.
+    if let Some(tcp) = tcp_peer
         && tcp.peer.ip().is_loopback()
     {
         let agents = agent_pids(&shared.lock());
-        let found = tokio::task::spawn_blocking(move || check_loopback_with(tcp.peer, tcp.local, &agents, loopback_pids, processes, log_loopback_once)).await;
+        let found = tokio::task::spawn_blocking(move || check_loopback_agent_with(tcp.peer, tcp.local, &agents, loopback_pids, processes, log_loopback_once)).await;
         return match found {
-            Ok(Some((pid, pane))) => {
-                say!("prompts: refused a loopback {} from process {pid}, which runs under {pane}'s agent", kind.noun());
-                refuse(&path, kind.agent_message())
-            }
-            Ok(None) => next.run(req).await,
+            Ok(Some((pid, agent))) => PeerDecision::Agent { pid, loopback: true, caller: AgentCaller { pane: agent.pane, block: agent.block } },
+            Ok(None) => PeerDecision::Other,
             Err(e) => {
                 log_loopback_once(&format!("check task stopped: {e}"));
-                next.run(req).await
+                PeerDecision::Other
             }
         };
     }
 
-    // 3. Tailnet listener (or test router without ConnectInfo): passes.
-    next.run(req).await
+    // 3. Non-loopback TCP listener (or test router without ConnectInfo): passes.
+    PeerDecision::Other
+}
+
+/// The middleware on every listener: guarded routes called from a process
+/// descending from an agent pane are refused on the Unix socket (fail closed
+/// if peer or process table can't be read) and on loopback HTTP (including the
+/// tailnet listener behind `tailscale serve`, where `tailscaled` passes and a
+/// local agent forging `tailscale-user-login` is refused; allow and log once
+/// if port-to-pid mapping fails). Routes that need caller attribution receive
+/// [`AgentCaller`] in request extensions when the caller is an agent.
+pub async fn no_agent_answers(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+    let guarded_kind = if let Some(k) = guarded(req.method(), req.uri().path()) {
+        Some(k)
+    } else if let Some(msg_id) = message_reply_id(req.method(), req.uri().path()) {
+        let to_owner = {
+            let core = shared.lock();
+            core.store.message(msg_id).ok().flatten().is_some_and(|m| m.to_addr == crate::messages::ME)
+        };
+        to_owner.then_some(Guarded::OwnerReply)
+    } else {
+        None
+    };
+
+    let classify_only = guarded_kind.is_none() && needs_caller_classification(req.method(), req.uri().path());
+    if guarded_kind.is_none() && !classify_only {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path().to_string();
+    let noun = guarded_kind.map_or("request", Guarded::noun);
+    let on_socket = req.extensions().get::<OnSocket>().is_some();
+    let unix_peer = req.extensions().get::<ConnectInfo<Peer>>().copied().map(|c| c.0);
+    let tcp_peer = req.extensions().get::<ConnectInfo<TcpPeer>>().copied().map(|c| c.0);
+    match classify_peer(&shared, on_socket, unix_peer, tcp_peer, noun).await {
+        PeerDecision::Other => next.run(req).await,
+        PeerDecision::SocketFail(msg) => refuse(&path, msg),
+        PeerDecision::Agent { pid, loopback, caller } => {
+            if let Some(kind) = guarded_kind {
+                if loopback {
+                    say!("prompts: refused a loopback {} from process {pid}, which runs under {}'s agent", kind.noun(), caller.pane);
+                } else {
+                    say!("prompts: refused a {} from process {pid}, which runs under {}'s agent", kind.noun(), caller.pane);
+                }
+                refuse(&path, kind.agent_message())
+            } else {
+                req.extensions_mut().insert(caller);
+                next.run(req).await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

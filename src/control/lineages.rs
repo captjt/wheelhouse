@@ -858,6 +858,19 @@ pub async fn handle_command_with(shared: &Shared, settings: &BundleSettings, lin
     handle_command_with_headers(shared, settings, lineage, &HeaderMap::new(), body).await
 }
 
+fn cmd_digest(cmd: &LineageCommandBody) -> Digest {
+    let body = json!({
+        "action": cmd.action,
+        "to": cmd.to,
+        "expected_checkpoint": cmd.expected_checkpoint,
+        "accept_loss": cmd.accept_loss,
+        "branch": cmd.branch,
+        "expected_revision": cmd.expected_revision,
+        "reason": cmd.reason,
+    });
+    Digest::of(crate::execution::digest::canonical_value(&body).as_bytes())
+}
+
 /// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings and request headers.
 pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSettings, lineage: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     if super::effects::caller_is_agent_or_token(shared, headers, None) {
@@ -871,7 +884,7 @@ pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSetti
         return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let subject = format!("lineage:{lineage}");
-    let body_digest = Digest::of(body);
+    let body_digest = cmd_digest(&cmd);
 
     // `preview_move` writes nothing and does not record an owner command.
     if cmd.action == "preview_move" {
@@ -939,4 +952,92 @@ pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSetti
 fn api_err_resp(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(json!({ "error": e }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::workspace::{CHECKPOINT_VERSION, Checkpoint, ReturnBundle};
+    use std::collections::BTreeMap;
+
+    /// Review r2: lineage command replay hashes a canonical body (matching
+    /// `effects.rs:1395`) so reordered JSON keys and whitespace replay with
+    /// 200 and `x-wh-replayed: true`, while a semantically different body
+    /// still returns 409 `request_conflict`.
+    #[tokio::test]
+    async fn r2_lineage_command_reordered_keys_replays() {
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&Who::Owner, "Replay test", json!({})).unwrap();
+        let wid = WorkerId::parse("11111111111111111111111111111111").unwrap();
+        let run1 = RunId::parse("22222222222222222222222222222222").unwrap();
+        let tip = GitOid::parse("4a5b6c7890123456789012345678901234567890").unwrap();
+        let mut refs = BTreeMap::new();
+        refs.insert("refs/heads/wh/D-1".to_string(), tip.clone());
+        let cp = Checkpoint {
+            v: CHECKPOINT_VERSION,
+            lineage: "build:D-1".into(),
+            generation: 1,
+            repo: "acme/api".into(),
+            base: tip.clone(),
+            tip: tip.clone(),
+            bundle: ReturnBundle { digest: Digest::of(b"bundle"), bytes: 6, base: tip.clone(), refs },
+            dirty: Vec::new(),
+            files: None,
+            excluded: Vec::new(),
+            tree: Digest::of(b"tree"),
+            creator: AttemptRef { run: run1, n: 1 },
+            worker: wid,
+            at: "2026-12-16T11:00:00.000Z".into(),
+        };
+        let cp_bytes = serde_json::to_vec(&cp).unwrap();
+        let cp_digest = Digest::of(&cp_bytes);
+        {
+            let c = core.store.conn();
+            c.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+                 VALUES (?1, 'host', 'mbp', 'ed25519:aa', 1, 'active', '{}', '2026-12-16T11:00:00.000Z', '2026-12-16T11:00:00.000Z')",
+                [wid.hex()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, last_writer_run, last_writer_n, writer_seq, state, revision, created_at, updated_at)
+                 VALUES ('build:D-1', 'acme/api', ?1, ?2, 1, ?3, 1, 1, 'live', 1, '2026-12-16T11:00:00.000Z', '2026-12-16T11:00:00.000Z')",
+                params![docket, wid.hex(), run1.hex()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO blobs (digest, bytes, size, added_at) VALUES (?1, ?2, ?3, '2026-12-16T11:00:00.000Z')",
+                params![cp_digest.hex(), cp_bytes, cp_bytes.len() as i64],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, files, state, at)
+                 VALUES (?1, 'build:D-1', 1, ?2, 1, ?3, ?4, ?5, NULL, 'verified', '2026-12-16T11:00:00.000Z')",
+                params![cp_digest.as_str(), run1.hex(), wid.hex(), tip.as_str(), cp.tree.as_str()],
+            )
+            .unwrap();
+            c.execute("UPDATE exec_lineages SET checkpoint = ?1 WHERE lineage = 'build:D-1'", [cp_digest.as_str()]).unwrap();
+        }
+        let shared = Shared::new(core);
+        let settings = bundles::current_settings();
+        let cmd_id = CommandId(cs::new_id()).hex();
+
+        let body_a = format!(r#"{{"command_id":"{cmd_id}","action":"move","expected_checkpoint":"{cp_digest}","expected_revision":1,"reason":"move home"}}"#);
+        let body_b = format!(r#"{{ "reason": "move home", "expected_revision": 1, "expected_checkpoint": "{cp_digest}", "action": "move", "command_id": "{cmd_id}" }}"#);
+        let body_diff = format!(r#"{{"command_id":"{cmd_id}","action":"move","expected_checkpoint":"{cp_digest}","expected_revision":1,"reason":"different reason"}}"#);
+
+        let r1 = handle_command_with(&shared, &settings, "build:D-1", body_a.as_bytes()).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert!(r1.headers().get("x-wh-replayed").is_none());
+        let b1 = axum::body::to_bytes(r1.into_body(), 1 << 20).await.unwrap();
+
+        let r2 = handle_command_with(&shared, &settings, "build:D-1", body_b.as_bytes()).await;
+        assert_eq!(r2.status(), StatusCode::OK, "reordered JSON keys must replay, not conflict");
+        assert_eq!(r2.headers().get("x-wh-replayed").and_then(|v| v.to_str().ok()), Some("true"));
+        let b2 = axum::body::to_bytes(r2.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(b1, b2);
+
+        let r3 = handle_command_with(&shared, &settings, "build:D-1", body_diff.as_bytes()).await;
+        assert_eq!(r3.status(), StatusCode::CONFLICT, "different body with same command_id must 409 request_conflict");
+    }
 }

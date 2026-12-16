@@ -8,6 +8,10 @@
 //! - On a hub with `execution.control` set, `wh review on` and `wh build resume`
 //!   are refused; its in-flight work keeps going (D3).
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::fleet::controllers::{self, Ctl};
@@ -68,10 +72,16 @@ pub fn linked_refusal(core: &Core) -> Option<String> {
 /// `execution.control` and `review.enabled=true` (or `build.paused=false`) is
 /// refused, and unreadable settings fail closed.
 pub fn linked_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
-    let mut effective = match crate::settings::load() {
+    let current = match crate::settings::load() {
         Ok(s) => s,
         Err(_) => return Some("Settings can't be read, so Review and Build can't be turned on here".into()),
     };
+    let effective = apply_control_from_patch(&current, patch);
+    linked_refusal_from(core, &effective)
+}
+
+fn apply_control_from_patch(current: &Value, patch: &Value) -> Value {
+    let mut effective = current.clone();
     if let Some(obj) = patch.as_object() {
         let mut m = obj.clone();
         m.remove("expect");
@@ -89,20 +99,160 @@ pub fn linked_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
             exec.as_object_mut().unwrap().insert("control".into(), val.clone());
         }
     }
-    linked_refusal_from(core, &effective)
+    effective
 }
 
-/// Refuse restoring a `settings.json` history entry when it cannot be read or
-/// parsed (fails closed, r4-nits), or when the restored settings have
-/// `execution.control` set while Review or Build is turned on (in the restored
-/// document or already on in this hub's meta, r2-nits).
-pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
-    if !crate::settings::history::is_settings(id) {
-        return Ok(());
+// ---- V22: refuse execution.control changes while live v2 rounds exist --------------------
+
+/// One live v2 Review or Build round blocking a change to `execution.control` (V22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRound {
+    pub controller: String,
+    pub label: String,
+}
+
+/// Controller-registered probe reading live v2 rounds from the store (V22).
+pub type LiveRoundsProbe = Arc<dyn Fn(&Connection) -> Vec<LiveRound> + Send + Sync>;
+
+fn live_round_probes() -> &'static Mutex<BTreeMap<String, LiveRoundsProbe>> {
+    static P: OnceLock<Mutex<BTreeMap<String, LiveRoundsProbe>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Register a controller's live-v2-round probe (M4-D Review, M4-E Build, V22).
+pub fn register_live_rounds(controller: &str, probe: LiveRoundsProbe) {
+    live_round_probes().lock().unwrap_or_else(|e| e.into_inner()).insert(controller.to_ascii_lowercase(), probe);
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_live_rounds(controller: &str) {
+    live_round_probes().lock().unwrap_or_else(|e| e.into_inner()).remove(&controller.to_ascii_lowercase());
+}
+
+fn default_live_review_rounds(c: &Connection) -> Vec<LiveRound> {
+    let Ok(mut st) = c.prepare("SELECT key, body FROM review_prs ORDER BY key") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, body) in rows.flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+        if v.get("engine").and_then(Value::as_str) == Some("v1") {
+            continue;
+        }
+        let state = v.get("state").and_then(Value::as_str).unwrap_or("");
+        if !matches!(state, "merged" | "closed" | "cleaned" | "dismissed" | "done" | "ended") {
+            out.push(LiveRound { controller: "Review".into(), label: key });
+        }
     }
-    let text = crate::settings::history::read(id).map_err(|_| anyhow::anyhow!("History entry {id} can't be read, so restoring it is refused"))?;
-    let restored: Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("History entry {id} can't be parsed, so restoring it is refused"))?;
-    let Some(msg) = linked_refusal_from(core, &restored) else {
+    out
+}
+
+fn default_live_build_rounds(c: &Connection) -> Vec<LiveRound> {
+    let Ok(mut st) = c.prepare("SELECT docket, body FROM build_tasks ORDER BY docket") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (docket, body) in rows.flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+        if v.get("engine").and_then(Value::as_str) == Some("v1") {
+            continue;
+        }
+        let state = v.get("state").and_then(Value::as_str).unwrap_or("");
+        if !matches!(state, "merged" | "closed" | "discarded" | "done" | "ended") {
+            out.push(LiveRound { controller: "Build".into(), label: docket });
+        }
+    }
+    out
+}
+
+/// Every live v2 Review or Build round on this hub (V22): calls any registered
+/// controller probe and falls back to reading `review_prs` and `build_tasks`.
+pub fn live_v2_rounds(c: &Connection) -> Vec<LiveRound> {
+    let probes: BTreeMap<String, LiveRoundsProbe> = live_round_probes().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = Vec::new();
+    if let Some(p) = probes.get("review") {
+        out.extend(p(c));
+    } else {
+        out.extend(default_live_review_rounds(c));
+    }
+    if let Some(p) = probes.get("build") {
+        out.extend(p(c));
+    } else {
+        out.extend(default_live_build_rounds(c));
+    }
+    for (name, p) in &probes {
+        if !matches!(name.as_str(), "review" | "build") {
+            out.extend(p(c));
+        }
+    }
+    out
+}
+
+pub fn format_live_rounds(rounds: &[LiveRound]) -> String {
+    let shown: Vec<String> = rounds.iter().take(6).map(|r| format!("{} {}", r.controller, r.label)).collect();
+    if rounds.len() > 6 { format!("{}, and {} more", shown.join(", "), rounds.len() - 6) } else { shown.join(", ") }
+}
+
+fn format_live_rounds_refusal(rounds: &[LiveRound]) -> String {
+    format!("Can't change execution.control while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(rounds))
+}
+
+/// Warning text when a hand edit to `settings.json` changed `execution.control`
+/// while live v2 rounds are active on this hub (r3-3).
+pub fn control_change_hand_edit_warning(core: &Core, before: &Value, after: &Value) -> Option<String> {
+    if registry::control_from(before) == registry::control_from(after) {
+        return None;
+    }
+    let rounds = live_v2_rounds(core.store.conn());
+    if rounds.is_empty() {
+        return None;
+    }
+    Some(format!("settings: execution.control changed on disk while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(&rounds)))
+}
+
+/// V22 refusal when `next` changes `execution.control` relative to `current`
+/// while live v2 Review or Build rounds exist on this hub.
+pub fn control_change_refusal(core: &Core, current: &Value, next: &Value) -> Option<String> {
+    if registry::control_from(current) == registry::control_from(next) {
+        return None;
+    }
+    let rounds = live_v2_rounds(core.store.conn());
+    if rounds.is_empty() {
+        return None;
+    }
+    Some(format_live_rounds_refusal(&rounds))
+}
+
+/// V22 refusal for a `POST /api/settings` patch that changes `execution.control`.
+pub fn control_change_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
+    let touches_control = patch.get("execution").and_then(|e| e.get("control")).is_some();
+    if !touches_control {
+        return None;
+    }
+    let current = match crate::settings::load() {
+        Ok(s) => s,
+        Err(_) => return Some("Settings can't be read, so execution.control can't be changed here".into()),
+    };
+    let next = apply_control_from_patch(&current, patch);
+    control_change_refusal(core, &current, &next)
+}
+
+/// In-memory and store check for restoring a parsed `settings.json` history
+/// entry (`restored`), with `current` already read off the hub lock.
+pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, restored: &Value) -> anyhow::Result<()> {
+    if !live_v2_rounds(core.store.conn()).is_empty() {
+        let current = current.ok_or_else(|| anyhow::anyhow!("Settings can't be read, so restoring {id} while v2 rounds are live is refused"))?;
+        if let Some(msg) = control_change_refusal(core, current, restored) {
+            anyhow::bail!("{msg}");
+        }
+    }
+    let Some(msg) = linked_refusal_from(core, restored) else {
         return Ok(());
     };
     let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
@@ -111,6 +261,21 @@ pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
         anyhow::bail!("{msg}");
     }
     Ok(())
+}
+
+/// Refuse restoring a `settings.json` history entry when it cannot be read or
+/// parsed (fails closed, r4-nits), when it changes `execution.control` while
+/// live v2 rounds exist (V22), or when the restored settings have
+/// `execution.control` set while Review or Build is turned on (in the restored
+/// document or already on in this hub's meta, r2-nits).
+pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
+    if !crate::settings::history::is_settings(id) {
+        return Ok(());
+    }
+    let text = crate::settings::history::read(id).map_err(|_| anyhow::anyhow!("History entry {id} can't be read, so restoring it is refused"))?;
+    let restored: Value = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("History entry {id} can't be parsed, so restoring it is refused"))?;
+    let current = crate::settings::load().ok();
+    refuse_restored_settings(core, id, current.as_ref(), &restored)
 }
 
 /// The full §25.1 intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
@@ -185,5 +350,49 @@ mod tests {
         std::fs::create_dir_all(&hist_dir).unwrap();
         std::fs::write(hist_dir.join("settings.json.20261213T000001Z"), "{corrupt json").unwrap();
         assert!(refuse_history_restore(&core, "settings.json.20261213T000001Z").is_err(), "unparseable history entry must fail closed");
+    }
+
+    #[test]
+    fn r2_v22_registered_live_round_probe_refuses_control_change() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let core = crate::hub::test_core();
+        struct Unreg;
+        impl Drop for Unreg {
+            fn drop(&mut self) {
+                unregister_live_rounds("test_v22");
+            }
+        }
+        register_live_rounds("test_v22", Arc::new(|_| vec![LiveRound { controller: "Review".into(), label: "acme/api#99".into() }]));
+        let _u = Unreg;
+        let cur = json!({});
+        let next = json!({ "execution": { "control": "https://studio.ts.net" } });
+        let msg = control_change_refusal(&core, &cur, &next).expect("registered probe must refuse");
+        assert!(msg.contains("Review acme/api#99") && msg.contains("finish or cancel them first"), "{msg}");
+        assert!(control_change_refusal(&core, &cur, &cur).is_none(), "no-op control value passes");
+    }
+
+    #[test]
+    fn r3_7_fallback_probes_treat_missing_engine_as_v2() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        // Rows with no `engine` field default to v2 (`effective_engine` semantics).
+        c.execute(
+            "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#201', 'acme/api', 201, 'D-201', ?1, '2026-12-16T12:00:00Z')",
+            [json!({ "state": "reviewing" }).to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-202', ?1, '2026-12-16T12:00:00Z')", [json!({ "state": "running" }).to_string()]).unwrap();
+        // Explicit `engine: "v1"` rows are skipped.
+        c.execute(
+            "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#203', 'acme/api', 203, 'D-203', ?1, '2026-12-16T12:00:00Z')",
+            [json!({ "engine": "v1", "state": "reviewing" }).to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-204', ?1, '2026-12-16T12:00:00Z')", [json!({ "engine": "v1", "state": "running" }).to_string()])
+            .unwrap();
+
+        let live = live_v2_rounds(c);
+        assert_eq!(live, vec![LiveRound { controller: "Review".into(), label: "acme/api#201".into() }, LiveRound { controller: "Build".into(), label: "D-202".into() },]);
     }
 }

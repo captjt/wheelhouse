@@ -30,6 +30,8 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", Some(Guarded::OwnerGate)),
         (Method::POST, "/api/v1/lineages/build:D-40/commands", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/fleet/reply", Some(Guarded::OwnerReply)),
+        (Method::GET, "/api/fleet/reply", None),
         (Method::GET, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", None),
         (Method::GET, "/api/v1/lineages/build:D-40/commands", None),
         (Method::GET, "/api/settings", None),
@@ -50,7 +52,7 @@ fn a_process_descends_from_its_parents_up_to_launchd() {
         "  1     0 /sbin/launchd\n 400     1 /bin/zsh\n 500   400 /usr/local/bin/claude\n 600   500 /usr/bin/curl\n 700     1 /Applications/Safari.app/Contents/MacOS/Safari\nnot a line\n",
     );
     assert_eq!(t.len(), 5);
-    let agents: BTreeMap<u32, AgentProc> = [(500, AgentProc { pane: "D-12".to_string(), name: None })].into();
+    let agents: BTreeMap<u32, AgentProc> = [(500, AgentProc { pane: "D-12".to_string(), block: "block:91".to_string(), name: None })].into();
     assert_eq!(descends(600, &t, &agents), PeerCheck::Agent("D-12".into()), "a child of the agent");
     assert_eq!(descends(500, &t, &agents), PeerCheck::Agent("D-12".into()), "the agent itself");
     assert_eq!(descends(400, &t, &agents), PeerCheck::Other, "its parent");
@@ -66,8 +68,11 @@ fn a_reused_owner_pid_with_another_name_is_not_refused() {
     let t = table(
         "  1     0 /sbin/launchd\n 500     1 /Applications/Safari.app/Contents/MacOS/Safari\n 600   500 /usr/bin/curl\n 700     1 /usr/local/bin/claude\n 800   700 /usr/bin/curl\n",
     );
-    let agents: BTreeMap<u32, AgentProc> =
-        [(500, AgentProc { pane: "D-12".into(), name: Some("claude".into()) }), (700, AgentProc { pane: "D-13".into(), name: Some("claude".into()) })].into();
+    let agents: BTreeMap<u32, AgentProc> = [
+        (500, AgentProc { pane: "D-12".into(), block: "block:91".into(), name: Some("claude".into()) }),
+        (700, AgentProc { pane: "D-13".into(), block: "block:92".into(), name: Some("claude".into()) }),
+    ]
+    .into();
     assert_eq!(descends(600, &t, &agents), PeerCheck::Other, "pid 500 is Safari now, not claude");
     assert_eq!(descends(800, &t, &agents), PeerCheck::Agent("D-13".into()), "pid 700 is still claude");
 }
@@ -297,7 +302,7 @@ async fn a_loopback_agent_is_refused_and_a_plain_caller_passes() {
 async fn a_loopback_mapping_failure_is_allowed_and_logged() {
     let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let local: SocketAddr = "127.0.0.1:2".parse().unwrap();
-    let agents: BTreeMap<u32, AgentProc> = [(std::process::id(), AgentProc { pane: "D-12".into(), name: None })].into();
+    let agents: BTreeMap<u32, AgentProc> = [(std::process::id(), AgentProc { pane: "D-12".into(), block: "block:91".into(), name: None })].into();
     let mut logged = Vec::new();
     let res = check_loopback_with(peer, local, &agents, |_, _| Err(anyhow::anyhow!("lsof unavailable")), || Ok(BTreeMap::new()), |why| logged.push(why.to_string()));
     assert_eq!(res, None, "mapping failure allows the request");
@@ -465,4 +470,582 @@ async fn r1_s1_agent_cannot_act_on_effects_or_lineages_on_socket_or_loopback() {
         let b = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         assert_eq!(st, 403, "{label}: {}", String::from_utf8_lossy(&b));
     }
+}
+
+fn seed_test_effect(shared: &Shared, tag: &str) -> crate::execution::ids::EffectId {
+    use crate::control::effects::{Proposal, propose_at};
+    use crate::execution::effect::{Payload, effect_marker};
+    let mut core = shared.lock();
+    let d = core.open(&crate::hub::Who::Owner, "peer test", json!({})).unwrap();
+    let op = format!("owner:{d}:{tag}:v1");
+    core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+        propose_at(
+            tx,
+            s,
+            &Proposal {
+                op_key: op.clone(),
+                controller: crate::control::hooks::OWNER_CONTROLLER,
+                docket: d.clone(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#1".into(),
+                payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("Hi\n\n{}", effect_marker(&op)) },
+                parent: None,
+            },
+            "2026-12-16T00:00:00.000Z",
+        )
+    })
+    .unwrap()
+    .0
+}
+
+async fn post_http_with(addr: SocketAddr, path: &str, extra_headers: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        addr.port(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// Review r2-P3: the tailnet listener (`127.0.0.1:7501` behind `tailscale serve`)
+/// runs with `peer::serve_http`, so an agent forging `tailscale-user-login` is
+/// refused with 403 while a non-agent caller (standing in for `tailscaled`) passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_p3_tailnet_listener_refuses_forged_login_from_agent_and_allows_non_agent() {
+    // 1. Agent-descended caller forging `tailscale-user-login` on the tailnet listener: 403.
+    let agent_hub = Hub::new(std::process::id()).await;
+    agent_hub.shared.lock().tailnet_owner = Some("you@example.com".into());
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let sh = agent_hub.shared.clone();
+    let task = tokio::spawn(async move {
+        let _ = crate::server::serve_tailnet(tcp, sh).await;
+    });
+
+    let eid = seed_test_effect(&agent_hub.shared, "tailnet-agent");
+    let eff_body = json!({ "command_id": "a1000000000000000000000000000201", "action": "authorize", "expected_revision": 1 }).to_string();
+    let hdr = "tailscale-user-login: you@example.com\r\n";
+
+    let (st, resp) = post_http_with(addr, &format!("/api/v1/effects/{}/commands", eid.hex()), hdr, &eff_body).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on effects: {resp}");
+    assert!(resp.contains(AGENT_OWNER_GATE), "{resp}");
+    assert_eq!(crate::control::effects::get(agent_hub.shared.lock().store.conn(), eid).unwrap().unwrap().state, crate::execution::effect::EffectState::Proposed);
+
+    let (st, resp) = post_http_with(addr, "/api/dockets/D-12/approve", hdr, &seen()).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on approve: {resp}");
+    let (st, resp) = post_http_with(addr, "/api/settings", hdr, &json!({ "review": { "max_rounds": 4 } }).to_string()).await;
+    assert_eq!(st, 403, "agent forging tailnet login must be refused on settings: {resp}");
+    task.abort();
+
+    // 2. Non-agent caller with `tailscale-user-login` (standing in for `tailscaled`): passes and authorizes.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    plain_hub.shared.lock().tailnet_owner = Some("you@example.com".into());
+    let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = tcp2.local_addr().unwrap();
+    let sh2 = plain_hub.shared.clone();
+    let task2 = tokio::spawn(async move {
+        let _ = crate::server::serve_tailnet(tcp2, sh2).await;
+    });
+
+    let eid2 = seed_test_effect(&plain_hub.shared, "tailnet-plain");
+    let eff_body2 = json!({ "command_id": "a1000000000000000000000000000202", "action": "authorize", "expected_revision": 1 }).to_string();
+    let (st, resp) = post_http_with(addr2, &format!("/api/v1/effects/{}/commands", eid2.hex()), hdr, &eff_body2).await;
+    task2.abort();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "non-agent caller (tailscaled) with valid login must pass: {resp}");
+    assert_eq!(crate::control::effects::get(plain_hub.shared.lock().store.conn(), eid2).unwrap().unwrap().state, crate::execution::effect::EffectState::Authorized);
+}
+
+/// Review r2-P4: an agent-descended caller cannot reply to a message addressed
+/// to `me` (including Build/Review gate asks) or post `/api/fleet/reply`, over
+/// the Unix socket or loopback, while keeping its ability to reply to messages
+/// addressed to itself and letting the owner answer `me` messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to_own() {
+    let want_msg = "An agent can't answer for you; you do";
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (ask_id, agent_msg_id) = {
+        let mut core = agent_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let ask_id = crate::messages::ask(
+            &mut core,
+            &d,
+            "Open PR?",
+            "Open PR authorizes pushing...",
+            vec!["Open PR".into(), "Needs changes".into(), "Discard".into()],
+            json!({ "ask": "open", "protocol": "build" }),
+        )
+        .unwrap()
+        .id;
+        let agent_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        let agent_msg_id = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: agent_addr,
+                to_block: Some("block:91".into()),
+                docket: Some(d),
+                body: "Check the tests".into(),
+                status: "delivered".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (ask_id, agent_msg_id)
+    };
+
+    // 1. Agent trying to answer the owner's gate ask (no block) -> 403 on socket and loopback.
+    let ask_reply = json!({ "body": "", "choice": "Open PR" }).to_string();
+    for (label, res) in [
+        ("socket", post(&agent_hub.sock, &format!("/api/messages/{ask_id}/reply"), &ask_reply).await),
+        ("loopback", post_http(agent_hub.http_addr, &format!("/api/messages/{ask_id}/reply"), &ask_reply).await),
+    ] {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label}: agent must not answer owner ask: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "{label}: {resp}");
+    }
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none(), "gate ask must remain unanswered");
+
+    // 2. Agent trying `/api/fleet/reply` -> 403 on socket and loopback.
+    let fleet_reply = json!({ "docket": "D-1", "entry": "sha256:aa", "body": "", "choice": "Open PR" }).to_string();
+    for (label, res) in
+        [("socket", post(&agent_hub.sock, "/api/fleet/reply", &fleet_reply).await), ("loopback", post_http(agent_hub.http_addr, "/api/fleet/reply", &fleet_reply).await)]
+    {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label}: agent must not call /api/fleet/reply: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "{label}: {resp}");
+    }
+
+    // 3. Agent replying to a message addressed to its own pane -> passes (200).
+    let own_reply = json!({ "body": "On it", "block": "block:91" }).to_string();
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/messages/{agent_msg_id}/reply"), &own_reply).await;
+    assert_eq!(st, 200, "agent must still reply to its own message: {resp}");
+
+    // 4. Owner's plain shell answering the owner's gate ask -> passes (200) and records answer.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let plain_ask = {
+        let mut core = plain_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        crate::messages::ask(&mut core, &d, "Open PR?", "Open PR authorizes pushing...", vec!["Open PR".into(), "Discard".into()], json!({ "ask": "open" })).unwrap().id
+    };
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/messages/{plain_ask}/reply"), &ask_reply).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner must answer own ask: {resp}");
+    let ans = crate::messages::answer_to(&plain_hub.shared.lock(), plain_ask).expect("owner answer recorded");
+    assert_eq!(ans.choice.as_deref(), Some("Open PR"));
+    assert_eq!(ans.from_addr, "me");
+}
+
+/// Review r2 / r3-2 (Review's owner routes): `POST /api/review/retry` is matched
+/// by `Guarded::OwnerGate`, while `POST /api/review/post` goes through caller
+/// classification and `asker` so a PR's checker can still post under `auto`.
+#[test]
+fn r2_review_owner_routes_are_guarded_by_owner_gate() {
+    for (m, p, want) in [
+        (Method::POST, "/api/review/post", None),
+        (Method::POST, "/api/review/post/", None),
+        (Method::POST, "/api/review/retry", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/review/retry/", Some(Guarded::OwnerGate)),
+        (Method::GET, "/api/review/post", None),
+        (Method::GET, "/api/review/retry", None),
+        (Method::POST, "/api/review/preview", None),
+    ] {
+        assert_eq!(guarded(&m, p), want, "{m} {p}");
+    }
+    assert!(needs_caller_classification(&Method::POST, "/api/review/post"));
+    assert!(needs_caller_classification(&Method::POST, "/api/review/post/"));
+}
+
+/// Review r3-1 (probes G3-1 & G3-2 + proposals): an agent-descended caller
+/// cannot answer an owner ask or Build decision through `POST /api/dockets/{id}/compose`
+/// `/decide` or `POST /api/dockets/{id}/proposals/{n}`, on socket or loopback,
+/// while the owner can still `/decide` and an agent can still compose a plain note.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_1_agent_cannot_decide_through_compose_or_proposals() {
+    let want_msg = "An agent can't answer for you; you do";
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (d, ask_id, build_ask_id) = {
+        let mut core = agent_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let id1 = crate::messages::ask(&mut core, &d, "Open PR?", "Open PR authorizes pushing...", vec!["Open PR".into(), "Discard".into()], json!({})).unwrap().id;
+        let id2 =
+            crate::messages::ask(&mut core, &d, "Which store?", "Pick one", vec!["SQLite".into(), "Postgres".into()], json!({ "ask": "D2", "protocol": "build" })).unwrap().id;
+        (d, id1, id2)
+    };
+
+    // G3-1: socket compose `/decide #<n> Open PR` -> 403, ask stays unanswered.
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": format!("/decide #{ask_id} Open PR") }).to_string()).await;
+    assert_eq!(st, 403, "G3-1 socket compose /decide must be refused: {resp}");
+    assert!(resp.contains(want_msg), "{resp}");
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none());
+
+    // G3-2: loopback compose `/decide D2 Postgres` -> 403, Build decision stays unanswered.
+    let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/compose"), &json!({ "text": "/decide D2 Postgres" }).to_string()).await;
+    assert_eq!(st, 403, "G3-2 loopback compose /decide D2 must be refused: {resp}");
+    assert!(resp.contains(want_msg), "{resp}");
+    assert!(crate::messages::answer_to(&agent_hub.shared.lock(), build_ask_id).is_none());
+
+    // `POST /api/dockets/{id}/proposals/{n}` -> 403 on socket and loopback.
+    for (label, res) in [
+        ("socket", post(&agent_hub.sock, &format!("/api/dockets/{d}/proposals/1"), &json!({ "action": "apply" }).to_string()).await),
+        ("loopback", post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/proposals/1"), &json!({ "action": "apply" }).to_string()).await),
+    ] {
+        let (st, resp) = res;
+        assert_eq!(st, 403, "{label} proposals must be refused for agents: {resp}");
+        assert!(resp.contains(want_msg), "{label}: {resp}");
+    }
+
+    // Ordinary compose note from an agent is still allowed (not 403).
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "finished checking tests" }).to_string()).await;
+    assert_eq!(st, 200, "agent ordinary compose note must pass: {resp}");
+
+    // Owner's plain shell can still compose `/decide`.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let (pd, pask) = {
+        let mut core = plain_hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "gate", json!({})).unwrap();
+        let id = crate::messages::ask(&mut core, &d, "Open PR?", "body", vec!["Open PR".into(), "Discard".into()], json!({})).unwrap().id;
+        (d, id)
+    };
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/compose"), &json!({ "text": format!("/decide #{pask} Open PR") }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner compose /decide must succeed: {resp}");
+    assert_eq!(crate::messages::answer_to(&plain_hub.shared.lock(), pask).and_then(|m| m.choice), Some("Open PR".into()));
+}
+
+/// Review r3-2 (probe G3-3): under `post = "auto"`, the PR's checker agent can
+/// post via `POST /api/review/post` (200), while a non-checker agent (even if it
+/// omits `block`) is refused, and `POST /api/review/retry` stays gated by
+/// `OwnerGate`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_2_review_post_allows_checker_under_auto_and_refuses_other_agents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let hub = Hub::new(std::process::id()).await;
+    let wt = hub._dir.0.join("wt");
+    let round_dir = wt.join(".tmp/rounds/1");
+    std::fs::create_dir_all(&round_dir).unwrap();
+    let draft = json!({
+        "event": "APPROVE",
+        "verdict": "Looks good.",
+        "findings": [],
+        "merge_risk": {
+            "alignment": { "verdict": "good", "gaps": [] },
+            "impact": { "verdict": "small", "gaps": [] },
+            "verification": { "verdict": "good", "gaps": [] },
+            "rollback_cost": { "verdict": "low", "gaps": [] },
+            "error_detection": { "verdict": "good", "gaps": [] }
+        }
+    });
+    std::fs::write(round_dir.join("review.verified.json"), serde_json::to_string_pretty(&draft).unwrap()).unwrap();
+
+    let gh = hub._dir.0.join("gh");
+    let stub = r#"#!/bin/sh
+case "$*" in
+  'api user --jq .login') echo "you" ;;
+  'api --paginate'*) ;;
+  'pr view'*) echo '{"headRefOid":"532aff7","state":"OPEN"}' ;;
+  'pr diff'*) ;;
+  'api -X POST repos/acme/api/pulls/1/reviews --input -')
+    cat >/dev/null
+    echo '{"id":42,"state":"APPROVED","html_url":"https://github.com/acme/api/pull/1#pullrequestreview-42"}'
+    ;;
+  *) exit 1 ;;
+esac
+"#;
+    std::fs::write(&gh, stub).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _gh_guard = crate::settings::EnvGuard::set(&[("WH_GH", Some(gh.as_path()))]);
+
+    let key = "acme/api#1";
+    {
+        let cfg = crate::review::config::from_value(crate::review::config::path(), json!({ "repos": { "acme/api": { "checkout": wt, "post": "auto" } } })).unwrap();
+        let rm = std::fs::metadata(crate::review::config::path()).and_then(|m| m.modified()).ok();
+        let sm = crate::settings::mtime();
+        let mut core = hub.shared.lock();
+        core.review.config = Some((std::sync::Arc::new(cfg), rm, sm));
+        let mut pr = crate::review::pr::Pr {
+            repo: "acme/api".into(),
+            pr: 1,
+            state: "reviewing".into(),
+            phase: Some("checking".into()),
+            round: 1,
+            round_head: Some("532aff7".into()),
+            head: Some("532aff7".into()),
+            worktree: Some(wt.display().to_string()),
+            checker_block: Some("block:other".into()),
+            ..Default::default()
+        };
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+
+    // Preview first so a digest is recorded for the post.
+    let (st, resp) = post(&hub.sock, "/api/review/preview", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "preview failed: {resp}");
+
+    // 1. A non-checker agent (with its block or omitting block) is refused.
+    for body in [json!({ "key": key, "block": "block:91" }).to_string(), json!({ "key": key }).to_string()] {
+        let (st, resp) = post(&hub.sock, "/api/review/post", &body).await;
+        assert_ne!(st, 200, "non-checker agent must not post ({body}): {resp}");
+        assert!(resp.contains("only api#1's checker, or you, can post its review"), "unexpected refusal for {body} ({st}): {resp}");
+    }
+
+    // 2. Make block:91 the PR's checker: posting under `auto` succeeds (200).
+    {
+        let mut core = hub.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.checker_block = Some("block:91".into());
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+    let (st, resp) = post(&hub.sock, "/api/review/post", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "checker must post under auto: {resp}");
+    assert!(resp.contains("\"review_id\":42"), "{resp}");
+
+    // 3. `POST /api/review/retry` stays gated by `OwnerGate`.
+    let (st, resp) = post(&hub.sock, "/api/review/retry", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 403, "retry must stay gated: {resp}");
+    assert!(resp.contains(AGENT_OWNER_GATE.trim_end_matches('.')), "{resp}");
+}
+
+/// Review r3-4 (probe G3-4): an agent caller without `block` (or with a forged
+/// block) is never recorded or obeyed as `me` on `/api/messages`, `/reply`,
+/// `/note`, `/send`, or `/compose` (`/task`, `@agent`, notes, `/ask`). Its
+/// sender is its verified pane, or 403 if it has no live agent pane. An agent
+/// with its block still works as itself, and owner callers are unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_4_agent_cannot_impersonate_owner_on_messages_notes_send_or_compose() {
+    let hub = Hub::new(std::process::id()).await;
+    let (d, orig_from_owner, agent_addr, target_addr) = {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "thread", json!({})).unwrap();
+        // Second live agent pane as a recipient for `/api/messages`.
+        let mut peer_pane = crate::mirror::Pane::new("session:wh", "block:93");
+        peer_pane.label = "D-13".into();
+        peer_pane.records.insert(String::new(), crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() });
+        core.mirror.panes.insert("block:93".into(), peer_pane);
+        let agent_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        let target_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:93"]);
+        let n = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: agent_addr.clone(),
+                to_block: Some("block:91".into()),
+                docket: Some(d.clone()),
+                body: "Which store?".into(),
+                options: vec!["SQLite".into(), "Postgres".into()],
+                status: "delivered".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (d, n, agent_addr, target_addr)
+    };
+
+    // 1. Probe G3-4: agent replies with NO `block` to a message from `me` -> recorded from agent's pane, never `me`.
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{orig_from_owner}/reply"), &json!({ "body": "go with Postgres", "choice": "Postgres" }).to_string()).await;
+    assert_eq!(st, 200, "agent reply with no block must attribute to its pane: {resp}");
+    let r = crate::messages::answer_to(&hub.shared.lock(), orig_from_owner).expect("reply recorded");
+    assert_eq!(r.from_addr, agent_addr, "reply must come from agent's pane, never me: {resp}");
+    assert_eq!(r.to_addr, "me");
+
+    // 2. Agent sends `POST /api/messages` with NO `block` -> recorded from agent's pane, never `me`.
+    let (st, resp) = post(&hub.sock, "/api/messages", &json!({ "to": target_addr, "body": "ping from agent" }).to_string()).await;
+    assert_eq!(st, 200, "agent message with no block must attribute to its pane: {resp}");
+    assert!(resp.contains(&format!("\"from\":\"{agent_addr}\"")), "message must come from agent's pane, not me: {resp}");
+
+    // 3. Agent posts `POST /api/dockets/{id}/note` with NO `block` -> docket entry author is agent, never owner.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/note"), &json!({ "body": "agent note no block" }).to_string()).await;
+    assert_eq!(st, 200, "agent note with no block must attribute to its pane: {resp}");
+    {
+        let core = hub.shared.lock();
+        let entries = core.store.entries(&d).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.body.as_deref(), Some("agent note no block"));
+        assert_eq!(last.actor.typ, "agent", "note must be by agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")), "note must name block:91, got {:?}", last.actor);
+    }
+
+    // 4. Agent composes a plain note -> docket entry author is agent, never owner.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "agent compose note" }).to_string()).await;
+    assert_eq!(st, 200, "agent compose note must attribute to its pane: {resp}");
+    {
+        let core = hub.shared.lock();
+        let entries = core.store.entries(&d).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.body.as_deref(), Some("agent compose note"));
+        assert_eq!(last.actor.typ, "agent", "compose note must be by agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")), "compose note must name block:91, got {:?}", last.actor);
+    }
+
+    // 5. Agent calling `/api/dockets/{id}/send`, compose `/task`, or compose `@D-12` -> refused 403.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/send"), &json!({ "text": "do this" }).to_string()).await;
+    assert_eq!(st, 403, "agent /send must be refused 403: {resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "/task ship it" }).to_string()).await;
+    assert_eq!(st, 403, "agent compose /task must be refused 403: {resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": "@D-12 ship it" }).to_string()).await;
+    assert_eq!(st, 403, "agent compose @agent must be refused 403: {resp}");
+
+    // 6. Agent WITH its own block still sends and notes as itself.
+    let (st, resp) = post(&hub.sock, "/api/messages", &json!({ "to": target_addr, "body": "with block", "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "agent message with block must pass: {resp}");
+    assert!(resp.contains(&format!("\"from\":\"{agent_addr}\"")), "{resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/note"), &json!({ "body": "with block", "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "agent note with block must pass: {resp}");
+
+    // 7. Agent classified by process ancestry whose pane no longer has a live agent record -> 403 AGENT_NEEDS_PANE.
+    {
+        let mut core = hub.shared.lock();
+        core.mirror.panes.get_mut("block:91").unwrap().records.clear();
+        core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    }
+    let want_pane = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+    for (label, path, body) in [
+        ("messages", "/api/messages".to_string(), json!({ "to": target_addr, "body": "orphan" }).to_string()),
+        ("reply", format!("/api/messages/{orig_from_owner}/reply"), json!({ "body": "orphan reply" }).to_string()),
+        ("note", format!("/api/dockets/{d}/note"), json!({ "body": "orphan note" }).to_string()),
+        ("compose note", format!("/api/dockets/{d}/compose"), json!({ "text": "orphan compose" }).to_string()),
+    ] {
+        let (st, resp) = post(&hub.sock, &path, &body).await;
+        assert_eq!(st, 403, "{label} without live agent pane must 403: {resp}");
+        assert!(resp.contains(want_pane), "{label}: {resp}");
+    }
+
+    // 8. Owner caller (not under an agent pane) is unchanged: notes and compose /task work as owner.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    let pd = plain_hub.shared.lock().open(&crate::hub::Who::Owner, "owner", json!({})).unwrap();
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/note"), &json!({ "body": "owner note" }).to_string()).await;
+    assert_eq!(st, 200, "owner note must succeed: {resp}");
+    let (st, resp) = post(&plain_hub.sock, &format!("/api/dockets/{pd}/compose"), &json!({ "text": "/task build it" }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner compose /task must succeed: {resp}");
+    {
+        let core = plain_hub.shared.lock();
+        let entries = core.store.entries(&pd).unwrap();
+        let last = entries.last().unwrap().entry().unwrap();
+        assert_eq!(last.actor.typ, "person", "owner note must stay person, got {:?}", last.actor);
+    }
+}
+
+/// One HTTP request with arbitrary method over the Unix socket.
+async fn req_sock(sock: &std::path::Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:7500\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// One HTTP request with arbitrary method over loopback TCP.
+async fn req_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nx-wheelhouse: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        addr.port(),
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+/// Seed a worker and an uncertain delivery on `shared` for `r3-5` tests.
+fn seed_worker_and_delivery(shared: &Shared) -> (String, String, String) {
+    let worker_id = crate::control::store::new_id();
+    let binding_id = crate::control::store::new_id();
+    let delivery_id = crate::control::store::new_id();
+    let now = crate::time::now_ms();
+    let core = shared.lock();
+    let c = core.store.conn();
+    let grant = json!({ "revision": 1, "roles": [], "max_slots": 0, "trust": "owner" }).to_string();
+    c.execute(
+        "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, created_at, updated_at) VALUES (?1, 'host', 'studio-b', 1, 'active', ?2, ?3, ?3)",
+        rusqlite::params![worker_id.hex(), grant, now],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, created_at, updated_at) VALUES (?1, ?2, 1, 'send', 'sha256:abc', 'uncertain', ?3, ?3)",
+        rusqlite::params![delivery_id.hex(), binding_id.hex(), now],
+    )
+    .unwrap();
+    (worker_id.hex(), binding_id.hex(), delivery_id.hex())
+}
+
+/// Review r3-5: Fleet v2 owner routes (`PUT`/`DELETE /api/v1/pools/{name}`,
+/// `POST /api/v1/workers/invites`, `POST /api/v1/workers/{w}/commands`, and
+/// `POST /api/v1/bindings/{b}/deliveries/{d}/resolve`) refuse agents with 403
+/// on socket and loopback, allow the owner (200/201), and leave
+/// `POST /api/v1/runs/{run}/commands` open.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
+    let agent_hub = Hub::new(std::process::id()).await;
+    let (wid, bid, did) = seed_worker_and_delivery(&agent_hub.shared);
+
+    let put_body = json!({ "command_id": crate::control::store::new_id().hex(), "description": "gpu pool" }).to_string();
+    let del_body = json!({ "command_id": crate::control::store::new_id().hex(), "expected_revision": 1 }).to_string();
+    let inv_body = json!({ "label": "worker-1", "kind": "host" }).to_string();
+    let wcmd_body = json!({ "command_id": crate::control::store::new_id().hex(), "action": "drain", "expected_enrollment": 1 }).to_string();
+    let res_body = "{}".to_string();
+
+    let routes = [
+        ("PUT", "/api/v1/pools/gpu".to_string(), put_body.clone()),
+        ("DELETE", "/api/v1/pools/gpu".to_string(), del_body.clone()),
+        ("POST", "/api/v1/workers/invites".to_string(), inv_body.clone()),
+        ("POST", format!("/api/v1/workers/{wid}/commands"), wcmd_body.clone()),
+        ("POST", format!("/api/v1/bindings/{bid}/deliveries/{did}/resolve"), res_body.clone()),
+    ];
+
+    // 1. Agent caller is refused 403 on both socket and loopback.
+    for (method, path, body) in &routes {
+        for (via, (st, resp)) in [("socket", req_sock(&agent_hub.sock, method, path, body).await), ("loopback", req_http(agent_hub.http_addr, method, path, body).await)] {
+            assert_eq!(st, 403, "{via} {method} {path} must refuse agent: {resp}");
+            assert!(resp.contains(AGENT_OWNER_GATE), "{via} {method} {path}: {resp}");
+        }
+    }
+
+    // 2. `POST /api/v1/runs/{run}/commands` stays open for agents (not middleware 403).
+    let run_id = crate::control::store::new_id().hex();
+    let run_cmd = json!({ "command_id": crate::control::store::new_id().hex(), "action": "cancel", "expected_revision": 1 }).to_string();
+    let (st, resp) = req_sock(&agent_hub.sock, "POST", &format!("/api/v1/runs/{run_id}/commands"), &run_cmd).await;
+    assert_ne!(st, 403, "runs commands must stay open for agents: {resp}");
+
+    // 3. Owner caller (plain shell process) gets 200/201 on every route.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (owid, obid, odid) = seed_worker_and_delivery(&owner_hub.shared);
+
+    let (st, resp) = req_sock(&owner_hub.sock, "PUT", "/api/v1/pools/gpu", &put_body).await;
+    assert_eq!(st, 200, "owner PUT pool must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "DELETE", "/api/v1/pools/gpu", &del_body).await;
+    assert_eq!(st, 200, "owner DELETE pool must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", "/api/v1/workers/invites", &inv_body).await;
+    assert_eq!(st, 201, "owner POST worker invite must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/workers/{owid}/commands"), &wcmd_body).await;
+    assert_eq!(st, 200, "owner POST worker command must succeed: {resp}");
+    let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/bindings/{obid}/deliveries/{odid}/resolve"), &res_body).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st, 200, "owner POST delivery resolve must succeed: {resp}");
 }

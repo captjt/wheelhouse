@@ -214,7 +214,6 @@ pub async fn serve(shared: Shared) -> Result<()> {
     let app = router(shared.clone());
     // Vectors and other words the memory search lacks (crate::memory_find).
     crate::memory_find::warm(shared.clone());
-    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
     // The worker's local endpoint is on the socket only (docs/fleet-v2.md
     // §8.1), and an agent's `/agent/v1/*` there goes through its worker,
     // which knows each caller's process (§9.6, §10.7).
@@ -232,14 +231,23 @@ pub async fn serve(shared: Shared) -> Result<()> {
         say!("Wheelhouse on http://{addr}");
         crate::peer::serve_http(tcp, app.clone()).await.context("http")
     };
+    let tailnet_shared = shared.clone();
     let on_tailnet = async {
         let Some(addr) = crate::tailnet::listen_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("tailnet listener on {addr} (wh web publishes it)");
-        axum::serve(tcp, tailnet_app).await.context("tailnet")
+        serve_tailnet(tcp, tailnet_shared).await.context("tailnet")
     };
     tokio::try_join!(on_unix, on_http, on_tailnet)?;
     Ok(())
+}
+
+/// Serve the tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`)
+/// through [`crate::peer::serve_http`] so loopback connections from local agent
+/// processes forging `tailscale-user-login` are refused (r2-P3).
+pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) -> std::io::Result<()> {
+    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared, owner_only));
+    crate::peer::serve_http(tcp, tailnet_app).await
 }
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as
@@ -737,15 +745,43 @@ struct Note {
     block: Option<String>,
 }
 
-async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Note>) -> ApiResult {
+/// Resolve who is calling a message, note, or compose route.
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its sender is strictly its classified pane (never `me` /
+/// `Who::Owner`). If that pane is not a live agent pane in the mirror, the
+/// request is refused with 403 `AGENT_NEEDS_PANE` (r3-4).
+fn resolved_caller(
+    core: &crate::hub::Core,
+    block: Option<&str>,
+    agent: Option<&crate::peer::AgentCaller>,
+) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
+    let Some(a) = agent else {
+        return Ok(crate::messages::caller(core, block));
+    };
+    let c = crate::messages::caller(core, Some(a.block.as_str()));
+    if matches!(c.who, Who::Agent { .. }) { Ok(c) } else { Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_NEEDS_PANE, "code": "forbidden" })))) }
+}
+
+async fn note(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Note>) -> ApiResult {
     let body = req.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
     }
-    let missing = shared.lock().store.state(&id).map_err(internal)?.is_none();
+    let agent = agent.as_deref();
+    let missing = {
+        let core = shared.lock();
+        if agent.is_some() {
+            resolved_caller(&core, req.block.as_deref(), agent)?;
+        }
+        core.store.state(&id).map_err(internal)?.is_none()
+    };
     // A docket only the Studio has (one it just made for this Mac, M2-B r1):
-    // the note goes there, as the owner's.
-    if missing && let Some(s) = crate::control::forward::studio(&shared) {
+    // the note goes there, as the owner's (never for an agent caller).
+    if missing
+        && agent.is_none()
+        && let Some(s) = crate::control::forward::studio(&shared)
+    {
         return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
     }
     let (home, by) = {
@@ -753,7 +789,8 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        (core.pen_away(&id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        (core.pen_away(&id), crate::fleet::api::by_of(&core, from.block.as_deref()))
     };
     // A peer's docket: the note goes to it, now, and its hub writes it, as
     // told by this one.
@@ -762,13 +799,8 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
     }
     let mut core = shared.lock();
-    let who = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
-        Some(p) => {
-            Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) }
-        }
-        None => Who::Owner,
-    };
-    let s = core.append(&id, "note", &who, Some(body.to_string()), Value::Null).map_err(internal)?;
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+    let s = core.append(&id, "note", &from.who, Some(body.to_string()), Value::Null).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "id": s.id })))
 }
 
@@ -1168,7 +1200,11 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 
 /// Type a message into the docket's agent and press Enter, if it's between
 /// turns (see `agents::can_send`).
-async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
+async fn send(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendReq>) -> ApiResult {
+    // r3-4: `/send` types into a pane as the owner; an agent uses `wh msg`.
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send as you; use wh msg to message another agent", "code": "forbidden" }))));
+    }
     // Another Mac's agent: typed in by its hub, if it takes that from this one.
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
         return relay(r);
@@ -1364,27 +1400,31 @@ fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// What you typed in a docket's composer (`crate::compose`): a note, an
 /// instruction to its agents, a question for them, a decision, or the
 /// prompt for another agent (the app opens Add an agent with it).
-async fn compose(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<ComposeReq>) -> ApiResult {
+async fn compose(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ComposeReq>) -> ApiResult {
     // Images alone are a note of them.
     let cmd = if req.text.trim().is_empty() && !req.images.is_empty() { crate::compose::Command::Note(String::new()) } else { crate::compose::parse(&req.text).map_err(bad)? };
+    // r3-1 & r3-4: agents cannot run owner-only compose commands (`/decide`, `@agent`, `/task`).
+    if agent.is_some() && matches!(cmd, crate::compose::Command::Decide { .. } | crate::compose::Command::Instruct { .. } | crate::compose::Command::Task { .. }) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.'), "code": "forbidden" }))));
+    }
     // Every image checked before anything is kept or sent.
     let checked = crate::images::check(&shared.lock(), &req.images).map_err(bad)?;
-    run_command_with(&shared, id, cmd, checked).await
+    run_command_with(&shared, id, cmd, checked, agent.as_deref()).await
 }
 
 /// Carry out a composer command on a docket: what you typed, or a call's
 /// proposal you applied (`crate::calls`).
 async fn run_command(shared: &Shared, id: String, cmd: crate::compose::Command) -> ApiResult {
-    run_command_with(shared, id, cmd, Vec::new()).await
+    run_command_with(shared, id, cmd, Vec::new(), None).await
 }
 
 /// Keep a command's images on the docket, as References, once the command
 /// went through: one that's refused keeps nothing on the record.
-fn keep_images(core: &mut crate::hub::Core, id: &str, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
+fn keep_images(core: &mut crate::hub::Core, id: &str, who: &Who, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
     if images.is_empty() {
         return Ok(());
     }
-    crate::images::keep(core, id, &Who::Owner, images).map_err(internal)
+    crate::images::keep(core, id, who, images).map_err(internal)
 }
 
 /// A prompt's images: kept like any others, unless you keep your prompts
@@ -1394,7 +1434,7 @@ fn keep_prompt_images(core: &mut crate::hub::Core, id: &str, images: &[crate::im
     if crate::team::member::prompts_private(core, id) {
         return Ok(());
     }
-    keep_images(core, id, images)
+    keep_images(core, id, &Who::Owner, images)
 }
 
 /// What's typed to an agent, with its images' paths.
@@ -1405,7 +1445,7 @@ fn with_images(shared: &Shared, id: &str, text: &str, images: &[crate::images::S
     crate::images::with_block(text, &crate::images::block(&shared.lock(), id, images))
 }
 
-async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>) -> ApiResult {
+async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     use crate::compose::Command;
     if shared.lock().store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
@@ -1418,8 +1458,9 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
             let body =
                 if text.trim().is_empty() { format!("Shared {}", if images.len() == 1 { "an image".to_string() } else { format!("{} images", images.len()) }) } else { text };
             let mut core = shared.lock();
-            let s = core.append_with(&id, "note", &Who::Owner, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
-            keep_images(&mut core, &id, &images)?;
+            let from = resolved_caller(&core, None, agent)?;
+            let s = core.append_with(&id, "note", &from.who, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "note", "seq": s.seq, "images": shown })))
         }
         Command::Task { prompt } => {
@@ -1486,11 +1527,11 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
         }
         Command::Ask { question, options } => {
             let mut core = shared.lock();
-            let me = crate::messages::caller(&core, None);
+            let from = resolved_caller(&core, None, agent)?;
             // A short question is its own subject line.
             let subject = (!question.contains('\n') && question.len() <= crate::compose::MAX_SUBJECT).then(|| question.clone());
-            let m = crate::messages::send_with(&mut core, &me, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
-            keep_images(&mut core, &id, &images)?;
+            let m = crate::messages::send_with(&mut core, &from, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "asked", "message": m.id, "options": m.options, "images": shown })))
         }
         Command::Decide { key, subject, choice, text } => {
@@ -1508,7 +1549,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     let me = crate::messages::caller(&core, None);
                     // Its images on the answer's entry: each hub writes them out as it delivers it.
                     let r = crate::messages::reply_with(&mut core, &me, m.id, &answer, None, crate::images::data_of(&images)).map_err(conflict)?;
-                    keep_images(&mut core, &id, &images)?;
+                    keep_images(&mut core, &id, &Who::Owner, &images)?;
                     // A question you put to several agents: the others hear the answer too.
                     let mut told = Vec::new();
                     if m.from_addr == crate::messages::ME
@@ -1539,7 +1580,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     data["images"] = json!(images);
                 }
                 let s = core.append_with(&id, "decision", &Who::Owner, Some(text), data, pinned).map_err(internal)?;
-                keep_images(&mut core, &id, &images)?;
+                keep_images(&mut core, &id, &Who::Owner, &images)?;
                 let line = match &subject {
                     Some(sub) => format!("Decided on {id}: {sub}: {choice}"),
                     None => format!("Decided on {id}: {choice}"),
@@ -2003,13 +2044,14 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 
-async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
+async fn messages_send(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
     let (peer, by, from) = {
         let core = shared.lock();
-        let by = crate::fleet::api::by_of(&core, req.block.as_deref());
-        let from = crate::messages::caller(&core, req.block.as_deref());
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
         let peer = match req.to.split_once('/') {
             // A local session of that name keeps its own panes' addresses.
             Some((node, rest))
@@ -2038,7 +2080,7 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::send(&mut core, &from, &req.to, req.subject, &req.body, req.options).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }
@@ -2065,15 +2107,15 @@ fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::
     }
 }
 
-async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(req): Json<ReplyMsg>) -> ApiResult {
+async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReplyMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // A reply to a message from another Mac goes back to it now, and is
     // written here only once it took it: asleep, nothing is written.
     let fleet = {
         let core = shared.lock();
-        let from = crate::messages::caller(&core, req.block.as_deref());
-        crate::messages::fleet_reply_to(&core, &from, n)
-            .map_err(bad)?
-            .map(|(node, entry, subject)| (node, entry, subject, from, crate::fleet::api::by_of(&core, req.block.as_deref())))
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
+        crate::messages::fleet_reply_to(&core, &from, n).map_err(bad)?.map(|(node, entry, subject)| (node, entry, subject, from, by))
     };
     if let Some((node, entry, subject, from, by)) = fleet {
         if req.choice.is_some() {
@@ -2110,7 +2152,7 @@ async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(r
         return Ok(Json(view));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }
@@ -2648,6 +2690,10 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
+    let v22 = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch);
+    if let Some(msg) = v22 {
+        return Err(fail(StatusCode::CONFLICT, msg));
+    }
     if (change.review_enabled == Some(true) || change.build_paused == Some(false))
         && let Some(msg) = crate::control::role::linked_refusal_for_patch(&shared.lock(), &patch)
     {
@@ -2681,6 +2727,7 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -2802,6 +2849,7 @@ async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -2854,9 +2902,20 @@ struct ReviewAct {
 }
 
 /// Who's asking to post: you, the PR's checker, or another agent.
-fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::rounds::Asker {
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its verified pane determines whether it is this PR's checker; any
+/// other agent is always `Asker::Agent` and can never impersonate `Asker::Owner`
+/// by omitting or changing `block`.
+fn asker(shared: &Shared, key: &str, block: Option<&str>, agent: Option<&crate::peer::AgentCaller>) -> crate::review::rounds::Asker {
     use crate::review::rounds::Asker;
-    let Some(b) = block else { return Asker::Owner };
+    let b = match agent {
+        Some(a) => a.block.as_str(),
+        None => match block {
+            Some(b) => b,
+            None => return Asker::Owner,
+        },
+    };
     let core = shared.lock();
     let e = crate::review::get(&core, key).ok().flatten();
     let pane = core.mirror.panes.get(b);
@@ -2866,18 +2925,18 @@ fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::roun
     if is_checker {
         return Asker::Checker;
     }
-    if core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
+    if agent.is_some() || core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
         return Asker::Agent(b.to_string());
     }
     Asker::Owner
 }
 
-async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
+async fn review_act(shared: Shared, req: ReviewAct, what: &str, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     let key = req.key.trim().to_string();
     if crate::review::pr::parse_key(&key).is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{key}: give the PR as owner/name#n")));
     }
-    let who = asker(&shared, &key, req.block.as_deref());
+    let who = asker(&shared, &key, req.block.as_deref(), agent);
     if what == "dismiss" && who != crate::review::rounds::Asker::Owner {
         return Err(fail(StatusCode::FORBIDDEN, "only you can dismiss a review"));
     }
@@ -2899,15 +2958,15 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
 }
 
 async fn review_native_preview(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "preview").await
+    review_act(shared, req, "preview", None).await
 }
 
-async fn review_native_post(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "post").await
+async fn review_native_post(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "post", agent.as_deref()).await
 }
 
 async fn review_native_dismiss(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "dismiss").await
+    review_act(shared, req, "dismiss", None).await
 }
 
 #[derive(Deserialize)]
@@ -3711,7 +3770,7 @@ mod tests {
         let lock = crate::review::lock(&shared, key);
         let held = lock.lock().await;
         let req = ReviewAct { key: key.into(), block: None, digest: None };
-        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss")).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss", None)).await.is_err());
         drop(held);
         let mut state = String::new();
         for _ in 0..100 {
@@ -5267,5 +5326,194 @@ mod tests {
         }
         let r = set_done().await;
         assert_eq!(r.status(), StatusCode::OK, "witnessed check must satisfy done");
+    }
+
+    /// Review r2-V22: changing `execution.control` (via `POST /api/settings` or
+    /// `POST /api/settings/history/restore`) is refused with 409 naming the
+    /// live v2 Review/Build rounds ("finish or cancel them first"), while v1
+    /// rounds, terminal v2 rounds, and unrelated setting patches still pass.
+    #[tokio::test]
+    async fn r2_v22_live_v2_rounds_refuse_execution_control_change() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r2-v22-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            // Live v2 Review round -> must block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 42, 'D-42', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#42", json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            // Live v2 Build round -> must block.
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-40", json!({ "engine": "v2", "state": "building" }).to_string()],
+            )
+            .unwrap();
+            // Live v1 Review round (`engine: "v1"`) and terminal v2 rounds -> must NOT block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 11, 'D-11', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#11", json!({ "engine": "v1", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 12, 'D-12', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#12", json!({ "engine": "v2", "state": "merged" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-13", json!({ "engine": "v2", "state": "discarded" }).to_string()],
+            )
+            .unwrap();
+        }
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. Changing execution.control while live v2 rounds exist -> 409 naming both rounds.
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "V22 must refuse execution.control change: {err}");
+        let msg = err["error"].as_str().unwrap_or("");
+        assert!(msg.contains("acme/api#42") && msg.contains("D-40") && msg.contains("finish or cancel them first"), "V22 error must name live rounds: {msg}");
+        assert!(!msg.contains("acme/api#11") && !msg.contains("acme/api#12") && !msg.contains("D-13"), "must not name v1 or terminal rounds: {msg}");
+
+        // 2. Unrelated setting patch (even under `execution`, without changing `execution.control`) still passes (200).
+        let (st, ok) = post("/api/settings", json!({ "execution": { "publisher": "hold" } })).await;
+        assert_eq!(st, StatusCode::OK, "unrelated patch must pass: {ok}");
+
+        // 3. Restoring a history entry that changes execution.control is also refused 409.
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "V22 must refuse history restore changing execution.control: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("finish or cancel them first"), "{err}");
+
+        // 4. Once both live v2 rounds finish, changing execution.control succeeds (200).
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            c.execute("UPDATE review_prs SET body = ?1 WHERE key = 'acme/api#42'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+            c.execute("UPDATE build_tasks SET body = ?1 WHERE docket = 'D-40'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+        }
+        let (st, ok) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::OK, "changing execution.control must succeed once v2 rounds finish: {ok}");
+    }
+
+    /// Review r3-3 (probe G3-7): a live v2 round started between the early
+    /// check in `settings_change` / `settings_history_restore` and the locked
+    /// write in `apply_change_with_hooks` / `restore_history_with_hub` must
+    /// still be refused (409) with `settings.json` unchanged.
+    #[tokio::test]
+    async fn r3_3_v22_round_started_between_check_and_write_is_refused() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r3-3-v22-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}\n").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        shared.lock().store.meta_set("r3_3.race", "1").unwrap();
+        // Simulated race: on the early check this probe sees nothing and inserts
+        // a live v2 round so the second check under `settings_lock` must catch it.
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#77', 'acme/api', 77, 'D-77', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. `POST /api/settings` race (probe G3-7).
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_race");
+        assert_eq!(st, StatusCode::CONFLICT, "V22 race on /api/settings must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("acme/api#77"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged");
+
+        // 2. `POST /api/settings/history/restore` race.
+        {
+            let mut core = shared.lock();
+            core.store.conn().execute("DELETE FROM review_prs WHERE key = 'acme/api#77'", []).unwrap();
+            core.store.meta_set("r3_3.restore_race", "1").unwrap();
+        }
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_restore_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.restore_race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.restore_race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-88', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "running" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_restore_race");
+        assert_eq!(st, StatusCode::CONFLICT, "V22 race on history restore must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("D-88"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged after refused restore");
     }
 }
