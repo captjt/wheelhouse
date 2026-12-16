@@ -156,14 +156,17 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 }
 
 /// Whether a request acts on an outward effect, a workspace lineage, or Review's
-/// owner post/retry routes: `POST` to `/api/v1/effects/{effect}/commands`,
-/// `/api/v1/lineages/{lineage}/commands`, `/api/review/post`, or `/api/review/retry`.
+/// retry route: `POST` to `/api/v1/effects/{effect}/commands`,
+/// `/api/v1/lineages/{lineage}/commands`, or `/api/review/retry`.
+///
+/// `/api/review/post` is handled in `review_native_post` via caller classification
+/// and `asker`, so a PR's checker can still post when posting is `auto`.
 pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"] | ["", "api", "review", "post" | "retry"])
+    matches!(parts.as_slice(), ["", "api", "v1", "effects", _, "commands"] | ["", "api", "v1", "lineages", _, "commands"] | ["", "api", "review", "retry"])
 }
 
 /// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
@@ -206,7 +209,7 @@ pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "dockets", _, "compose"])
+    matches!(parts.as_slice(), ["", "api", "dockets", _, "compose"] | ["", "api", "review", "post"])
 }
 
 /// Whether a request must not come from an agent.

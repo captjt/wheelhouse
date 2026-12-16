@@ -2872,9 +2872,20 @@ struct ReviewAct {
 }
 
 /// Who's asking to post: you, the PR's checker, or another agent.
-fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::rounds::Asker {
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its verified pane determines whether it is this PR's checker; any
+/// other agent is always `Asker::Agent` and can never impersonate `Asker::Owner`
+/// by omitting or changing `block`.
+fn asker(shared: &Shared, key: &str, block: Option<&str>, agent: Option<&crate::peer::AgentCaller>) -> crate::review::rounds::Asker {
     use crate::review::rounds::Asker;
-    let Some(b) = block else { return Asker::Owner };
+    let b = match agent {
+        Some(a) => a.block.as_str(),
+        None => match block {
+            Some(b) => b,
+            None => return Asker::Owner,
+        },
+    };
     let core = shared.lock();
     let e = crate::review::get(&core, key).ok().flatten();
     let pane = core.mirror.panes.get(b);
@@ -2884,18 +2895,18 @@ fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::roun
     if is_checker {
         return Asker::Checker;
     }
-    if core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
+    if agent.is_some() || core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
         return Asker::Agent(b.to_string());
     }
     Asker::Owner
 }
 
-async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
+async fn review_act(shared: Shared, req: ReviewAct, what: &str, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     let key = req.key.trim().to_string();
     if crate::review::pr::parse_key(&key).is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{key}: give the PR as owner/name#n")));
     }
-    let who = asker(&shared, &key, req.block.as_deref());
+    let who = asker(&shared, &key, req.block.as_deref(), agent);
     if what == "dismiss" && who != crate::review::rounds::Asker::Owner {
         return Err(fail(StatusCode::FORBIDDEN, "only you can dismiss a review"));
     }
@@ -2917,15 +2928,15 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
 }
 
 async fn review_native_preview(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "preview").await
+    review_act(shared, req, "preview", None).await
 }
 
-async fn review_native_post(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "post").await
+async fn review_native_post(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "post", agent.as_deref()).await
 }
 
 async fn review_native_dismiss(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "dismiss").await
+    review_act(shared, req, "dismiss", None).await
 }
 
 #[derive(Deserialize)]
@@ -3729,7 +3740,7 @@ mod tests {
         let lock = crate::review::lock(&shared, key);
         let held = lock.lock().await;
         let req = ReviewAct { key: key.into(), block: None, digest: None };
-        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss")).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss", None)).await.is_err());
         drop(held);
         let mut state = String::new();
         for _ in 0..100 {

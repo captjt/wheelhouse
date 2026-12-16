@@ -646,14 +646,14 @@ async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to
     assert_eq!(ans.from_addr, "me");
 }
 
-/// Review r2 (Review's owner routes): `POST /api/review/post` and
-/// `POST /api/review/retry` are matched by `Guarded::OwnerGate`, while `GET`
-/// and other Review routes are not.
+/// Review r2 / r3-2 (Review's owner routes): `POST /api/review/retry` is matched
+/// by `Guarded::OwnerGate`, while `POST /api/review/post` goes through caller
+/// classification and `asker` so a PR's checker can still post under `auto`.
 #[test]
 fn r2_review_owner_routes_are_guarded_by_owner_gate() {
     for (m, p, want) in [
-        (Method::POST, "/api/review/post", Some(Guarded::OwnerGate)),
-        (Method::POST, "/api/review/post/", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/review/post", None),
+        (Method::POST, "/api/review/post/", None),
         (Method::POST, "/api/review/retry", Some(Guarded::OwnerGate)),
         (Method::POST, "/api/review/retry/", Some(Guarded::OwnerGate)),
         (Method::GET, "/api/review/post", None),
@@ -662,6 +662,8 @@ fn r2_review_owner_routes_are_guarded_by_owner_gate() {
     ] {
         assert_eq!(guarded(&m, p), want, "{m} {p}");
     }
+    assert!(needs_caller_classification(&Method::POST, "/api/review/post"));
+    assert!(needs_caller_classification(&Method::POST, "/api/review/post/"));
 }
 
 /// Review r3-1 (probes G3-1 & G3-2 + proposals): an agent-descended caller
@@ -721,4 +723,99 @@ async fn r3_1_agent_cannot_decide_through_compose_or_proposals() {
     let _ = other.wait();
     assert_eq!(st, 200, "owner compose /decide must succeed: {resp}");
     assert_eq!(crate::messages::answer_to(&plain_hub.shared.lock(), pask).and_then(|m| m.choice), Some("Open PR".into()));
+}
+
+/// Review r3-2 (probe G3-3): under `post = "auto"`, the PR's checker agent can
+/// post via `POST /api/review/post` (200), while a non-checker agent (even if it
+/// omits `block`) is refused, and `POST /api/review/retry` stays gated by
+/// `OwnerGate`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_2_review_post_allows_checker_under_auto_and_refuses_other_agents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let hub = Hub::new(std::process::id()).await;
+    let wt = hub._dir.0.join("wt");
+    let round_dir = wt.join(".tmp/rounds/1");
+    std::fs::create_dir_all(&round_dir).unwrap();
+    let draft = json!({
+        "event": "APPROVE",
+        "verdict": "Looks good.",
+        "findings": [],
+        "merge_risk": {
+            "alignment": { "verdict": "good", "gaps": [] },
+            "impact": { "verdict": "small", "gaps": [] },
+            "verification": { "verdict": "good", "gaps": [] },
+            "rollback_cost": { "verdict": "low", "gaps": [] },
+            "error_detection": { "verdict": "good", "gaps": [] }
+        }
+    });
+    std::fs::write(round_dir.join("review.verified.json"), serde_json::to_string_pretty(&draft).unwrap()).unwrap();
+
+    let gh = hub._dir.0.join("gh");
+    let stub = r#"#!/bin/sh
+case "$*" in
+  'api user --jq .login') echo "dana" ;;
+  'api --paginate'*) ;;
+  'pr view'*) echo '{"headRefOid":"532aff7","state":"OPEN"}' ;;
+  'pr diff'*) ;;
+  'api -X POST repos/acme/api/pulls/1/reviews --input -')
+    cat >/dev/null
+    echo '{"id":42,"state":"APPROVED","html_url":"https://github.com/acme/api/pull/1#pullrequestreview-42"}'
+    ;;
+  *) exit 1 ;;
+esac
+"#;
+    std::fs::write(&gh, stub).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _gh_guard = crate::settings::EnvGuard::set(&[("WH_GH", Some(gh.as_path()))]);
+
+    let key = "acme/api#1";
+    {
+        let cfg = crate::review::config::from_value(crate::review::config::path(), json!({ "repos": { "acme/api": { "checkout": wt, "post": "auto" } } })).unwrap();
+        let rm = std::fs::metadata(crate::review::config::path()).and_then(|m| m.modified()).ok();
+        let sm = crate::settings::mtime();
+        let mut core = hub.shared.lock();
+        core.review.config = Some((std::sync::Arc::new(cfg), rm, sm));
+        let mut pr = crate::review::pr::Pr {
+            repo: "acme/api".into(),
+            pr: 1,
+            state: "reviewing".into(),
+            phase: Some("checking".into()),
+            round: 1,
+            round_head: Some("532aff7".into()),
+            head: Some("532aff7".into()),
+            worktree: Some(wt.display().to_string()),
+            checker_block: Some("block:other".into()),
+            ..Default::default()
+        };
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+
+    // Preview first so a digest is recorded for the post.
+    let (st, resp) = post(&hub.sock, "/api/review/preview", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "preview failed: {resp}");
+
+    // 1. A non-checker agent (with its block or omitting block) is refused.
+    for body in [json!({ "key": key, "block": "block:91" }).to_string(), json!({ "key": key }).to_string()] {
+        let (st, resp) = post(&hub.sock, "/api/review/post", &body).await;
+        assert_ne!(st, 200, "non-checker agent must not post ({body}): {resp}");
+        assert!(resp.contains("only api#1's checker, or you, can post its review"), "unexpected refusal for {body} ({st}): {resp}");
+    }
+
+    // 2. Make block:91 the PR's checker: posting under `auto` succeeds (200).
+    {
+        let mut core = hub.shared.lock();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.checker_block = Some("block:91".into());
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+    let (st, resp) = post(&hub.sock, "/api/review/post", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 200, "checker must post under auto: {resp}");
+    assert!(resp.contains("\"review_id\":42"), "{resp}");
+
+    // 3. `POST /api/review/retry` stays gated by `OwnerGate`.
+    let (st, resp) = post(&hub.sock, "/api/review/retry", &json!({ "key": key, "block": "block:91" }).to_string()).await;
+    assert_eq!(st, 403, "retry must stay gated: {resp}");
+    assert!(resp.contains(AGENT_OWNER_GATE.trim_end_matches('.')), "{resp}");
 }
