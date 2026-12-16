@@ -4667,3 +4667,236 @@ async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row()
     assert_eq!(fresh_row.state, EffectState::Authorized, "N1: row created after exec.authority_at must stay Authorized (not restored)");
     assert_ne!(fresh_row.reason, Some(ReasonCode::Restored));
 }
+
+// ---- Regression test (r1-N1): failed Publisher::boot retries with backoff instead of
+// dying forever, surfaces an attention item while it cannot boot, and holds N1 across
+// runtime execution.control changes.
+#[tokio::test]
+async fn r1_n1_failed_boot_retries_instead_of_dying() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r1-n1-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let settings_file = dir.0.join("settings.json");
+    std::fs::write(&settings_file, "{}").unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_STATE", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path())), ("WH_LOOP_STEP_MS", Some(Path::new("50")))]);
+
+    let shared = Shared::new(crate::hub::test_core());
+    // Cause initial Publisher::boot to fail with a corrupt exec.control_id.
+    let saved_cid: String = {
+        let core = shared.lock();
+        let cid = core.store.meta_get(cs::META_CONTROL).unwrap().unwrap_or_else(|| cs::new_id().hex());
+        core.store.conn().execute("INSERT INTO meta (k, v) VALUES (?1, 'bad') ON CONFLICT (k) DO UPDATE SET v = 'bad'", [cs::META_CONTROL]).unwrap();
+        cid
+    };
+
+    let handle = tokio::spawn(run(shared.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!handle.is_finished(), "publisher::run must retry failed boot with backoff instead of dying");
+
+    // Restore exec.control_id and verify the retrying loop boots and commits generation 1.
+    {
+        let mut core = shared.lock();
+        core.store.meta_set(cs::META_CONTROL, &saved_cid).unwrap();
+        core.store.meta_set(cs::META_AUTHORITY, "1").unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pub_gen = shared.lock().store.meta_get(META_PUBLISHER_GEN).unwrap();
+        if pub_gen.as_deref() == Some("1") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "publisher::run never retried and booted after failure");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    handle.abort();
+}
+
+// ---- Regression test (r1-N1): boot failure raises AlertKind::BootFailed (surfaced in
+// attention and doctor) and clears on retry success; runtime execution.control changes
+// hold N1 so controllers cannot propose until Publisher::boot finishes.
+#[tokio::test]
+async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r1-n1-rt-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let settings_file = dir.0.join("settings.json");
+    std::fs::write(&settings_file, "{}").unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_STATE", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+    // Part 1: boot fails twice -> raises BootFailed attention & doctor check -> succeeds on 3rd try and clears.
+    let shared1 = Shared::new(crate::hub::test_core());
+    let cid1 = {
+        let mut core = shared1.lock();
+        let id = ControlId(cs::new_id());
+        core.store.meta_set(cs::META_CONTROL, &id.hex()).unwrap();
+        core.store.meta_set(cs::META_AUTHORITY, "1").unwrap();
+        id
+    };
+    let tries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let tries_c = tries.clone();
+    let gate_c = gate.clone();
+    let s1 = shared1.clone();
+    let dir1 = dir.0.clone();
+    let h1 = tokio::spawn(run_with(shared1.clone(), Duration::from_millis(20), Duration::from_millis(15), Duration::from_millis(30), move || {
+        let tries = tries_c.clone();
+        let gate = gate_c.clone();
+        let s = s1.clone();
+        let d = dir1.clone();
+        async move {
+            let n = tries.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                anyhow::bail!("transient boot failure #{n}");
+            }
+            gate.notified().await;
+            Publisher::boot_with(s, Arc::new(GhCredential::new()), Some(d), Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await
+        }
+    }));
+
+    // Wait until at least 2 boot failures have occurred and assert BootFailed alert is active.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tries.load(Ordering::SeqCst) < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "publisher did not retry boot");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(attention_for(cid1).iter().any(|a| a.kind == AlertKind::BootFailed), "expected BootFailed alert while failing: {:?}", attention_for(cid1));
+    let attn = {
+        let c = shared1.lock();
+        let states = c.store.states().unwrap();
+        crate::evidence::attention(&c, &states)
+    };
+    assert!(attn.iter().any(|i| i["kind"] == "effect" && i["alert"] == "boot_failed"), "expected boot_failed in attention: {attn:?}");
+    let doc = crate::control::health::all(&shared1).unwrap();
+    assert!(doc.iter().any(|ch| ch.check == "effects" && ch.text.contains("failed to boot")), "expected boot failure in doctor: {doc:?}");
+
+    // Release 3rd attempt -> boot succeeds and BootFailed alert clears.
+    gate.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !is_booted(cid1) {
+        assert!(tokio::time::Instant::now() < deadline, "publisher never completed 3rd boot");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!attention_for(cid1).iter().any(|a| a.kind == AlertKind::BootFailed), "BootFailed alert must clear on boot");
+    h1.abort();
+
+    // Part 2: runtime execution.control change (linked -> control plane) holds N1 until Publisher::boot completes.
+    std::fs::write(&settings_file, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+    let shared2 = Shared::new(crate::hub::test_core());
+    let (cid2, docket) = {
+        let mut core = shared2.lock();
+        let id = ControlId(cs::new_id());
+        core.store.meta_set(cs::META_CONTROL, &id.hex()).unwrap();
+        core.store.meta_set(cs::META_AUTHORITY, "1").unwrap();
+        let d = core.open(&Who::Owner, "Runtime switch", json!({})).unwrap();
+        (id, d)
+    };
+    require_boot(&shared2);
+    // While linked (`execution.control` set), wait_for_boot_if_control returns immediately (in-flight work keeps going).
+    tokio::time::timeout(Duration::from_millis(200), wait_for_boot_if_control(&shared2)).await.expect("linked hub must not block controllers");
+
+    let boot_started = Arc::new(tokio::sync::Notify::new());
+    let allow_boot = Arc::new(tokio::sync::Notify::new());
+    let bs = boot_started.clone();
+    let ab = allow_boot.clone();
+    let s2 = shared2.clone();
+    let dir2 = dir.0.clone();
+    let h2 = tokio::spawn(run_with(shared2.clone(), Duration::from_millis(20), Duration::from_millis(15), Duration::from_millis(30), move || {
+        let bs = bs.clone();
+        let ab = ab.clone();
+        let s = s2.clone();
+        let d = dir2.clone();
+        async move {
+            bs.notify_one();
+            ab.notified().await;
+            Publisher::boot_with(s, Arc::new(GhCredential::new()), Some(d), Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await
+        }
+    }));
+
+    // Runtime switch: unset execution.control so this hub becomes its own control plane.
+    std::fs::write(&settings_file, "{}").unwrap();
+    effects::wake_publisher();
+    tokio::time::timeout(Duration::from_secs(2), boot_started.notified()).await.expect("publisher must start booting on runtime switch");
+
+    // Before Publisher::boot finishes, proposing an effect MUST be refused (N1) and may_intake MUST be false.
+    let op = format!("build:{docket}:rt:v1");
+    let prop = Proposal {
+        op_key: op.clone(),
+        controller: "build",
+        docket: docket.clone(),
+        run: None,
+        repo: "acme/api".into(),
+        target: "acme/api#1".into(),
+        payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("Hi\n\n{}", effect_marker(&op)) },
+        parent: None,
+    };
+    let res = shared2.lock().commit(&[Who::Hub], |tx, s| propose_at(tx, s, &prop, "2026-12-16T12:00:00.000Z"));
+    assert!(res.is_err(), "controllers must not propose before publisher finishes booting after runtime control switch");
+    assert!(!is_booted(cid2));
+
+    // Allow Publisher::boot to finish -> authority committed, propose succeeds, and row is not restored.
+    allow_boot.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), wait_for_boot_if_control(&shared2)).await.expect("wait_for_boot_if_control must wake once booted");
+    assert!(is_booted(cid2));
+    let eid = shared2.lock().commit(&[Who::Hub], |tx, s| propose_at(tx, s, &prop, "2026-12-16T12:00:01.000Z")).unwrap().0;
+    let row = effects::get(shared2.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row.state, EffectState::Proposed);
+    assert_eq!(shared2.lock().store.meta_get(META_PUBLISHER_RESTORED_AT).unwrap(), None);
+    h2.abort();
+}
+
+// ---- Regression test (r1-N6): update_next_at_fenced raises `revision` (and emits a
+// change-feed row) when it writes `detail`, while leaving `revision` unchanged when
+// `detail` is None.
+#[tokio::test]
+async fn r1_n6_update_next_at_raises_revision_when_writing_detail() {
+    let w = TestWorld::new("r1-n6", "2026-12-16T12:00:00.000Z");
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let op = "build:D-40:n6:v1";
+    let eid = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Hi\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    let row0 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    let stamp0 = RowStamp::of(&row0);
+    assert_eq!(row0.revision, 2);
+
+    // Updating only next_at (detail = None) leaves revision untouched.
+    assert!(p.update_next_at_fenced(&stamp0, "2026-12-16T12:01:00.000Z", None, "2026-12-16T12:00:01.000Z").unwrap());
+    let row1 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row1.revision, 2, "detail = None must not churn revision");
+
+    let seq_before: i64 = w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0)).unwrap();
+
+    // Writing detail MUST raise revision by 1 and trigger an exec_changes row for the effect.
+    assert!(p.update_next_at_fenced(&RowStamp::of(&row1), "2026-12-16T12:02:00.000Z", Some("gh is set to route requests through a socket"), "2026-12-16T12:00:02.000Z").unwrap());
+    let row2 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row2.revision, 3, "writing detail must raise revision");
+    assert_eq!(row2.detail.as_deref(), Some("gh is set to route requests through a socket"));
+    let seq_after: i64 =
+        w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes WHERE subject = ?1", [format!("effect:{}", eid.hex())], |r| r.get(0)).unwrap();
+    assert!(seq_after > seq_before, "raising revision on detail write must emit a change-feed row");
+}

@@ -755,6 +755,9 @@ pub fn propose(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal) -> Result<Effe
 
 /// E1 at an explicit timestamp `at` (for deterministic tests and `FakeClock`).
 pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -> Result<EffectId> {
+    if super::publisher::boot_pending(tx.conn()) {
+        return Err(refused(ErrorCode::Unavailable, "Publisher has not finished booting yet; try again shortly."));
+    }
     // 1. Validate op_key ends in :v<n>, repo is strictly owner/name, branches pass
     //    git check-ref-format, and payloads carry their required markers (r1-S6).
     let Some((base, ver)) = parse_op_key(&p.op_key) else {
@@ -1288,22 +1291,29 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
     }
 }
 
-/// Refuse any effect command arriving from a managed pane (`block`) or carrying
-/// a run token (M4r1 notes, §25.4 E2, §28.4).
-fn caller_is_pane_or_token(headers: &HeaderMap, block: Option<&str>) -> bool {
-    if block.is_some_and(|b| !b.trim().is_empty()) {
-        return true;
-    }
-    if headers.get("x-wh-block").and_then(|v| v.to_str().ok()).is_some_and(|b| !b.trim().is_empty()) {
-        return true;
-    }
+/// Refuse an effect or lineage command carrying a run token or arriving from
+/// an agent pane (resolved server-side via `agents.by_block`, worker-held
+/// blocks, or `mirror.panes` `is_agent()`, matching `server::asker`).
+/// The owner's plain shell in a Rex or Herdr pane passes.
+pub(crate) fn caller_is_agent_or_token(shared: &Shared, headers: &HeaderMap, block: Option<&str>) -> bool {
     if headers.get("x-wh-run-token").and_then(|v| v.to_str().ok()).is_some_and(|t| !t.trim().is_empty()) {
         return true;
     }
-    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|a| a.trim_start().starts_with("Bearer ") || a.trim_start().starts_with("bearer ")) {
+    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|a| {
+        let s = a.trim_start();
+        s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ")
+    }) {
         return true;
     }
-    false
+    let body_block = block.map(str::trim).filter(|b| !b.is_empty());
+    let hdr_block = headers.get("x-wh-block").and_then(|v| v.to_str().ok()).map(str::trim).filter(|b| !b.is_empty());
+    if body_block.is_none() && hdr_block.is_none() {
+        return false;
+    }
+    let core = shared.lock();
+    let held = core.runs.worker.as_ref().map(|w| w.partition.blocks()).unwrap_or_default();
+    let is_agent_block = |b: &str| core.agents.by_block.contains_key(b) || held.contains(b) || core.mirror.panes.get(b).is_some_and(|p| p.is_agent());
+    body_block.is_some_and(is_agent_block) || hdr_block.is_some_and(is_agent_block)
 }
 
 async fn list_route(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Response {
@@ -1429,12 +1439,15 @@ async fn command_route(State(shared): State<Shared>, Path(raw_id): Path<String>,
         Ok(id) => id,
         Err(_) => return error_resp(api_error(ErrorCode::Malformed, format!("{raw_id:?} isn't an effect ID."))),
     };
+    if caller_is_agent_or_token(&shared, &headers, None) {
+        return error_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
+    }
     let req: EffectCommand = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_resp(api_error(ErrorCode::Malformed, format!("That isn't an effect command: {e}."))),
     };
-    if caller_is_pane_or_token(&headers, req.block.as_deref()) {
-        return error_resp(api_error(ErrorCode::Forbidden, "Effects can only be acted on by you, never from a managed pane or run token."));
+    if caller_is_agent_or_token(&shared, &headers, req.block.as_deref()) {
+        return error_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let sh = shared.clone();
     let outcome = tokio::task::spawn_blocking(move || apply_owner_command(&sh, id, &req)).await;
@@ -1908,6 +1921,7 @@ mod tests {
         let shared = Shared::new(test_core());
         let id = {
             let mut core = shared.lock();
+            core.agents.by_block.insert("b1".into(), crate::agents::Tracked::on_for_test("D-50", "claude"));
             core.commit(&[Who::Hub], |tx, s| propose_at(tx, s, &push_proposal("build:D-50:open:push:wh/D-50:4a5b:v1", "D-50"), AT)).unwrap().0
         };
         record_lookup(id, AT.into(), "absent", None);
@@ -2213,5 +2227,141 @@ mod tests {
         let new_row = get(shared.lock().store.conn(), new_id).unwrap().unwrap();
         assert_eq!(new_row.op_key, "owner:D-61:note:v2");
         assert_eq!(new_row.state, Proposed);
+    }
+
+    /// Review r1-S2: the owner's plain shell in a Rex pane can authorize an
+    /// effect and act on a lineage, while an agent pane (in `agents.by_block`
+    /// or `mirror.panes` with `is_agent()`) or a run token is refused with 403.
+    #[tokio::test]
+    async fn r1_s2_plain_shell_pane_can_authorize_and_agent_pane_cannot() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let shared = Shared::new(crate::hub::test_core());
+        let (eff1, eff2, docket) = {
+            let mut core = shared.lock();
+            let d = core.open(&Who::Owner, "Plain pane test", json!({})).unwrap();
+            // Register a plain shell pane (not an agent) and two agent panes:
+            // one via `mirror.panes` (`is_agent()`) and one via `agents.by_block`.
+            let mut shell = crate::mirror::Pane::new("session:wh", "block:shell");
+            shell.process = Some("zsh".into());
+            core.mirror.panes.insert("block:shell".into(), shell);
+
+            let mut agent_mirror = crate::mirror::Pane::new("session:wh", "block:agent-mirror");
+            agent_mirror.records.insert(String::new(), crate::mirror::Record { app: Some("claude-code".into()), ..Default::default() });
+            core.mirror.panes.insert("block:agent-mirror".into(), agent_mirror);
+
+            core.agents.by_block.insert("block:agent-tracked".into(), crate::agents::Tracked::on_for_test(&d, "claude"));
+
+            let op1 = format!("owner:{d}:plain1:v1");
+            let op2 = format!("owner:{d}:plain2:v1");
+            let (e1, e2) = core
+                .commit(&[Who::Hub, Who::Owner], |tx, s| {
+                    let a = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op1.clone(),
+                            controller: hooks::OWNER_CONTROLLER,
+                            docket: d.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#1".into(),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("Hi\n\n{}", effect_marker(&op1)) },
+                            parent: None,
+                        },
+                        AT,
+                    )?;
+                    let b = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op2.clone(),
+                            controller: hooks::OWNER_CONTROLLER,
+                            docket: d.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#2".into(),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: 2, body: format!("Hi\n\n{}", effect_marker(&op2)) },
+                            parent: None,
+                        },
+                        AT,
+                    )?;
+                    Ok((a, b))
+                })
+                .unwrap()
+                .0;
+            (e1, e2, d)
+        };
+
+        let app = crate::server::router(shared.clone());
+
+        let send = |uri: String, block: Option<&str>, run_tok: Option<&str>, body: Value| {
+            let app = app.clone();
+            let block = block.map(str::to_string);
+            let run_tok = run_tok.map(str::to_string);
+            async move {
+                let mut req = Request::builder().method("POST").uri(uri).header("host", "localhost").header("x-wheelhouse", "cli").header("content-type", "application/json");
+                if let Some(ref b) = block {
+                    req = req.header("x-wh-block", b);
+                }
+                if let Some(ref t) = run_tok {
+                    req = req.header("x-wh-run-token", t);
+                }
+                let res = app.oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let st = res.status().as_u16();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // 1. Agent panes (mirror is_agent() and agents.by_block) and run tokens are refused (403).
+        for (why, block, tok) in
+            [("mirror agent pane", Some("block:agent-mirror"), None), ("tracked agent pane", Some("block:agent-tracked"), None), ("run token", None, Some("whrun1_tok"))]
+        {
+            let mut body = json!({ "command_id": CommandId(cs::new_id()).hex(), "action": "authorize", "expected_revision": 1 });
+            if let Some(b) = block {
+                body["block"] = json!(b);
+            }
+            let (st, resp) = send(format!("/api/v1/effects/{}/commands", eff1.hex()), block, tok, body).await;
+            assert_eq!(st, 403, "{why} on effect must be refused: {resp}");
+
+            let mut lbody = json!({ "command_id": CommandId(cs::new_id()).hex(), "action": "preview_move" });
+            if let Some(b) = block {
+                lbody["block"] = json!(b);
+            }
+            let (st, resp) = send(format!("/api/v1/lineages/build:{docket}/commands"), block, tok, lbody).await;
+            assert_eq!(st, 403, "{why} on lineage must be refused: {resp}");
+        }
+
+        // 2. Owner's plain shell in a Rex pane (both zsh pane in mirror and plain untracked shell) succeeds!
+        let (st, resp) = send(
+            format!("/api/v1/effects/{}/commands", eff1.hex()),
+            Some("block:shell"),
+            None,
+            json!({ "command_id": CommandId(cs::new_id()).hex(), "action": "authorize", "expected_revision": 1, "block": "block:shell" }),
+        )
+        .await;
+        assert_eq!(st, 200, "owner plain zsh pane must authorize: {resp}");
+
+        let (st, resp) = send(
+            format!("/api/v1/effects/{}/commands", eff2.hex()),
+            Some("owner-shell"),
+            None,
+            json!({ "command_id": CommandId(cs::new_id()).hex(), "action": "authorize", "expected_revision": 1, "block": "owner-shell" }),
+        )
+        .await;
+        assert_eq!(st, 200, "owner plain untracked Rex pane must authorize: {resp}");
+
+        // Lineage route also passes a plain shell pane (404 for absent lineage, never 403).
+        let (st, resp) = send(
+            format!("/api/v1/lineages/build:{docket}/commands"),
+            Some("block:shell"),
+            None,
+            json!({ "command_id": CommandId(cs::new_id()).hex(), "action": "preview_move", "block": "block:shell" }),
+        )
+        .await;
+        assert_eq!(st, 404, "owner plain zsh pane must pass lineage gate: {resp}");
     }
 }

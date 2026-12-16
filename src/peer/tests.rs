@@ -28,6 +28,10 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/settings/history/restore", Some(Guarded::Settings)),
         (Method::POST, "/api/build/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
+        (Method::POST, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", Some(Guarded::OwnerGate)),
+        (Method::POST, "/api/v1/lineages/build:D-40/commands", Some(Guarded::OwnerGate)),
+        (Method::GET, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", None),
+        (Method::GET, "/api/v1/lineages/build:D-40/commands", None),
         (Method::GET, "/api/settings", None),
         (Method::GET, "/api/settings/schema", None),
         (Method::POST, "/api/settings/lua", None),
@@ -388,4 +392,77 @@ fn agent_pids_are_this_macs_agent_panes() {
     assert_eq!(pids.keys().copied().collect::<Vec<_>>(), [4100, 4101]);
     assert_eq!(pids[&4100].name, None);
     assert_eq!(pids[&4101].name.as_deref(), Some("wh"));
+}
+
+/// Review r1-S1: an agent-descended caller is refused on both effect and
+/// lineage command routes (including `preview_move`), over both the Unix
+/// socket and loopback HTTP, while the owner's plain shell passes; the lineage
+/// route also refuses block and run-token callers directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_s1_agent_cannot_act_on_effects_or_lineages_on_socket_or_loopback() {
+    use tower::ServiceExt;
+
+    let want_msg = "An agent can't act on GitHub effects or workspaces; you do.";
+    let eff_path = "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands";
+    let lin_path = "/api/v1/lineages/build:D-40/commands";
+    let eff_auth = json!({ "command_id": "a1000000000000000000000000000001", "action": "authorize", "expected_revision": 1 }).to_string();
+    let eff_deny = json!({ "command_id": "a1000000000000000000000000000002", "action": "deny", "expected_revision": 1 }).to_string();
+    let lin_preview = json!({ "command_id": "a1000000000000000000000000000003", "action": "preview_move" }).to_string();
+    let lin_move = json!({ "command_id": "a1000000000000000000000000000004", "action": "move", "expected_revision": 1, "reason": "x" }).to_string();
+    let lin_restore = json!({ "command_id": "a1000000000000000000000000000005", "action": "restore_from_branch", "expected_revision": 1, "reason": "x" }).to_string();
+
+    // 1. Agent-descended caller: refused 403 on Unix socket and loopback HTTP.
+    let agent_hub = Hub::new(std::process::id()).await;
+    for (path, body) in [(eff_path, &eff_auth), (eff_path, &eff_deny), (lin_path, &lin_preview), (lin_path, &lin_move), (lin_path, &lin_restore)] {
+        let (st, resp) = post(&agent_hub.sock, path, body).await;
+        assert_eq!(st, 403, "socket agent must be refused on {path}: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "socket refusal shape on {path}: {resp}");
+
+        let (st, resp) = post_http(agent_hub.http_addr, path, body).await;
+        assert_eq!(st, 403, "loopback agent must be refused on {path}: {resp}");
+        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "loopback refusal shape on {path}: {resp}");
+    }
+
+    // 2. Owner's plain shell: passes the peer guard on Unix socket and loopback HTTP.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let plain_hub = Hub::new(other.id()).await;
+    for (path, body) in [(eff_path, &eff_auth), (lin_path, &lin_preview), (lin_path, &lin_move)] {
+        let (st, resp) = post(&plain_hub.sock, path, body).await;
+        assert_ne!(st, 403, "socket plain shell must pass on {path}: {resp}");
+        assert!(!resp.contains(want_msg), "socket plain shell refusal text: {resp}");
+
+        let (st, resp) = post_http(plain_hub.http_addr, path, body).await;
+        assert_ne!(st, 403, "loopback plain shell must pass on {path}: {resp}");
+        assert!(!resp.contains(want_msg), "loopback plain shell refusal text: {resp}");
+    }
+    let _ = other.kill();
+    let _ = other.wait();
+
+    // 3. Lineage route directly refuses an agent pane block or run token (including preview_move).
+    let app = crate::server::router(agent_hub.shared.clone());
+    for (label, hdr_name, hdr_val, body) in [
+        ("block header on preview_move", "x-wh-block", "block:91", lin_preview.clone()),
+        ("bearer token on restore_from_branch", "authorization", "Bearer whrun1_test", lin_restore.clone()),
+        ("run-token header on move", "x-wh-run-token", "whrun1_test", lin_move.clone()),
+        (
+            "body block on move",
+            "x-wheelhouse",
+            "cli",
+            json!({ "command_id": "a1000000000000000000000000000006", "action": "move", "expected_revision": 1, "reason": "x", "block": "block:91" }).to_string(),
+        ),
+    ] {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(lin_path)
+            .header("host", "localhost")
+            .header("x-wheelhouse", "cli")
+            .header("content-type", "application/json")
+            .header(hdr_name, hdr_val)
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let st = res.status().as_u16();
+        let b = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(st, 403, "{label}: {}", String::from_utf8_lossy(&b));
+    }
 }

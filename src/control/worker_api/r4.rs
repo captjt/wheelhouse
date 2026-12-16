@@ -102,3 +102,42 @@ async fn r4_a_restart_ends_every_session() {
     let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w2.header, 0, vec![], 0))).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// A worker sends its inventory only when it changes (§10.4 step 4), so a
+/// healthy worker whose panes sit quiet sends none for minutes. Its live
+/// attempts stay current through quiet exchanges well past `stale_after`
+/// from its last inventory: they aged to "unknown (unreconciled)" 30 s
+/// after the last change, while the worker itself showed current (the
+/// lead's preview, 2026-12-16).
+#[tokio::test]
+async fn a_quiet_worker_keeps_its_attempts_current_past_stale_after() {
+    let shared = hub();
+    let clock = Arc::new(crate::clock::FakeClock::at(&crate::time::now_ms()));
+    shared.lock().workers = Links::with_clock(clock.clone());
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let me = pinned(&shared, c.worker);
+    let w = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
+    let age = |obs_at: &str| {
+        shared
+            .lock()
+            .store
+            .conn()
+            .execute("UPDATE exec_attempts SET phase = 'running', obs_quality = 'current', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, obs_at])
+            .unwrap();
+    };
+    let observation = || {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let (run, a) = (cs::run(c, me.run).unwrap().unwrap(), cs::attempt(c, me).unwrap().unwrap());
+        cs::attempt_state(c, &run, &a).unwrap().observation
+    };
+    let stale = u64::from(Tuning::default().stale_after_ms);
+    for _ in 0..4 {
+        clock.advance(stale / 3);
+        age("2026-01-01T00:00:00.000Z");
+        let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(clock.mono_ms() > stale, "past stale_after since its last inventory");
+    assert!(matches!(observation(), crate::execution::state::Observation::Current { .. }), "{:?}", observation());
+}

@@ -57,6 +57,7 @@ pub fn of(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value> {
             out.push(json!({ "how": how, "what": what, "seq": seq, "at": e.at }));
         }
     }
+    out.extend(crate::control::checks::evidence_reports(st, entries));
     out
 }
 
@@ -150,6 +151,10 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     // worker silent a day, a duplicate Rex, a rotation stuck, a stream
     // stopped at a conflict.
     out.extend(crate::control::health::attention(core).into_iter().map(|v| (1, v)));
+    // M4-G (§25.6, §25.9, §26.5): publisher alerts, stuck/unknown/waiting
+    // effects, and parked or stuck lineages.
+    out.extend(effect_attention(core, states));
+    out.extend(lineage_attention(core, states));
     for (key, a) in &core.review.attention {
         let d = crate::review::docket_of(core, key);
         out.push((0, json!({ "docket": d, "title": key, "kind": "review", "text": format!("Review of {key}: {}", a.text), "at": null })));
@@ -358,6 +363,329 @@ fn quarantined_workers(core: &Core) -> Vec<Value> {
             Vec::new()
         }
     }
+}
+
+/// Milliseconds from `at` to `now` (both RFC 3339).
+fn age_ms(at: &str, now: &str) -> Option<i64> {
+    Some(((crate::time::parse(now)? - crate::time::parse(at)?).whole_milliseconds()) as i64)
+}
+
+/// Short duration in plain English: `45 s`, `12 min`, `3 h`, `2 days`.
+fn span_ms(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s if s < 120 => format!("{s} s"),
+        s if s < 2 * 3600 => format!("{} min", s / 60),
+        s if s < 2 * 86_400 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+fn effect_noun(kind: crate::execution::effect::EffectKind, target: &str) -> String {
+    use crate::execution::effect::EffectKind;
+    match kind {
+        EffectKind::PrCreate => "PR".into(),
+        EffectKind::Push => format!("push ({target})"),
+        EffectKind::ReviewPost => format!("review ({target})"),
+        EffectKind::CommentReply => format!("comment reply ({target})"),
+        EffectKind::IssueComment => format!("comment ({target})"),
+        EffectKind::ReviewersRequest => format!("reviewer request ({target})"),
+    }
+}
+
+fn split_op_key_version(op_key: &str) -> Option<(&str, u32)> {
+    let (base, tail) = op_key.rsplit_once(":v")?;
+    let ver: u32 = tail.parse().ok()?;
+    Some((base, ver))
+}
+
+const EFFECT_VERSION_SQL: &str = "SELECT op_key FROM exec_effects WHERE op_key >= ?1 AND op_key < ?2";
+
+fn max_versions_for_bases<'a>(c: &rusqlite::Connection, bases: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, u32> {
+    let mut max_ver = std::collections::HashMap::new();
+    let Ok(mut st) = c.prepare(EFFECT_VERSION_SQL) else {
+        return max_ver;
+    };
+    for base in bases {
+        let lo = format!("{base}:v");
+        let hi = format!("{base}:w");
+        if let Ok(iter) = st.query_map([&lo, &hi], |r| r.get::<_, String>(0)) {
+            for key in iter.flatten() {
+                if let Some((kbase, v)) = split_op_key_version(&key)
+                    && kbase == base
+                {
+                    let entry = max_ver.entry(base.to_string()).or_insert(0);
+                    if v > *entry {
+                        *entry = v;
+                    }
+                }
+            }
+        }
+    }
+    max_ver
+}
+
+/// M4-G (§25.6, §25.9, M4r1-S12): publisher-level alerts (sign-in expired,
+/// rate-limited, gh socket refusal, persistent local failure), stuck `sending`
+/// rows past the 60 s deadline, `unknown` effects older than 10 min (or at
+/// `MAX_SENDS` with absence proved), `proposed` root effects waiting on the
+/// owner, and `failed`/`invalidated` effects waiting for retry.
+fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<(u8, Value)> {
+    use crate::control::publisher::AlertKind;
+    use crate::execution::effect::{EffectKind, EffectState, MAX_SENDS};
+
+    let mut out = Vec::new();
+    let c = core.store.conn();
+    let now = core.clock.wall();
+
+    if let Ok(cid) = crate::control::store::control_id(c) {
+        for alert in crate::control::publisher::attention_for(cid) {
+            let (rank, alert_key, actions) = match alert.kind {
+                AlertKind::AuthExpired => (0u8, "auth_expired", vec!["gh auth login".to_string()]),
+                AlertKind::RateLimit => (1u8, "rate_limit", vec!["wh effect ls".to_string()]),
+                AlertKind::GhSocket => {
+                    let dir = crate::paths::tilde(&crate::control::publisher::push::gh_config_dir(&crate::paths::state_dir()).to_string_lossy());
+                    (0u8, "gh_socket", vec!["wh up".to_string(), format!("inspect {dir}")])
+                }
+                AlertKind::LocalFailure => (0u8, "local_failure", vec!["wh logs".to_string()]),
+                AlertKind::BootFailed => (0u8, "boot_failed", vec!["wh logs".to_string(), "wh up".to_string()]),
+            };
+            out.push((
+                rank,
+                json!({
+                    "docket": null,
+                    "title": "Publisher",
+                    "kind": "effect",
+                    "alert": alert_key,
+                    "text": alert.text,
+                    "at": alert.since,
+                    "actions": actions,
+                }),
+            ));
+        }
+    }
+
+    type Row = (String, String, String, String, String, String, u32, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String);
+    let rows: Vec<Row> = match c.prepare(
+        "SELECT effect_id, op_key, kind, docket, target, state, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at
+         FROM exec_effects
+         WHERE state IN ('proposed', 'sending', 'unknown', 'failed', 'invalidated')
+         ORDER BY created_at, effect_id",
+    ) {
+        Ok(mut st) => st
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))
+            })
+            .ok()
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            say!("effects: attention items can't be read: {e:#}");
+            return out;
+        }
+    };
+
+    if rows.is_empty() {
+        return out;
+    }
+
+    // Track highest version only for bases of failed/invalidated rows (bounded
+    // index range lookup, no full-table scan under lock; r1-N2).
+    let version_bases: std::collections::HashSet<&str> =
+        rows.iter().filter(|r| matches!(r.5.as_str(), "failed" | "invalidated")).filter_map(|r| split_op_key_version(&r.1).map(|(base, _)| base)).collect();
+    let max_ver = if version_bases.is_empty() { std::collections::HashMap::new() } else { max_versions_for_bases(c, version_bases) };
+
+    let proposed_ids: std::collections::HashSet<&str> = rows.iter().filter(|r| r.5 == "proposed").map(|r| r.0.as_str()).collect();
+
+    for (id, op_key, kind_s, docket, target, state_s, sends, reason, detail, parent, sent_at, absence_proved_at, updated_at) in &rows {
+        let Ok(kind) = crate::control::store::parse::<EffectKind>(kind_s) else { continue };
+        let Ok(state) = crate::control::store::parse::<EffectState>(state_s) else { continue };
+        let st_opt = states.iter().find(|s| s.id == *docket);
+        let docket_closed = st_opt.is_some_and(|s| !s.is_open());
+        let title = st_opt.map(|s| s.title.as_str()).unwrap_or(docket.as_str());
+        let short = &id[..id.len().min(8)];
+        let permitted = crate::control::views::effect_permitted(state, *sends, absence_proved_at.as_deref());
+        let superseded = split_op_key_version(op_key).is_some_and(|(base, ver)| max_ver.get(base).copied().unwrap_or(ver) > ver);
+
+        match state {
+            EffectState::Sending => {
+                let since = sent_at.as_deref().unwrap_or(updated_at.as_str());
+                let Some(age) = age_ms(since, &now).filter(|a| *a >= 2 * 60 * 1000) else { continue };
+                let text = format!("{docket}'s {} has been sending for {} (past the 60 s deadline): inspect it or restart the hub.", effect_noun(kind, target), span_ms(age));
+                out.push((
+                    0,
+                    json!({
+                        "docket": docket, "title": title, "kind": "effect", "effect": id, "state": state_s,
+                        "op_key": op_key, "effect_kind": kind_s, "target": target, "permitted": permitted,
+                        "text": text, "at": since, "actions": [format!("wh effect show {short}")],
+                    }),
+                ));
+            }
+            EffectState::Unknown => {
+                let since = sent_at.as_deref().unwrap_or(updated_at.as_str());
+                let at_cap_absent = *sends >= MAX_SENDS && absence_proved_at.is_some();
+                let over_10m = age_ms(since, &now).is_some_and(|a| a >= 10 * 60 * 1000);
+                if !at_cap_absent && !over_10m {
+                    continue;
+                }
+                let text = if at_cap_absent {
+                    format!("{docket}'s {} wasn't found on GitHub after {sends} tries. Retry or resolve it.", effect_noun(kind, target))
+                } else {
+                    match kind {
+                        EffectKind::PrCreate => format!("{docket}'s PR may have opened: GitHub didn't answer. Look, then resolve it."),
+                        EffectKind::Push => format!("{docket}'s push ({target}) may have landed: GitHub didn't answer. Look, then resolve it."),
+                        EffectKind::ReviewPost => format!("{docket}'s review ({target}) may have posted: GitHub didn't answer. Look, then resolve it."),
+                        EffectKind::CommentReply => format!("{docket}'s comment reply ({target}) may have posted: GitHub didn't answer. Look, then resolve it."),
+                        EffectKind::IssueComment => format!("{docket}'s comment ({target}) may have posted: GitHub didn't answer. Look, then resolve it."),
+                        EffectKind::ReviewersRequest => format!("{docket}'s reviewer request ({target}) may have gone through: GitHub didn't answer. Look, then resolve it."),
+                    }
+                };
+                let mut actions =
+                    vec![format!("wh effect show {short}"), format!("wh effect lookup {short}"), format!("wh effect resolve {short} --as confirmed|failed --reason TEXT")];
+                if at_cap_absent {
+                    actions.push(format!("wh effect retry {short}"));
+                }
+                out.push((
+                    0,
+                    json!({
+                        "docket": docket, "title": title, "kind": "effect", "effect": id, "state": state_s,
+                        "op_key": op_key, "effect_kind": kind_s, "target": target, "permitted": permitted,
+                        "text": text, "at": since, "actions": actions,
+                    }),
+                ));
+            }
+            EffectState::Proposed => {
+                if docket_closed {
+                    continue;
+                }
+                if parent.as_deref().is_some_and(|p| proposed_ids.contains(p)) {
+                    continue;
+                }
+                let text = format!("{docket}'s {} is waiting for approval.", effect_noun(kind, target));
+                out.push((
+                    1,
+                    json!({
+                        "docket": docket, "title": title, "kind": "effect", "effect": id, "state": state_s,
+                        "op_key": op_key, "effect_kind": kind_s, "target": target, "permitted": permitted,
+                        "text": text, "at": updated_at,
+                        "actions": [format!("wh effect show {short}"), format!("wh effect authorize {short}"), format!("wh effect deny {short}")],
+                    }),
+                ));
+            }
+            EffectState::Failed => {
+                if docket_closed || superseded || reason.as_deref() == Some("retried") {
+                    continue;
+                }
+                let suffix = detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!(": {d}"))
+                    .or_else(|| reason.as_deref().map(|r| format!(": {}", r.replace('_', " "))))
+                    .unwrap_or_default();
+                let text = format!("{docket}'s {} failed{suffix}.", effect_noun(kind, target));
+                out.push((
+                    1,
+                    json!({
+                        "docket": docket, "title": title, "kind": "effect", "effect": id, "state": state_s,
+                        "op_key": op_key, "effect_kind": kind_s, "target": target, "permitted": permitted,
+                        "text": text, "at": updated_at,
+                        "actions": [format!("wh effect show {short}"), format!("wh effect retry {short}")],
+                    }),
+                ));
+            }
+            EffectState::Invalidated => {
+                if docket_closed || superseded || matches!(reason.as_deref(), Some("newer_version" | "draft_changed" | "docket_closed" | "head_moved" | "parent_failed")) {
+                    continue;
+                }
+                let text = if reason.as_deref() == Some("branch_moved") {
+                    format!("{docket}'s {} was invalidated: branch moved on GitHub. Look, then retry.", effect_noun(kind, target))
+                } else {
+                    let why = detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(|d| format!(": {d}"))
+                        .or_else(|| reason.as_deref().map(|r| format!(": {}", r.replace('_', " "))))
+                        .unwrap_or_default();
+                    format!("{docket}'s {} was invalidated{why}.", effect_noun(kind, target))
+                };
+                out.push((
+                    1,
+                    json!({
+                        "docket": docket, "title": title, "kind": "effect", "effect": id, "state": state_s,
+                        "op_key": op_key, "effect_kind": kind_s, "target": target, "permitted": permitted,
+                        "text": text, "at": updated_at,
+                        "actions": [format!("wh effect show {short}"), format!("wh effect retry {short}")],
+                    }),
+                ));
+            }
+            EffectState::Authorized | EffectState::Confirmed | EffectState::Denied => {}
+        }
+    }
+
+    out
+}
+
+/// M4-G (§23.5, §26.5): parked lineages and moving lineages stuck over 10 min
+/// without restoring on a worker.
+fn lineage_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<(u8, Value)> {
+    let mut out = Vec::new();
+    let c = core.store.conn();
+    let now = core.clock.wall();
+    type Row = (String, String, Option<String>, Option<String>, String, Option<String>, String);
+    let rows: Vec<Row> = match c.prepare(
+        "SELECT l.lineage, l.docket, l.worker_id, w.label, l.state, l.reason, l.updated_at
+         FROM exec_lineages l LEFT JOIN exec_workers w ON w.worker_id = l.worker_id
+         WHERE l.state IN ('parked', 'moving')
+         ORDER BY l.updated_at, l.lineage",
+    ) {
+        Ok(mut st) => st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .ok()
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            say!("lineages: attention items can't be read: {e:#}");
+            return out;
+        }
+    };
+    for (lineage, docket, worker_id, label, state, reason, updated_at) in rows {
+        let title = states.iter().find(|s| s.id == docket).map(|s| s.title.as_str()).unwrap_or(docket.as_str());
+        if state == "parked" {
+            let why = reason.as_deref().map(|r| r.replace('_', " ")).unwrap_or_else(|| "checkpoint incomplete".into());
+            let text = if worker_id.is_some() {
+                let home = label.as_deref().filter(|l| !l.is_empty()).unwrap_or("its home worker");
+                format!("{lineage} is parked ({why}): wait for {home} to return, or move it with --accept-loss.")
+            } else {
+                format!("{lineage} is parked ({why}): move it from the last verified checkpoint, or restore from its branch.")
+            };
+            out.push((
+                1,
+                json!({
+                    "docket": docket, "title": title, "kind": "lineage", "lineage": lineage, "state": "parked",
+                    "reason": reason, "text": text, "at": updated_at,
+                    "actions": [
+                        format!("wh lineage show {lineage}"),
+                        format!("wh lineage move {lineage} --preview"),
+                        format!("wh lineage restore {lineage} --from-branch --reason TEXT"),
+                    ],
+                }),
+            ));
+        } else if state == "moving"
+            && let Some(age) = age_ms(&updated_at, &now).filter(|a| *a >= 10 * 60 * 1000)
+        {
+            let text = format!("{lineage} has been moving for {} without restoring on a worker.", span_ms(age));
+            out.push((
+                1,
+                json!({
+                    "docket": docket, "title": title, "kind": "lineage", "lineage": lineage, "state": "moving",
+                    "reason": reason, "text": text, "at": updated_at,
+                    "actions": [format!("wh lineage show {lineage}")],
+                }),
+            ));
+        }
+    }
+    out
 }
 
 /// Whether a stalled attempt stalled in Stopping (V11b): its A33 entry
@@ -576,5 +904,382 @@ mod tests {
         let whats: Vec<&str> = ev.iter().filter_map(|x| x["what"].as_str()).collect();
         assert_eq!(whats, vec!["ENG-7 is Done in Linear", "Its PR #45 merged"]);
         assert_eq!(ev[0]["how"], "checkable");
+    }
+
+    /// §26.7 (M4-G, M4-F line 1): `evidence::of` includes reported check
+    /// `said` lines with the three repeat states and never promotes them to
+    /// `witnessed` or `checkable`.
+    #[test]
+    fn reported_checks_appear_as_said_with_repeat_state() {
+        let head = "4a5b6c7890123456789012345678901234567890";
+        let report = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "test",
+                "head": head,
+                "ok": true,
+                "dirty": false,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+        let mut st = DocketState::default();
+        // Not repeated yet.
+        let ev = of(&st, &[(10, report.clone())]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7, not repeated here yet")));
+
+        // Repeated here and failed.
+        st.checks.insert("test".into(), CheckBrief { ok: false, head: head.into(), at: "t2".into(), required: true });
+        let ev = of(&st, &[(10, report.clone())]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7, failed here")));
+
+        // Repeated here and passed: witnessed line plus the said report line.
+        st.checks.insert("test".into(), CheckBrief { ok: true, head: head.into(), at: "t3".into(), required: true });
+        let ev = of(&st, &[(10, report)]);
+        assert_eq!(ev.len(), 2);
+        assert_eq!((ev[0]["how"].as_str(), ev[0]["what"].as_str()), (Some("witnessed"), Some("`test` passed at 4a5b6c7")));
+        assert_eq!((ev[1]["how"].as_str(), ev[1]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7")));
+    }
+
+    /// §25.6, §25.9, §23.5 (M4-G): every effect and lineage attention item —
+    /// unknown > 10 min, unknown at MAX_SENDS absent, stuck sending, proposed
+    /// chain root (no child duplicate), failed (cleared once v2 exists),
+    /// invalidated (branch_moved shown; newer_version/parent_failed skipped),
+    /// parked lineages (both step-2 and failed-restore), and moving > 10 min.
+    #[test]
+    fn effect_and_lineage_attention_items_cover_every_stuck_state() {
+        let mut core = crate::hub::test_core();
+        let now = "2026-12-13T12:00:00.000Z";
+        core.clock = std::sync::Arc::new(crate::clock::FakeClock::at(now));
+        let d40 = core.open(&crate::hub::Who::Owner, "Add retries", json!({})).unwrap();
+        let d41 = core.open(&crate::hub::Who::Owner, "Fix timeout", json!({})).unwrap();
+        let c = core.store.conn();
+        let payload = "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986";
+
+        // 1. Unknown PR > 10 min (sent_at 15m ago, updated_at 1m ago after failed lookup).
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+             VALUES ('10000000000000000000000000000001', 'build:D-1:open:pr:wh/D-1:v1', 'build', 'pr_create', ?1, 'acme/api', 'acme/api (wh/D-1)', ?2, 'unknown', 1, 3, '2026-12-13T11:44:00.000Z', '2026-12-13T11:59:00.000Z', '2026-12-13T11:45:00.000Z')",
+            rusqlite::params![d40, payload],
+        )
+        .unwrap();
+        // 2. Unknown 3 min ago (not MAX_SENDS): must NOT appear yet.
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+             VALUES ('10000000000000000000000000000002', 'build:D-2:open:pr:wh/D-2:v1', 'build', 'pr_create', ?1, 'acme/api', 'acme/api (wh/D-2)', ?2, 'unknown', 1, 2, '2026-12-13T11:57:00.000Z', '2026-12-13T11:57:00.000Z', '2026-12-13T11:57:00.000Z')",
+            rusqlite::params![d41, payload],
+        )
+        .unwrap();
+        // 3. Unknown at MAX_SENDS with absence proved: appears immediately with retry.
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, absence_proved_at, revision, created_at, updated_at, sent_at)
+             VALUES ('10000000000000000000000000000003', 'review:acme/api#61:r1:post:111:v1', 'review', 'review_post', ?1, 'acme/api', 'acme/api#61', ?2, 'unknown', 3, '2026-12-13T11:59:00.000Z', 4, '2026-12-13T11:55:00.000Z', '2026-12-13T11:59:00.000Z', '2026-12-13T11:58:00.000Z')",
+            rusqlite::params![d40, payload],
+        )
+        .unwrap();
+        // 4. Stuck Sending row (3 min ago, past 60 s deadline).
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, revision, created_at, updated_at, sent_at)
+             VALUES ('10000000000000000000000000000004', 'build:D-1:open:push:wh/D-1:v1', 'build', 'push', ?1, 'acme/api', 'acme/api refs/heads/wh/D-1', ?2, 'sending', 1, 2, '2026-12-13T11:57:00.000Z', '2026-12-13T11:57:00.000Z', '2026-12-13T11:57:00.000Z')",
+            rusqlite::params![d40, payload],
+        )
+        .unwrap();
+        // 5. Proposed parent + Proposed child: only parent appears.
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, revision, created_at, updated_at)
+             VALUES ('10000000000000000000000000000005', 'review:acme/api#62:r1:post:222:v1', 'review', 'review_post', ?1, 'acme/api', 'acme/api#62', ?2, 'proposed', 1, ?3, ?3)",
+            rusqlite::params![d40, payload, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, parent, revision, created_at, updated_at)
+             VALUES ('10000000000000000000000000000006', 'review:acme/api#62:r1:reply:1:v1', 'review', 'comment_reply', ?1, 'acme/api', 'acme/api#62', ?2, 'proposed', '10000000000000000000000000000005', 1, ?3, ?3)",
+            rusqlite::params![d40, payload, now],
+        )
+        .unwrap();
+        // 6. Failed effect (waiting on retry) + Failed effect already superseded by v2 (skipped).
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, reason, detail, revision, created_at, updated_at)
+             VALUES ('10000000000000000000000000000007', 'build:D-1:addr:comment:1:v1', 'build', 'issue_comment', ?1, 'acme/api', 'acme/api#88', ?2, 'failed', 'provider_refused', 'HTTP 422', 2, ?3, ?3)",
+            rusqlite::params![d40, payload, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, reason, revision, created_at, updated_at)
+             VALUES ('10000000000000000000000000000008', 'build:D-1:addr:rev:1:v1', 'build', 'reviewers_request', ?1, 'acme/api', 'acme/api#88', ?2, 'failed', 'provider_refused', 2, ?3, ?3)",
+            rusqlite::params![d40, payload, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, receipt, revision, created_at, updated_at)
+             VALUES ('10000000000000000000000000000009', 'build:D-1:addr:rev:1:v2', 'build', 'reviewers_request', ?1, 'acme/api', 'acme/api#88', ?2, 'confirmed', '{\"kind\":\"requested\",\"reviewers\":[\"dana\"]}', 2, ?3, ?3)",
+            rusqlite::params![d40, payload, now],
+        )
+        .unwrap();
+        // 7. Invalidated branch_moved (shown) vs newer_version (skipped).
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, reason, revision, created_at, updated_at)
+             VALUES ('1000000000000000000000000000000a', 'build:D-2:open:push:wh/D-2:v1', 'build', 'push', ?1, 'acme/api', 'acme/api refs/heads/wh/D-2', ?2, 'invalidated', 'branch_moved', 2, ?3, ?3)",
+            rusqlite::params![d41, payload, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, reason, revision, created_at, updated_at)
+             VALUES ('1000000000000000000000000000000b', 'build:D-2:other:v1', 'build', 'push', ?1, 'acme/api', 'acme/api refs/heads/wh/D-2', ?2, 'invalidated', 'newer_version', 2, ?3, ?3)",
+            rusqlite::params![d41, payload, now],
+        )
+        .unwrap();
+
+        // 8. Lineages: failed-restore parked, step-2 parked (with home), stuck moving (15m), fresh moving (2m).
+        c.execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+             VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'host', 'mbp', 'ed25519:aa', 1, 'active', '{}', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, reason, revision, created_at, updated_at)
+             VALUES ('build:D-1', 'acme/api', ?1, NULL, 2, 'parked', 'checkpoint_mismatch', 3, '2026-12-13T11:00:00.000Z', '2026-12-13T11:50:00.000Z')",
+            [&d40],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, reason, revision, created_at, updated_at)
+             VALUES ('build:D-1b', 'acme/api', ?1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'parked', 'checkpoint_incomplete', 2, '2026-12-13T11:00:00.000Z', '2026-12-13T11:52:00.000Z')",
+            [&d40],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at)
+             VALUES ('build:D-2', 'acme/api', ?1, 2, 'moving', 2, '2026-12-13T11:00:00.000Z', '2026-12-13T11:45:00.000Z')",
+            [&d41],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at)
+             VALUES ('build:D-2b', 'acme/api', ?1, 2, 'moving', 2, '2026-12-13T11:00:00.000Z', '2026-12-13T11:58:00.000Z')",
+            [&d41],
+        )
+        .unwrap();
+
+        let states = core.store.states().unwrap();
+        let items = attention(&core, &states);
+
+        let fx: Vec<&Value> = items.iter().filter(|i| i["kind"] == "effect").collect();
+        let fx_ids: Vec<&str> = fx.iter().filter_map(|i| i["effect"].as_str()).collect();
+        assert_eq!(
+            fx_ids,
+            [
+                "10000000000000000000000000000001",
+                "10000000000000000000000000000003",
+                "10000000000000000000000000000004",
+                "10000000000000000000000000000005",
+                "10000000000000000000000000000007",
+                "1000000000000000000000000000000a",
+            ],
+            "got: {fx:?}"
+        );
+        // Exact §25.6 wording on Unknown PR > 10 min.
+        assert_eq!(fx[0]["text"], format!("{d40}'s PR may have opened: GitHub didn't answer. Look, then resolve it."));
+        assert_eq!(fx[0]["actions"], json!(["wh effect show 10000000", "wh effect lookup 10000000", "wh effect resolve 10000000 --as confirmed|failed --reason TEXT"]));
+        // Unknown at MAX_SENDS + absence_proved includes retry action.
+        assert!(fx[1]["actions"].as_array().unwrap().iter().any(|a| a == "wh effect retry 10000000"), "{:?}", fx[1]);
+        // Stuck sending row.
+        assert!(fx[2]["text"].as_str().unwrap().contains("sending for 3 min"));
+        // Proposed root has authorize/deny.
+        assert!(fx[3]["actions"].as_array().unwrap().iter().any(|a| a == "wh effect authorize 10000000"));
+        // Failed has retry.
+        assert!(fx[4]["text"].as_str().unwrap().contains("HTTP 422"));
+        assert!(fx[4]["actions"].as_array().unwrap().iter().any(|a| a == "wh effect retry 10000000"));
+        // Invalidated branch_moved has retry.
+        assert!(fx[5]["text"].as_str().unwrap().contains("branch moved on GitHub"));
+
+        let lin: Vec<&Value> = items.iter().filter(|i| i["kind"] == "lineage").collect();
+        let lin_names: Vec<&str> = lin.iter().filter_map(|i| i["lineage"].as_str()).collect();
+        assert_eq!(lin_names, ["build:D-2", "build:D-1", "build:D-1b"], "moving >10m + two parked lineages only: {lin:?}");
+        assert!(lin[0]["text"].as_str().unwrap().contains("moving for 15 min"));
+        assert!(lin[1]["text"].as_str().unwrap().contains("restore from its branch"));
+        assert!(lin[2]["text"].as_str().unwrap().contains("wait for mbp to return"));
+    }
+
+    /// §25.6 (M4-G): publisher-level alerts (auth expired, rate-limited, and
+    /// V21 `gh` socket refusal) raised by `Publisher::tick` surface in both
+    /// `evidence::attention` and `control::health::all`.
+    #[tokio::test]
+    async fn publisher_alerts_surface_in_attention_and_doctor() {
+        use crate::control::effects::{Proposal, authorize, propose};
+        use crate::control::hooks::BoxFuture;
+        use crate::control::publisher::{Credential, HttpResponse, ProviderError, Publisher, push};
+        use crate::execution::effect::{Basis, BasisKind, Payload, effect_marker};
+        use crate::execution::ids::GitOid;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct AlertCred {
+            /// 0 = 401 auth expired, 1 = 429 rate limit, 2 = gh socket refusal.
+            mode: AtomicU8,
+        }
+
+        impl Credential for AlertCred {
+            fn api<'a>(&'a self, method: &'a str, path: &'a str, _body: Option<String>) -> BoxFuture<'a, std::result::Result<HttpResponse, ProviderError>> {
+                Box::pin(async move {
+                    if method == "GET" {
+                        let body = if path.contains("/comments") { "[]" } else { r#"{"state":"open"}"# };
+                        return Ok(HttpResponse { status: 200, headers: Default::default(), body: body.into() });
+                    }
+                    match self.mode.load(Ordering::SeqCst) {
+                        0 => Err(ProviderError::Http(HttpResponse { status: 401, headers: Default::default(), body: "Bad credentials".into() })),
+                        _ => Err(ProviderError::Http(HttpResponse {
+                            status: 429,
+                            headers: [("retry-after".into(), "60".into())].into_iter().collect(),
+                            body: "API rate limit exceeded".into(),
+                        })),
+                    }
+                })
+            }
+            fn login<'a>(&'a self) -> BoxFuture<'a, std::result::Result<String, ProviderError>> {
+                Box::pin(async { Ok("dana".into()) })
+            }
+            fn ls_remote<'a>(&'a self, _dir: &'a Path, _repo: &'a str, _branch: &'a str) -> BoxFuture<'a, std::result::Result<Option<GitOid>, ProviderError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn git_push<'a>(
+                &'a self,
+                _dir: &'a Path,
+                _repo: &'a str,
+                _branch: &'a str,
+                _local: &'a str,
+                _lease: Option<GitOid>,
+            ) -> BoxFuture<'a, std::result::Result<(), push::PushError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
+                Box::pin(async move { if self.mode.load(Ordering::SeqCst) == 2 { Err("gh is set to route requests through a socket".into()) } else { Ok(()) } })
+            }
+        }
+
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4g-alerts-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut core = crate::hub::test_core();
+        let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-13T12:00:00.000Z"));
+        core.clock = clock.clone();
+        let cid = crate::control::store::new_id().hex();
+        core.store.meta_set(crate::control::store::META_CONTROL, &cid).unwrap();
+        core.store.meta_set(crate::control::store::META_AUTHORITY, "1").unwrap();
+        let docket = core.open(&crate::hub::Who::Owner, "Publish alerts", json!({})).unwrap();
+        let shared = crate::hub::Shared::new(core);
+        let cred = std::sync::Arc::new(AlertCred { mode: AtomicU8::new(0) });
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Boot the publisher BEFORE proposing (M4-B note N1).
+        let pub_inst = Publisher::boot_with(shared.clone(), cred.clone(), Some(dir.0.clone()), Some(on), None).await.unwrap();
+
+        let op_key = format!("owner:{docket}:comment:v1");
+        let eid = {
+            let prop = Proposal {
+                op_key: op_key.clone(),
+                controller: crate::control::hooks::OWNER_CONTROLLER,
+                docket: docket.clone(),
+                run: None,
+                repo: "acme/api".into(),
+                target: "acme/api#10".into(),
+                payload: Payload::IssueComment { repo: "acme/api".into(), number: 10, body: format!("hello\n{}", effect_marker(&op_key)) },
+                parent: None,
+            };
+            let (id, _) = shared
+                .lock()
+                .commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+                    let id = propose(tx, s, &prop)?;
+                    authorize(tx, s, id, Basis { kind: BasisKind::Approval, entry: None, detail: "approved".into() })?;
+                    Ok(id)
+                })
+                .unwrap();
+            id
+        };
+
+        // Mode 0 -> 401 AuthExpired; Mode 1 -> 429 RateLimit; Mode 2 -> gh socket refusal (GhSocket).
+        for (mode, want_alert, want_substr) in [(0u8, "auth_expired", "sign-in"), (1, "rate_limit", "rate"), (2, "gh_socket", "socket")] {
+            cred.mode.store(mode, Ordering::SeqCst);
+            // Reset deferral / send timestamps so each mode runs E5 immediately.
+            shared
+                .lock()
+                .store
+                .conn()
+                .execute("UPDATE exec_effects SET next_at = NULL, sent_at = NULL, absent_at = NULL, absence_proved_at = NULL WHERE effect_id = ?1", [eid.hex()])
+                .unwrap();
+            pub_inst.tick().await.unwrap();
+
+            let items = {
+                let c = shared.lock();
+                let states = c.store.states().unwrap();
+                attention(&c, &states)
+            };
+            let matched = items
+                .iter()
+                .find(|i| i["kind"] == "effect" && i["alert"] == want_alert && i["text"].as_str().unwrap_or("").to_ascii_lowercase().contains(want_substr))
+                .unwrap_or_else(|| panic!("mode {mode} missing {want_alert} in attention: {items:?}"));
+            let doctor_checks = crate::control::health::all(&shared).unwrap();
+            let doc = doctor_checks
+                .iter()
+                .find(|ch| ch.check == "effects" && ch.text.to_ascii_lowercase().contains(want_substr))
+                .unwrap_or_else(|| panic!("mode {mode} missing {want_substr} in doctor: {doctor_checks:?}"));
+            if mode == 2 {
+                let acts = matched["actions"].to_string();
+                assert!(!acts.contains("gh config set") && acts.contains("publisher/gh") && acts.contains("wh up"), "gh_socket advice: {acts}");
+                let fix = doc.fix.as_deref().unwrap_or("");
+                assert!(!fix.contains("gh config set") && fix.contains("publisher/gh") && fix.contains("wh up"), "gh_socket doctor fix: {fix}");
+            }
+        }
+    }
+
+    /// Review r1-N2: `effect_attention` never runs an unbounded scan over
+    /// `exec_effects` under the hub lock; its version lookup uses an indexed
+    /// range search restricted to the bases of failed and invalidated rows.
+    #[test]
+    fn r1_n2_effect_attention_version_lookup_uses_bounded_index_search() {
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        let plan_sql = format!("EXPLAIN QUERY PLAN {EFFECT_VERSION_SQL}");
+        let mut st = c.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = if st.parameter_count() == 2 {
+            st.query_map(["build:D-1:push:v", "build:D-1:push:w"], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+        } else {
+            st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+        };
+        let joined = details.join("\n");
+        assert!(joined.contains("SEARCH exec_effects") && !joined.contains("SCAN exec_effects"), "effect_attention version lookup must use bounded index SEARCH, got:\n{joined}");
+
+        // Verify scoping and prefix-collision safety (`:v1:sub:v2` must not match base without `:v1:sub`).
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&crate::hub::Who::Owner, "Scoped versions", json!({})).unwrap();
+        let seed = |core: &mut Core, op_key: &str, state: &str, reason: Option<&str>| {
+            let id = crate::control::store::new_id().hex();
+            let payload_d = crate::execution::ids::Digest::of(op_key.as_bytes());
+            let receipt = (state == "confirmed").then_some(r#"{"kind":"comment","id":1,"url":"https://github.com/acme/api/pull/1"}"#);
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, sends, receipt, reason, revision, created_at, updated_at)
+                     VALUES (?1, ?2, 'build', 'issue_comment', ?3, 'acme/api', 'acme/api#1', ?4, ?5, 1, ?6, ?7, 1, '2026-12-16T10:00:00.000Z', '2026-12-16T10:00:00.000Z')",
+                    rusqlite::params![id, op_key, docket, payload_d.as_str(), state, receipt, reason],
+                )
+                .unwrap();
+        };
+        seed(&mut core, "build:D-1:push:v1", "failed", Some("provider_refused"));
+        seed(&mut core, "build:D-1:push:v2", "confirmed", None);
+        seed(&mut core, "build:D-1:pr:v1", "failed", Some("provider_refused"));
+        seed(&mut core, "build:D-1:pr:v1:sub:v2", "confirmed", None);
+        seed(&mut core, "build:D-99:unrelated:v9", "confirmed", None);
+
+        let mv = max_versions_for_bases(core.store.conn(), ["build:D-1:push", "build:D-1:pr"]);
+        assert_eq!(mv.get("build:D-1:push"), Some(&2));
+        assert_eq!(mv.get("build:D-1:pr"), Some(&1), "nested :v1:sub:v2 must not supersede build:D-1:pr");
+        assert!(!mv.contains_key("build:D-99:unrelated"), "unrelated bases must not be scanned");
+
+        let states = core.store.states().unwrap();
+        let items = attention(&core, &states);
+        assert!(!items.iter().any(|i| i["op_key"] == "build:D-1:push:v1"), "superseded failed row suppressed");
+        assert!(items.iter().any(|i| i["op_key"] == "build:D-1:pr:v1"), "non-superseded failed row surfaces despite nested :v1:sub:v2");
     }
 }

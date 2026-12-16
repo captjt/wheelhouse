@@ -265,6 +265,8 @@ fn fleet_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)>
                 "stopped_streams" | "event_store" | "below_floor" => "events",
                 "change_feed" | "unreadable_subjects" => "feed",
                 "invites" => "invites",
+                "effects" => "effects",
+                "lineages" => "lineages",
                 _ => "fleet",
             };
             (level, what.to_string(), c["text"].as_str().unwrap_or_default().to_string(), c["fix"].as_str().map(str::to_string))
@@ -462,6 +464,8 @@ mod tests {
             { "check": "workers_reporting", "level": "warn", "text": "mbp hasn't reported for 12 min", "fix": "wake it, or wh workers drain mbp" },
             { "check": "duplicate_rex", "level": "bad", "text": "mbp and mini report the same Rex", "fix": "wh workers revoke mini" },
             { "check": "invites", "level": "note", "text": "1 invite expired unused (mini)", "fix": "none: they're dead" },
+            { "check": "effects", "level": "bad", "text": "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min", "fix": "wh effect show 5ff69b3a, then wh effect resolve 5ff69b3a --as confirmed|failed --reason TEXT" },
+            { "check": "lineages", "level": "warn", "text": "build:D-40 (D-40) is parked (checkpoint incomplete)", "fix": "wh lineage show build:D-40" },
             { "check": "something_newer", "level": "weird", "text": "a check this wh doesn't know" },
         ] });
         let lines = fleet_lines(&v);
@@ -473,6 +477,8 @@ mod tests {
                 ("warn", "workers", "mbp hasn't reported for 12 min"),
                 ("bad", "rex", "mbp and mini report the same Rex"),
                 ("note", "invites", "1 invite expired unused (mini)"),
+                ("bad", "effects", "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min"),
+                ("warn", "lineages", "build:D-40 (D-40) is parked (checkpoint incomplete)"),
                 ("ok", "fleet", "a check this wh doesn't know"),
             ]
         );
