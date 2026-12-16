@@ -39,7 +39,8 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/settings/lua", None),
         (Method::GET, "/api/dockets/D-12/picker", None),
         (Method::POST, "/api/dockets/D-12/note", None),
-        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", None),
+        (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", Some(Guarded::OwnerGate)),
+        (Method::GET, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries/5ff69b3ad5bb7e468bc7b922752f60d2", None),
         (Method::GET, "/api/dockets/D-12/approve", None),
     ] {
         assert_eq!(guarded(&m, p), want, "{m} {p}");
@@ -407,7 +408,7 @@ fn agent_pids_are_this_macs_agent_panes() {
 async fn r1_s1_agent_cannot_act_on_effects_or_lineages_on_socket_or_loopback() {
     use tower::ServiceExt;
 
-    let want_msg = "An agent can't act on GitHub effects or workspaces; you do.";
+    let want_msg = AGENT_OWNER_GATE;
     let eff_path = "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands";
     let lin_path = "/api/v1/lineages/build:D-40/commands";
     let eff_auth = json!({ "command_id": "a1000000000000000000000000000001", "action": "authorize", "expected_revision": 1 }).to_string();
@@ -1008,6 +1009,7 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
     let inv_body = json!({ "label": "worker-1", "kind": "host" }).to_string();
     let wcmd_body = json!({ "command_id": crate::control::store::new_id().hex(), "action": "drain", "expected_enrollment": 1 }).to_string();
     let res_body = "{}".to_string();
+    let dlv_body = json!({ "command_id": crate::control::store::new_id().hex(), "kind": "message", "text": "push it" }).to_string();
 
     let routes = [
         ("PUT", "/api/v1/pools/gpu".to_string(), put_body.clone()),
@@ -1015,6 +1017,8 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
         ("POST", "/api/v1/workers/invites".to_string(), inv_body.clone()),
         ("POST", format!("/api/v1/workers/{wid}/commands"), wcmd_body.clone()),
         ("POST", format!("/api/v1/bindings/{bid}/deliveries/{did}/resolve"), res_body.clone()),
+        // Typing into a remote agent's pane is the fleet's /send (r4, lead).
+        ("POST", format!("/api/v1/bindings/{bid}/deliveries"), dlv_body.clone()),
     ];
 
     // 1. Agent caller is refused 403 on both socket and loopback.
@@ -1045,7 +1049,9 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
     let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/workers/{owid}/commands"), &wcmd_body).await;
     assert_eq!(st, 200, "owner POST worker command must succeed: {resp}");
     let (st, resp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/bindings/{obid}/deliveries/{odid}/resolve"), &res_body).await;
+    let (dst, dresp) = req_sock(&owner_hub.sock, "POST", &format!("/api/v1/bindings/{obid}/deliveries"), &dlv_body).await;
     let _ = other.kill();
     let _ = other.wait();
     assert_eq!(st, 200, "owner POST delivery resolve must succeed: {resp}");
+    assert_ne!(dst, 403, "the owner may type into a remote pane: {dresp}");
 }

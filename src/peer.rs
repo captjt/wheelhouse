@@ -178,7 +178,9 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `PUT` / `DELETE /api/v1/pools/{name}` (r3-5)
 /// - `POST /api/v1/workers/invites` (r3-5)
 /// - `POST /api/v1/workers/{worker}/commands` (r3-5)
-/// - `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve` (r3-5)
+/// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
+///   agent's pane, the fleet's `/send`) and
+///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve` (r3-5)
 /// - `POST /api/review/retry`
 ///
 /// `/api/review/post` is handled in `review_native_post` via caller classification
@@ -193,6 +195,7 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "lineages", _, "commands"]
                 | ["", "api", "v1", "workers", "invites"]
                 | ["", "api", "v1", "workers", _, "commands"]
+                | ["", "api", "v1", "bindings", _, "deliveries"]
                 | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
                 | ["", "api", "review", "retry"]
         ),
@@ -612,7 +615,7 @@ pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you d
 /// The words for an agent's Settings change.
 pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 /// The words for an agent's effect or lineage command.
-pub const AGENT_OWNER_GATE: &str = "An agent can't act on GitHub effects or workspaces; you do.";
+pub const AGENT_OWNER_GATE: &str = "An agent can't do this; it's yours to do (GitHub effects, workspaces, and the fleet's workers, pools and deliveries).";
 /// The words for an agent answering a message addressed to the owner (r2-P4).
 pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 /// The words when an agent caller has no live agent pane to attribute to (r3-4).

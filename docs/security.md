@@ -53,9 +53,10 @@ routes:
   workspace lineages (`/api/v1/lineages/{lineage}/commands`), host pools
   (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites and commands
   (`POST /api/v1/workers/invites`, `POST /api/v1/workers/{worker}/commands`),
+  typing into a remote agent's pane (`POST /api/v1/bindings/{binding}/deliveries`),
   delivery resolution (`POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`),
-  and Review retry (`POST /api/review/retry`) ("An agent can't act on GitHub
-  effects or workspaces; you do."). `POST /api/v1/runs/{run}/commands` stays
+  and Review retry (`POST /api/review/retry`) ("An agent can't do this; it's
+  yours to do …"). `POST /api/v1/runs/{run}/commands` stays
   open so agents can cancel their own runs, and `POST /api/review/post` checks
   the caller's verified pane so a PR's checker can still post under `post =
   "auto"` while other agents are refused.
@@ -205,7 +206,11 @@ reviews. Running as you, an agent can:
 - call the hub's API on 127.0.0.1 or its socket, the way the app and `wh`
   do. The process-tree check stops an agent's direct tools from acting as you
   on the socket, 127.0.0.1, or the tailnet listener, and stops a classified
-  agent from passing as `me` by omitting `block`, but gaps remain:
+  agent from passing as `me` by omitting `block` on the classified routes
+  (messages, notes, compose, send, Review post), but gaps remain:
+  - older routes still trust a self-reported `block`, and take a call with
+    none as yours: a docket's intent, its pen, attaching an artifact, and
+    `wh share`; and any caller can close any message (`/api/messages/{n}/done`);
   - an agent process not traced to a pane (a detached daemon, or a `launchd` job);
   - on the tailnet, the `tailscale-user-login` header is what grants owner, so
     a worker Mac or remote caller with that login passes as the owner;
