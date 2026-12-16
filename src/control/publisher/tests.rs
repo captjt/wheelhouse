@@ -4838,3 +4838,58 @@ async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1
     assert_eq!(shared2.lock().store.meta_get(META_PUBLISHER_RESTORED_AT).unwrap(), None);
     h2.abort();
 }
+
+// ---- Regression test (r1-N6): update_next_at_fenced raises `revision` (and emits a
+// change-feed row) when it writes `detail`, while leaving `revision` unchanged when
+// `detail` is None.
+#[tokio::test]
+async fn r1_n6_update_next_at_raises_revision_when_writing_detail() {
+    let w = TestWorld::new("r1-n6", "2026-12-16T12:00:00.000Z");
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), Some(Arc::new(Registry::new()))).await;
+    let op = "build:D-40:n6:v1";
+    let eid = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: op.into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#61".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 61, body: format!("Hi\n\n{}", effect_marker(op)) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, &at)?;
+            Ok(id)
+        })
+        .unwrap()
+        .0
+    };
+
+    let row0 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    let stamp0 = RowStamp::of(&row0);
+    assert_eq!(row0.revision, 2);
+
+    // Updating only next_at (detail = None) leaves revision untouched.
+    assert!(p.update_next_at_fenced(&stamp0, "2026-12-16T12:01:00.000Z", None, "2026-12-16T12:00:01.000Z").unwrap());
+    let row1 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row1.revision, 2, "detail = None must not churn revision");
+
+    let seq_before: i64 = w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0)).unwrap();
+
+    // Writing detail MUST raise revision by 1 and trigger an exec_changes row for the effect.
+    assert!(p.update_next_at_fenced(&RowStamp::of(&row1), "2026-12-16T12:02:00.000Z", Some("gh is set to route requests through a socket"), "2026-12-16T12:00:02.000Z").unwrap());
+    let row2 = effects::get(w.shared.lock().store.conn(), eid).unwrap().unwrap();
+    assert_eq!(row2.revision, 3, "writing detail must raise revision");
+    assert_eq!(row2.detail.as_deref(), Some("gh is set to route requests through a socket"));
+    let seq_after: i64 =
+        w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes WHERE subject = ?1", [format!("effect:{}", eid.hex())], |r| r.get(0)).unwrap();
+    assert!(seq_after > seq_before, "raising revision on detail write must emit a change-feed row");
+}

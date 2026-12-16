@@ -1444,7 +1444,9 @@ impl Publisher {
                     }
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                     let detail = compact_detail(&why);
-                    let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
+                    if self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)? {
+                        effects::notify(row.effect_id);
+                    }
                     return Ok(false);
                 }
                 Err(push::BundleCheckError::Local(why)) => {
@@ -1453,7 +1455,9 @@ impl Publisher {
                     }
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                     let detail = compact_detail(&why);
-                    let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
+                    if self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)? {
+                        effects::notify(row.effect_id);
+                    }
                     return Ok(false);
                 }
             }
@@ -1486,7 +1490,9 @@ impl Publisher {
             }
             let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
             let detail = compact_detail(&why);
-            let _ = self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)?;
+            if self.update_next_at_fenced(&stamp, &next, Some(&detail), &now)? {
+                effects::notify(row.effect_id);
+            }
             return Ok(false);
         }
 
@@ -1673,7 +1679,11 @@ impl Publisher {
                 return Ok(false);
             }
             let n = tx.conn().execute(
-                "UPDATE exec_effects SET next_at = ?2, detail = COALESCE(?3, detail), updated_at = ?4
+                "UPDATE exec_effects
+                 SET next_at = ?2,
+                     detail = COALESCE(?3, detail),
+                     revision = CASE WHEN ?3 IS NOT NULL THEN revision + 1 ELSE revision END,
+                     updated_at = ?4
                  WHERE effect_id = ?1 AND state = ?5 AND sends = ?6 AND sent_at IS ?7 AND revision = ?8",
                 params![stamp.effect_id.hex(), next_at, detail, at, cs::word(&stamp.state), stamp.sends, stamp.sent_at, stamp.revision as i64],
             )?;
