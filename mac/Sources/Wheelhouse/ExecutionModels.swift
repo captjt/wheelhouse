@@ -361,6 +361,9 @@ struct RoleSpec: Hashable, Sendable, Codable {
     var round: Int?
 
     var displayText: String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
         let base = words(kind)
         if let instance, !instance.isEmpty { return "\(base) \(instance)" }
         return base
@@ -522,11 +525,13 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
         }
     }
 
-    /// How an attempt ended: `canceled: canceled by owner, exit 0`.
+    /// How an attempt ended: `canceled: canceled by owner, exit 0`, or `completed`.
     var endWords: String? {
         guard let end else { return nil }
+        let why = words(end.reason).trimmingCharacters(in: .whitespacesAndNewlines)
+        let whyPart = why.isEmpty ? "" : ": \(why)"
         let exitPart = end.exit.map { ", exit \($0)" } ?? ""
-        return "\(words(end.outcome.rawValue)): \(words(end.reason))\(exitPart)"
+        return "\(words(end.outcome.rawValue))\(whyPart)\(exitPart)"
     }
 
     /// Compact summary line for a docket's run row.

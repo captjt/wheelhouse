@@ -762,3 +762,28 @@ private func sampleLineageDict(
     #expect(restore.trackedRevision == 5)
     #expect(restore.trackedLastWriter == AttemptRef(run: "f94c9a505f809e136adb174d89c121f0", n: 2))
 }
+
+@Test func attemptEndWordsOmitsDanglingColonAndRolePrefersLabel() {
+    let role = RoleSpec(kind: "reviewer", instance: "review:acme/api#61/r2/claude", label: "claude reviewer", round: 2)
+    #expect(role.displayText == "claude reviewer")
+
+    let att = AttemptState(
+        attempt: AttemptRef(run: "r1", n: 1),
+        alias: "D-40/r1.1",
+        worker: "w1",
+        provider: nil,
+        workerLabel: "mbp",
+        activation: .required,
+        phase: .ended,
+        priorPhase: nil,
+        observation: .current(ageMs: 0),
+        revision: 2,
+        reason: nil,
+        placement: nil,
+        binding: nil,
+        end: AttemptEnd(outcome: .completed, reason: "", at: "2026-12-13T11:25:00Z"),
+        createdAt: "2026-12-13T11:00:00Z"
+    )
+    #expect(att.endWords == "completed")
+    #expect(att.summaryLine == "r1.1 completed")
+}

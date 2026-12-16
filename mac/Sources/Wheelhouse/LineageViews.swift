@@ -63,6 +63,13 @@ struct LineagesSection: View {
                 runs: store.runBook.runs(for: d.id)
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotLineageMove)) { n in
+            if let name = n.object as? String,
+               let target = store.runBook.lineages(for: d.id).first(where: { $0.lineage == name }) ?? store.runBook.lineages(for: d.id).first
+            {
+                moving = target
+            }
+        }
     }
 }
 
