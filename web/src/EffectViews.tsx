@@ -56,53 +56,55 @@ export function EffectsView({ initialId }: { initialId?: string }) {
 
   return (
     <div className="view effects-view">
-      <div className="view-head effects-head">
-        <div className="effects-title-row">
-          <h1>Effects</h1>
-          {attentionCount > 0 && <span className="run-chip run-warn">{attentionCount} need attention</span>}
-          <span className="spacer" />
-          <button type="button" className="btn btn-small" onClick={reload}>
-            Refresh
-          </button>
-        </div>
-        <p className="muted small effects-lead">
-          Outward GitHub writes owned by the single publisher: pushes, pull requests, reviews, comments, and reviewer requests.
-        </p>
-        <div className="seg effects-filter" role="tablist" aria-label="Filter effects">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              role="tab"
-              aria-selected={filter === f.id}
-              className={filter === f.id ? "on" : ""}
-              onClick={() => setFilter(f.id)}
-            >
-              {f.label}
-              {f.id === "attention" && attentionCount > 0 ? ` (${attentionCount})` : ""}
-            </button>
-          ))}
-        </div>
+      <div className="view-head">
+        <span className="view-title">Effects</span>
+        {attentionCount > 0 && <span className="run-chip run-warn">{attentionCount} need attention</span>}
+        <span className="spacer" />
+        <button type="button" className="btn btn-small" onClick={reload}>
+          Refresh
+        </button>
       </div>
 
-      <div className="effects-body">
-        {resyncing ? (
-          <p className="muted">Syncing effects from the hub…</p>
-        ) : error && !effects ? (
-          <div className="set-err">{error}</div>
-        ) : !effects ? (
-          <p className="muted">Reading effects…</p>
-        ) : shown.length === 0 ? (
-          <p className="muted">
-            {ordered.length === 0 ? "No outward effects recorded yet." : "No effects match this filter."}
+      <div className="effects-scroll">
+        <div className="effects-body">
+          <h1 className="m-large">Effects</h1>
+          <p className="muted small effects-lead">
+            Outward GitHub writes owned by the single publisher: pushes, pull requests, reviews, comments, and reviewer requests.
           </p>
-        ) : (
-          <ul className="run-list effect-list" aria-label="Effects">
-            {shown.map((e) => (
-              <EffectRow key={e.effect} e={e} showDocket onOpen={() => setOpen({ id: e.effect })} />
+          <div className="seg seg-text effects-filter" role="tablist" aria-label="Filter effects">
+            {FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                role="tab"
+                aria-selected={filter === f.id}
+                className={filter === f.id ? "on" : ""}
+                onClick={() => setFilter(f.id)}
+              >
+                {f.label}
+                {f.id === "attention" && attentionCount > 0 ? ` (${attentionCount})` : ""}
+              </button>
             ))}
-          </ul>
-        )}
+          </div>
+
+          {resyncing ? (
+            <p className="muted">Syncing effects from the hub…</p>
+          ) : error && !effects ? (
+            <div className="set-err">{error}</div>
+          ) : !effects ? (
+            <p className="muted">Reading effects…</p>
+          ) : shown.length === 0 ? (
+            <p className="muted">
+              {ordered.length === 0 ? "No outward effects recorded yet." : "No effects match this filter."}
+            </p>
+          ) : (
+            <ul className="run-list effect-list" aria-label="Effects">
+              {shown.map((e) => (
+                <EffectRow key={e.effect} e={e} showDocket onOpen={() => setOpen({ id: e.effect })} />
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
 
       {open && (

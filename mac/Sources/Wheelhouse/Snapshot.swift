@@ -271,13 +271,32 @@ enum Snapshot {
         Shot(name: "inbox-attention", place: .inbox, optIn: true) { nav in
             Task {
                 try? await Task.sleep(for: .milliseconds(500))
-                let target = Store.shared.concerns.first { $0.kind == "quarantined" }
+                let target = Store.shared.concerns.first { $0.kind == "effect" }
+                    ?? Store.shared.concerns.first { $0.kind == "quarantined" }
                     ?? Store.shared.concerns.first { $0.kind == "worker" || $0.kind == "fleet" }
                     ?? Store.shared.concerns.first
                 if let id = target?.id {
                     nav.select(id, in: .inbox)
                 }
             }
+        },
+        // M4-H opt-in shots for effects, lineages, results/rounds, and M3 parity (pools, workers, placement).
+        Shot(name: "effects", place: .effects, optIn: true) { nav in
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let target = Store.shared.runBook.orderedEffects.first { $0.state == .unknown }
+                    ?? Store.shared.runBook.orderedEffects.first
+                if let id = target?.effect {
+                    nav.select(id, in: .effects)
+                }
+            }
+        },
+        Shot(name: "docket-m4", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", optIn: true) { _ in
+            docketTab("docket")
+        },
+        Shot(name: "settings-pools", place: .inbox, target: .settings, tab: "pools", optIn: true),
+        Shot(name: "start-agent-m3", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", target: .sheet, optIn: true) { nav in
+            nav.starting = ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40"
         },
     ]
 
