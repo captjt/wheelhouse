@@ -1281,6 +1281,7 @@ fn enc(s: &str) -> String {
 fn register_effect_hooks() {
     // M4-D (Review) and M4-E (Build) register their effect hooks and retry handlers here
     // once merged (for example, `build::register_hooks()` and Review's registration).
+    review::register_hooks();
 }
 
 /// Start the supervised publisher without delaying `server::serve` binding the

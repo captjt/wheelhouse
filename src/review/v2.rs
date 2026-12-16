@@ -51,7 +51,6 @@ const CHECKER_PROMPT_V2: &str = "Read .tmp/inputs/brief/check.md and do it.";
 
 /// Register Review's durable `EffectHook` and `RetryHandler` (§25.8, §25.9).
 /// Safe to call more than once (overwrites with the same stateless handlers).
-#[allow(dead_code)] // Called by M4-G's register_effect_hooks() at boot.
 pub fn register_hooks() {
     crate::control::hooks::register("review", Arc::new(ReviewEffectHook));
     effects::register_retry("review", Arc::new(ReviewRetryHandler));
