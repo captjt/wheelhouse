@@ -3232,11 +3232,24 @@ async fn r4_4_stopped_push_retry_attention_survives_next_tick_and_clears_on_retr
     let reloaded = get(&shared.lock(), &d).unwrap().unwrap();
     assert!(!reloaded.extra.contains_key("v2_push_retry_stopped"), "retrying push must clear v2_push_retry_stopped");
 
-    // Re-trigger stopped error, then verify resolving/confirming the push clears it too.
+    // Re-trigger stopped error, then verify resolving/confirming the push via a real legal
+    // state transition (Unknown -> resolve as confirmed) clears it too.
     let mut t = reloaded;
     let _ = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
     assert!(get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_push_retry_stopped"));
-    let confirmed = set_effect_state(&shared, push, "confirmed", Some("resolved"), Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip }));
+    let _ = set_effect_state(&shared, push, "unknown", None, None);
+    let rev = cefx::get(shared.lock().store.conn(), push).unwrap().unwrap().revision;
+    let resolve_cmd = cefx::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "resolve".into(),
+        expected_revision: rev,
+        resolve_as: Some(cefx::ResolveAs::Confirmed),
+        receipt: Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip }),
+        reason: Some("verified on GitHub".into()),
+        block: None,
+    };
+    cefx::apply_owner_command(&shared, push, &resolve_cmd).unwrap();
+    let confirmed = cviews::effect_view(shared.lock().store.conn(), push).unwrap().unwrap();
     befx::on_effect(&shared, &confirmed).await.unwrap();
     let mut after = get(&shared.lock(), &d).unwrap().unwrap();
     assert!(!after.extra.contains_key("v2_push_retry_stopped"), "confirming push must clear v2_push_retry_stopped");
@@ -3341,4 +3354,306 @@ async fn r4_nit3_start_from_github_opens_and_queues_in_one_lock_section() {
     let steps_src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/build/steps.rs")).unwrap();
     let start_fn = steps_src.split("pub async fn start_from").nth(1).unwrap().split("// ---- Prep ----").next().unwrap();
     assert!(!start_fn.contains("};\n    let mut core = shared.lock();\n    insert_queued_build_locked"), "start_from must open and queue in one lock section");
+}
+
+/// r5-2: Authorizing a Build's push via the Effects API must close the docket's
+/// open-gate ask (marking it `answered`, attributed to the effect command without
+/// inventing a reply), transition the Build cleanly to `open` when push/pr confirm,
+/// and treat any late answer to the ask as a no-op with a clear note and no second push.
+#[tokio::test]
+async fn r5_2_authorizing_push_via_effects_api_settles_open_ask_and_ignores_late_reply() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-2");
+    let repo = TestRepo::new("r5-2");
+    let cfg = test_cfg(&repo.clone);
+
+    let propose_open_only = |shared: &Shared, repo: &TestRepo, cfg: &Config, tag: &str| {
+        let shared = shared.clone();
+        let cfg = cfg.clone();
+        let d = open_build_docket(&shared, &format!("Probe {tag}"));
+        let branch = format!("wh/{d}-{tag}");
+        let (tip, rb, rb_bytes) = repo.make_bundle(&branch, "f.txt", &format!("{tag}\n"), &format!("feat: {tag}"));
+        let mut t = make_task(&d, &repo.base);
+        t.branch = Some(branch);
+        t.built_head = Some(tip.as_str().to_string());
+        t.checked_head = Some(tip.as_str().to_string());
+        t.extra.insert("v2_built_bundle".into(), serde_json::to_value(&rb).unwrap());
+        t.extra.insert("v2_pr_json_text".into(), json!(r#"{"title":"Add feature","body":"Implements feature."}"#));
+        {
+            let mut core = shared.lock();
+            put_blob(&mut core, &rb_bytes);
+            save(&mut core, &mut t).unwrap();
+        }
+        async move {
+            befx::propose_and_ask_open(&shared, &cfg, &mut t).await.unwrap();
+            save(&mut shared.lock(), &mut t).unwrap();
+            let oc = t.extra.get("v2_open_chain").unwrap().clone();
+            let push = EffectId::parse(oc["push"].as_str().unwrap()).unwrap();
+            let pr = EffectId::parse(oc["pr_create"].as_str().unwrap()).unwrap();
+            (d, t, push, pr, tip)
+        }
+    };
+
+    let (d, mut t, push, pr, tip) = propose_open_only(&shared, &repo, &cfg, "r52").await;
+    let ask_id = t.asks.get("open").expect("open ask present").message;
+    assert_eq!(shared.lock().store.message(ask_id).unwrap().unwrap().status, "open");
+
+    // 1. Owner authorizes the push from the Effects screen (POST /api/v1/effects/{push}/commands).
+    let push_rev = cefx::get(shared.lock().store.conn(), push).unwrap().unwrap().revision;
+    let cmd = cefx::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "authorize".into(),
+        expected_revision: push_rev,
+        resolve_as: None,
+        receipt: None,
+        reason: Some("approved from Effects".into()),
+        block: None,
+    };
+    cefx::apply_owner_command(&shared, push, &cmd).expect("authorize via effects API");
+
+    // Ask must immediately be marked answered (attributed to the effect, no invented reply).
+    let msg = shared.lock().store.message(ask_id).unwrap().unwrap();
+    assert_eq!(msg.status, "answered", "open-gate ask must be marked answered after Effects authorize");
+    assert!(msg.why.as_deref().is_some_and(|w| w.contains(&push.short())), "ask why should name effect {}: {:?}", push.short(), msg.why);
+    assert!(crate::messages::answer_to(&shared.lock(), ask_id).is_none(), "must not invent a fake reply message");
+    let mid = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(!mid.asks.contains_key("open"), "t.asks must no longer hold open ask");
+    assert_eq!(mid.phase(), "opening");
+
+    // 2. Push and pr_create confirm -> Build goes to `open` with pr_number, no second effect.
+    let pv = set_effect_state(&shared, push, "confirmed", None, Some(ProviderReceipt::Pushed { branch: t.branch.clone().unwrap(), sha: tip.clone() }));
+    befx::on_effect(&shared, &pv).await.unwrap();
+    let prv = set_effect_state(&shared, pr, "confirmed", None, Some(ProviderReceipt::Pr { number: 55, url: "https://github.com/acme/api/pull/55".into(), reused: false }));
+    befx::on_effect(&shared, &prv).await.unwrap();
+    let after = get(&shared.lock(), &d).unwrap().unwrap();
+    assert_eq!(after.state, "open");
+    assert_eq!(after.pr_number, Some(55));
+    let push_count: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_effects WHERE docket = ?1 AND kind = 'push'", [&d], |r| r.get(0)).unwrap();
+    assert_eq!(push_count, 1, "must not propose a second push");
+
+    // Late "Discard" reply after Build is already open (fresh snapshot) must be a no-op with a note.
+    {
+        let mut core = shared.lock();
+        let owner = crate::messages::caller(&core, None);
+        crate::messages::reply(&mut core, &owner, ask_id, "Discard", Some("Discard")).unwrap();
+    }
+    let mut open_t = get(&shared.lock(), &d).unwrap().unwrap();
+    super::steps::step_open(&shared, &cfg, &mut open_t, false).await.unwrap();
+    assert_eq!(open_t.state, "open", "late Discard reply after PR opened must not discard Build");
+    let has_open_note = shared
+        .lock()
+        .store
+        .entries(&d)
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.entry().ok())
+        .any(|e| e.body.as_deref().is_some_and(|b| b.contains("Ignored answer") && b.contains(&push.short())));
+    assert!(has_open_note, "late reply after Build opened must record a clear note on the docket");
+
+    // 3. Race: owner answers an open ask after the push was already authorized via Effects API
+    //    (e.g. a stale Task snapshot still holds `open` in `t.asks`). Answer is a no-op with
+    //    a clear note on the docket, never a second push or discard.
+    let (d2, mut t2, push2, _pr2, _tip2) = propose_open_only(&shared, &repo, &cfg, "r52b").await;
+    let ask2 = t2.asks.get("open").expect("open ask 2").message;
+    let push2_rev = cefx::get(shared.lock().store.conn(), push2).unwrap().unwrap().revision;
+    let cmd2 = cefx::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "authorize".into(),
+        expected_revision: push2_rev,
+        resolve_as: None,
+        receipt: None,
+        reason: Some("approved from Effects".into()),
+        block: None,
+    };
+    cefx::apply_owner_command(&shared, push2, &cmd2).expect("authorize 2");
+    // Simulate a late reply arriving on ask2 while caller still holds pre-authorize snapshot `t2`.
+    {
+        let mut core = shared.lock();
+        let owner = crate::messages::caller(&core, None);
+        crate::messages::reply(&mut core, &owner, ask2, "Open PR", Some("Open PR")).unwrap();
+    }
+    v2::step(&shared, &cfg, &mut t2).await.unwrap();
+    let push2_count: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_effects WHERE docket = ?1 AND kind = 'push'", [&d2], |r| r.get(0)).unwrap();
+    assert_eq!(push2_count, 1, "late open-ask answer after Effects authorize must not create a second push");
+    assert!(!t2.asks.contains_key("open"));
+    let has_note = shared
+        .lock()
+        .store
+        .entries(&d2)
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.entry().ok())
+        .any(|e| e.body.as_deref().is_some_and(|b| b.contains("already") && b.contains(&push2.short())));
+    assert!(has_note, "late answer after Effects authorize must record a clear note on the docket");
+    let _ = &mut t;
+}
+
+/// r5-nit1: `pending_push_retry_attention` only returns `v2_push_retry_stopped` while
+/// its `effect` is still the current open or address chain's push.
+#[tokio::test]
+async fn r5_nit1_stopped_attention_scoped_to_current_chain_push() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-nit1");
+    let repo = TestRepo::new("r5-nit1");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r5n1").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+    let local = crate::control::publisher::push::GitEnv { gh_bin: Some(PathBuf::from("relative-gh")), gh_config_dir: None, extra_env: vec![] };
+    let _ = befx::run_with_retry_git_env(local, v2::step(&shared, &cfg, &mut t)).await.unwrap();
+
+    let mut row = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(befx::pending_push_retry_attention(&row).is_some(), "stopped attention active while push matches chain");
+    let mut oc = row.extra["v2_open_chain"].clone();
+    oc["push"] = json!(random_id().hex());
+    row.extra.insert("v2_open_chain".into(), oc);
+    assert!(befx::pending_push_retry_attention(&row).is_none(), "stopped attention must not show once chain moved to a new push");
+}
+
+/// r5-nit2: A stale watch-loop `save()` must not resurrect `v2_push_retry_stopped`
+/// after the DB row cleared it (e.g. when the push was resolved/confirmed).
+#[tokio::test]
+async fn r5_nit2_stale_watch_save_does_not_resurrect_stopped_marker() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-nit2");
+    let repo = TestRepo::new("r5-nit2");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, tip) = probe2_open_chain(&shared, &repo, "r5n2").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+    let local = crate::control::publisher::push::GitEnv { gh_bin: Some(PathBuf::from("relative-gh")), gh_config_dir: None, extra_env: vec![] };
+    let _ = befx::run_with_retry_git_env(local, v2::step(&shared, &cfg, &mut t)).await.unwrap();
+
+    let mut stale = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(stale.extra.contains_key("v2_push_retry_stopped"));
+    // Real path: owner retries and push v2 confirms (or Unknown -> resolve as confirmed).
+    let _ = set_effect_state(&shared, push, "unknown", None, None);
+    let rev = cefx::get(shared.lock().store.conn(), push).unwrap().unwrap().revision;
+    let resolve_cmd = cefx::EffectCommand {
+        command_id: crate::execution::ids::CommandId(cs::new_id()),
+        action: "resolve".into(),
+        expected_revision: rev,
+        resolve_as: Some(cefx::ResolveAs::Confirmed),
+        receipt: Some(ProviderReceipt::Pushed { branch: stale.branch.clone().unwrap(), sha: tip }),
+        reason: Some("verified on GitHub".into()),
+        block: None,
+    };
+    cefx::apply_owner_command(&shared, push, &resolve_cmd).unwrap();
+    let view = cviews::effect_view(shared.lock().store.conn(), push).unwrap().unwrap();
+    befx::on_effect(&shared, &view).await.unwrap();
+    assert!(!get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_push_retry_stopped"));
+
+    stale.extra.insert("r5_touched".into(), json!(true));
+    save(&mut shared.lock(), &mut stale).unwrap();
+    let row = get(&shared.lock(), &d).unwrap().unwrap();
+    assert!(!row.extra.contains_key("v2_push_retry_stopped"), "stale watch save must not resurrect v2_push_retry_stopped");
+}
+
+/// r5-nit3: If `process_pending_push_retry` fails with a new error while a valid
+/// `v2_pending_push_retry` still holds an older `last_error`, `v2::step`'s Err arm
+/// must show the new error, not the stale `last_error`.
+#[tokio::test]
+async fn r5_nit3_step_err_shows_new_error_not_stale_last_error() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-nit3");
+    let repo = TestRepo::new("r5-nit3");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r5n3").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    // Seed an old `last_error` in a valid `v2_pending_push_retry`, expire backoff,
+    // and force the commit transaction inside `process_pending_push_retry` to fail
+    // with a brand-new error (via a SQLite trigger on exec_effects INSERT).
+    let mut p = t.extra["v2_pending_push_retry"].clone();
+    p["last_error"] = json!("OLD STALE ERROR");
+    p["next_attempt_ms"] = json!(0);
+    t.extra.insert("v2_pending_push_retry".into(), p);
+    save(&mut shared.lock(), &mut t).unwrap();
+    shared.lock().store.conn().execute_batch("CREATE TRIGGER r5n3_fail_propose BEFORE INSERT ON exec_effects BEGIN SELECT RAISE(ABORT, 'NEW COMMIT FAILURE'); END;").unwrap();
+    let att = befx::run_with_retry_git_env(probe2_git_env(&repo), v2::step(&shared, &cfg, &mut t)).await.unwrap().expect("error attention");
+    shared.lock().store.conn().execute_batch("DROP TRIGGER r5n3_fail_propose;").unwrap();
+    assert!(!att.text.contains("OLD STALE ERROR"), "must not show stale last_error: {}", att.text);
+    assert!(att.text.contains("NEW COMMIT FAILURE"), "must show the new error: {}", att.text);
+}
+
+/// r5-nit4: Stopping a deferred push retry on a local/access error must write
+/// exactly ONE `build-attention` record entry (not one in `drop_pending_push_retry`
+/// plus a second in the watch loop).
+#[tokio::test]
+async fn r5_nit4_stopped_push_retry_writes_one_attention_entry() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-nit4");
+    let repo = TestRepo::new("r5-nit4");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r5n4").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    let local = crate::control::publisher::push::GitEnv { gh_bin: Some(PathBuf::from("relative-gh")), gh_config_dir: None, extra_env: vec![] };
+    let watch_record = |shared: &Shared, d: &str, att: Option<super::Attention>| {
+        let mut core = shared.lock();
+        let was = core.build.attention.get(d).cloned();
+        if let Some(a) = att
+            && Some(&a) != was.as_ref()
+        {
+            core.build.attention.insert(d.to_string(), a.clone());
+            core.append(d, "observed", &Who::Hub, Some(a.text), json!({ "what": "build-attention", "kind": a.kind })).unwrap();
+        }
+    };
+    let att1 = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    watch_record(&shared, &d, att1);
+    let att2 = befx::run_with_retry_git_env(local.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    watch_record(&shared, &d, att2);
+    // Simulate a hub restart: in-memory attention cleared, `build::load` runs on startup,
+    // and the next watch tick runs `v2::step`.
+    {
+        let mut core = shared.lock();
+        core.build.attention.clear();
+        super::load(&mut core).unwrap();
+    }
+    let mut t_restart = get(&shared.lock(), &d).unwrap().unwrap();
+    let att3 = befx::run_with_retry_git_env(local, v2::step(&shared, &cfg, &mut t_restart)).await.unwrap();
+    watch_record(&shared, &d, att3);
+    let core = shared.lock();
+    let count = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.data.get("what").and_then(Value::as_str) == Some("build-attention")).count();
+    assert_eq!(count, 1, "stopping push retry must write exactly one build-attention entry, got {count}");
+}
+
+/// r5-nit5: Real transient remote (`http://127.0.0.1:1`) keeps backoff attention
+/// text identical across failing tick, waiting tick, and restart without another attempt.
+#[tokio::test]
+async fn r5_nit5_transient_backoff_text_stable_and_survives_restart() {
+    let _hooks = scoped_build_hooks().await;
+    let (shared, _dir) = test_hub("r5-nit5");
+    let repo = TestRepo::new("r5-nit5");
+    let cfg = test_cfg(&repo.clone);
+    let (d, _t, push, _pr, _rr, _tip) = probe2_open_chain(&shared, &repo, "r5n5").await;
+    let _ = set_effect_state(&shared, push, "failed", Some("provider_refused"), None);
+    probe2_retry(&shared, push).expect("retry");
+    let mut t = get(&shared.lock(), &d).unwrap().unwrap();
+    t.phase = Some("opening".into());
+    save(&mut shared.lock(), &mut t).unwrap();
+
+    let env = r4_transient_env();
+    let failing = befx::run_with_retry_git_env(env.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    let waiting = befx::run_with_retry_git_env(env.clone(), v2::step(&shared, &cfg, &mut t)).await.unwrap();
+    shared.lock().build.attention.clear();
+    let mut t2 = get(&shared.lock(), &d).unwrap().unwrap();
+    let after_restart = befx::run_with_retry_git_env(env, v2::step(&shared, &cfg, &mut t2)).await.unwrap();
+    let p = get(&shared.lock(), &d).unwrap().unwrap().extra["v2_pending_push_retry"].clone();
+    assert!(failing.as_ref().is_some_and(|a| a.text.contains("waiting to retry")), "unexpected failing attention: {failing:?}");
+    assert_eq!(failing, waiting);
+    assert_eq!(failing, after_restart);
+    assert_eq!(p["attempts"], json!(1));
 }

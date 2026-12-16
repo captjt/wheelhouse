@@ -1639,6 +1639,9 @@ fn apply_owner_command_with_retry_lookup(
                 let stored = tx.append_staged(&staged)?;
                 let basis = Basis { kind: BasisKind::Approval, entry: Some(stored.id), detail };
                 authorize_checked(tx, s, id, basis, None, &at)?;
+                if row.controller == "build" {
+                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "authorized", &at)?;
+                }
                 wake_publisher = true;
             }
             "deny" => {
@@ -1649,6 +1652,9 @@ fn apply_owner_command_with_retry_lookup(
                 let as_state = req.resolve_as.expect("checked above");
                 let why = req.reason.as_deref().expect("checked above");
                 resolve(tx, s, id, as_state, why, &owner, req.receipt.clone(), &at)?;
+                if row.controller == "build" && as_state == ResolveAs::Confirmed {
+                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "confirmed", &at)?;
+                }
                 drive_hooks = true;
                 if as_state == ResolveAs::Confirmed {
                     wake_publisher = true;
@@ -1727,8 +1733,9 @@ fn apply_owner_command_with_retry_lookup(
 
     match res {
         Ok((out, _)) => {
-            if !out.replayed && req.action == "retry" {
+            if !out.replayed && matches!(req.action.as_str(), "retry" | "authorize" | "resolve") {
                 core.build.check_now.notify_one();
+                core.live_changed();
             }
             Ok(out)
         }

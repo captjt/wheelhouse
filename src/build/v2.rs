@@ -760,10 +760,11 @@ pub async fn step(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<
     //    Never short-circuit the rest of the step so owner answers and phase steps still run.
     let push_retry_att = match befx::process_pending_push_retry(shared, t).await {
         Ok(_) => befx::pending_push_retry_attention(t),
-        Err(e) => befx::pending_push_retry_attention(t).or_else(|| att("effect-failed", format!("Retrying push failed: {e:#}"))),
+        Err(e) => att("effect-failed", format!("{e:#}")),
     };
 
-    // 1. Handle owner answers to asks first.
+    // 1. Reconcile any gate ask already settled via the Effects API, then handle owner answers.
+    befx::reconcile_gate_asks_from_effects(shared, t)?;
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();
         t.asks
@@ -1614,21 +1615,52 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
             let note = format!("The preview needs work: {}", r.text.trim());
             set_pending_builder(t, Some(PendingBuilder { kind: "building".into(), note }));
         }
-        ("open", Some(0)) => {
-            befx::authorize_open(shared, cfg, t).await?;
-        }
-        ("open", Some(2)) => {
-            befx::invalidate_open(shared, t, ReasonCode::DocketClosed)?;
-            discard(shared, t, "you discarded it before it opened").await?;
-        }
-        ("open", _) => {
-            befx::invalidate_open(shared, t, ReasonCode::DraftChanged)?;
-            if let Some(s) = t.extra.get("v2_last_built_sig").cloned() {
-                t.extra.insert("v2_stale_built_sig".into(), s);
+        ("open", choice) => {
+            if let Some((eff_id, st)) = befx::gate_effect_already_acted(shared, t, "open") {
+                let verb = match st {
+                    crate::execution::effect::EffectState::Confirmed => "confirmed",
+                    crate::execution::effect::EffectState::Sending => "sending",
+                    _ => "authorized",
+                };
+                let mut core = shared.lock();
+                super::event(
+                    &mut core,
+                    &t.docket,
+                    "note",
+                    format!("Ignored answer to the open ask: effect {} was already {verb}.", eff_id.short()),
+                    json!({ "ask": "open", "effect": eff_id.hex(), "state": verb }),
+                )?;
+                return Ok(());
             }
-            t.phase = Some("building".into());
-            let note = format!("Before the PR opens, this needs changes: {}", r.text.trim());
-            set_pending_builder(t, Some(PendingBuilder { kind: "building".into(), note }));
+            if t.pr_number.is_some() {
+                let mut core = shared.lock();
+                super::event(
+                    &mut core,
+                    &t.docket,
+                    "note",
+                    format!("Ignored answer to the open ask: PR #{} is already open.", t.pr_number.unwrap_or(0)),
+                    json!({ "ask": "open", "pr": t.pr_number }),
+                )?;
+                return Ok(());
+            }
+            match choice {
+                Some(0) => {
+                    befx::authorize_open(shared, cfg, t).await?;
+                }
+                Some(2) => {
+                    befx::invalidate_open(shared, t, ReasonCode::DocketClosed)?;
+                    discard(shared, t, "you discarded it before it opened").await?;
+                }
+                _ => {
+                    befx::invalidate_open(shared, t, ReasonCode::DraftChanged)?;
+                    if let Some(s) = t.extra.get("v2_last_built_sig").cloned() {
+                        t.extra.insert("v2_stale_built_sig".into(), s);
+                    }
+                    t.phase = Some("building".into());
+                    let note = format!("Before the PR opens, this needs changes: {}", r.text.trim());
+                    set_pending_builder(t, Some(PendingBuilder { kind: "building".into(), note }));
+                }
+            }
         }
         _ => {}
     }
@@ -1915,6 +1947,22 @@ async fn step_addressing(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<
 }
 
 async fn answer_push(shared: &Shared, cfg: &Config, t: &mut Task, r: Reply) -> Result<()> {
+    if let Some((eff_id, st)) = befx::gate_effect_already_acted(shared, t, "push") {
+        let verb = match st {
+            crate::execution::effect::EffectState::Confirmed => "confirmed",
+            crate::execution::effect::EffectState::Sending => "sending",
+            _ => "authorized",
+        };
+        let mut core = shared.lock();
+        super::event(
+            &mut core,
+            &t.docket,
+            "note",
+            format!("Ignored answer to the push ask: effect {} was already {verb}.", eff_id.short()),
+            json!({ "ask": "push", "effect": eff_id.hex(), "state": verb }),
+        )?;
+        return Ok(());
+    }
     match r.choice {
         Some(0) => {
             befx::authorize_push(shared, cfg, t).await?;

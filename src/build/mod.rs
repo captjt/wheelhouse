@@ -385,9 +385,29 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
             });
             if still_matches {
                 t.extra.insert("v2_pending_push_retry".into(), ppr.clone());
-                if !w.extra.contains_key("v2_push_retry_stopped") {
-                    t.extra.remove("v2_push_retry_stopped");
+            }
+        }
+        if !w.extra.contains_key("v2_push_retry_stopped") {
+            t.extra.remove("v2_push_retry_stopped");
+        }
+        // Never resurrect gate asks already settled via the Effects API.
+        if let Some(settled) = w.extra.get("v2_settled_gate_asks").and_then(Value::as_array) {
+            let mut merged: Vec<Value> = t.extra.get("v2_settled_gate_asks").and_then(Value::as_array).cloned().unwrap_or_default();
+            for entry in settled {
+                let msg_id = entry.get("message").and_then(Value::as_i64);
+                if let Some(id) = msg_id {
+                    t.asks.retain(|_, a| a.message != id);
+                    if !merged.iter().any(|e| e.get("message").and_then(Value::as_i64) == Some(id)) {
+                        merged.push(entry.clone());
+                    }
                 }
+            }
+            t.extra.insert("v2_settled_gate_asks".into(), Value::Array(merged));
+            if t.phase() == "open_gate" && !t.asks.contains_key("open") && w.phase() == "opening" {
+                t.phase = w.phase.clone();
+            }
+            if t.phase() == "push_gate" && !t.asks.contains_key("push") && w.phase() == "pushing" {
+                t.phase = w.phase.clone();
             }
         }
     }
@@ -433,10 +453,15 @@ fn index_panes(core: &mut Core, t: &Task) {
     }
 }
 
-/// Rebuild the pane map from every Build (at start).
+/// Rebuild the pane map (and restore persisted push-retry attention) from every Build (at start).
 pub fn load(core: &mut Core) -> Result<()> {
     for t in all(core)? {
         index_panes(core, &t);
+        if !t.finished()
+            && let Some(att) = effects::pending_push_retry_attention(&t)
+        {
+            core.build.attention.insert(t.docket.clone(), att);
+        }
     }
     Ok(())
 }

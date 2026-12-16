@@ -1501,6 +1501,7 @@ pub(super) async fn ended(shared: &Shared, t: &mut Task, merged: bool) -> Result
 /// An open PR's step: your answer to "address it?" at once; GitHub on
 /// each poll, for its end and for anything new to address.
 pub async fn step_open(shared: &Shared, cfg: &Config, t: &mut Task, poll: bool) -> Result<Option<Attention>> {
+    super::effects::reconcile_gate_asks_from_effects(shared, t)?;
     let answers: Vec<(String, Reply)> = {
         let core = shared.lock();
         t.asks.iter().filter_map(|(what, a)| crate::messages::answer_to(&core, a.message).map(|m| (what.clone(), decide::read(&a.options, m.choice.as_deref(), &m.body)))).collect()

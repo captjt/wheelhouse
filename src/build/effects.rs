@@ -1043,6 +1043,191 @@ struct PendingRecordWrites {
     entries: Vec<(&'static str, Option<String>, Value)>,
 }
 
+fn effect_state_verb(st: EffectState) -> &'static str {
+    match st {
+        EffectState::Confirmed => "confirmed",
+        EffectState::Sending => "sending",
+        _ => "authorized",
+    }
+}
+
+fn record_settled_gate_ask(t: &mut Task, gate: &str, message: i64, effect: EffectId, verb: &str) {
+    let mut list: Vec<Value> = t.extra.get("v2_settled_gate_asks").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.iter().any(|e| e.get("message").and_then(Value::as_i64) == Some(message)) {
+        return;
+    }
+    list.push(json!({
+        "gate": gate,
+        "message": message,
+        "effect": effect.hex(),
+        "verb": verb,
+    }));
+    if list.len() > 8 {
+        let drop_n = list.len() - 8;
+        list.drain(0..drop_n);
+    }
+    t.extra.insert("v2_settled_gate_asks".into(), Value::Array(list));
+}
+
+/// Settle Build's open-gate or push-gate ask in the same transaction when the owner
+/// authorizes or confirms a Build effect directly via the Effects API (r5-2).
+/// Marks the ask `answered` with `why` naming the effect (never inventing a fake
+/// reply row) and advances `open_gate -> opening` or `push_gate -> pushing`.
+pub fn settle_gate_ask_for_effect(tx: &mut Tx<'_>, docket: &str, effect: EffectId, verb: &str, at: &str) -> Result<()> {
+    let Some(mut cur): Option<Task> =
+        tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [docket], |r| r.get::<_, String>(0)).optional()?.and_then(|raw| serde_json::from_str(&raw).ok())
+    else {
+        return Ok(());
+    };
+    let gate = if open_chain(&cur).is_some_and(|c| c.contains(effect)) {
+        Some(("open", "open_gate", "opening"))
+    } else if address_chain(&cur).is_some_and(|c| c.contains(effect)) {
+        Some(("push", "push_gate", "pushing"))
+    } else {
+        None
+    };
+    let Some((gate_name, gate_phase, next_phase)) = gate else {
+        return Ok(());
+    };
+    let mut changed = false;
+    if let Some(ask) = cur.asks.remove(gate_name) {
+        let why = format!("{verb} via effect {}", effect.short());
+        tx.conn().execute("UPDATE messages SET status = 'answered', why = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'open'", rusqlite::params![ask.message, why, at])?;
+        record_settled_gate_ask(&mut cur, gate_name, ask.message, effect, verb);
+        changed = true;
+    }
+    if cur.state == "active" && cur.phase() == gate_phase {
+        cur.phase = Some(next_phase.into());
+        if cur.approved_head.is_none() {
+            cur.approved_head = cur.checked_head.clone();
+        }
+        changed = true;
+    }
+    if changed {
+        let old_rev = cur.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+        cur.extra.insert("v2_task_rev".into(), json!(old_rev + 1));
+        cur.updated_at = Some(at.to_string());
+        tx.conn().execute("UPDATE build_tasks SET body = ?2, updated_at = ?3 WHERE docket = ?1", rusqlite::params![docket, serde_json::to_string(&cur)?, at])?;
+    }
+    Ok(())
+}
+
+/// If the root push/PR effect for `gate` (`"open"` or `"push"`) is already
+/// `Authorized`, `Sending`, or `Confirmed` (or a child effect has already been
+/// sent/confirmed), return its ID and state. A failed/invalidated parent push
+/// does not lock the gate even if a child has not yet cascaded.
+pub fn gate_effect_already_acted(shared: &Shared, t: &Task, gate: &str) -> Option<(EffectId, EffectState)> {
+    let core = shared.lock();
+    let c = core.store.conn();
+    match gate {
+        "open" => {
+            let oc = open_chain(t)?;
+            if let Ok(Some(row)) = effects::get(c, oc.push)
+                && matches!(row.state, EffectState::Authorized | EffectState::Sending | EffectState::Confirmed)
+            {
+                return Some((oc.push, row.state));
+            }
+            if let Ok(Some(row)) = effects::get(c, oc.pr_create)
+                && matches!(row.state, EffectState::Sending | EffectState::Confirmed)
+            {
+                return Some((oc.pr_create, row.state));
+            }
+            None
+        }
+        "push" => {
+            let ac = address_chain(t)?;
+            if let Some(push_id) = ac.push {
+                if let Ok(Some(row)) = effects::get(c, push_id)
+                    && matches!(row.state, EffectState::Authorized | EffectState::Sending | EffectState::Confirmed)
+                {
+                    return Some((push_id, row.state));
+                }
+                for id in ac.all_ids() {
+                    if id == push_id {
+                        continue;
+                    }
+                    if let Ok(Some(row)) = effects::get(c, id)
+                        && matches!(row.state, EffectState::Sending | EffectState::Confirmed)
+                    {
+                        return Some((id, row.state));
+                    }
+                }
+                None
+            } else {
+                for id in ac.all_ids() {
+                    if let Ok(Some(row)) = effects::get(c, id)
+                        && matches!(row.state, EffectState::Authorized | EffectState::Sending | EffectState::Confirmed)
+                    {
+                        return Some((id, row.state));
+                    }
+                }
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reconcile any gate ask whose effect was already authorized or confirmed via
+/// the Effects API, and record a clear docket note if the owner sends a late
+/// reply to an already-settled gate ask (r5-2).
+pub fn reconcile_gate_asks_from_effects(shared: &Shared, t: &mut Task) -> Result<()> {
+    for (gate, gate_phase, next_phase) in [("open", "open_gate", "opening"), ("push", "push_gate", "pushing")] {
+        if t.asks.contains_key(gate)
+            && let Some((eff_id, st)) = gate_effect_already_acted(shared, t, gate)
+        {
+            let verb = effect_state_verb(st);
+            if let Some(ask) = t.asks.remove(gate) {
+                let core = shared.lock();
+                let at = core.clock.wall();
+                let why = format!("{verb} via effect {}", eff_id.short());
+                let _ = core
+                    .store
+                    .conn()
+                    .execute("UPDATE messages SET status = 'answered', why = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'open'", rusqlite::params![ask.message, why, at]);
+                record_settled_gate_ask(t, gate, ask.message, eff_id, verb);
+            }
+            if t.state == "active" && t.phase() == gate_phase {
+                t.phase = Some(next_phase.into());
+                if t.approved_head.is_none() {
+                    t.approved_head = t.checked_head.clone();
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<Value> = t.extra.get("v2_settled_gate_asks").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.is_empty() {
+        return Ok(());
+    }
+    let mut updated = false;
+    let mut core = shared.lock();
+    for entry in &mut list {
+        let Some(msg_id) = entry.get("message").and_then(Value::as_i64) else { continue };
+        let Some(reply) = crate::messages::answer_to(&core, msg_id) else { continue };
+        if entry.get("noted_reply_id").and_then(Value::as_i64) == Some(reply.id) {
+            continue;
+        }
+        let gate = entry.get("gate").and_then(Value::as_str).unwrap_or("gate").to_string();
+        let eff_hex = entry.get("effect").and_then(Value::as_str).unwrap_or("").to_string();
+        let eff_short = EffectId::parse(&eff_hex).map(|id| id.short()).unwrap_or_else(|_| eff_hex.chars().take(8).collect());
+        let verb = entry.get("verb").and_then(Value::as_str).unwrap_or("authorized").to_string();
+        super::event(
+            &mut core,
+            &t.docket,
+            "note",
+            format!("Ignored answer to the {gate} ask: effect {eff_short} was already {verb}."),
+            json!({ "ask": gate, "effect": eff_hex, "state": verb, "reply": reply.id }),
+        )?;
+        entry["noted_reply_id"] = json!(reply.id);
+        updated = true;
+    }
+    if updated {
+        t.extra.insert("v2_settled_gate_asks".into(), Value::Array(list));
+    }
+    Ok(())
+}
+
 fn finish_address_round_in_task(t: &mut Task, record_key: &str, pending: &mut PendingRecordWrites) {
     let round = t.rounds;
     let head = t.checked_head.clone().or_else(|| t.pushed_head.clone()).unwrap_or_default();
@@ -1211,6 +1396,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
 
     let mut attention: Option<Attention> = None;
     let mut pending = PendingRecordWrites::default();
+    let mut settled_asks: Vec<(i64, String)> = Vec::new();
     let mut cancel_runs_after = false;
     let is_open_chain = open_chain(&t).is_some_and(|c| c.contains(e.effect));
     let is_addr_chain = address_chain(&t).is_some_and(|c| c.contains(e.effect));
@@ -1229,17 +1415,39 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                 if let Some(ProviderReceipt::Pushed { sha, .. }) = &e.receipt {
                     t.pushed_head = Some(sha.as_str().to_string());
                 }
-                if is_addr_chain && let Some(mut ac) = address_chain(&t) {
-                    ac.confirmed.insert(e.effect.hex().to_string());
-                    let done = ac.all_blocking_settled();
-                    let rk = format!("pushed-round:{}", ac.root.hex());
-                    set_address_chain(&mut t, Some(&ac));
-                    if done {
-                        finish_address_round_in_task(&mut t, &rk, &mut pending);
+                if is_open_chain {
+                    if let Some(ask) = t.asks.remove("open") {
+                        settled_asks.push((ask.message, format!("confirmed via effect {}", e.effect.short())));
+                        record_settled_gate_ask(&mut t, "open", ask.message, e.effect, "confirmed");
+                    }
+                    if t.state == "active" && t.phase() == "open_gate" {
+                        t.phase = Some("opening".into());
+                    }
+                }
+                if is_addr_chain {
+                    if let Some(ask) = t.asks.remove("push") {
+                        settled_asks.push((ask.message, format!("confirmed via effect {}", e.effect.short())));
+                        record_settled_gate_ask(&mut t, "push", ask.message, e.effect, "confirmed");
+                    }
+                    if t.state == "active" && t.phase() == "push_gate" {
+                        t.phase = Some("pushing".into());
+                    }
+                    if let Some(mut ac) = address_chain(&t) {
+                        ac.confirmed.insert(e.effect.hex().to_string());
+                        let done = ac.all_blocking_settled();
+                        let rk = format!("pushed-round:{}", ac.root.hex());
+                        set_address_chain(&mut t, Some(&ac));
+                        if done {
+                            finish_address_round_in_task(&mut t, &rk, &mut pending);
+                        }
                     }
                 }
             }
             EffectKind::PrCreate => {
+                if is_open_chain && let Some(ask) = t.asks.remove("open") {
+                    settled_asks.push((ask.message, format!("confirmed via effect {}", e.effect.short())));
+                    record_settled_gate_ask(&mut t, "open", ask.message, e.effect, "confirmed");
+                }
                 let (number, url) = match &e.receipt {
                     Some(ProviderReceipt::Pr { number, url, .. }) => (Some(*number as i64), Some(url.clone())),
                     _ => (t.pr_number, t.pr_url.clone()),
@@ -1463,6 +1671,9 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                  ON CONFLICT (docket) DO UPDATE SET body = ?2, updated_at = ?3",
                 rusqlite::params![docket, task_json, updated_at],
             )?;
+            for (msg_id, why) in &settled_asks {
+                tx.conn().execute("UPDATE messages SET status = 'answered', why = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'open'", rusqlite::params![msg_id, why, at])?;
+            }
             for (hex, bytes) in &pending.blobs {
                 tx.put_blob(hex, bytes, &at)?;
             }
@@ -1583,7 +1794,12 @@ pub fn pending_push_retry_attention(t: &Task) -> Option<Attention> {
         return Some(Attention { kind: "effect-failed".into(), text: format!("Retrying push for {} (waiting to retry): {err}", t.docket) });
     }
     if let Some(stopped) = t.extra.get("v2_push_retry_stopped") {
-        let text = stopped.as_str().or_else(|| stopped.get("text").and_then(Value::as_str))?;
+        let stopped_eff = stopped.get("effect").and_then(Value::as_str)?;
+        let matches_chain = open_chain(t).is_some_and(|c| c.push.hex() == stopped_eff) || address_chain(t).and_then(|c| c.push).is_some_and(|p| p.hex() == stopped_eff);
+        if !matches_chain {
+            return None;
+        }
+        let text = stopped.get("text").and_then(Value::as_str)?;
         return Some(Attention { kind: "effect-failed".into(), text: text.to_string() });
     }
     None
@@ -1634,6 +1850,7 @@ fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_eff
     let docket = t.docket.clone();
     let att_text = att_item.text.clone();
     let att_kind = att_item.kind.clone();
+    let already_same = core.build.attention.get(&docket) == Some(&att_item);
     let stopped_val = json!({ "effect": eff_hex, "text": att_text });
     core.commit(&[Who::Hub], |tx, s| {
         if let Some(mut cur) = tx
@@ -1662,8 +1879,11 @@ fn drop_pending_push_retry_with_attention(shared: &Shared, t: &mut Task, old_eff
             t.extra.remove("v2_pending_push_retry");
             t.extra.insert("v2_push_retry_stopped".into(), stopped_val.clone());
         }
-        let staged = s.sign(tx, &docket, "observed", &Who::Hub, Some(att_text.clone()), json!({ "what": "build-attention", "kind": att_kind, "effect": eff_hex }), Vec::new())?;
-        tx.append_staged(&staged)?;
+        if !already_same {
+            let staged =
+                s.sign(tx, &docket, "observed", &Who::Hub, Some(att_text.clone()), json!({ "what": "build-attention", "kind": att_kind, "effect": eff_hex }), Vec::new())?;
+            tx.append_staged(&staged)?;
+        }
         Ok(())
     })?;
     core.build.attention.insert(docket, att_item);
@@ -1751,7 +1971,7 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
             req.next_attempt_ms = Some(attempt_ms.saturating_add(wait_ms as i64));
             req.last_error = Some(e.to_string());
             let _ = record_pending_push_retry_backoff(shared, t, &req);
-            bail!("could not read remote tip of {} {}: {e}", req.repo, req.branch);
+            bail!("Retrying push for {} (waiting to retry): {e}", t.docket);
         }
     };
 
