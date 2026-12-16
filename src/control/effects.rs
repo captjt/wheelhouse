@@ -435,6 +435,57 @@ pub fn retry_handler(controller: &str) -> Option<Arc<dyn RetryHandler>> {
     retry_handlers().read().expect("retry handlers lock poisoned").get(controller).cloned()
 }
 
+#[cfg(test)]
+fn retry_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+pub(crate) struct RetryHandlerGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    prev: Vec<(String, Option<Arc<dyn RetryHandler>>)>,
+}
+
+#[cfg(test)]
+impl Drop for RetryHandlerGuard {
+    fn drop(&mut self) {
+        let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+        for (k, v) in self.prev.drain(..) {
+            match v {
+                Some(h) => {
+                    map.insert(k, h);
+                }
+                None => {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+/// Register a controller retry handler for the duration of a test, restoring
+/// the previous process-global registry entry on drop.
+#[cfg(test)]
+pub(crate) async fn scoped_retry_handler(controller: &str, handler: Arc<dyn RetryHandler>) -> RetryHandlerGuard {
+    let lock = retry_test_lock().lock().await;
+    let prev = retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
+    RetryHandlerGuard { _lock: lock, prev: vec![(controller.to_string(), prev)] }
+}
+
+/// Temporarily clear the named controller retry handlers for a test that
+/// checks the unregistered-handler path, restoring them on drop.
+#[cfg(test)]
+async fn scoped_retry_handlers_cleared(controllers: &[&str]) -> RetryHandlerGuard {
+    let lock = retry_test_lock().lock().await;
+    let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
+    let mut prev = Vec::with_capacity(controllers.len());
+    for c in controllers {
+        prev.push(((*c).to_string(), map.remove(*c)));
+    }
+    RetryHandlerGuard { _lock: lock, prev }
+}
+
 // ---- Refusal carrier (for clean rollback + typed ApiError) -------------------------------
 
 #[derive(Debug)]
@@ -2207,6 +2258,7 @@ mod tests {
             || EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: 1, resolve_as: None, receipt: None, reason: None, block: None };
 
         // Review and build without a registered RetryHandler answer 409 invalid_state.
+        let _retry_guard = scoped_retry_handlers_cleared(&["review", "build"]).await;
         let err_r = apply_owner_command(&shared, rev_id, &make_retry()).err().expect("review retry without handler must fail");
         assert_eq!(err_r.code, ErrorCode::InvalidState);
         assert!(err_r.message.contains("Review hasn't taken over"));

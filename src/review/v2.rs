@@ -2403,7 +2403,10 @@ impl RetryHandler for ReviewRetryHandler {
         if let Some(reason) = old.reason
             && matches!(reason, ReasonCode::DraftChanged | ReasonCode::DocketClosed | ReasonCode::NewerVersion | ReasonCode::StoodDown)
         {
-            bail!("cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed", old.effect.short(), cs::word(&reason));
+            return Err(effects::refused(
+                ErrorCode::InvalidState,
+                format!("cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed", old.effect.short(), cs::word(&reason)),
+            ));
         }
         let old_payload = effects::payload_of(tx.conn(), &old.payload)?;
         let pr_row = lookup_pr_conn(tx.conn(), &old.op_key, &old.docket)?;
@@ -2411,19 +2414,21 @@ impl RetryHandler for ReviewRetryHandler {
             && let Some((_, eff_round)) = parse_review_op_key(&old.op_key)
             && eff_round != pr.round
         {
-            bail!("cannot retry {}: it belongs to round {eff_round}, not current round {}", old.effect.short(), pr.round);
+            return Err(effects::refused(ErrorCode::InvalidState, format!("cannot retry {}: it belongs to round {eff_round}, not current round {}", old.effect.short(), pr.round)));
         }
 
         if old.kind == EffectKind::ReviewPost {
-            let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for review effect {}", old.effect.short()))?;
+            let (_actual_key, _docket, pr) =
+                pr_row.ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("no tracked PR found for review effect {}", old.effect.short())))?;
             if pr.state != "reviewing" {
-                bail!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short());
+                return Err(effects::refused(ErrorCode::InvalidState, format!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short())));
             }
-            let head = pr.round_head.clone().ok_or_else(|| anyhow!("{} has no round head", pr.short()))?;
-            let head_oid = GitOid::parse(&head).map_err(|err| anyhow!("invalid round head {head:?}: {err}"))?;
-            let (_, draft, checker_run) = verified_draft_conn(tx.conn(), &pr)?
-                .ok_or_else(|| anyhow!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))?;
-            let risk = post::check(&draft, false).map_err(|m| anyhow!("{m}"))?;
+            let head = pr.round_head.clone().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no round head", pr.short())))?;
+            let head_oid = GitOid::parse(&head).map_err(|err| effects::refused(ErrorCode::InvalidState, format!("invalid round head {head:?}: {err}")))?;
+            let (_, draft, checker_run) = verified_draft_conn(tx.conn(), &pr)?.ok_or_else(|| {
+                effects::refused(ErrorCode::InvalidState, format!("no current checked review for {} round {} at {}; preview again", pr.short(), pr.round, short(&head)))
+            })?;
+            let risk = post::check(&draft, false).map_err(|m| effects::refused(ErrorCode::InvalidState, m))?;
             let diff = context_inputs(&pr).into_iter().find(|i| i.name == "pr.diff").and_then(|i| read_blob_text_conn(tx.conn(), i.digest.as_str())).unwrap_or_default();
             let lines = post::right_lines(&diff);
             let me: String = tx.conn().query_row("SELECT v FROM meta WHERE k = 'review.gh_login'", [], |r| r.get(0)).optional()?.unwrap_or_default();
@@ -2497,23 +2502,29 @@ impl RetryHandler for ReviewRetryHandler {
         }
 
         if old.kind != EffectKind::CommentReply {
-            bail!("ReviewRetryHandler does not handle {:?} effects", old.kind);
+            return Err(effects::refused(ErrorCode::InvalidState, format!("ReviewRetryHandler does not handle {:?} effects", old.kind)));
         }
 
         // S4: a reply retry renders fresh from the current verified draft or
         // refuses; requires matching round (checked above), a Confirmed parent
         // review, and that comment_id still present in the current draft.
-        let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| anyhow!("no tracked PR found for reply effect {}", old.effect.short()))?;
-        let parent_id = old.parent.ok_or_else(|| anyhow!("cannot retry reply {}: it has no parent review effect", old.effect.short()))?;
-        let parent_row = effects::get(tx.conn(), parent_id)?.ok_or_else(|| anyhow!("cannot retry reply {}: parent review {} not found", old.effect.short(), parent_id.short()))?;
+        let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("no tracked PR found for reply effect {}", old.effect.short())))?;
+        let parent_id =
+            old.parent.ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("cannot retry reply {}: it has no parent review effect", old.effect.short())))?;
+        let parent_row = effects::get(tx.conn(), parent_id)?
+            .ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("cannot retry reply {}: parent review {} not found", old.effect.short(), parent_id.short())))?;
         if parent_row.state != EffectState::Confirmed {
-            bail!("cannot retry reply {}: parent review {} is {:?}, not confirmed", old.effect.short(), parent_id.short(), parent_row.state);
+            return Err(effects::refused(
+                ErrorCode::InvalidState,
+                format!("cannot retry reply {}: parent review {} is {:?}, not confirmed", old.effect.short(), parent_id.short(), parent_row.state),
+            ));
         }
         let Payload::CommentReply { repo, pr: pr_num, reply_to, .. } = &old_payload else {
-            bail!("unexpected payload for comment_reply {}", old.effect.short());
+            return Err(effects::refused(ErrorCode::InvalidState, format!("unexpected payload for comment_reply {}", old.effect.short())));
         };
-        let (_, draft, _) = verified_draft_conn(tx.conn(), &pr)?
-            .ok_or_else(|| anyhow!("cannot retry reply {}: no current checked review for {} round {}", old.effect.short(), pr.short(), pr.round))?;
+        let (_, draft, _) = verified_draft_conn(tx.conn(), &pr)?.ok_or_else(|| {
+            effects::refused(ErrorCode::InvalidState, format!("cannot retry reply {}: no current checked review for {} round {}", old.effect.short(), pr.short(), pr.round))
+        })?;
         let head = pr.round_head.as_deref().unwrap_or("");
         let me: String = tx.conn().query_row("SELECT v FROM meta WHERE k = 'review.gh_login'", [], |r| r.get(0)).optional()?.unwrap_or_default();
         let (by, checked_by) = byline_names_for(&pr, "Claude Code");
@@ -2526,7 +2537,12 @@ impl RetryHandler for ReviewRetryHandler {
                 let n = id_val.as_u64().or_else(|| id_val.as_str().and_then(|x| x.parse().ok()))?;
                 (n == *reply_to).then(|| body.clone())
             })
-            .ok_or_else(|| anyhow!("cannot retry reply {}: the current checked review no longer has a reply to comment {reply_to}", old.effect.short()))?;
+            .ok_or_else(|| {
+                effects::refused(
+                    ErrorCode::InvalidState,
+                    format!("cannot retry reply {}: the current checked review no longer has a reply to comment {reply_to}", old.effect.short()),
+                )
+            })?;
         let new_payload = Payload::CommentReply { repo: repo.clone(), pr: *pr_num, reply_to: *reply_to, body: format!("{fresh_body}\n\n{}", effect_marker(next_op_key)) };
         let new_id = effects::propose_at(
             tx,

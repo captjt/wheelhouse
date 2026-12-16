@@ -314,7 +314,7 @@ esac
         core.runs.set_linked();
 
         let shared = Shared::new(core);
-        register_hooks();
+        crate::control::hooks::register("review", Arc::new(ReviewEffectHook));
         let mut clones = std::collections::BTreeMap::new();
         clones.insert("acme/api".to_string(), checkout.clone());
         crate::control::bundles::set_test_settings(Some(crate::control::bundles::Settings { clones: Some(clones), ..Default::default() }));
@@ -1177,6 +1177,7 @@ async fn publisher_drop_after_write_recovers_without_duplicate_and_reply_retry_h
     assert!(att.text.contains("reply"), "{}", att.text);
 
     // 3. Owner retries ONLY the failed reply via `effects::apply_owner_command("retry")` -> ReviewRetryHandler.
+    let _retry_guard = effects::scoped_retry_handler("review", Arc::new(ReviewRetryHandler)).await;
     let reply_rev = effects::get(h.shared.lock().store.conn(), reply_eid).unwrap().unwrap().revision;
     let cmd = EffectCommand {
         command_id: CommandId(cs::new_id()),
@@ -2059,6 +2060,32 @@ async fn r2_s3_retry_refuses_docket_closed_reply() {
         core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::retry_in(tx, s, r1, &at, |tx, s, old, next| handler.retry(tx, s, old, next, &at)))
     };
     assert!(res.is_err(), "retry of a docket_closed chain must be refused");
+}
+
+/// r2-S3 / M4-G integration: `effects::apply_owner_command("retry")` returns
+/// `409 invalid_state` with the plain-English refusal message (not `503 unavailable`)
+/// when `ReviewRetryHandler` refuses a dead chain.
+#[tokio::test]
+async fn r2_s3_apply_owner_command_retry_returns_invalid_state_with_message() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r2-s3-cmd", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub, Who::Owner], |tx, s| effects::invalidate_at(tx, s, e1, ReasonCode::DraftChanged, &at)).unwrap();
+    }
+    let rev = effects::get(h.shared.lock().store.conn(), e1).unwrap().unwrap().revision;
+    let cmd =
+        effects::EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: rev, resolve_as: None, receipt: None, reason: None, block: None };
+    let _retry_guard = effects::scoped_retry_handler("review", Arc::new(ReviewRetryHandler)).await;
+    let err = effects::apply_owner_command(&h.shared, e1, &cmd).err().expect("dead chain retry must fail");
+    assert_eq!(err.code, ErrorCode::InvalidState, "expected InvalidState, got {err:?}");
+    assert!(err.message.contains("draft_changed"), "expected plain-English refusal, got: {}", err.message);
 }
 
 /// r2-S4 (Probe Q4): a reply retry must render fresh from the current verified
