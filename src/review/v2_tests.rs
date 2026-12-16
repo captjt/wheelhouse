@@ -2518,6 +2518,17 @@ async fn r3_1_retry_refuses_moved_head_payload() {
     assert!(err.message.contains("head"), "refusal should mention moved head: {}", err.message);
 }
 
+/// r3-2 (Probe P8): an unguarded `review::register_hooks()` call must not
+/// clobber an active `scoped_retry_handler` override in tests.
+#[tokio::test]
+async fn r3_2_unguarded_registration_does_not_clobber_scoped_handler() {
+    let mine: Arc<dyn effects::RetryHandler> = Arc::new(ReviewRetryHandler);
+    let _g = effects::scoped_retry_handler("review", mine.clone()).await;
+    crate::review::register_hooks();
+    let now = effects::retry_handler("review").expect("scoped review handler must stay installed");
+    assert!(Arc::ptr_eq(&now, &mine), "an unguarded register_hooks() replaced the scoped handler mid-test");
+}
+
 trait WorkspaceOidExt {
     fn head_oid(&self) -> Option<GitOid>;
 }
