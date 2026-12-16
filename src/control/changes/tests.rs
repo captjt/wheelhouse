@@ -466,7 +466,7 @@ async fn expired_cursors_and_page_tokens_are_410() {
         "/api/v1/changes?cursor=c1.nope.1",
         "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.01",
         "/api/v1/snapshot?page=p1.x",
-        "/api/v1/snapshot?page=p1.3f9a2c4e5b6d7081.4.effect.x",
+        "/api/v1/snapshot?page=p1.3f9a2c4e5b6d7081.4.future.x",
     ] {
         let (s, v) = get(&app, bad).await;
         assert!(s == StatusCode::BAD_REQUEST && v["error"]["code"] == "malformed", "{bad}: {s} {v}");
@@ -857,29 +857,120 @@ async fn the_hint_comes_at_most_once_per_gap() {
     assert!(got(&mut events).is_empty());
 }
 
-/// r1-S1 (probe P1): `effect:` and `lineage:` change rows are skipped on
-/// `/api/v1/changes` until M4-G wires their views in, never served as removals.
-#[test]
-fn effect_and_lineage_rows_are_skipped_until_m4_g() {
-    let s = crate::store::Store::in_memory().unwrap();
-    let c = s.conn();
-    let at = "2026-12-13T11:30:00.000Z";
-    c.execute(
+/// §21.3, §21.4, §21.7 (M4-G, r2-N3): `effect` and `lineage` subjects are
+/// served end-to-end on `/api/v1/snapshot` (in kind order after `docket`, with
+/// the 7-day settled rule for effects, non-ended rule for lineages, `docket=`
+/// filtering, and pagination tokens) and on `/api/v1/changes` (full
+/// `EffectView` and `LineageView`, collapsing repeated updates, worker label
+/// renames propagating to lineages, and unreadable checkpoint manifests sent as
+/// removals without failing the page).
+#[tokio::test]
+async fn effect_and_lineage_subjects_flow_through_snapshot_and_changes() {
+    let (mut core, _dir) = on_disk("m4-feed");
+    let now = "2026-12-13T12:00:00.000Z";
+    core.clock = Arc::new(FakeClock::at(now));
+    let shared = Shared::new(core);
+    let w = host(&shared, 0x44, "mini", &[]);
+    let app = app(&shared, hub_links());
+
+    let e_live = "5ff69b3ad5bb7e468bc7b922752f60d2";
+    let e_recent = "6ff69b3ad5bb7e468bc7b922752f60d2";
+    let e_old = "7ff69b3ad5bb7e468bc7b922752f60d2";
+    let payload = "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986";
+    let receipt = r#"{"kind":"pr","number":88,"url":"https://github.com/acme/api/pull/88","reused":false}"#;
+
+    // Seed three effects: one unsettled (D-40), one settled 2 days ago (D-40), one settled 20 days ago (D-41).
+    commit(
+        &shared,
         "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, revision, created_at, updated_at)
-         VALUES ('5ff69b3ad5bb7e468bc7b922752f60d2', 'build:D-40:open:pr:wh/D-40:v1', 'build', 'pr_create', 'D-40', 'acme/api', 't', 'sha256:aa', 'proposed', 1, ?1, ?1)",
-        [at],
-    )
-    .unwrap();
-    c.execute(
-        "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, revision, created_at, updated_at) VALUES ('build:D-40', 'acme/api', 'D-40', 1, 'live', 1, ?1, ?1)",
-        [at],
-    )
-    .unwrap();
-    let b = bounds(c).unwrap();
-    let page = changes_page(c, &b.epoch, 0, &Filter::default(), 100, &NoLinks, at).unwrap();
-    assert!(
-        !page.changes.iter().any(|ch| matches!(ch.subject, Subject::Effect { .. } | Subject::Lineage { .. })),
-        "effect and lineage rows must be skipped until M4-G serves them, got: {:?}",
-        page.changes
+         VALUES (?1, 'build:D-40:open:pr:wh/D-40:v1', 'build', 'pr_create', 'D-40', 'acme/api', 'acme/api#88', ?2, 'proposed', 1, ?3, ?3)",
+        params![e_live, payload, now],
     );
+    commit(
+        &shared,
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, receipt, revision, created_at, updated_at, settled_at)
+         VALUES (?1, 'build:D-40:open:push:wh/D-40:v1', 'build', 'push', 'D-40', 'acme/api', 'acme/api refs/heads/wh/D-40', ?2, 'confirmed', ?3, 2, '2026-12-11T10:00:00.000Z', '2026-12-11T10:05:00.000Z', '2026-12-11T10:05:00.000Z')",
+        params![e_recent, payload, receipt],
+    );
+    commit(
+        &shared,
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, receipt, revision, created_at, updated_at, settled_at)
+         VALUES (?1, 'build:D-41:open:pr:wh/D-41:v1', 'build', 'pr_create', 'D-41', 'acme/api', 'acme/api#12', ?2, 'confirmed', ?3, 2, '2026-11-20T10:00:00.000Z', '2026-11-20T10:05:00.000Z', '2026-11-20T10:05:00.000Z')",
+        params![e_old, payload, receipt],
+    );
+
+    // Seed two lineages: one live on `mbp` (D-40), one ended (D-41).
+    commit(
+        &shared,
+        "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, created_at, updated_at)
+         VALUES ('build:D-40', 'acme/api', 'D-40', ?1, 1, 'live', 1, ?2, ?2)",
+        params![w.hex(), now],
+    );
+    commit(
+        &shared,
+        "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, created_at, updated_at)
+         VALUES ('build:D-41', 'acme/api', 'D-41', ?1, 1, 'ended', 2, ?2, ?2)",
+        params![w.hex(), now],
+    );
+
+    // Snapshot of effects + lineages across 1-item pages verifies kind order,
+    // 7-day settled filter, non-ended lineage filter, and pagination tokens.
+    let mut items = Vec::new();
+    let mut page_tok: Option<String> = None;
+    let mut cursor = String::new();
+    loop {
+        let uri = match &page_tok {
+            None => "/api/v1/snapshot?kinds=effect,lineage&limit=1".to_string(),
+            Some(tok) => format!("/api/v1/snapshot?kinds=effect,lineage&limit=1&page={}", crate::enc(tok)),
+        };
+        let (st, v) = get(&app, &uri).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {v}");
+        if cursor.is_empty() {
+            cursor = v["cursor"].as_str().unwrap().to_string();
+        } else {
+            assert_eq!(v["cursor"].as_str(), Some(cursor.as_str()));
+        }
+        items.extend(v["items"].as_array().cloned().unwrap_or_default());
+        page_tok = v["page"].as_str().map(str::to_string);
+        if page_tok.is_none() {
+            break;
+        }
+    }
+    let keys: Vec<String> = items.iter().map(|i| key_of(&i["subject"])).collect();
+    assert_eq!(keys, [format!("effect:{e_live}"), format!("effect:{e_recent}"), "lineage:build:D-40".to_string()]);
+    assert_eq!(items[0]["object"]["state"], "proposed");
+    assert_eq!(items[0]["object"]["permitted"], json!(["authorize", "deny"]));
+    assert_eq!(items[2]["object"]["label"], "mini");
+    assert_eq!(items[2]["object"]["state"], "live");
+
+    // `docket=D-41` returns D-41's old settled effect, still excluding its ended lineage.
+    let (st, v) = get(&app, "/api/v1/snapshot?kinds=effect,lineage&docket=D-41").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let d41_keys: Vec<String> = v["items"].as_array().unwrap().iter().map(|i| key_of(&i["subject"])).collect();
+    assert_eq!(d41_keys, [format!("effect:{e_old}")]);
+
+    // Mutate the effect twice (collapses to one change) and rename the worker (propagates to lineage).
+    commit(&shared, "UPDATE exec_effects SET state = 'authorized', revision = 2, updated_at = ?2 WHERE effect_id = ?1", params![e_live, now]);
+    commit(&shared, "UPDATE exec_effects SET state = 'unknown', sends = 1, revision = 3, updated_at = ?2 WHERE effect_id = ?1", params![e_live, now]);
+    commit(&shared, "UPDATE exec_workers SET label = 'mini-pro', updated_at = ?2 WHERE worker_id = ?1", params![w.hex(), now]);
+
+    let (st, v) = get(&app, &format!("/api/v1/changes?cursor={cursor}&kinds=effect,lineage&docket=D-40")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let chs = v["changes"].as_array().unwrap();
+    assert_eq!(chs.len(), 2, "collapsed effect + renamed-worker lineage: {v}");
+    assert_eq!(key_of(&chs[0]["subject"]), format!("effect:{e_live}"));
+    assert_eq!((chs[0]["op"].as_str(), chs[0]["revision"].as_u64(), chs[0]["object"]["state"].as_str()), (Some("upsert"), Some(3), Some("unknown")));
+    assert_eq!(key_of(&chs[1]["subject"]), "lineage:build:D-40");
+    assert_eq!((chs[1]["op"].as_str(), chs[1]["object"]["label"].as_str()), (Some("upsert"), Some("mini-pro")));
+
+    // Ending the lineage emits an upsert with state `ended` on `/changes`, and omits it from `/snapshot`.
+    let next_cursor = v["next"].as_str().unwrap().to_string();
+    commit(&shared, "UPDATE exec_lineages SET state = 'ended', revision = 2, updated_at = ?1 WHERE lineage = 'build:D-40'", [now]);
+    let (st, v) = get(&app, &format!("/api/v1/changes?cursor={next_cursor}&kinds=lineage")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["changes"][0]["op"], "upsert");
+    assert_eq!(v["changes"][0]["object"]["state"], "ended");
+    let (st, snap) = get(&app, "/api/v1/snapshot?kinds=lineage").await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(snap["items"], json!([]));
 }

@@ -145,6 +145,8 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::control::changes::routes())
         .merge(crate::control::pools::routes())
         .merge(crate::control::placement::routes())
+        .merge(crate::control::effects::routes())
+        .merge(crate::control::lineages::routes())
         .merge(crate::control::health::routes())
         .merge(crate::control::bindings::routes())
         .merge(crate::control::enroll::routes())
@@ -888,7 +890,7 @@ async fn set(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
     // was said. It needs something witnessed or checkable, or your word.
     if req.status.as_deref() == Some("done") && st.status != "done" && crate::evidence::needs(&st) {
         let entries: Vec<(i64, record::Entry)> = core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| Some((s.seq, s.entry().ok()?))).collect();
-        if crate::evidence::of(&st, &entries).is_empty() {
+        if !crate::evidence::of(&st, &entries).iter().any(|e| matches!(e["how"].as_str(), Some("witnessed" | "checkable"))) {
             if !req.anyway {
                 return Err(fail(
                     StatusCode::CONFLICT,
@@ -5212,5 +5214,58 @@ mod tests {
         assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "left");
         let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
         assert_eq!(r.headers()["content-security-policy"], APP_CSP, "no member, the policy as it ever was");
+    }
+
+    /// §26.7 (M4-G, M4-F line 2): a reported check (`how: "said"`) appears in
+    /// `evidence::of`, yet never satisfies the done gate on a docket with
+    /// acceptance items; only a witnessed or checkable entry opens done.
+    #[tokio::test]
+    async fn reported_check_never_satisfies_done_gate() {
+        let shared = Shared::new(crate::hub::test_core());
+        let id = {
+            let mut core = shared.lock();
+            let id = core.open(&Who::Owner, "Verify reported checks", json!({})).unwrap();
+            core.append(&id, "intent", &Who::Owner, Some("## Acceptance\n- [ ] Tests pass".into()), json!({})).unwrap();
+            core.append(
+                &id,
+                "observed",
+                &Who::Hub,
+                Some("test: passed on mbp at 4a5b6c7 (reported)".into()),
+                json!({
+                    "what": "check-report",
+                    "name": "test",
+                    "head": "4a5b6c7890123456789012345678901234567890",
+                    "ok": true,
+                    "dirty": false,
+                    "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+                }),
+            )
+            .unwrap();
+            id
+        };
+        let app = router(shared.clone());
+        let set_done = || async {
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/dockets/{id}/set"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header("x-wheelhouse", "cli")
+                .body(axum::body::Body::from(r#"{"status":"done"}"#))
+                .unwrap();
+            app.clone().oneshot(req).await.unwrap()
+        };
+
+        // Reported check alone: evidence::of is non-empty (`said`), yet done is refused 409.
+        let r = set_done().await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "said check-report must never satisfy done");
+
+        // Witnessed check at the same head opens the done gate.
+        {
+            let mut core = shared.lock();
+            core.append(&id, "check", &Who::Hub, None, json!({ "name": "test", "ok": true, "required": true, "head": "4a5b6c7890123456789012345678901234567890" })).unwrap();
+        }
+        let r = set_done().await;
+        assert_eq!(r.status(), StatusCode::OK, "witnessed check must satisfy done");
     }
 }

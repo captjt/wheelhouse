@@ -360,6 +360,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: store_cli::StoreCmd,
     },
+    /// Outward GitHub effects (docs/fleet-v2.md §25, §28.4): ls, show,
+    /// authorize, deny, retry, resolve, lookup.
+    Effect {
+        #[command(subcommand)]
+        cmd: runs_cli::EffectCmd,
+    },
+    /// Writable workspace lineages (docs/fleet-v2.md §26.5, §28.4): show,
+    /// preview, move, restore.
+    Lineage {
+        #[command(subcommand)]
+        cmd: runs_cli::LineageCmd,
+    },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
     Share {
@@ -806,6 +818,8 @@ fn main() {
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
+        Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),
+        Some(Cmd::Lineage { cmd }) => runs_cli::lineage(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
@@ -1260,6 +1274,24 @@ fn enc(s: &str) -> String {
     out
 }
 
+/// Register controller effect hooks and retry handlers at boot (docs/fleet-v2.md §25.8, M4r1-S12).
+/// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
+/// finds every registered controller. M4-D (`review`) and M4-E (`build::register_hooks()`)
+/// plug in here once merged.
+fn register_effect_hooks() {
+    // M4-D (Review) and M4-E (Build) register their effect hooks and retry handlers here
+    // once merged (for example, `build::register_hooks()` and Review's registration).
+}
+
+/// Start the supervised publisher without delaying `server::serve` binding the
+/// socket (r1-N1). Marks the control plane as requiring a publisher boot before
+/// controllers propose effects (M4-B note N1, §25.6), including when
+/// `execution.control` changes at runtime.
+fn boot_and_supervise_publisher(shared: hub::Shared) {
+    control::publisher::require_boot(&shared);
+    supervise("the publisher", shared, control::publisher::run);
+}
+
 /// Run one of the hub's loops, and start it again if it panics: a bug in
 /// one loop is logged and survives, instead of silently stopping, say, the
 /// Rex mirror while the rest of the hub carries on.
@@ -1525,8 +1557,19 @@ fn serve() -> Result<()> {
         supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
-        supervise("Review", shared.clone(), review::watch::run);
-        supervise("Build", shared.clone(), build::watch::run);
+        // Register controller effect hooks and supervise the publisher without
+        // blocking `server::serve` from binding the socket. Review and Build
+        // wait until the publisher has booted before starting (M4-B note N1, r1-N1).
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone());
+        supervise("Review", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            review::watch::run(s).await;
+        });
+        supervise("Build", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            build::watch::run(s).await;
+        });
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
@@ -2462,5 +2505,59 @@ mod cli_tests {
         assert_eq!(enc("herdr:t2h"), "herdr:t2h");
         assert_eq!(enc("b&docket=D-1"), "b%26docket%3DD-1");
         assert_eq!(enc("é"), "%C3%A9");
+    }
+
+    /// M4-G (§25.6, M4-B note N1, r1-N1, r1-N7): `boot_and_supervise_publisher`
+    /// starts the publisher without delaying `server::serve`, while
+    /// `wait_for_boot_if_control` gates controllers until `exec.publisher_gen`
+    /// and `exec.publisher_authority` commit. Also checks that `server::router`
+    /// serves `/api/v1/effects` and `/api/v1/lineages/{lineage}`, and restores
+    /// env vars via `settings::EnvGuard` under `ENV_LOCK`.
+    #[tokio::test]
+    async fn publisher_boots_before_controllers_and_router_merges_m4_routes() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::path::Path;
+        use tower::ServiceExt;
+
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4g-boot-{}", control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let _env =
+            crate::settings::EnvGuard::set(&[("WH_STATE", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path())), ("WH_LOOP_STEP_MS", Some(Path::new("60000")))]);
+
+        let shared = hub::Shared::new(hub::test_core());
+        // Seed control_id as `Store::open` / `control::embedded::install_booted` does.
+        {
+            let mut core = shared.lock();
+            core.store.meta_set(control::store::META_CONTROL, "c9f0f895fb98ab9159f51fd0297e236d").unwrap();
+            core.store.meta_set(control::store::META_AUTHORITY, "1").unwrap();
+        }
+
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone());
+        control::publisher::wait_for_boot_if_control(&shared).await;
+
+        // Immediately once wait_for_boot_if_control returns (before any controller runs),
+        // generation == 1 and publisher_authority == 1 are already committed.
+        {
+            let core = shared.lock();
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_GEN).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_AUTHORITY).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_RESTORED_AT).unwrap(), None);
+        }
+
+        // Router serves both merged M4 route modules.
+        let app = server::router(shared.clone());
+        let res = app.clone().oneshot(Request::builder().uri("/api/v1/effects").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["effects"], json!([]));
+
+        let res = app.oneshot(Request::builder().uri("/api/v1/lineages/build:D-99").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }
