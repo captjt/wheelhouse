@@ -2939,7 +2939,7 @@ async fn r4_n2_v22_start_final_locked_recheck_cancels_submitted_runs() {
 
     let settings_path = h.root.join("wh-config/settings.json");
     let sp = settings_path.clone();
-    set_before_start_save_hook(move || {
+    let _hook = set_before_start_save_hook(key, move || {
         std::fs::write(&sp, r#"{"execution":{"control":"https://studio.example.ts.net"}}"#).unwrap();
     });
 
@@ -2968,7 +2968,7 @@ async fn r4_n3_start_save_failure_cancels_submitted_runs() {
     prep(&h.shared, key).await.unwrap();
 
     let sh = h.shared.clone();
-    set_before_start_save_hook(move || {
+    let _hook = set_before_start_save_hook(key, move || {
         let core = sh.lock();
         core.store
             .conn()
@@ -3025,6 +3025,101 @@ async fn r5_1_s1_stand_down_and_cleanup_keep_confirmed_reviews_pending_replies()
         let r1_row = effects::get(h.shared.lock().store.conn(), r1).unwrap().unwrap();
         assert_eq!(r1_row.state, EffectState::Authorized, "{mode}: confirmed review's pending reply must stay Authorized (got {:?} / {:?})", r1_row.state, r1_row.reason);
     }
+}
+
+/// r5-nits (Nit 1): when `super::save` succeeds in `v2::start` and only the
+/// subsequent `event("started")` fails, the already-saved runs must NOT be
+/// canceled because the PR is now saved as `reviewing` with those runs.
+#[tokio::test]
+async fn r5_n1_start_event_failure_does_not_cancel_saved_runs() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r5-n1-event-fail", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, key).await.unwrap();
+
+    let sh = h.shared.clone();
+    let _hook = set_before_start_save_hook(key, move || {
+        let core = sh.lock();
+        let obs_before: i64 = core.store.conn().query_row("SELECT count(*) FROM entries WHERE kind = 'observed'", [], |r| r.get(0)).unwrap();
+        let sql = format!(
+            "CREATE TEMP TRIGGER fail_started_entry BEFORE INSERT ON entries WHEN NEW.kind = 'observed' AND (SELECT count(*) FROM entries WHERE kind = 'observed') > {obs_before} AND NOT EXISTS (SELECT 1 FROM exec_runs WHERE status IN ('stopping', 'ended')) BEGIN SELECT RAISE(ABORT, 'simulated event failure'); END;"
+        );
+        core.store.conn().execute_batch(&sql).unwrap();
+    });
+
+    let res = start(&h.shared, key).await;
+    assert!(res.is_err(), "v2::start must report the event error");
+    let core = h.shared.lock();
+    let pr = crate::review::get(&core, key).unwrap().unwrap();
+    assert_eq!(pr.state, "reviewing", "super::save already committed reviewing state");
+    let docket = crate::review::docket_of(&core, key).unwrap();
+    let mut stmt = core.store.conn().prepare("SELECT run_id, status FROM exec_runs WHERE docket = ?1").unwrap();
+    let runs: Vec<(String, String)> = stmt.query_map([&docket], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(runs.len(), 2);
+    for (rid, st) in runs {
+        assert!(!matches!(st.as_str(), "stopping" | "ended"), "saved reviewing run {rid} must not be canceled when only event() failed, got {st}");
+    }
+}
+
+/// r5-nits (Nit 3): `dismiss` calls `invalidate_open_effects` unconditionally
+/// (except when confirmed), so an open Proposed sibling at an earlier head is
+/// invalidated even when `current_review_effect` at the current head is Failed.
+#[tokio::test]
+async fn r5_n3_dismiss_invalidates_open_sibling_when_current_effect_failed() {
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new("r5-n3-dismiss", json!({}));
+    let key = "acme/api#61";
+    h.seed_pr(Some("v2"));
+    drive_to_awaiting_with_reply(&h, key, "v1").await;
+    let p1 = rounds::post(&h.shared, key, true, Asker::Owner, None).await.unwrap();
+    let e1 = EffectId::parse(p1["effect"].as_str().unwrap()).unwrap();
+
+    // Advance round_head to head2 and create a Failed review_post at head2 so
+    // `current_review_effect` resolves to the Failed head2 row while e1 (head1)
+    // is still Proposed.
+    let head2 = "5555555555555555555555555555555555555555";
+    {
+        let mut core = h.shared.lock();
+        let at = core.clock.wall();
+        let docket = crate::review::docket_of(&core, key).unwrap();
+        let op2 = format!("review:acme/api#61:r1:post:{head2}:v1");
+        let marker2 = format!("round=1 head={head2} v=1");
+        let payload2 = Payload::ReviewPost {
+            repo: "acme/api".into(),
+            pr: 61,
+            head: GitOid::parse(head2).unwrap(),
+            marker: marker2.clone(),
+            review: json!({ "commit_id": head2, "event": "APPROVE", "body": format!("ok\n<!-- pr-review {marker2} -->") }),
+        };
+        let e2 = core
+            .commit(&[Who::Hub], |tx, s| {
+                effects::propose_at(
+                    tx,
+                    s,
+                    &Proposal { op_key: op2, controller: "review", docket, run: None, repo: "acme/api".into(), target: "acme/api#61".into(), payload: payload2, parent: None },
+                    &at,
+                )
+            })
+            .unwrap()
+            .0;
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_effects SET state = 'failed', reason = 'provider_refused', detail = '422', settled_at = updated_at, revision = revision + 1 WHERE effect_id = ?1",
+                params![e2.hex()],
+            )
+            .unwrap();
+        let mut pr = crate::review::get(&core, key).unwrap().unwrap();
+        pr.round_head = Some(head2.into());
+        pr.head = Some(head2.into());
+        crate::review::save(&mut core, &mut pr).unwrap();
+    }
+
+    dismiss(&h.shared, key).await.unwrap();
+    let e1_row = effects::get(h.shared.lock().store.conn(), e1).unwrap().unwrap();
+    assert_eq!(e1_row.state, EffectState::Invalidated, "dismiss must invalidate open e1 even when current head2 effect is Failed");
+    assert_eq!(e1_row.reason, Some(ReasonCode::StoodDown));
 }
 
 trait WorkspaceOidExt {

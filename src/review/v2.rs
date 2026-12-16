@@ -534,19 +534,38 @@ fn submit_reviewer_run(
 type StartSaveHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-fn before_start_save_hook() -> &'static std::sync::Mutex<Option<StartSaveHook>> {
-    static H: std::sync::OnceLock<std::sync::Mutex<Option<StartSaveHook>>> = std::sync::OnceLock::new();
-    H.get_or_init(|| std::sync::Mutex::new(None))
+type StartSaveHookMap = std::collections::HashMap<String, StartSaveHook>;
+
+#[cfg(test)]
+fn before_start_save_hooks() -> &'static std::sync::Mutex<StartSaveHookMap> {
+    static H: std::sync::OnceLock<std::sync::Mutex<StartSaveHookMap>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 #[cfg(test)]
-fn set_before_start_save_hook(f: impl FnOnce() + Send + 'static) {
-    *before_start_save_hook().lock().unwrap() = Some(Box::new(f));
+struct StartSaveHookGuard {
+    key: String,
 }
 
 #[cfg(test)]
-fn run_before_start_save_hook() {
-    let hook = before_start_save_hook().lock().unwrap().take();
+impl Drop for StartSaveHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = before_start_save_hooks().lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+fn set_before_start_save_hook(key: &str, f: impl FnOnce() + Send + 'static) -> StartSaveHookGuard {
+    before_start_save_hooks().lock().unwrap().insert(key.to_string(), Box::new(f));
+    StartSaveHookGuard { key: key.to_string() }
+}
+
+#[cfg(test)]
+fn run_before_start_save_hook(key: &str) {
+    let hook = before_start_save_hooks().lock().unwrap().remove(key);
     if let Some(f) = hook {
         f();
     }
@@ -643,27 +662,30 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
         rs.iter().map(|r| format!("{}{}", r.name, r.effort.as_deref().map(|x| format!(" ({x})")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
     );
     #[cfg(test)]
-    run_before_start_save_hook();
-    let finish_err: Option<(&'static str, anyhow::Error)> = {
+    run_before_start_save_hook(key);
+    let (cancel_err, event_err): (Option<(&'static str, anyhow::Error)>, Option<anyhow::Error>) = {
         let mut core = shared.lock();
         // V22 (r3-3): re-check `role::intake` under the hub lock in the same
         // critical section as saving the live v2 round.
         if !crate::control::role::intake(&core) {
             let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
-            Some(("control plane changed", anyhow!("{msg}")))
+            (Some(("control plane changed", anyhow!("{msg}"))), None)
+        } else if let Err(err) = super::save(&mut core, &mut e) {
+            (Some(("round start failed", err)), None)
         } else {
-            match super::save(&mut core, &mut e)
-                .and_then(|_| super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub))
-            {
-                Ok(()) => None,
-                Err(err) => Some(("round start failed", err)),
-            }
+            // Once `save` succeeded, the PR is saved as reviewing with these
+            // runs, so an `event("started")` failure must not cancel them (r5-nits).
+            let ev = super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub).err();
+            (None, ev)
         }
     };
-    if let Some((why, err)) = finish_err {
+    if let Some((why, err)) = cancel_err {
         for run_id in submitted {
             cancel_run(shared, run_id, why);
         }
+        return Err(err);
+    }
+    if let Some(err) = event_err {
         return Err(err);
     }
     Ok(())
@@ -2761,26 +2783,19 @@ pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
     // cannot record DISMISSED while GitHub gets the review.
     let already = {
         let mut core = shared.lock();
-        if let Some(row) = current_review_effect(core.store.conn(), &e)? {
-            let eid = row.effect_id;
-            match row.state {
-                EffectState::Confirmed => {
-                    let url = row.receipt.as_ref().and_then(|r| match r {
-                        ProviderReceipt::Review { url, .. } => Some(url.clone()),
-                        _ => None,
-                    });
-                    Some(json!({ "already": true, "message": "already posted", "effect": eid.hex(), "round": e.round, "url": url }))
-                }
-                EffectState::Sending | EffectState::Unknown => {
-                    bail!("round {}'s review post ({}) is {:?}; wait for it to settle or resolve it before dismissing", e.round, eid.short(), row.state);
-                }
-                EffectState::Proposed | EffectState::Authorized => {
-                    invalidate_open_effects(&mut core, &mut e, ReasonCode::StoodDown)?;
-                    None
-                }
+        if let Some(row) = current_review_effect(core.store.conn(), &e)?
+            && row.state == EffectState::Confirmed
+        {
+            let url = row.receipt.as_ref().and_then(|r| match r {
+                ProviderReceipt::Review { url, .. } => Some(url.clone()),
                 _ => None,
-            }
+            });
+            Some(json!({ "already": true, "message": "already posted", "effect": row.effect_id.hex(), "round": e.round, "url": url }))
         } else {
+            // r5-nits: call `invalidate_open_effects` unconditionally when the
+            // round is not confirmed (bails on Sending/Unknown and invalidates
+            // every open Proposed/Authorized review_post of the round).
+            invalidate_open_effects(&mut core, &mut e, ReasonCode::StoodDown)?;
             None
         }
     };
