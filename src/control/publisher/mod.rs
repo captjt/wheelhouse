@@ -2229,6 +2229,9 @@ where
             }
         };
 
+        // Note: setting and unsetting `execution.control` within one step isn't
+        // noticed here, which is harmless because this publisher is already booted
+        // for this control plane and no other control plane ran in between.
         loop {
             let is_control = {
                 let core = shared.lock();
