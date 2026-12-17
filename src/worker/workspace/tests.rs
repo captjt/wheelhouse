@@ -1347,3 +1347,48 @@ fn an_offers_key_must_be_its_workspaces() {
     assert!(key_fits(&folder, "git:acme/api:main", a).is_ok(), "a folder's lock under any other key, as M2's tests take it");
     assert!(key_fits(&folder, &format!("git:acme/api:isolated:{a}"), a).is_err());
 }
+
+/// Regression (M4-Q): two `InputRef`s sharing a content-addressed digest (e.g.
+/// empty `checks.json` and `threads.json` both `[]`) must fetch the blob only
+/// once per attempt; otherwise two back-to-back `GET /worker/v1/blobs/{digest}`
+/// requests in the same millisecond collide in `Links::remember` (HTTP 401 replay)
+/// and fail `Prepare` with `prepare_failed`.
+#[tokio::test]
+async fn materialize_inputs_deduplicates_blob_fetches_by_digest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBlobs {
+        body: Vec<u8>,
+        gets: AtomicUsize,
+    }
+    impl crate::worker::Blobs for CountingBlobs {
+        fn get_blob(&self, _attempt: AttemptRef, _digest: &crate::execution::ids::Digest) -> anyhow::Result<Vec<u8>> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            Ok(self.body.clone())
+        }
+        fn put_blob(&self, _attempt: AttemptRef, _digest: &crate::execution::ids::Digest, _purpose: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn put_lineage_blob(&self, _lineage: &str, _generation: u32, _head: &str, _digest: &crate::execution::ids::Digest, _bytes: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let h = H::new("dedup-inputs", |_, _| {});
+    let body = b"[]".to_vec();
+    let digest = crate::execution::ids::Digest::of(&body);
+    let blobs = Arc::new(CountingBlobs { body: body.clone(), gets: AtomicUsize::new(0) });
+    h.w.set_blobs(blobs.clone());
+    let cwd = h._dir.0.join("ws-dedup");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let a = AttemptRef { run: RunId(random_id()), n: 1 };
+    let inputs = vec![
+        crate::execution::wire::InputRef { purpose: "context".into(), name: "checks.json".into(), digest: digest.clone(), bytes: body.len() as u64 },
+        crate::execution::wire::InputRef { purpose: "context".into(), name: "threads.json".into(), digest: digest.clone(), bytes: body.len() as u64 },
+    ];
+    h.w.materialize_inputs(h.control, a, &cwd, &inputs).await.unwrap();
+    assert_eq!(blobs.gets.load(Ordering::SeqCst), 1, "identical digest must be fetched once, not twice");
+    let run_dir = h.w.journal(|j| Ok(j.path().parent().unwrap().join("runs").join(a.run.hex()))).unwrap();
+    assert_eq!(std::fs::read(run_dir.join("checks.json")).or_else(|_| std::fs::read(cwd.join(".tmp/inputs/context/checks.json"))).unwrap(), b"[]");
+    assert_eq!(std::fs::read(run_dir.join("threads.json")).or_else(|_| std::fs::read(cwd.join(".tmp/inputs/context/threads.json"))).unwrap(), b"[]");
+}

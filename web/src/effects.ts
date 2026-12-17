@@ -22,6 +22,21 @@ export const effectPath = (id: string) => `/api/v1/effects/${encodeURIComponent(
 
 export const effectHref = (id: string) => `#/effects/${encodeURIComponent(id)}`;
 
+/**
+ * Breadcrumb parent for a docket page: when opened from Effects, use the
+ * docket's own place (Reviews, Builds, Done, or Active) instead of "Effects".
+ */
+export function docketCrumb(
+  d: { status?: string; protocol?: string; review?: unknown; build?: unknown },
+  from: { path: string; title: string },
+): { path: string; title: string } {
+  if (from.path !== "/effects" && !from.path.startsWith("/effects/")) return from;
+  if (d.protocol === "review" || d.review) return { path: "/reviews", title: "Reviews" };
+  if (d.protocol === "build" || d.build) return { path: "/builds", title: "Builds" };
+  if (d.status === "done" || d.status === "dropped") return { path: "/view/done", title: "Done" };
+  return { path: "/view/active", title: "Active" };
+}
+
 /** Human label for an effect kind (§25.2, §25.3). */
 export function effectKindLabel(kind: EffectKind): string {
   switch (kind) {

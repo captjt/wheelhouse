@@ -410,13 +410,13 @@ async fn m4_lineages_cli_show_preview_move_accept_loss_and_restore() {
     std::fs::write(work.join("README.md"), "hello\n").unwrap();
     git(&work, &["add", "README.md"]);
     git(&work, &["commit", "-m", "init"]);
-    git(&work, &["push", "origin", "main"]);
+    git(&bare, &["fetch", work.to_str().unwrap(), "refs/heads/main:refs/heads/main"]);
     git(&work, &["checkout", "-b", "wh/D-1"]);
     std::fs::write(work.join("app.txt"), "branch work\n").unwrap();
     git(&work, &["add", "app.txt"]);
     git(&work, &["commit", "-m", "branch tip"]);
     let branch_tip = git(&work, &["rev-parse", "HEAD"]);
-    git(&work, &["push", "origin", "wh/D-1"]);
+    git(&bare, &["fetch", work.to_str().unwrap(), "refs/heads/wh/D-1:refs/heads/wh/D-1"]);
     git(&dir.0, &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()]);
 
     let mut clones = BTreeMap::new();

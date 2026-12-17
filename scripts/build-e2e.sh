@@ -48,8 +48,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-step() { printf '\n== %s\n' "$*"; }
-ok() { printf '   ok: %s\n' "$*"; }
+# shellcheck source=scripts/m4-e2e-lib.sh
+. "$here/m4-e2e-lib.sh"
+
 fail() {
   printf '\nFAIL: %s\n' "$*" >&2
   printf '\nthe Build: %s\n' "$(task 2>/dev/null)" >&2
@@ -111,9 +112,7 @@ unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!
 
-api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
-for _ in $(seq 60); do api "$base/api/state" >/dev/null 2>&1 && break; sleep 0.25; done
-api "$base/api/state" >/dev/null || fail "the hub didn't start"
+m4_wait_hub "$base" 60 || fail "the hub didn't start"
 
 task() { api "$base/api/build" | jq -c '.tasks[] | select(.docket == "D-1")'; }
 until_() { # what jq-filter-on-the-Build
@@ -140,27 +139,11 @@ wt="$t/build/worktrees/D-1"
 is_v2() { [ "$runtime" = rex ]; }
 # On v2, find the running attempt's workspace cwd via GET /api/v1/runs + world.json (or rex-b.json).
 wait_role_cwd() { # role-kind label-substr [input-file] [world-file]
-  local bid cwd="" wfile="${4:-}"
-  for _ in $(seq 120); do
-    bid=$(api "$base/api/v1/runs?docket=D-1" | jq -r --arg k "$1" --arg l "$2" \
-      '[.runs[] | select(.role.kind == $k and (.role.label // "" | contains($l)) and .status == "running")][0].attempts[-1].binding.block // empty' 2>/dev/null || true)
-    if [ -n "$bid" ]; then
-      if [ -n "$wfile" ]; then
-        cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$wfile" 2>/dev/null || true)
-      else
-        cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$t/world.json" 2>/dev/null || true)
-        if [ -z "$cwd" ] && [ -f "$t/rex-b.json" ]; then
-          cwd=$(jq -r --arg b "$bid" '.sessions[].windows[].blocks[] | select(.block_id == $b) | .cwd // empty' "$t/rex-b.json" 2>/dev/null || true)
-        fi
-      fi
-      if [ -n "$cwd" ] && [ -d "$cwd" ] && { [ -z "${3:-}" ] || [ -f "$cwd/$3" ]; }; then
-        printf '%s\n' "$cwd"
-        return 0
-      fi
-    fi
-    sleep 0.5
-  done
-  fail "no running $1 ($2) pane with workspace${3:+ and $3}; runs: $(api "$base/api/v1/runs?docket=D-1" 2>/dev/null | jq -c '[.runs[] | {role, status, queue, block: (.attempts[-1].binding.block // null)}]' 2>/dev/null)"
+  if [ -n "${4:-}" ]; then
+    m4_wait_role_cwd "$base" D-1 "$1" "$2" "${3:-}" "$4"
+  else
+    m4_wait_role_cwd "$base" D-1 "$1" "$2" "${3:-}" "$t/world.json" "$t/rex-b.json"
+  fi
 }
 wait_delivery() { # text-substring
   for _ in $(seq 80); do
@@ -178,7 +161,6 @@ PY
   done
   fail "no delivery or feedback containing \"$1\""
 }
-say_in() { mkdir -p "$1/.tmp"; printf '%s\n' "$2" >"$1/.tmp/$3"; } # dir text file
 say() { say_in "$wt" "$1" "$2"; } # text file: the builder's status line
 commit() { git -C "$wt" add -A -- . ':!.tmp' && git -C "$wt" commit --quiet -m "$1" && git -C "$wt" rev-parse --short HEAD; }
 checked() { # summary: the checker passes the check it's on
@@ -512,29 +494,10 @@ if is_v2; then
   step "two-worker lineage handoff (T13) and rebase round with force-with-lease"
   head2=$(git --git-dir="$origin" rev-parse "$branch")
   port_b=$((port + 2))
-  b_url="http://127.0.0.1:$port_b"
   sock_b=$(mktemp -u /tmp/wh-be2e-b.XXXX).sock
-  mkdir -p "$t/b/state"
-  echo '{"fleet": {"node": "mbp", "prefix": "M"}}' >"$t/b/settings.json"
-  echo "{\"sessions\": [], \"home\": \"$t/home\", \"host_id\": \"host-b\", \"instance_id\": \"rex-boot-1\"}" >"$t/rex-b.json"
-  WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" WH_SETTINGS="$t/b/settings.json" \
-    WH_WORLD="$t/rex-b.json" WH_BUILD_CONFIG="$t/none.lua" WH_REVIEW_CONFIG="$t/none.lua" WH_LINEAR_OFF=1 \
-    "$wh" serve >"$t/hub-b.log" 2>&1 &
-  hub_b=$!
-  for _ in $(seq 60); do api "$b_url/api/state" >/dev/null 2>&1 && break; sleep 0.25; done
-  api "$b_url/api/state" >/dev/null || fail "worker hub B didn't start"
-
-  inv=$("$wh" workers invite mbp --projects '*' --roles builder,checker,reviewer,agent --json) || fail "workers invite mbp: $inv"
-  code=$(jq -r .code <<<"$inv")
-  printf '%s\n' "$code" | WH_STATE="$t/b/state" WH_SOCKET="$sock_b" WH_HTTP="127.0.0.1:$port_b" \
-    WH_SETTINGS="$t/b/settings.json" WH_WORLD="$t/rex-b.json" WH_BUILD_CONFIG="$t/none.lua" WH_REVIEW_CONFIG="$t/none.lua" \
-    "$wh" worker enroll --server "$base" --code - --name mbp >/dev/null || fail "worker enroll mbp failed"
-  for _ in $(seq 80); do
-    "$wh" workers show mbp --json 2>/dev/null | jq -e '.observation.quality == "current" and .state == "active"' >/dev/null 2>&1 && break
-    sleep 0.25
-  done
-  mbp_id=$("$wh" workers show mbp --json | jq -r .worker)
-  [ -n "$mbp_id" ] && [ "$mbp_id" != "null" ] || fail "worker mbp did not register"
+  m4_start_enrolled_worker "$wh" "$base" mbp "$t/b" "$port_b" "$sock_b" "$t/rex-b.json" "$t/home" "builder,checker,reviewer,agent" '*' "$t/b/pid" "$t/b/wid" "$t/none.lua"
+  hub_b=$(cat "$t/b/pid")
+  mbp_id=$(cat "$t/b/wid")
 
   # Wait until Round 2's builder run has ended and lineage build:D-1 has a verified checkpoint.
   for _ in $(seq 80); do

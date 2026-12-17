@@ -89,18 +89,28 @@ async fn gh_run(args: &[&str], stdin: Option<String>, partial: bool) -> Result<S
 static LOGIN: OnceLock<String> = OnceLock::new();
 
 #[cfg(test)]
+pub(crate) fn assert_test_gh_bin_is_standin(p: &Path, caller: &str) {
+    let real_gh = crate::paths::which("gh");
+    let real_canon = real_gh.as_ref().and_then(|r| std::fs::canonicalize(r).ok());
+    let p_canon = std::fs::canonicalize(p).ok();
+    if p == Path::new("gh")
+        || real_gh.as_ref().is_some_and(|r| r == p)
+        || matches!(p.to_str(), Some("/opt/homebrew/bin/gh" | "/usr/local/bin/gh" | "/usr/bin/gh"))
+        || (real_canon.is_some() && real_canon == p_canon)
+    {
+        panic!("{caller} called in a unit test with real gh ({}); set a test stand-in", p.display());
+    }
+    if !p.exists() {
+        panic!("{caller} called in a unit test with missing gh stand-in ({})", p.display());
+    }
+}
+
+#[cfg(test)]
 fn assert_test_gh_standin() {
     let Some(raw) = std::env::var_os("WH_GH").filter(|v| !v.is_empty()) else {
         panic!("review::github::gh_run() called in a unit test without a WH_GH test stand-in");
     };
-    let p = PathBuf::from(&raw);
-    let real_gh = crate::paths::which("gh");
-    if p == Path::new("gh") || real_gh.as_ref().is_some_and(|r| r == &p) || matches!(p.to_str(), Some("/opt/homebrew/bin/gh" | "/usr/local/bin/gh" | "/usr/bin/gh")) {
-        panic!("review::github::gh_run() called in a unit test with real gh ({}); set WH_GH to a test stand-in", p.display());
-    }
-    if !p.exists() {
-        panic!("review::github::gh_run() called in a unit test with missing WH_GH stand-in ({})", p.display());
-    }
+    assert_test_gh_bin_is_standin(&PathBuf::from(&raw), "review::github::gh_run()");
 }
 
 /// The signed-in GitHub account.

@@ -2478,10 +2478,7 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
 /// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
 /// legacy functions (`review::post::legacy_run`, `build::steps::legacy_open_pr`,
 /// `build::address::legacy_push`) may write to GitHub.
-///
-/// Stays `#[ignore]` until M4-D and M4-E rename those legacy functions; M4-Q un-ignores it.
 #[test]
-#[ignore = "un-ignored by M4-Q once M4-D and M4-E rename legacy_run, legacy_open_pr and legacy_push"]
 fn only_publisher_and_legacy_functions_write_to_github() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -4339,41 +4336,53 @@ async fn r5_b2_n2_publisher_gh_config_dir_and_every_call_socket_check() {
     assert!(pub_hosts.contains("user: probeuser"), "publisher hosts.yml must copy github.com user: {pub_hosts}");
     assert!(pub_hosts.contains("git_protocol: https"), "publisher hosts.yml must copy github.com git_protocol: {pub_hosts}");
 
-    // If real gh is installed at V21's fixed path, prove a planted Unix socket receives ZERO requests
-    // when gh runs with GH_CONFIG_DIR=<pub_gh> (with HTTPS_PROXY pointed at dead port 9 so it never touches GitHub).
-    if let Ok(real_gh) = push::resolved_gh_bin() {
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let out = StdCommand::new(real_gh)
-            .args(["config", "get", "-h", "github.com", "http_unix_socket"])
-            .env_clear()
-            .env("HOME", &w._dir.0)
-            .env("PATH", "/usr/bin:/bin")
-            .env("GH_CONFIG_DIR", &pub_gh)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "real gh config get failed: {}", String::from_utf8_lossy(&out.stderr));
-        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "real gh under publisher GH_CONFIG_DIR must see empty http_unix_socket");
-        // Even an actual `gh api` attempt under GH_CONFIG_DIR=<pub_gh> (guarded by dead proxy port 9) never touches the planted socket!
-        let _api_out = StdCommand::new(real_gh)
-            .args(["api", "--include", "-X", "GET", "user"])
-            .env_clear()
-            .env("HOME", &w._dir.0)
-            .env("PATH", "/usr/bin:/bin")
-            .env("GH_CONFIG_DIR", &pub_gh)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
-        drop(listener);
-    }
+    // Prove with a config-reading stand-in `gh` that running under GH_CONFIG_DIR=<pub_gh>
+    // sees an empty http_unix_socket and sends ZERO connections to the planted Unix socket.
+    let cfg_standin = w.gh_dir.join("cfg-standin-gh");
+    std::fs::write(
+        &cfg_standin,
+        r#"#!/usr/bin/env python3
+import os, re, socket, sys
+
+cfg_dir = os.environ.get("GH_CONFIG_DIR", "")
+found_sock = ""
+for fname in ("config.yml", "hosts.yml"):
+    p = os.path.join(cfg_dir, fname)
+    if os.path.isfile(p):
+        m = re.search(r"^\s*http_unix_socket:\s*(\S+)", open(p).read(), re.M)
+        if m:
+            found_sock = m.group(1).strip("'\"")
+            break
+
+if len(sys.argv) >= 3 and sys.argv[1] == "config" and sys.argv[2] == "get":
+    if found_sock:
+        print(found_sock)
+    sys.exit(0)
+
+if len(sys.argv) >= 2 and sys.argv[1] == "api":
+    if found_sock:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(found_sock)
+        s.sendall(b"GET /user HTTP/1.1\r\nHost: github.com\r\n\r\n")
+        s.close()
+    sys.stdout.write("HTTP/2 200\r\ncontent-type: application/json\r\n\r\n{\"login\":\"probeuser\"}\n")
+    sys.exit(0)
+
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cfg_standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let standin_cred = GhCredential { gh_override: Some(cfg_standin), gh_config_dir: Some(pub_gh.clone()), owner_gh_dir: Some(owner_gh.clone()), extra_env: Vec::new() };
+    let (ok, stdout, stderr) = standin_cred.run_gh_raw(&["config", "get", "-h", "github.com", "http_unix_socket"], None).await.unwrap();
+    assert!(ok, "stand-in gh config get failed: {stderr}");
+    assert!(stdout.trim().is_empty(), "stand-in gh under publisher GH_CONFIG_DIR must see empty http_unix_socket");
+    let resp = standin_cred.api("GET", "user", None).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
+    drop(listener);
 
     // 2. probe5_c (Authorized preflight + Unknown E9 lookup): logging wrapper proves `config get http_unix_socket`
     //    runs BEFORE any `api` call, so ZERO `api` calls execute when a socket is configured!
@@ -4899,4 +4908,288 @@ async fn r1_n6_update_next_at_raises_revision_when_writing_detail() {
     let seq_after: i64 =
         w.shared.lock().store.conn().query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes WHERE subject = ?1", [format!("effect:{}", eid.hex())], |r| r.get(0)).unwrap();
     assert!(seq_after > seq_before, "raising revision on detail write must emit a change-feed row");
+}
+
+#[tokio::test]
+#[should_panic(expected = "real gh")]
+async fn publisher_run_gh_panics_on_non_standin_gh_in_tests() {
+    let cred = GhCredential { gh_override: Some(PathBuf::from("/usr/bin/gh")), gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
+    let _ = cred.run_gh_raw(&["--version"], None).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "without a gh_override test stand-in")]
+async fn publisher_run_gh_panics_without_override_in_tests() {
+    let cred = GhCredential { gh_override: None, gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
+    let _ = cred.run_gh_raw(&["--version"], None).await;
+}
+
+/// After an E13 restore, a `ReviewersRequest` child whose PR comes from its
+/// parent (`PrRef::Parent`) must not be looked up or backed off while its parent
+/// is still `Unknown`. As soon as its parent confirms, the child must become
+/// eligible and settle without waiting for an earlier backoff or manual lookup.
+#[tokio::test]
+async fn unknown_parent_ref_child_waits_without_backoff_and_confirms_on_parent_confirm() {
+    let w = TestWorld::new("m4q-children-next-at", "2026-12-13T11:30:00.000Z");
+    let body_digest = Digest::of(b"PR body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"PR body", &w.clock.wall()).unwrap();
+    let _p0 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    let (push_id, pr_id, rev_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            let rev_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: String::new(),
+                    payload: Payload::ReviewersRequest {
+                        repo: "acme/api".into(),
+                        pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                        reviewers: vec!["dana".into()],
+                    },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("approved"), None, &at)?;
+            Ok((push_id, pr_id, rev_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // The push and PR landed on GitHub after the backup.
+    let pc = w.pub_clone();
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
+    w.cred.git_push(&pc, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 88, "repo": "acme/api", "state": "open", "head": {"ref": "wh/D-40", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}, "url": "https://github.com/acme/api/pull/88" }]).to_string(),
+    )
+    .unwrap();
+
+    // Restore: authority 1 -> 2; boot runs E13.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    let get = |id| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(get(rev_id).state, EffectState::Unknown, "E13 must move the child to Unknown");
+
+    // t=0 and t=60s: parent is still Unknown, so child must not back off or record failed lookups.
+    p.tick().await.unwrap();
+    assert_eq!(get(rev_id).next_at, None, "child must not set next_at while parent is unconfirmed");
+    assert!(effects::recent_lookups(rev_id).is_empty(), "child must not record failed lookups while parent is unconfirmed");
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(get(rev_id).next_at, None, "child must still have no next_at at t=60s");
+    assert!(effects::recent_lookups(rev_id).is_empty(), "child must still have zero failed lookups at t=60s");
+
+    // t=120s: parents confirm via E9, resolve_children fills target, and child settles immediately.
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    p.tick().await.unwrap();
+    let pr = get(pr_id);
+    let child = get(rev_id);
+    assert_eq!(pr.state, EffectState::Confirmed);
+    assert_eq!(child.target, "acme/api#88");
+    assert_eq!(child.state, EffectState::Confirmed, "child must confirm right after its parent confirms");
+}
+
+/// Round 3 item 1 (§25.5): when a parent effect ends Failed, Denied, or
+/// Invalidated after an E13 restore, its Unknown `ReviewersRequest { pr: PrRef::Parent }`
+/// child must also be invalidated (`parent_failed`) — both on owner resolve and
+/// via `cascade_orphaned_children` — while an Unknown `PrRef::Number` child is left alone.
+#[tokio::test]
+async fn unknown_parent_ref_child_is_invalidated_when_parent_resolves_failed() {
+    let w = TestWorld::new("m4q-r3-cascade-unknown", "2026-12-13T11:30:00.000Z");
+    let body_digest = Digest::of(b"PR body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"PR body", &w.clock.wall()).unwrap();
+    let _p0 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    let (push_id, pr_id, rev_parent_id, rev_num_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-41:open:push:wh/D-41:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-41".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-41".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:pr:wh/D-41:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-41)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-41".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            let rev_parent_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: String::new(),
+                    payload: Payload::ReviewersRequest {
+                        repo: "acme/api".into(),
+                        pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                        reviewers: vec!["dana".into()],
+                    },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            let rev_num_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:rerequest-num:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#99".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(99), reviewers: vec!["dana".into()] },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("approved"), None, &at)?;
+            Ok((push_id, pr_id, rev_parent_id, rev_num_id))
+        })
+        .unwrap()
+        .0
+    };
+    let _ = push_id;
+
+    // Restore: authority 1 -> 2; boot runs E13, moving the chain to Unknown.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    let get = |id| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(get(pr_id).state, EffectState::Unknown);
+    assert_eq!(get(rev_parent_id).state, EffectState::Unknown);
+    assert_eq!(get(rev_num_id).state, EffectState::Unknown);
+
+    // Owner resolves pr_create as Failed: its Unknown PrRef::Parent child must
+    // immediately become Invalidated(parent_failed), while PrRef::Number stays Unknown.
+    let pr_rev = get(pr_id).revision;
+    effects::apply_owner_command(
+        &w.shared,
+        pr_id,
+        &effects::EffectCommand {
+            command_id: crate::execution::ids::CommandId(cs::new_id()),
+            action: "resolve".into(),
+            expected_revision: pr_rev,
+            reason: Some("abandoned".into()),
+            resolve_as: Some(effects::ResolveAs::Failed),
+            receipt: None,
+            block: None,
+        },
+    )
+    .unwrap();
+
+    let parent_child = get(rev_parent_id);
+    assert_eq!(parent_child.state, EffectState::Invalidated, "Unknown PrRef::Parent child must be invalidated when parent resolves failed");
+    assert_eq!(parent_child.reason, Some(ReasonCode::ParentFailed));
+    assert_eq!(get(rev_num_id).state, EffectState::Unknown, "Unknown PrRef::Number child must not be invalidated by parent failure");
+
+    // Also verify publisher's `cascade_orphaned_children` sweeps an already-orphaned
+    // Unknown PrRef::Parent child on tick().
+    {
+        let core = w.shared.lock();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'unknown', reason = 'restored', settled_at = NULL WHERE effect_id = ?1", [rev_parent_id.hex()]).unwrap();
+    }
+    assert_eq!(get(rev_parent_id).state, EffectState::Unknown);
+    p.tick().await.unwrap();
+    let swept = get(rev_parent_id);
+    assert_eq!(swept.state, EffectState::Invalidated, "cascade_orphaned_children must invalidate orphaned Unknown PrRef::Parent child");
+    assert_eq!(swept.reason, Some(ReasonCode::ParentFailed));
 }
