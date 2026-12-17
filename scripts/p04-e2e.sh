@@ -6,7 +6,7 @@
 # clients, and seeded faults (restarts, dropped/duplicated exchanges, 410s).
 #
 #   scripts/p04-e2e.sh
-#   E2E_PORT_SHIFT=44000 scripts/p04-e2e.sh
+#   E2E_PORT_SHIFT=36000 scripts/p04-e2e.sh
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +22,7 @@ test_bin=$(cargo test --release --no-run --bin wh --manifest-path "$root/Cargo.t
 export HOME="$scratch/home"
 mkdir -p "$HOME"
 shift_by=${E2E_PORT_SHIFT:-0}
-export P04_PORT=$((7810 + shift_by))
+export P04_PORT=$((7830 + shift_by))
 export P04_WH_BIN="$root/target/release/wh"
 
 "$test_bin" control::sim::p04::tests::p04_full_simulated_three_hundred_agents_and_feed \

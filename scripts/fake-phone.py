@@ -164,6 +164,13 @@ def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def cursor_seq(cur: str) -> int:
+    parts = cur.split(".")
+    if len(parts) != 3 or parts[0] != "c1":
+        raise RuntimeError(f"malformed feed cursor: {cur!r}")
+    return int(parts[2])
+
+
 def feed(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="fake-phone.py feed")
     p.add_argument("--url", required=True)
@@ -192,6 +199,7 @@ def feed(argv: list[str]) -> None:
         cursor = ""
         pages = 0
         total = 0
+        retries_410 = 0
         while True:
             params = [("limit", str(args.snapshot_limit))]
             if args.kinds:
@@ -201,7 +209,14 @@ def feed(argv: list[str]) -> None:
             qs = urllib.parse.urlencode(params)
             status, body = client.get_json(f"/api/v1/snapshot?{qs}")
             if status == 410:
-                # Snapshot token expired mid-snapshot; restart cleanly.
+                code = (body.get("error") or {}).get("code")
+                if code != "cursor_expired":
+                    raise RuntimeError(f"snapshot HTTP 410 without cursor_expired: code={code!r} body={body}")
+                retries_410 += 1
+                if retries_410 > 20:
+                    raise RuntimeError("snapshot hit >20 consecutive 410 cursor_expired responses")
+                # Snapshot token expired mid-snapshot; back off briefly and restart cleanly.
+                time.sleep(0.05)
                 state.clear()
                 page_token = None
                 pages = 0
@@ -211,7 +226,6 @@ def feed(argv: list[str]) -> None:
                 raise RuntimeError(f"snapshot failed HTTP {status}: {body}")
             pages += 1
             cursor = body["cursor"]
-            ts = now_ms()
             for item in body.get("items", []):
                 key = subject_key(item["subject"])
                 seq = int(item["seq"])
@@ -222,14 +236,17 @@ def feed(argv: list[str]) -> None:
             page_token = body.get("page")
             if not page_token:
                 break
+        ts = now_ms()
         write_rec(
             {
                 "type": "snapshot_done",
                 "client": args.client_id,
                 "cursor": cursor,
+                "next_seq": cursor_seq(cursor),
                 "pages": pages,
                 "items": total,
-                "ts_ms": now_ms(),
+                "visible_ms": ts,
+                "ts_ms": ts,
             }
         )
         return cursor, pages, total
@@ -282,9 +299,13 @@ def feed(argv: list[str]) -> None:
         polls += 1
         if status == 410:
             code = (body.get("error") or {}).get("code")
+            if code != "cursor_expired":
+                write_rec({"type": "protocol_error", "client": args.client_id, "status": 410, "code": code, "body": body, "ts_ms": now_ms()})
+                raise RuntimeError(f"changes HTTP 410 without cursor_expired: code={code!r} body={body}")
             resnapshots_410 += 1
             t0 = now_ms()
             cursor, pages, items = take_snapshot()
+            t1 = now_ms()
             write_rec(
                 {
                     "type": "resnapshot_410",
@@ -295,8 +316,10 @@ def feed(argv: list[str]) -> None:
                     "pages": pages,
                     "items": items,
                     "cursor": cursor,
-                    "ts_ms": now_ms(),
-                    "took_ms": now_ms() - t0,
+                    "next_seq": cursor_seq(cursor),
+                    "visible_ms": t1,
+                    "ts_ms": t1,
+                    "took_ms": t1 - t0,
                 }
             )
             continue
@@ -310,9 +333,11 @@ def feed(argv: list[str]) -> None:
 
         visible_ms = now_ms()
         page_changes = body.get("changes", [])
+        poll_seqs = []
         for ch in page_changes:
             key = subject_key(ch["subject"])
             seq = int(ch["seq"])
+            poll_seqs.append(seq)
             op = ch.get("op", "upsert")
             prev = state.get(key)
             if prev is not None and seq <= prev[0]:
@@ -323,21 +348,21 @@ def feed(argv: list[str]) -> None:
             else:
                 state[key] = (seq, summary)
             changes_seen += 1
-            write_rec(
-                {
-                    "type": "change",
-                    "client": args.client_id,
-                    "seq": seq,
-                    "subject": key,
-                    "op": op,
-                    "revision": ch.get("revision", 0),
-                    "visible_ms": visible_ms,
-                    "summary": summary,
-                }
-            )
 
         cursor = body["next"]
         more = bool(body.get("more", False))
+        write_rec(
+            {
+                "type": "poll",
+                "client": args.client_id,
+                "next": cursor,
+                "next_seq": cursor_seq(cursor),
+                "seqs": poll_seqs,
+                "count": len(page_changes),
+                "more": more,
+                "visible_ms": visible_ms,
+            }
+        )
         if draining and not more:
             break
 

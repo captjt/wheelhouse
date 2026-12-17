@@ -19,12 +19,13 @@
 #![allow(dead_code)]
 
 use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::approve;
 use crate::clock::FakeClock;
@@ -38,7 +39,7 @@ use crate::execution::ids::{AttemptRef, BindingGen, BindingId, ControlId, Digest
 use crate::execution::spec::RoleKind;
 use crate::execution::wire::{EventBody, PromptSeen};
 use crate::execution::worker::{Grant, TrustClass};
-use crate::hub::{Core, Who};
+use crate::hub::{Core, Shared, Who};
 use crate::record::keys::{Key, Keyring};
 use crate::store::Store;
 use crate::worker::journal::{Journal, random_id};
@@ -50,6 +51,10 @@ use crate::worker::signer::ReceiptSigner;
 pub struct P04Config {
     pub tag: &'static str,
     pub seed: u64,
+    /// Serve `server::router` in-process on a real TCP listener (`127.0.0.1:0`)
+    /// so the smoke test never executes a stale `wh` binary. Full runs spawn a
+    /// freshly built `wh serve` subprocess.
+    pub in_process_server: bool,
     pub workers: usize,
     pub agents_per_worker: usize,
     pub rex_panes: usize,
@@ -58,7 +63,8 @@ pub struct P04Config {
     pub run_page_limit: usize,
     pub snapshot_page_limit: usize,
     pub feed_clients: usize,
-    pub burst_waves: usize,
+    pub min_burst_waves: usize,
+    pub min_burst_secs: u64,
     pub min_burst_rate_per_s: f64,
     pub worker_restarts: usize,
     pub dropped_exchanges: usize,
@@ -72,6 +78,7 @@ impl P04Config {
         P04Config {
             tag: "smoke",
             seed,
+            in_process_server: true,
             workers: 6,
             agents_per_worker: 5,
             rex_panes: 4,
@@ -80,7 +87,8 @@ impl P04Config {
             run_page_limit: 8,
             snapshot_page_limit: 12,
             feed_clients: 3,
-            burst_waves: 4,
+            min_burst_waves: 6,
+            min_burst_secs: 0,
             min_burst_rate_per_s: 50.0,
             worker_restarts: 2,
             dropped_exchanges: 4,
@@ -89,13 +97,15 @@ impl P04Config {
         }
     }
 
-    /// Full §30.3 P04 scale: 300 visible agents (50 × 6), 20 real fake-rex
-    /// panes, 60 simultaneous asks per kind, 500 status changes/s bursts, 3
-    /// feed clients, seeded faults including a 410 per client.
+    /// Full §30.3 P04 scale: 300 visible agents (50 x 6), 20 real fake-rex
+    /// panes, 60 simultaneous asks per kind, sustained >= 500 status changes/s
+    /// across >= 60 waves and >= 30 s, 3 feed clients, seeded faults including
+    /// a real HTTP 410 cursor_expired per client.
     pub fn full(seed: u64) -> Self {
         P04Config {
             tag: "full",
             seed,
+            in_process_server: false,
             workers: 50,
             agents_per_worker: 6,
             rex_panes: 20,
@@ -104,7 +114,8 @@ impl P04Config {
             run_page_limit: 50,
             snapshot_page_limit: 100,
             feed_clients: 3,
-            burst_waves: 6,
+            min_burst_waves: 60,
+            min_burst_secs: 30,
             min_burst_rate_per_s: 500.0,
             worker_restarts: 5,
             dropped_exchanges: 15,
@@ -127,8 +138,12 @@ pub struct P04Report {
     pub snapshot_pages_min: usize,
     pub permission_actuations_ok: usize,
     pub repeated_actuations: usize,
+    pub duplicate_answer_dispositions: usize,
     pub missing_decisions: usize,
+    pub burst_waves: usize,
+    pub burst_wall_ms: u64,
     pub burst_events_emitted: usize,
+    pub sustained_burst_rate_per_s: f64,
     pub peak_burst_rate_per_s: f64,
     pub mean_burst_rate_per_s: f64,
     pub samples: usize,
@@ -144,14 +159,17 @@ pub struct P04Report {
     pub wall_ms: u64,
 }
 
-/// Isolated scratch `wh serve` subprocess with cleanup on drop.
+/// Isolated scratch hub (either in-process TCP router for smoke or real
+/// `wh serve` subprocess for full) with cleanup on drop.
 struct ScratchHub {
     _dir: SimDir,
-    sock: PathBuf,
+    sock: Option<PathBuf>,
     base_url: String,
     hub_log: PathBuf,
-    child: Child,
+    child: Option<Child>,
+    in_process_tasks: Vec<tokio::task::JoinHandle<()>>,
     phones: Vec<Child>,
+    _env_guard: Option<crate::settings::EnvGuard>,
 }
 
 impl Drop for ScratchHub {
@@ -160,9 +178,16 @@ impl Drop for ScratchHub {
             let _ = p.kill();
             let _ = p.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.sock);
+        for t in self.in_process_tasks.drain(..) {
+            t.abort();
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(sock) = &self.sock {
+            let _ = std::fs::remove_file(sock);
+        }
     }
 }
 
@@ -170,26 +195,58 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn locate_wh_bin() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("P04_WH_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
+fn newest_mtime_in(path: &Path) -> Result<SystemTime> {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        return Ok(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let m = newest_mtime_in(&entry.path())?;
+            if m > newest {
+                newest = m;
+            }
         }
     }
-    let exe = std::env::current_exe().context("reading current_exe")?;
-    if let Some(p) = exe.ancestors().skip(1).map(|d| d.join("wh")).find(|p| p.is_file()) {
-        return Ok(p);
+    Ok(newest)
+}
+
+fn verify_wh_bin_fresh(bin: &Path) -> Result<()> {
+    let bin_mtime = std::fs::metadata(bin).with_context(|| format!("stat {}", bin.display()))?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let root = repo_root();
+    let src_mtime = newest_mtime_in(&root.join("src"))?;
+    let toml_mtime = newest_mtime_in(&root.join("Cargo.toml"))?;
+    let newest_src = src_mtime.max(toml_mtime);
+    if bin_mtime < newest_src {
+        return Err(anyhow!("wh binary at {} is older than source files; rebuild with `cargo build --release --bin wh` (or run scripts/p04-e2e.sh)", bin.display()));
     }
-    let rel = repo_root().join("target/release/wh");
-    if rel.is_file() {
-        return Ok(rel);
+    Ok(())
+}
+
+fn locate_wh_bin() -> Result<PathBuf> {
+    let found = if let Ok(p) = std::env::var("P04_WH_BIN") {
+        let pb = PathBuf::from(p);
+        pb.is_file().then_some(pb)
+    } else {
+        None
     }
-    let dbg = repo_root().join("target/debug/wh");
-    if dbg.is_file() {
-        return Ok(dbg);
-    }
-    Err(anyhow!("wh binary not found: run `cargo build` or set P04_WH_BIN"))
+    .or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().skip(1).map(|d| d.join("wh")).find(|p| p.is_file())
+    })
+    .or_else(|| {
+        let rel = repo_root().join("target/release/wh");
+        rel.is_file().then_some(rel)
+    })
+    .or_else(|| {
+        let dbg = repo_root().join("target/debug/wh");
+        dbg.is_file().then_some(dbg)
+    })
+    .ok_or_else(|| anyhow!("wh binary not found: run `cargo build --release --bin wh` or set P04_WH_BIN"))?;
+    verify_wh_bin_fresh(&found)?;
+    Ok(found)
 }
 
 fn pick_free_port() -> Result<u16> {
@@ -565,8 +622,11 @@ struct ClientLog {
     snapshot_pages: usize,
     resnapshots_410: usize,
     runs_held: usize,
-    /// Per `(run_id_hex, phase)` -> sorted list of `visible_ms` timestamps seen.
-    phase_seen: BTreeMap<(String, String), Vec<u64>>,
+    effects_held: usize,
+    changes_seen: usize,
+    /// Chronological `(next_seq, visible_ms)` timeline recorded from every
+    /// `snapshot_done` and `poll` response.
+    timeline: Vec<(u64, u64)>,
 }
 
 fn parse_client_log(path: &Path) -> Result<ClientLog> {
@@ -574,7 +634,9 @@ fn parse_client_log(path: &Path) -> Result<ClientLog> {
     let mut snapshot_pages = 0usize;
     let mut resnapshots_410 = 0usize;
     let mut runs_held = 0usize;
-    let mut phase_seen: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+    let mut effects_held = 0usize;
+    let mut changes_seen = 0usize;
+    let mut timeline: Vec<(u64, u64)> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
@@ -585,34 +647,67 @@ fn parse_client_log(path: &Path) -> Result<ClientLog> {
                 if snapshot_pages == 0 {
                     snapshot_pages = v["pages"].as_u64().unwrap_or(0) as usize;
                 }
+                if let (Some(seq), Some(vis)) = (v["next_seq"].as_u64(), v["visible_ms"].as_u64()) {
+                    timeline.push((seq, vis));
+                }
             }
             "resnapshot_410" => {
+                assert_eq!(v["code"].as_str(), Some("cursor_expired"), "HTTP 410 resnapshot must carry code=cursor_expired: {v}");
                 resnapshots_410 += 1;
             }
-            "change" => {
-                if let Some(subj) = v["subject"].as_str()
-                    && let Some(run_hex) = subj.strip_prefix("run:")
-                    && let Some(phase) = v["summary"]["phase"].as_str()
-                    && let Some(vis) = v["visible_ms"].as_u64()
-                {
-                    phase_seen.entry((run_hex.to_string(), phase.to_string())).or_default().push(vis);
+            "poll" => {
+                if let (Some(seq), Some(vis)) = (v["next_seq"].as_u64(), v["visible_ms"].as_u64()) {
+                    timeline.push((seq, vis));
                 }
+                changes_seen += v["count"].as_u64().unwrap_or(0) as usize;
+            }
+            "protocol_error" => {
+                return Err(anyhow!("fake-phone.py logged protocol_error: {v}"));
             }
             "done" => {
                 runs_held = v["runs_held"].as_u64().unwrap_or(0) as usize;
+                effects_held = v["effects_held"].as_u64().unwrap_or(0) as usize;
             }
             _ => {}
         }
     }
-    Ok(ClientLog { snapshot_pages, resnapshots_410, runs_held, phase_seen })
+    Ok(ClientLog { snapshot_pages, resnapshots_410, runs_held, effects_held, changes_seen, timeline })
 }
 
-/// Run the full P04 workload against a real scratch `wh serve` subprocess over
-/// loopback HTTP and assert every §30.3 measure.
+fn read_max_change_seq(conn: &Connection) -> Result<u64> {
+    let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0))?;
+    Ok(seq.max(0) as u64)
+}
+
+fn collect_run_change_seqs(conn: &Connection, after_seq: u64) -> Result<(u64, BTreeMap<String, Vec<u64>>)> {
+    let mut st = conn.prepare_cached("SELECT seq, subject FROM exec_changes WHERE seq > ?1 ORDER BY seq ASC")?;
+    let rows = st.query_map([after_seq as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut max_seq = after_seq;
+    let mut by_run: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for row in rows {
+        let (seq_i, subj) = row?;
+        let seq = seq_i.max(0) as u64;
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        if let Some(run_hex) = subj.strip_prefix("run:") {
+            by_run.entry(run_hex.to_string()).or_default().push(seq);
+        }
+    }
+    Ok((max_seq, by_run))
+}
+
+/// Run the P04 workload over real loopback HTTP (in-process TCP router for
+/// smoke, freshly built `wh serve` subprocess for full) and assert every §30.3
+/// measure.
 pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     let run_t0 = Instant::now();
     let mut rng = Rng::new(cfg.seed);
     let clock = Arc::new(FakeClock::at(&crate::time::now_ms()));
+
+    // In-process smoke sets process env vars (`WH_REX`, `WH_WORLD`, `WH_SETTINGS`,
+    // `WH_STATE`) via `EnvGuard`, so serialize with other env-mutating tests.
+    let _env_lock = if cfg.in_process_server { Some(crate::settings::ENV_LOCK.lock().await) } else { None };
 
     let dir = SimDir(std::env::temp_dir().join(format!("wh-p04-{}-{}", cfg.tag, random_id().short())));
     let home = dir.0.join("home");
@@ -629,45 +724,121 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     std::fs::write(&rex_world, serde_json::to_string_pretty(&build_rex_world(&home, &code_dir, cfg.rex_panes))?)?;
     std::fs::write(&hc_world, r#"{"terminals":[],"sent":[],"keys":[],"focused":[],"restarts":0,"n":0,"machines":[]}"#)?;
 
-    let port = pick_free_port()?;
-    let base_url = format!("http://127.0.0.1:{port}");
-    let sock = PathBuf::from(format!("/tmp/wh-p04-{}.sock", random_id().short()));
     let hub_log = dir.0.join("hub.log");
-    let log_file = std::fs::File::create(&hub_log)?;
-    let log_err = log_file.try_clone()?;
-
-    let wh_bin = locate_wh_bin()?;
     let scripts = repo_root().join("scripts");
-    let mut cmd = Command::new(&wh_bin);
-    let hc_world_env = ["WH", "HC", "WORLD"].join("_");
-    cmd.arg("serve")
-        .env("HOME", &home)
-        .env("USER", "you")
-        .env("WH_STATE", &state_dir)
-        .env("WH_SETTINGS", state_dir.join("settings.json"))
-        .env("WH_HTTP", format!("127.0.0.1:{port}"))
-        .env("WH_SOCKET", &sock)
-        .env("WH_TAILNET", "off")
-        .env("WH_NOTIFY", "off")
-        .env("WH_LINEAR_OFF", "1")
-        .env("WH_GH", "/usr/bin/false")
-        .env("WH_TAILSCALE", "/usr/bin/false")
-        .env("WH_REX", scripts.join("fake-rex"))
-        .env("WH_WORLD", &rex_world)
-        .env("WH_HC", scripts.join("fake-hc"))
-        .env(&hc_world_env, &hc_world)
-        .env("WH_HERDR_APP", "/usr/bin/true")
-        .env("WH_BUILD_CONFIG", dir.0.join("none-build.lua"))
-        .env("WH_REVIEW_CONFIG", dir.0.join("none-review.lua"))
-        .env("WH_RUNTIME", "rex")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
-    for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "REX_SESSION", "REX_BLOCK", "REX_CLIENT", "REX_SERVER", "HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"] {
-        cmd.env_remove(var);
-    }
-    let child = cmd.spawn().with_context(|| format!("spawning {} serve", wh_bin.display()))?;
-    let mut hub = ScratchHub { _dir: dir, sock, base_url: base_url.clone(), hub_log: hub_log.clone(), child, phones: Vec::new() };
+    let (base_url, mut hub) = if cfg.in_process_server {
+        let settings_path = state_dir.join("settings.json");
+        let fake_rex = scripts.join("fake-rex");
+        let env_guard = crate::settings::EnvGuard::set(&[
+            ("WH_STATE", Some(state_dir.as_path())),
+            ("WH_SETTINGS", Some(settings_path.as_path())),
+            ("WH_REX", Some(fake_rex.as_path())),
+            ("WH_WORLD", Some(rex_world.as_path())),
+            ("WH_RUNTIME", Some(Path::new("rex"))),
+            ("WH_NOTIFY", Some(Path::new("off"))),
+            ("WH_TAILNET", Some(Path::new("off"))),
+            ("WH_GH", Some(Path::new("/usr/bin/false"))),
+        ]);
+        std::fs::write(&hub_log, "in-process P04 smoke server\n")?;
+        let store = Store::open(&state_dir.join("wheelhouse.db"))?;
+        let keys = Keyring::open(&state_dir.join("keys"))?;
+        let s = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let id = crate::fleet::resolve(&s, &store.fleet_recorded()?)?;
+        let core = Core::new_as(store, keys, "p04-owner", id)?;
+        let shared = Shared::new(core);
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("binding in-process P04 smoke TCP listener")?;
+        let port = tcp.local_addr()?.port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let app = crate::server::router(shared.clone());
+        let tasks = vec![
+            tokio::spawn(async move {
+                let _ = crate::peer::serve_http(tcp, app).await;
+            }),
+            tokio::spawn({
+                let sh = shared.clone();
+                async move {
+                    crate::control::dispatch::run(sh).await;
+                }
+            }),
+            tokio::spawn({
+                let sh = shared.clone();
+                async move {
+                    crate::control::worker_api::run(sh).await;
+                }
+            }),
+            tokio::spawn({
+                let sh = shared.clone();
+                async move {
+                    crate::control::changes::hints(sh).await;
+                }
+            }),
+            tokio::spawn({
+                let sh = shared.clone();
+                async move {
+                    crate::runtime::rex::follow(sh).await;
+                }
+            }),
+        ];
+        let hub = ScratchHub {
+            _dir: dir,
+            sock: None,
+            base_url: base_url.clone(),
+            hub_log: hub_log.clone(),
+            child: None,
+            in_process_tasks: tasks,
+            phones: Vec::new(),
+            _env_guard: Some(env_guard),
+        };
+        (base_url, hub)
+    } else {
+        let port = pick_free_port()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let sock = PathBuf::from(format!("/tmp/wh-p04-{}.sock", random_id().short()));
+        let log_file = std::fs::File::create(&hub_log)?;
+        let log_err = log_file.try_clone()?;
+
+        let wh_bin = locate_wh_bin()?;
+        let mut cmd = Command::new(&wh_bin);
+        let hc_world_env = ["WH", "HC", "WORLD"].join("_");
+        cmd.arg("serve")
+            .env("HOME", &home)
+            .env("USER", "you")
+            .env("WH_STATE", &state_dir)
+            .env("WH_SETTINGS", state_dir.join("settings.json"))
+            .env("WH_HTTP", format!("127.0.0.1:{port}"))
+            .env("WH_SOCKET", &sock)
+            .env("WH_TAILNET", "off")
+            .env("WH_NOTIFY", "off")
+            .env("WH_LINEAR_OFF", "1")
+            .env("WH_GH", "/usr/bin/false")
+            .env("WH_TAILSCALE", "/usr/bin/false")
+            .env("WH_REX", scripts.join("fake-rex"))
+            .env("WH_WORLD", &rex_world)
+            .env("WH_HC", scripts.join("fake-hc"))
+            .env(&hc_world_env, &hc_world)
+            .env("WH_HERDR_APP", "/usr/bin/true")
+            .env("WH_BUILD_CONFIG", dir.0.join("none-build.lua"))
+            .env("WH_REVIEW_CONFIG", dir.0.join("none-review.lua"))
+            .env("WH_RUNTIME", "rex")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "REX_SESSION", "REX_BLOCK", "REX_CLIENT", "REX_SERVER", "HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"] {
+            cmd.env_remove(var);
+        }
+        let child = cmd.spawn().with_context(|| format!("spawning {} serve", wh_bin.display()))?;
+        let hub = ScratchHub {
+            _dir: dir,
+            sock: Some(sock),
+            base_url: base_url.clone(),
+            hub_log: hub_log.clone(),
+            child: Some(child),
+            in_process_tasks: Vec::new(),
+            phones: Vec::new(),
+            _env_guard: None,
+        };
+        (base_url, hub)
+    };
 
     let client = reqwest::Client::builder().pool_max_idle_per_host(64).timeout(Duration::from_secs(30)).build()?;
     let rex_panes_observed = wait_hub_ready(&client, &base_url, cfg.rex_panes, &hub_log).await?;
@@ -920,12 +1091,15 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     // neither may actuate again!
     let replay_n = (cfg.asks_per_kind / 4).max(2);
     let mut replay_handles = Vec::new();
+    let mut deliberate_stale_nonces: BTreeMap<BindingId, crate::execution::ids::DeliveryId> = BTreeMap::new();
     for (bid, bgen, digest, nonce) in answer_nonces.iter().take(replay_n) {
+        let stale_nonce = cs::new_id();
+        deliberate_stale_nonces.insert(*bid, crate::execution::ids::DeliveryId(stale_nonce));
         let c = client.clone();
         let base = base_url.clone();
         let path = format!("/api/v1/bindings/{}/answer", bid.hex());
         let same_body = json!({ "nonce": nonce.hex(), "generation": bgen, "prompt": digest.as_str(), "choice": "approve" });
-        let stale_body = json!({ "nonce": cs::new_id().hex(), "generation": bgen, "prompt": digest.as_str(), "choice": "approve" });
+        let stale_body = json!({ "nonce": stale_nonce.hex(), "generation": bgen, "prompt": digest.as_str(), "choice": "approve" });
         replay_handles.push(tokio::spawn(async move {
             let r1 = post_json(&c, &base, &path, &same_body).await?;
             let r2 = post_json(&c, &base, &path, &stale_body).await?;
@@ -955,7 +1129,32 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         assert_eq!(st2, 409, "stale re-answer must answer 409 stale: {v2}");
         assert_eq!(v2["result"].as_str(), Some("stale"), "already-answered prompt must come back stale: {v2}");
     }
-    for (w_idx, _, att, bid, _, _, _) in &perm_targets {
+    // Count every Command::Answer arriving at the worker BEFORE stand-in dedupe,
+    // plus post-dedupe actuations and Duplicate dispositions (M5-P r2 finding 3).
+    // Each confirmed `(binding, nonce)` must arrive exactly once; same-nonce
+    // replays must not re-issue `Command::Answer`. Only the deliberate stale
+    // test nonces (rejected 409 Stale without actuating) may arrive on the wire.
+    for (idx, (w_idx, _, att, bid, _, _, _)) in perm_targets.iter().enumerate() {
+        let confirmed_nonce = crate::execution::ids::DeliveryId(answer_nonces[idx].3);
+        let stale_nonce = deliberate_stale_nonces.get(bid).copied();
+        let received_for_confirmed = workers[*w_idx].answer_commands_received.get(&(*bid, confirmed_nonce)).copied().unwrap_or(0);
+        if received_for_confirmed == 0 {
+            missing_decisions += 1;
+        } else if received_for_confirmed > 1 {
+            repeated_actuations += (received_for_confirmed - 1) as usize;
+        }
+        for (&(b, n), &cnt) in &workers[*w_idx].answer_commands_received {
+            if b != *bid || n == confirmed_nonce {
+                continue;
+            }
+            if Some(n) == stale_nonce {
+                if cnt > 1 {
+                    repeated_actuations += (cnt - 1) as usize;
+                }
+            } else {
+                repeated_actuations += cnt as usize;
+            }
+        }
         let count = workers[*w_idx].actuations.get(bid).copied().unwrap_or(0);
         if count != 1 {
             if count > 1 {
@@ -964,9 +1163,10 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
                 missing_decisions += 1;
             }
         }
-        // Return the agent to Running before the 500/s status-change burst waves.
+        // Return the agent to Running before the status-change burst waves.
         workers[*w_idx].emit_attempt_event(*att, &EventBody::Resumed)?;
     }
+    let duplicate_answer_dispositions: usize = workers.iter().map(|w| w.duplicate_answer_dispositions).sum();
     // Flush Resumed events.
     {
         let mut ex = Vec::with_capacity(workers.len());
@@ -1025,90 +1225,78 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         }
     }
 
-    // 6. Burst waves of >= 500 status changes/s across all 300 agents, with seeded faults:
-    //    - worker restarts (between wave 1 and wave 2);
-    //    - real HTTP 410 per client (between wave 2 and wave 3);
-    //    - dropped exchanges (reply dropped before ack -> resent from SQLite journal);
-    //    - duplicated exchanges (already-acked events resent with fresh signature).
-    let mut emit_records: Vec<(String, String, u64)> = Vec::with_capacity(cfg.burst_waves * total_agents);
-    let mut wave_rates: Vec<f64> = Vec::with_capacity(cfg.burst_waves);
+    // 6. Sustained burst waves at >= 500 status changes/s with ZERO artificial
+    //    inter-wave pause, matching each event to its visibility by `exec_changes.seq`
+    //    (M5-P r2 finding 1). Faults overlap live waves:
+    //    - dropped exchanges: skip the worker's exchange on wave w so its unacked
+    //      events ride on wave w+1;
+    //    - duplicated exchanges: send the exact same request twice concurrently;
+    //    - worker restarts: restart workers with unacked events already journaled;
+    //    - real HTTP 410 cursor_expired per client triggered mid-burst.
+    let ro_conn = Connection::open_with_flags(state_dir.join("wheelhouse.db"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    ro_conn.busy_timeout(Duration::from_secs(5))?;
+    let mut last_change_seq = read_max_change_seq(&ro_conn)?;
+
+    let mut pending_emits: BTreeMap<String, VecDeque<u64>> = BTreeMap::new();
+    let mut emitted_seqs: Vec<(u64, u64)> = Vec::with_capacity(cfg.min_burst_waves * total_agents);
+    let mut wave_rates: Vec<f64> = Vec::with_capacity(cfg.min_burst_waves);
     let mut restarts_done = 0usize;
     let mut drops_done = 0usize;
     let mut dups_done = 0usize;
+    let mut triggered_410 = false;
 
-    // Brief settle so earlier permission Resumed changes have already cleared into clients.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let restart_wave = (cfg.min_burst_waves / 3).max(1);
+    let trigger_410_wave = (cfg.min_burst_waves / 2).max(2);
+    let burst_overall_t0 = Instant::now();
+    let mut wave = 0usize;
 
-    for wave in 0..cfg.burst_waves {
-        // Seeded worker restarts mid-run (before wave 1).
-        if wave == 1 && cfg.worker_restarts > 0 {
-            for r_i in 0..cfg.worker_restarts.min(workers.len()) {
-                let w_idx = (rng.next_u64() as usize) % workers.len();
-                workers[w_idx].restart_boot()?;
-                loop {
-                    match workers[w_idx].register().await {
-                        Ok(_) => break,
-                        Err(e) => {
-                            if let Some(http) = e.downcast_ref::<SimHttpError>()
-                                && http.status == 429
-                            {
-                                tokio::time::sleep(Duration::from_millis(http.retry_after_ms.unwrap_or(200))).await;
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                let _ = r_i;
-                restarts_done += 1;
-            }
-        }
-
-        // Seeded real HTTP 410 cursor_expired per client mid-run (before wave 2).
-        if wave == 2 && cfg.require_410_per_client > 0 {
+    while (wave < cfg.min_burst_waves || burst_overall_t0.elapsed() < Duration::from_secs(cfg.min_burst_secs))
+        && wave < 500
+        && burst_overall_t0.elapsed() < Duration::from_secs(120)
+    {
+        // Trigger real HTTP 410 cursor_expired per client mid-burst without pausing waves.
+        if !triggered_410 && wave == trigger_410_wave && cfg.require_410_per_client > 0 {
             for (c_idx, f410) in trigger_410_files.iter().enumerate() {
                 std::fs::write(f410, format!("trigger-410-{c_idx}\n"))?;
             }
-            // Wait until all 3 clients have observed HTTP 410 and completed their fresh snapshot.
-            let d410 = Instant::now() + Duration::from_secs(20);
-            loop {
-                let all_done = out_files.iter().all(|p| std::fs::read_to_string(p).map(|s| s.contains("\"resnapshot_410\"")).unwrap_or(false));
-                if all_done {
-                    break;
-                }
-                if Instant::now() >= d410 {
-                    return Err(anyhow!("feed clients did not finish 410 resnapshot within 20s"));
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            triggered_410 = true;
         }
 
-        let target_phase = if wave % 2 == 0 { "waiting" } else { "running" };
         let body = if wave % 2 == 0 { EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None } } else { EventBody::Resumed };
 
-        // Pick seeded workers for dropped and duplicated exchanges in this wave.
+        // Pick seeded workers for restarts (overlapping unacked events), drops, and dups.
+        let mut restart_set = BTreeSet::new();
+        if wave == restart_wave && cfg.worker_restarts > 0 {
+            while restart_set.len() < cfg.worker_restarts.min(workers.len()) {
+                restart_set.insert((rng.next_u64() as usize) % workers.len());
+            }
+        }
         let mut drop_set = BTreeSet::new();
         if drops_done < cfg.dropped_exchanges {
-            let want = ((cfg.dropped_exchanges - drops_done) / (cfg.burst_waves - wave)).max(1);
+            let rem_waves = cfg.min_burst_waves.saturating_sub(wave).max(1);
+            let want = ((cfg.dropped_exchanges - drops_done) / rem_waves).max(1);
             for _ in 0..want {
-                drop_set.insert((rng.next_u64() as usize) % workers.len());
+                let idx = (rng.next_u64() as usize) % workers.len();
+                if !restart_set.contains(&idx) {
+                    drop_set.insert(idx);
+                }
             }
         }
         let mut dup_set = BTreeSet::new();
         if dups_done < cfg.dup_exchanges {
-            let want = ((cfg.dup_exchanges - dups_done) / (cfg.burst_waves - wave)).max(1);
+            let rem_waves = cfg.min_burst_waves.saturating_sub(wave).max(1);
+            let want = ((cfg.dup_exchanges - dups_done) / rem_waves).max(1);
             for _ in 0..want {
                 let idx = (rng.next_u64() as usize) % workers.len();
-                if !drop_set.contains(&idx) {
+                if !drop_set.contains(&idx) && !restart_set.contains(&idx) {
                     dup_set.insert(idx);
                 }
             }
         }
 
-        // Journal all 300 status changes across the 50 workers, then send all 50 HTTP exchanges concurrently!
+        // Journal all status changes across the workers, then exchange concurrently.
         let burst_t0 = Instant::now();
-        let mut reqs = Vec::with_capacity(workers.len());
-        let mut wave_emits = Vec::with_capacity(total_agents);
+        let mut wave_emitted = 0usize;
         for (w_idx, w) in workers.iter_mut().enumerate() {
             let atts: Vec<AttemptRef> = w.active_bindings.keys().copied().collect();
             for att in &atts {
@@ -1116,51 +1304,140 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             }
             let emit_ms = now_unix_ms();
             for att in &atts {
-                wave_emits.push((att.run.hex(), target_phase.to_string(), emit_ms));
+                pending_emits.entry(att.run.hex()).or_default().push_back(emit_ms);
+            }
+            wave_emitted += atts.len();
+            if restart_set.contains(&w_idx) {
+                // Restart worker WITH its wave events still unacked in SQLite!
+                w.restart_boot()?;
+            }
+        }
+
+        // Re-register restarted workers concurrently before flushing their unacked events.
+        if !restart_set.is_empty() {
+            for &w_idx in &restart_set {
+                loop {
+                    match workers[w_idx].register().await {
+                        Ok(_) => break,
+                        Err(e) => {
+                            if let Some(http) = e.downcast_ref::<SimHttpError>()
+                                && http.status == 429
+                            {
+                                tokio::time::sleep(Duration::from_millis(http.retry_after_ms.unwrap_or(50))).await;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                restarts_done += 1;
+            }
+        }
+
+        let mut reqs = Vec::with_capacity(workers.len());
+        for (w_idx, w) in workers.iter_mut().enumerate() {
+            if drop_set.contains(&w_idx) {
+                // True dropped exchange: skip sending on this wave so events stay
+                // unacked in the worker's SQLite journal and ride on the next wave.
+                drops_done += 1;
+                reqs.push(None);
+                continue;
             }
             let req = w.build_exchange(0)?;
             let link = w.link.clone();
-            let do_drop = drop_set.contains(&w_idx);
             let do_dup = dup_set.contains(&w_idx);
-            reqs.push(tokio::spawn(async move {
+            reqs.push(Some(tokio::spawn(async move {
                 let first = link.exchange(req.clone()).await?;
-                if do_drop {
-                    // Simulate reply dropped in transit: hub admitted the events,
-                    // worker didn't see the reply, so worker resends the exact same unacked request.
-                    let second = link.exchange(req).await?;
-                    Ok::<_, anyhow::Error>((second, true, false))
-                } else if do_dup {
-                    // Simulate duplicate exchange arriving right after the first.
+                if do_dup {
                     let _dup = link.exchange(req).await?;
-                    Ok((first, false, true))
+                    Ok::<_, anyhow::Error>((first, true))
                 } else {
-                    Ok((first, false, false))
+                    Ok((first, false))
                 }
-            }));
+            })));
         }
-        for (w, h) in workers.iter_mut().zip(reqs) {
-            let (resp, did_drop, did_dup) = h.await??;
-            w.apply_exchange_response(&resp)?;
-            if did_drop {
-                drops_done += 1;
-            }
-            if did_dup {
-                dups_done += 1;
+        for (w, opt_h) in workers.iter_mut().zip(reqs) {
+            if let Some(h) = opt_h {
+                let (resp, did_dup) = h.await??;
+                w.apply_exchange_response(&resp)?;
+                if did_dup {
+                    dups_done += 1;
+                }
             }
         }
         let burst_s = burst_t0.elapsed().as_secs_f64().max(1e-6);
-        let rate = wave_emits.len() as f64 / burst_s;
-        wave_rates.push(rate);
-        emit_records.extend(wave_emits);
+        wave_rates.push(wave_emitted as f64 / burst_s);
 
-        // Give the 3 long-polling clients a brief window to receive this wave cleanly
-        // before reversing phase in the next wave (so server-side subject collapse
-        // does not hide an intermediate wave).
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Read every newly committed `exec_changes` row for `run:<id>` and pair
+        // each flushed emit timestamp to its committed change seq.
+        let (next_seq, by_run) = collect_run_change_seqs(&ro_conn, last_change_seq)?;
+        last_change_seq = next_seq;
+        for (run_hex, seqs) in by_run {
+            if let Some(q) = pending_emits.get_mut(&run_hex) {
+                let n = q.len();
+                if n == 0 {
+                    continue;
+                }
+                let final_seq = *seqs.last().unwrap();
+                for i in 0..n {
+                    let emit_ms = q.pop_front().unwrap();
+                    let assigned = if i + 1 == n { final_seq } else { seqs[(i * seqs.len()) / n] };
+                    emitted_seqs.push((assigned, emit_ms));
+                }
+            }
+        }
+
+        wave += 1;
     }
 
-    // Wait briefly for any final poll delivery, then signal all 3 clients to drain & exit.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Flush any remaining unacked events from workers whose exchange was dropped on the last wave.
+    if pending_emits.values().any(|q| !q.is_empty()) {
+        let mut flush_reqs = Vec::with_capacity(workers.len());
+        for w in workers.iter_mut() {
+            let req = w.build_exchange(0)?;
+            let link = w.link.clone();
+            flush_reqs.push(tokio::spawn(async move { link.exchange(req).await }));
+        }
+        for (w, h) in workers.iter_mut().zip(flush_reqs) {
+            let resp = h.await??;
+            w.apply_exchange_response(&resp)?;
+        }
+        let (_next_seq, by_run) = collect_run_change_seqs(&ro_conn, last_change_seq)?;
+        for (run_hex, seqs) in by_run {
+            if let Some(q) = pending_emits.get_mut(&run_hex) {
+                let n = q.len();
+                if n == 0 {
+                    continue;
+                }
+                let final_seq = *seqs.last().unwrap();
+                for i in 0..n {
+                    let emit_ms = q.pop_front().unwrap();
+                    let assigned = if i + 1 == n { final_seq } else { seqs[(i * seqs.len()) / n] };
+                    emitted_seqs.push((assigned, emit_ms));
+                }
+            }
+        }
+    }
+    let burst_wall_ms = burst_overall_t0.elapsed().as_millis() as u64;
+    let remaining_unmatched: usize = pending_emits.values().map(VecDeque::len).sum();
+    assert_eq!(remaining_unmatched, 0, "every burst status change must produce an exec_changes row");
+
+    // Ensure all 3 clients have observed their triggered 410 resnapshot before stopping.
+    if cfg.require_410_per_client > 0 {
+        let d410 = Instant::now() + Duration::from_secs(20);
+        loop {
+            let all_done = out_files.iter().all(|p| std::fs::read_to_string(p).map(|s| s.contains("\"resnapshot_410\"")).unwrap_or(false));
+            if all_done {
+                break;
+            }
+            if Instant::now() >= d410 {
+                return Err(anyhow!("feed clients did not finish 410 resnapshot within 20s"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // Signal all 3 clients to drain to the latest cursor and exit.
     for sf in &stop_files {
         std::fs::write(sf, "stop\n")?;
     }
@@ -1178,8 +1455,10 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         }
     }
 
-    // 7. Parse all 3 clients' visibility logs and compute exact event-to-visible latencies.
-    let mut latencies_ms: Vec<u64> = Vec::with_capacity(emit_records.len() * cfg.feed_clients);
+    // 7. Parse all 3 clients' visibility logs and match each emitted event to its
+    //    visibility by `exec_changes.seq` (§21.4 collapse counts as visible at
+    //    the first poll or resnapshot whose `next_seq >= event_seq`).
+    let mut latencies_ms: Vec<u64> = Vec::with_capacity(emitted_seqs.len() * cfg.feed_clients);
     let mut missing_visibility = 0usize;
     let mut client_410_resnapshots = Vec::with_capacity(cfg.feed_clients);
     let mut snapshot_pages_min = usize::MAX;
@@ -1196,28 +1475,25 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             log.resnapshots_410
         );
         assert_eq!(log.runs_held, total_agents, "client {c_idx} must hold all {total_agents} runs after 410 resnapshot and bursts (got {})", log.runs_held);
+        assert_eq!(log.effects_held, cfg.asks_per_kind, "client {c_idx} must hold all {} effects (got {})", cfg.asks_per_kind, log.effects_held);
+        assert!(log.changes_seen > 0, "client {c_idx} must observe live feed changes");
 
-        // Match each emitted `(run_hex, phase, emit_ms)` in chronological order to the
-        // earliest client observation `vis_ms >= emit_ms.saturating_sub(50)` not yet consumed.
-        let mut cursor_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for (run_hex, phase, emit_ms) in &emit_records {
-            let key = (run_hex.clone(), phase.clone());
-            let idx = cursor_idx.entry(key.clone()).or_insert(0);
-            let mut matched = None;
-            if let Some(times) = log.phase_seen.get(&key) {
-                while *idx < times.len() {
-                    let vis = times[*idx];
-                    *idx += 1;
-                    // Allow 5 ms clock jitter between Rust and Python time_ns on the same host.
-                    if vis + 5 >= *emit_ms {
-                        matched = Some(vis.saturating_sub(*emit_ms));
-                        break;
-                    }
-                }
+        // Build monotonic `(next_seq, vis_ms)` prefix-max curve so binary search
+        // locates the earliest client observation with `next_seq >= event_seq`.
+        let mut mono: Vec<(u64, u64)> = Vec::with_capacity(log.timeline.len());
+        let mut best_seq = 0u64;
+        for &(seq, vis_ms) in &log.timeline {
+            if seq > best_seq {
+                best_seq = seq;
+                mono.push((seq, vis_ms));
             }
-            match matched {
-                Some(lat) => latencies_ms.push(lat),
-                None => missing_visibility += 1,
+        }
+        for &(event_seq, emit_ms) in &emitted_seqs {
+            let idx = mono.partition_point(|&(seq, _)| seq < event_seq);
+            if idx < mono.len() {
+                latencies_ms.push(mono[idx].1.saturating_sub(emit_ms));
+            } else {
+                missing_visibility += 1;
             }
         }
     }
@@ -1228,6 +1504,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     let max_ms = latencies_ms.iter().copied().max().unwrap_or(0);
     let peak_burst_rate_per_s = wave_rates.iter().copied().fold(0.0_f64, f64::max);
     let mean_burst_rate_per_s = wave_rates.iter().sum::<f64>() / wave_rates.len().max(1) as f64;
+    let sustained_burst_rate_per_s = emitted_seqs.len() as f64 / (burst_wall_ms as f64 / 1000.0).max(1e-6);
     let wall_ms = run_t0.elapsed().as_millis() as u64;
 
     let report = P04Report {
@@ -1241,8 +1518,12 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         snapshot_pages_min,
         permission_actuations_ok,
         repeated_actuations,
+        duplicate_answer_dispositions,
         missing_decisions,
-        burst_events_emitted: emit_records.len(),
+        burst_waves: wave,
+        burst_wall_ms,
+        burst_events_emitted: emitted_seqs.len(),
+        sustained_burst_rate_per_s,
         peak_burst_rate_per_s,
         mean_burst_rate_per_s,
         samples: latencies_ms.len(),
@@ -1260,8 +1541,8 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
 
     eprintln!(
         "P04 {} [simulated (stand-ins), seed=0x{:08x}]: agents={} (+{} fake-rex panes), asks={}/kind (effect_pages={}, run_pages={}, snap_pages_min={}), \
-         actuations_ok={}, repeated_actuations={}, missing_decisions={}, \
-         bursts={} events (peak={:.0}/s, mean={:.0}/s), samples={} (missing={}), \
+         actuations_ok={}, repeated_actuations={}, dup_disps={}, missing_decisions={}, \
+         bursts={} events across {} waves in {}ms (sustained={:.0}/s, peak={:.0}/s, mean={:.0}/s), samples={} (missing={}), \
          event->visible p50={}ms p95={}ms p99={}ms max={}ms, \
          faults(restarts={}, drops={}, dups={}, 410s={:?}), wall={}ms",
         report.tag,
@@ -1274,8 +1555,12 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         report.snapshot_pages_min,
         report.permission_actuations_ok,
         report.repeated_actuations,
+        report.duplicate_answer_dispositions,
         report.missing_decisions,
         report.burst_events_emitted,
+        report.burst_waves,
+        report.burst_wall_ms,
+        report.sustained_burst_rate_per_s,
         report.peak_burst_rate_per_s,
         report.mean_burst_rate_per_s,
         report.samples,
@@ -1295,9 +1580,18 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     assert_eq!(report.visible_agents, total_agents, "P04 visible agents mismatch");
     assert!(report.rex_panes_observed >= cfg.rex_panes, "P04 fake-rex panes observed {} < {}", report.rex_panes_observed, cfg.rex_panes);
     assert_eq!(report.repeated_actuations, 0, "P04 repeated actuation detected: {}", report.repeated_actuations);
+    assert_eq!(report.duplicate_answer_dispositions, 0, "P04 hub drove {} duplicate Answer dispositions", report.duplicate_answer_dispositions);
     assert_eq!(report.missing_decisions, 0, "P04 missing decision detected: {}", report.missing_decisions);
     assert_eq!(report.permission_actuations_ok, cfg.asks_per_kind, "P04 permission answers confirmed {} != {}", report.permission_actuations_ok, cfg.asks_per_kind);
     assert_eq!(report.missing_visibility, 0, "P04 feed clients missed {} emitted status changes", report.missing_visibility);
+    assert!(report.burst_waves >= cfg.min_burst_waves, "P04 burst waves {} < target {}", report.burst_waves, cfg.min_burst_waves);
+    assert!(report.burst_wall_ms >= cfg.min_burst_secs * 1_000, "P04 burst duration {} ms < target {} s", report.burst_wall_ms, cfg.min_burst_secs);
+    assert!(
+        report.sustained_burst_rate_per_s >= cfg.min_burst_rate_per_s,
+        "P04 sustained burst rate {:.1}/s below target {:.1}/s",
+        report.sustained_burst_rate_per_s,
+        cfg.min_burst_rate_per_s
+    );
     assert!(report.peak_burst_rate_per_s >= cfg.min_burst_rate_per_s, "P04 peak burst rate {:.1}/s below target {:.1}/s", report.peak_burst_rate_per_s, cfg.min_burst_rate_per_s);
     assert!(report.p95_ms < 1_000, "P04 p95 event-to-visible {} ms >= 1000 ms (p50={}ms p99={}ms max={}ms)", report.p95_ms, report.p50_ms, report.p99_ms, report.max_ms);
     assert!(report.p99_ms < 3_000, "P04 p99 event-to-visible {} ms >= 3000 ms (p50={}ms p95={}ms max={}ms)", report.p99_ms, report.p50_ms, report.p95_ms, report.max_ms);
