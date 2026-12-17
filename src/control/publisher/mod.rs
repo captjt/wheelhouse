@@ -2109,7 +2109,8 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     let prev_authority: Option<u64> =
         tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_AUTHORITY], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok());
 
-    let authority_at: Option<String> = tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_AUTHORITY_AT], |r| r.get::<_, String>(0)).optional()?;
+    let authority_effects_hwm: Option<i64> =
+        tx.conn().query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_AUTHORITY_EFFECTS_HWM], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok());
     let has_non_terminal: bool =
         tx.conn().query_row("SELECT EXISTS(SELECT 1 FROM exec_effects WHERE state IN ('proposed', 'authorized', 'sending', 'unknown'))", [], |r| r.get(0))?;
     // E13 triggers when `exec.authority` differs from `exec.publisher_authority`, OR when
@@ -2127,21 +2128,23 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
         // the restored ledger) also require the full 2 min + two-read proof (r4-B1).
         tx.conn().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![META_PUBLISHER_RESTORED_AT, at])?;
 
-        // Rows created strictly after the last `exec.authority` bump were proposed after the
-        // restore and are not marked `restored` by E13 (r5-N1), though they still observe
-        // `exec.publisher_restored_at` on preflight.
-        let created_after_bump = |created_at: &str| authority_at.as_deref().is_some_and(|bump| created_at > bump);
-
-        // E13 (M4r1-B1, r1-S10, r2-N-B1):
-        // - Authorized and Sending rows move to Unknown (`restored`) with sent_at = boot time
-        //   and absent_at / absence_proved_at cleared.
-        // - Proposed and Unknown rows keep their state, but ALSO reset sent_at = boot time and
-        //   clear absent_at and absence_proved_at so no restored row carries an old absence proof.
-        let rows = effects::list_where(tx.conn(), "WHERE state IN ('authorized', 'sending') ORDER BY created_at, effect_id", &[])?;
+        // E13 (M4r1-B1, r1-S10, r2-N-B1, r5-N1, M5-P r2 finding 8):
+        // Use the `exec_effects` rowid high-water mark recorded in `rotate_meta`'s
+        // transaction so wall-clock skew between backup and restore hosts never
+        // skips pre-restore rows. Rows with `rowid > hwm` were proposed after the
+        // rotation and stay out of E13's `restored` sweep (still observing
+        // `exec.publisher_restored_at` on preflight). When no HWM exists (older
+        // backup or direct authority bump), sweep all matching rows.
+        // - Authorized and Sending rows at or below the mark move to Unknown (`restored`)
+        //   with sent_at = boot time and absent_at / absence_proved_at cleared.
+        // - Proposed and Unknown rows at or below the mark keep their state, but ALSO
+        //   reset sent_at = boot time and clear absent_at and absence_proved_at so no
+        //   restored row carries an old absence proof.
+        let rows = match authority_effects_hwm {
+            Some(hwm) => effects::list_where(tx.conn(), "WHERE state IN ('authorized', 'sending') AND rowid <= ?1 ORDER BY created_at, effect_id", &[&hwm])?,
+            None => effects::list_where(tx.conn(), "WHERE state IN ('authorized', 'sending') ORDER BY created_at, effect_id", &[])?,
+        };
         for row in rows {
-            if created_after_bump(&row.created_at) {
-                continue;
-            }
             effects::step(Some(row.state), EffectOn::Restored, EffectActor::Control, &EffectFacts::default()).map_err(|e| anyhow!("E13 refused: {e}"))?;
             tx.conn().execute(
                 "UPDATE exec_effects SET state = 'unknown', reason = 'restored', sent_at = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
@@ -2156,15 +2159,19 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
             )?;
             moved.push(row.effect_id);
         }
-        let reset_rows = effects::list_where(
-            tx.conn(),
-            "WHERE state IN ('proposed', 'unknown') AND (sent_at IS NOT ?1 OR absent_at IS NOT NULL OR absence_proved_at IS NOT NULL OR next_at IS NOT NULL) ORDER BY created_at, effect_id",
-            &[&at],
-        )?;
+        let reset_rows = match authority_effects_hwm {
+            Some(hwm) => effects::list_where(
+                tx.conn(),
+                "WHERE state IN ('proposed', 'unknown') AND rowid <= ?1 AND (sent_at IS NOT ?2 OR absent_at IS NOT NULL OR absence_proved_at IS NOT NULL OR next_at IS NOT NULL) ORDER BY created_at, effect_id",
+                &[&hwm, &at],
+            )?,
+            None => effects::list_where(
+                tx.conn(),
+                "WHERE state IN ('proposed', 'unknown') AND (sent_at IS NOT ?1 OR absent_at IS NOT NULL OR absence_proved_at IS NOT NULL OR next_at IS NOT NULL) ORDER BY created_at, effect_id",
+                &[&at],
+            )?,
+        };
         for row in reset_rows {
-            if created_after_bump(&row.created_at) {
-                continue;
-            }
             tx.conn().execute(
                 "UPDATE exec_effects SET sent_at = ?2, absent_at = NULL, absence_proved_at = NULL, next_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
                 params![row.effect_id.hex(), at],

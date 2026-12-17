@@ -981,7 +981,15 @@ pub fn rotate_meta(c: &Connection) -> Result<(String, String, u64)> {
     let (epoch, made) = (new_epoch(), new_instance());
     let tx = c.unchecked_transaction()?;
     let authority = authority(&tx)? + 1;
-    for (k, v) in [(META_CHANGES_EPOCH, epoch.clone()), (META_STORE_INSTANCE, made.clone()), (META_AUTHORITY, authority.to_string()), (META_AUTHORITY_AT, crate::time::now_ms())] {
+    let has_effects: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_effects')", [], |r| r.get(0))?;
+    let effects_hwm: i64 = if has_effects { tx.query_row("SELECT COALESCE(MAX(rowid), 0) FROM exec_effects", [], |r| r.get(0))? } else { 0 };
+    for (k, v) in [
+        (META_CHANGES_EPOCH, epoch.clone()),
+        (META_STORE_INSTANCE, made.clone()),
+        (META_AUTHORITY, authority.to_string()),
+        (META_AUTHORITY_AT, crate::time::now_ms()),
+        (META_AUTHORITY_EFFECTS_HWM, effects_hwm.to_string()),
+    ] {
         tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![k, v])?;
     }
     tx.commit()?;
@@ -1005,6 +1013,7 @@ pub fn write_instance(file: &std::path::Path, v: &str) -> Result<()> {
 pub const META_CONTROL: &str = "exec.control_id";
 pub const META_AUTHORITY: &str = "exec.authority";
 pub const META_AUTHORITY_AT: &str = "exec.authority_at";
+pub const META_AUTHORITY_EFFECTS_HWM: &str = "exec.authority_effects_hwm";
 pub const META_EMBEDDED: &str = "exec.embedded_worker";
 
 /// A new 128-bit ID: 32 lowercase hex on the wire (§2.1).
