@@ -261,7 +261,8 @@ EOF
     -X POST "$base/api/v1/lineages/build:D-1/commands" \
     -d '{"command_id":"00000000000000000000000000000011","action":"move","reason":"must be blocked while active"}')
   [ "$busy_code" = 409 ] || fail "move while writer active returned HTTP $busy_code instead of 409: $(cat "$g/busy.body")"
-  grep -q 'lineage_busy\|active\|writer' "$g/busy.body" || fail "unexpected 409 body for active writer: $(cat "$g/busy.body")"
+  jq -e '.error.code == "invalid_state" and (.error.message | startswith("lineage_busy:"))' "$g/busy.body" >/dev/null ||
+    fail "unexpected 409 body for active writer: $(cat "$g/busy.body")"
 
   # Make dirty local edits in studio's writable worktree before finishing plan:
   # tracked modification, executable 0755 file, untracked file, and deleted tracked file.
@@ -280,9 +281,9 @@ EOF
   # Finish plan -> planner run finishes -> checkpoint.cut fires and aborts studio!
   write_valid_plan "$wt" "Retry 5xx responses with capped backoff."
   say_in "$wt" PLAN_READY status.txt
-  m4_wait_exit "$(cat "$g/pid-a")" 60 || fail "studio did not abort at checkpoint.cut"
+  m4_wait_fault "$(cat "$g/pid-a")" "checkpoint.cut" "$g/hub-a.log" 60 || fail "studio did not abort at checkpoint.cut"
   rm -f "$g/pid-a"
-  ok "[A] studio aborted at checkpoint.cut after dirty worktree blob upload"
+  ok "[A] studio aborted at checkpoint.cut (SIGABRT + fault log) after dirty worktree blob upload"
 
   # Restart studio unarmed -> recover_pending re-cuts dirty checkpoint and journals CheckpointReady!
   start_studio ""
@@ -295,18 +296,15 @@ EOF
     fail "checkpoint.cut recovery did not admit verified checkpoint at $pre_head: $("$wh" lineage show build:D-1 --json)"
   ok "[A] checkpoint.cut recovered: verified dirty checkpoint admitted at $(s7 "$pre_head")"
 
-  # 3. Verify blocked unsafe handoffs: stale expected_checkpoint + ineligible target role.
-  step "[A] T13: bogus expected_checkpoint refused; grant builder to mbp; lineage.move kill point"
+  # 3. Verify blocked unsafe handoffs: stale expected_checkpoint + lineage.move kill point.
+  step "[A] T13: bogus expected_checkpoint refused; lineage.move kill point"
   local bad_cp_code
   bad_cp_code=$(curl -s -o "$g/badcp.body" -w '%{http_code}' -H 'x-wheelhouse: 1' -H 'content-type: application/json' \
     -X POST "$base/api/v1/lineages/build:D-1/commands" \
     -d '{"command_id":"00000000000000000000000000000012","action":"move","expected_checkpoint":"sha256:0000000000000000000000000000000000000000000000000000000000000000","reason":"stale"}')
   [ "$bad_cp_code" = 409 ] || fail "stale expected_checkpoint returned HTTP $bad_cp_code instead of 409: $(cat "$g/badcp.body")"
 
-  # Before granting builder role to mbp, pinning builder to mbp must wait/refuse role; grant builder now.
-  "$wh" workers grant mbp --projects '*' --roles builder,checker,reviewer,agent --json >/dev/null || fail "granting builder role to mbp"
-
-  # Restart studio armed with WH_FAULT=lineage.move.
+  # Restart studio armed with WH_FAULT=lineage.move (mbp still lacks builder role for step 4 refusal proof).
   stop_studio
   start_studio "lineage.move"
   local prev cp_digest
@@ -315,9 +313,9 @@ EOF
   [ -n "$cp_digest" ] || fail "lineage preview returned no checkpoint: $prev"
   # Run move via CLI: commits moving at gen 2, then studio aborts at lineage.move before Prepare!
   "$wh" lineage move build:D-1 --yes --reason "T13 dirty handoff" --json >/dev/null 2>&1 || true
-  m4_wait_exit "$(cat "$g/pid-a")" 30 || fail "studio did not abort at lineage.move"
+  m4_wait_fault "$(cat "$g/pid-a")" "lineage.move" "$g/hub-a.log" 30 || fail "studio did not abort at lineage.move"
   rm -f "$g/pid-a"
-  ok "[A] studio aborted at lineage.move after committing moving at gen 2"
+  ok "[A] studio aborted at lineage.move (SIGABRT + fault log) after committing moving at gen 2"
 
   # Restart studio unarmed -> lineage is moving at generation 2 with preserved checkpoint.
   start_studio ""
@@ -325,12 +323,26 @@ EOF
     fail "lineage.move recovery state wrong: $("$wh" lineage show build:D-1 --json)"
   ok "[A] lineage.move recovered: build:D-1 is moving at generation 2 with checkpoint ${cp_digest:0:19}"
 
-  # 4. Pin acme/api to empty worker mbp, approve plan -> mbp restores dirty checkpoint bit-for-bit!
-  step "[A] T13: empty worker mbp restores dirty checkpoint (bytes, 0755 mode, untracked, deletion, rev)"
+  # 4. Pin acme/api to mbp BEFORE granting builder -> prove ineligible-target refusal (grant_role),
+  #    then grant builder -> mbp restores dirty checkpoint bit-for-bit!
+  step "[A] T13: ineligible-target refusal on mbp (grant_role), then grant builder + dirty checkpoint restore"
   api -X POST "$base/api/settings" -d '{"build": {"repos": {"acme/api": {"placement": "pin:mbp"}}}}' >/dev/null
   until_task D-1 "plan gate reached" '.phase == "plan_gate"'
   answer_of D-1 "Approve"
   until_task D-1 "builder starts on mbp" '.phase == "building"'
+  local queued_bid=""
+  for _ in $(seq 60); do
+    queued_bid=$(api "$base/api/v1/runs?docket=D-1" 2>/dev/null | jq -r '[.runs[] | select(.role.kind == "builder" and .status == "queued")][0].run // empty')
+    [ -n "$queued_bid" ] && break
+    sleep 0.25
+  done
+  [ -n "$queued_bid" ] || fail "builder run did not queue while pinned worker mbp lacked builder role"
+  api "$base/api/v1/runs/$queued_bid/placement" | jq -e --arg w "$mbp_id" '
+    .code == "grant_role" and any(.candidates[]?; .worker == $w and .eligible == false and (.reasons | index("grant_role")))
+  ' >/dev/null ||
+    fail "placement did not record grant_role refusal for mbp: $(api "$base/api/v1/runs/$queued_bid/placement")"
+  ok "[A] ineligible-target refusal proven: pinned mbp eliminated with grant_role while lacking builder"
+  "$wh" workers grant mbp --projects '*' --roles builder,checker,reviewer,agent --json >/dev/null || fail "granting builder role to mbp"
   local wt_b
   wt_b=$(m4_wait_role_cwd "$base" D-1 builder builder ".tmp/inputs/brief/build.md" "$g/rex-b.json")
   "$wh" lineage show build:D-1 --json | jq -e --arg to "$mbp_id" '.state == "live" and .worker == $to and .generation == 2' >/dev/null ||
@@ -375,7 +387,7 @@ EOF
   stop_studio
   start_studio "publisher.sent@2"
   answer_of D-1 "Open PR"
-  m4_wait_exit "$(cat "$g/pid-a")" 60 || fail "studio did not abort at publisher.sent@2"
+  m4_wait_fault "$(cat "$g/pid-a")" "publisher.sent@2" "$g/hub-a.log" 60 || fail "studio did not abort at publisher.sent@2"
   rm -f "$g/pid-a"
   local branch1
   # Verify push landed on bare origin and PR #45 was created in fake-gh before E6 committed!
@@ -383,7 +395,7 @@ EOF
   [ -n "$branch1" ] && [ "$(git --git-dir="$origin_api" rev-parse "$branch1")" = "$head1" ] || fail "push did not land on bare origin before publisher.sent@2"
   jq -se '[.[] | select(.kind == "pr" and .repo == "acme/api")] | length == 1' "$g/gh/writes.jsonl" >/dev/null ||
     fail "fake-gh did not record PR #45 before publisher.sent@2"
-  ok "[A] studio aborted at publisher.sent@2 after push ($(s7 "$head1")) + PR create, before E6"
+  ok "[A] studio aborted at publisher.sent@2 (SIGABRT + fault log) after push ($(s7 "$head1")) + PR create, before E6"
 
   # Restart studio unarmed -> push is confirmed, pr_create is unknown (publisher_restarted).
   start_studio ""
@@ -452,9 +464,13 @@ EOF
   "$wh" effect show "$pr_eid" --json | jq -e '.state == "confirmed" and .receipt.number == 45 and .receipt.reused == false and any(.lookups[]; .found == "found")' >/dev/null ||
     fail "D-1 pr_create did not confirm via E9 lookup: $("$wh" effect show "$pr_eid" --json)"
   until_task D-1 "D-1 becomes open at #45" '.state == "open" and .pr_number == 45'
+  "$wh" effect ls --docket D-1 --json | jq -e '
+    ([.effects[] | select(.kind == "push" and .state == "confirmed")] | length) == 1 and
+    ([.effects[] | select(.kind == "pr_create" and .state == "confirmed")] | length) == 1
+  ' >/dev/null || fail "expected exactly 1 confirmed push and 1 confirmed pr_create on D-1: $("$wh" effect ls --docket D-1 --json)"
   jq -se '[.[] | select(.kind == "pr" and .repo == "acme/api")] | length == 1' "$g/gh/writes.jsonl" >/dev/null ||
     fail "publisher created a duplicate PR for acme/api"
-  ok "[A] publisher.sent recovered via E9 lookup: D-1 open at #45, 1 push, 1 PR, 0 duplicates"
+  ok "[A] publisher.sent recovered via E9 lookup: D-1 open at #45, 1 confirmed push, 1 PR write, 0 duplicates"
 
   # 9. T15 Address round on same verified checkout lineage (mbp gen 2), first-person refusal, lease push, no merge.
   step "[A] T15: address round on same lineage (first-person refusal, lease push, replies, no merge)"
@@ -487,17 +503,27 @@ EOF
   sha_addr=$(git -C "$wt_addr" rev-parse --short HEAD)
   mkdir -p "$wt_addr/.tmp/address/round-1"
 
-  # First-person reply must be refused by existing wall/head checks.
+  # First-person reply must be refused: wait for the refusal delivery to reach the builder pane (never SQLite).
   cat >"$wt_addr/.tmp/address/round-1/replies.json" <<EOF
 {"replies": [{"comment_id": 100, "body": "I capped retries at three in $sha_addr."}],
  "answers": [{"url": "https://github.com/acme/api/pull/45#pullrequestreview-7", "label": "dana's review", "body": "Covered in $sha_addr."}],
  "rerequest": ["dana"]}
 EOF
   say_in "$wt_addr" BUILT status.txt
-  sleep 2
-  task_of D-1 | jq -e '.phase == "addressing"' >/dev/null || fail "first-person reply was not refused"
+  local fp_refused=0
+  for _ in $(seq 60); do
+    if { [ -f "$wt_addr/.tmp/inputs/context/feedback.md" ] && grep -q "first person" "$wt_addr/.tmp/inputs/context/feedback.md"; } \
+      || jq -e 'any(.pasted[]?; .text | contains("first person"))' "$g/rex-b.json" >/dev/null 2>&1; then
+      fp_refused=1
+      break
+    fi
+    sleep 0.5
+  done
+  [ "$fp_refused" = 1 ] || fail "first-person reply was not sent back to builder pane: $(jq -c .pasted "$g/rex-b.json")"
+  task_of D-1 | jq -e '.phase == "addressing"' >/dev/null || fail "first-person reply advanced phase out of addressing"
+  ok "[A] first-person reply refused and sent back to builder"
 
-  # Fixed third-person replies -> check -> push gate -> push & reply.
+  # Fixed third-person replies -> check -> push gate.
   cat >"$wt_addr/.tmp/address/round-1/replies.json" <<EOF
 {"replies": [{"comment_id": 100, "body": "Fixed in $sha_addr. Retries stop at 3."}],
  "answers": [{"url": "https://github.com/acme/api/pull/45#pullrequestreview-7", "label": "dana's review", "body": "Test added in $sha_addr."}],
@@ -507,14 +533,61 @@ EOF
   until_task D-1 "address round checked" '.phase == "checking"'
   pass_checker D-1 "$wt_addr" "Retry cap verified."
   until_task D-1 "address round reaches push_gate" '.phase == "push_gate"'
+
+  # Moved-head / branch-overwrite refusal (force-with-lease): move origin/$branch1 behind Build's back!
+  local addr_push_v1 stray_head
+  addr_push_v1=$("$wh" effect ls --docket D-1 --json | jq -r '.effects[] | select(.kind == "push" and .state == "proposed") | .effect')
+  [ -n "$addr_push_v1" ] || fail "no proposed address push effect at push_gate"
+  git clone --quiet -b "$branch1" "$origin_api" "$g/stray-push" 2>/dev/null
+  (
+    cd "$g/stray-push"
+    git config user.email other@example.com; git config user.name Other
+    printf '// concurrent commit on origin\n' >>deliver.ts
+    git commit --quiet -am "chore: concurrent commit"
+    git push --quiet origin "HEAD:refs/heads/$branch1"
+  )
+  stray_head=$(git --git-dir="$origin_api" rev-parse "$branch1")
+  [ "$stray_head" != "$head1" ] || fail "stray commit did not advance origin/$branch1"
   answer_of D-1 "Push and reply"
+  for _ in $(seq 60); do
+    "$wh" effect show "$addr_push_v1" --json 2>/dev/null | jq -e '.state == "invalidated" and .reason == "branch_moved"' >/dev/null 2>&1 && break
+    sleep 0.25
+  done
+  "$wh" effect show "$addr_push_v1" --json | jq -e '.state == "invalidated" and .reason == "branch_moved"' >/dev/null ||
+    fail "moved-head push was not refused with branch_moved: $("$wh" effect show "$addr_push_v1" --json)"
+  [ "$(git --git-dir="$origin_api" rev-parse "$branch1")" = "$stray_head" ] || fail "lease-refused push overwrote origin/$branch1"
+  jq -se '[.[] | select(.kind == "reply" and .repo == "acme/api")] | length == 0' "$g/gh/writes.jsonl" >/dev/null ||
+    fail "reply posted despite refused push"
+  until_task D-1 "returns to push_gate after moved-head refusal" '.phase == "push_gate"'
+  api "$base/api/dockets/D-1" | jq -e 'any(.entries[]; .data.what == "build-attention" and (.body | contains("moved on GitHub")))' >/dev/null ||
+    fail "D-1 docket missing moved-branch build-attention entry: $(api "$base/api/dockets/D-1" | jq -c '[.entries[] | {kind, body, data}]')"
+  ok "[A] moved-head push refused (invalidated: branch_moved), origin untouched (no branch overwrite), 0 replies posted"
+
+  # Rewind origin/$branch1 back to head1, retry push effect via CLI, authorize v2 chain -> push & reply succeed!
+  git --git-dir="$origin_api" update-ref "refs/heads/$branch1" "$head1"
+  "$wh" effect retry "$addr_push_v1" --json >/dev/null || fail "wh effect retry on refused push failed"
+  local addr_push_v2=""
+  for _ in $(seq 60); do
+    addr_push_v2=$("$wh" effect ls --docket D-1 --json 2>/dev/null | jq -r '.effects[] | select(.kind == "push" and .state == "proposed") | .effect' | head -1)
+    [ -n "$addr_push_v2" ] && break
+    sleep 0.25
+  done
+  [ -n "$addr_push_v2" ] || fail "retrying refused push did not propose v2 push: $("$wh" effect ls --docket D-1 --json)"
+  "$wh" effect authorize "$addr_push_v2" --json >/dev/null || fail "authorizing v2 push chain failed"
   until_task D-1 "address round pushed" '.state == "open" and .round == null and .rounds == 1'
   for _ in $(seq 40); do
     "$wh" effect ls --docket D-1 --json | jq -e '[.effects[] | select(.kind == "reviewers_request" and .state == "confirmed")] | length >= 1' >/dev/null 2>&1 && break
     sleep 0.25
   done
   [ "$(git --git-dir="$origin_api" rev-parse "$branch1")" = "$(at "$wt_addr")" ] || fail "origin missing address commit"
-  jq -se '[.[] | select(.kind == "reply" and .repo == "acme/api")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "expected 1 reply"
+  "$wh" effect ls --docket D-1 --json | jq -e '
+    ([.effects[] | select(.kind == "push" and .state == "confirmed")] | length) == 2 and
+    ([.effects[] | select(.kind == "push" and .state == "invalidated" and .reason == "branch_moved")] | length) == 1
+  ' >/dev/null || fail "unexpected D-1 push effect counts: $("$wh" effect ls --docket D-1 --json)"
+  jq -se --arg s "Fixed in $sha_addr. Retries stop at 3." '
+    [.[] | select(.kind == "reply" and .repo == "acme/api")] as $rs |
+    ($rs | length) == 1 and ($rs[0].body | contains($s)) and ($rs[0].body | contains("I capped") | not)
+  ' "$g/gh/writes.jsonl" >/dev/null || fail "expected 1 third-person reply without first-person text: $(cat "$g/gh/writes.jsonl")"
   jq -se '[.[] | select(.kind == "comment" and .repo == "acme/api")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "expected 1 issue comment"
   jq -se '[.[] | select(.kind == "rerequest" and .repo == "acme/api")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "expected 1 rerequest"
   jq -se '[.[] | select(.kind == "merge")] | length == 0' "$g/gh/writes.jsonl" >/dev/null || fail "Wheelhouse must never merge"
@@ -523,7 +596,7 @@ EOF
     fail "lineage changed unexpectedly during T15"
   feed_changes_since "$base" "$snap_a" | jq -e --arg e "$pr_eid" 'any(.changes[]; .subject.kind == "effect" and .subject.effect == $e)' >/dev/null ||
     fail "change feed missing confirmed pr_create effect $pr_eid"
-  ok "[A] T13 + T15 passed completely (same lineage gen 2 on mbp, 0 duplicates, PR open for human, feed verified)"
+  ok "[A] T13 + T15 passed completely (same lineage gen 2 on mbp, wall + lease refusal proven, 0 dupes, PR open for human, feed verified)"
 }
 
 # ==============================================================================
@@ -653,7 +726,7 @@ EOF
 
   jq -nc --arg home "$g/home" '{sessions: [], home: $home, host_id: "host-b-studio", instance_id: "rex-boot-1"}' >"$g/rex-a.json"
   jq -nc '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0}' >"$g/hc.json"
-  # 1 slot on studior + 1 slot on mbpr forces the 2 blind reviewers onto 2 separate hosts!
+  # 1 slot on studior + 4 slots on mbpr forces the 2 blind reviewers onto 2 separate hosts (asserted via w1 != w2)!
   echo '{"fleet": {"node": "studior", "prefix": "D"}, "execution": {"slots": 1}}' >"$g/settings-a.json"
 
   export HOME="$g/home" USER=you WH_STATE="$g/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port_a" \
@@ -702,8 +775,8 @@ EOF
     fail "workspace not found for run $rid"
   }
 
-  # 1. Start studio-r (slots=1) + mbp-r (slots=1) and start blind review across both hosts.
-  step "[B] T14: blind review across two hosts (studio-r + mbp-r, 1 slot each)"
+  # 1. Start studio-r (slots=1) + mbp-r (slots=4) and start blind review across both hosts.
+  step "[B] T14: blind review across two hosts (studio-r slots=1 + mbp-r slots=4)"
   start_studio ""
   m4_start_enrolled_worker "$wh" "$base" mbpr "$g/b" "$port_b" "$sock_b" "$g/rex-b.json" "$g/home" \
     "reviewer,checker,builder,agent" '*' "$g/pid-b" "$g/wid-b" "$g/none.lua" 4
@@ -743,14 +816,20 @@ EOF
     [ "$(git -C "$ws" rev-parse refs/wh/round-head)" = "$c2" ] || fail "refs/wh/round-head not refreshed to $(s7 "$c2") in $ws"
     [ "$(at "$ws")" = "$c1" ] || fail "Refresh moved HEAD under running reviewer"
   done
-  # Stale READY_TO_POST (missing c2) must be ignored.
-  mkdir -p "$ws1/.tmp/rounds/1"
-  printf '{"event":"APPROVE","verdict":"Stale.","findings":[]}\n' >"$ws1/.tmp/rounds/1/review.json"
-  printf '# Stale draft\n' >"$ws1/.tmp/rounds/1/report.md"
-  printf 'READY_TO_POST\n' >"$ws1/.tmp/status.txt"
+  # Stale READY_TO_POST (missing c2) in BOTH workspaces must be ignored (neither admitted nor advancing phase).
+  for ws in "$ws1" "$ws2"; do
+    mkdir -p "$ws/.tmp/rounds/1"
+    printf '{"event":"APPROVE","verdict":"Stale.","findings":[]}\n' >"$ws/.tmp/rounds/1/review.json"
+    printf '# Stale draft\n' >"$ws/.tmp/rounds/1/report.md"
+    printf 'READY_TO_POST\n' >"$ws/.tmp/status.txt"
+  done
   sleep 2
   pr_of "acme/api#45" | jq -e '.phase == "reviewer"' >/dev/null || fail "stale READY_TO_POST advanced round"
-  ok "[B] both hosts refreshed to $(s7 "$c2"); stale draft rejected"
+  api "$base/api/v1/runs/$run1" | jq -e '[.results[]? | select(.name == "draft")] | length == 0' >/dev/null ||
+    fail "stale READY_TO_POST admitted a draft on codex: $(api "$base/api/v1/runs/$run1")"
+  api "$base/api/v1/runs/$run2" | jq -e '[.results[]? | select(.name == "draft")] | length == 0' >/dev/null ||
+    fail "stale READY_TO_POST admitted a draft on codex-2: $(api "$base/api/v1/runs/$run2")"
+  ok "[B] both hosts refreshed to $(s7 "$c2"); stale drafts in both workspaces rejected (0 admitted)"
 
   # 3. Kill point results.admit: abort studio-r before committing exec_results, then recover cleanly!
   step "[B] T14 + kill point results.admit: admit codex draft across crash + partial draft check-now"
@@ -759,9 +838,9 @@ EOF
   printf '{"event":"APPROVE","verdict":"Fresh codex draft at %s.","findings":[]}\n' "$(s7 "$c2")" >"$ws1/.tmp/rounds/1/review.json"
   printf '# Fresh codex draft\n' >"$ws1/.tmp/rounds/1/report.md"
   printf 'READY_TO_POST %s\n' "$(s7 "$c2")" >"$ws1/.tmp/status.txt"
-  m4_wait_exit "$(cat "$g/pid-a")" 60 || fail "studio-r did not abort at results.admit"
+  m4_wait_fault "$(cat "$g/pid-a")" "results.admit" "$g/hub-a.log" 60 || fail "studio-r did not abort at results.admit"
   rm -f "$g/pid-a"
-  ok "[B] studio-r aborted at results.admit before exec_results commit"
+  ok "[B] studio-r aborted at results.admit (SIGABRT + fault log) before exec_results commit"
 
   # Restart studio-r unarmed -> worker resends ResultReady -> admitted once!
   start_studio ""
@@ -797,6 +876,12 @@ EOF
   ws_chk1=$(ws_of_run "$chk1")
   [ -f "$ws_chk1/.tmp/inputs/draft/codex-review.json" ] && [ -f "$ws_chk1/.tmp/inputs/draft/codex-2-review.json" ] ||
     fail "checker missing both admitted drafts in $ws_chk1"
+  grep -qF "Fresh codex draft at $(s7 "$c2")" "$ws_chk1/.tmp/inputs/draft/codex-review.json" ||
+    fail "checker codex draft does not contain fresh c2 text: $(cat "$ws_chk1/.tmp/inputs/draft/codex-review.json")"
+  ! grep -q "Stale" "$ws_chk1/.tmp/inputs/draft/codex-review.json" || fail "stale codex draft leaked into checker"
+  grep -qF "Retried codex-2 draft at $(s7 "$c2")" "$ws_chk1/.tmp/inputs/draft/codex-2-review.json" ||
+    fail "checker codex-2 draft does not contain fresh c2 text: $(cat "$ws_chk1/.tmp/inputs/draft/codex-2-review.json")"
+  ! grep -q "Stale" "$ws_chk1/.tmp/inputs/draft/codex-2-review.json" || fail "stale codex-2 draft leaked into checker"
   mkdir -p "$ws_chk1/.tmp/rounds/1"
   cat >"$ws_chk1/.tmp/rounds/1/review.verified.json" <<'JSON'
 {"event":"APPROVE","verdict":"Checked at c2.","implementation":"Backoff added.","findings":[],"replies":[{"comment_id":9001,"body":"Confirmed backoff caps cleanly."}]}
@@ -949,8 +1034,11 @@ JSON
   done
   "$wh" effect show "$rev_eid" --json | jq -e '.state == "confirmed" and any(.lookups[]; .found == "found")' >/dev/null ||
     fail "review_post did not confirm via E9 lookup: $("$wh" effect show "$rev_eid" --json)"
-  jq -se '[.[] | select(.kind == "review" and .pr == 45)] | length == 1' "$g/fake-gh/writes.jsonl" >/dev/null ||
-    fail "duplicate review posted on #45"
+  jq -se '
+    [.[] | select(.kind == "review" and .pr == 45)] as $revs |
+    ($revs | length) == 1 and ($revs[0].body | contains("Looks right at c3.")) and ($revs[0].body | contains("Stale") | not)
+  ' "$g/fake-gh/writes.jsonl" >/dev/null ||
+    fail "expected exactly 1 fresh review posted on #45 without Stale text: $(cat "$g/fake-gh/writes.jsonl")"
   jq -se '[.[] | select(.kind == "reply" and .pr == 45)] | length == 1' "$g/fake-gh/writes.jsonl" >/dev/null ||
     fail "expected exactly 1 reply on #45"
   local elapsed=$(( $(python3 -c 'import time; print(int(time.time()))') - drop_ts ))
@@ -1075,7 +1163,7 @@ EOF
 
   # Stop hub and copy wheelhouse.db + WAL files together so Store::restore_from replays the WAL cleanly!
   api -X POST "$base/api/hub/stop" -d '{}' >/dev/null 2>&1 || true
-  m4_wait_exit "$(cat "$g/pid")" 30 || stop_c1
+  m4_wait_stop "$(cat "$g/pid")" 30 || fail "t20 hub did not stop cleanly on /api/hub/stop"
   rm -f "$g/pid"
   mkdir -p "$g/backup"
   cp "$g/state/wheelhouse.db"* "$g/backup/"
@@ -1085,7 +1173,7 @@ EOF
   step "[C1] T20: partially complete provider chain (push + PR done, reviewers_request killed), then wh store restore"
   start_c1 "publisher.sending@3"
   api -X POST "$base/api/settings" -d '{"execution": {"publisher": "on"}}' >/dev/null
-  m4_wait_exit "$(cat "$g/pid")" 60 || fail "t20 hub did not abort at publisher.sending@3"
+  m4_wait_fault "$(cat "$g/pid")" "publisher.sending@3" "$g/hub.log" 60 || fail "t20 hub did not abort at publisher.sending@3"
   rm -f "$g/pid"
   jq -se '[.[] | select(.kind == "pr")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "PR #45 not written before rollback"
   jq -se '[.[] | select(.kind == "rerequest")] | length == 0' "$g/gh/writes.jsonl" >/dev/null || fail "rerequest should not have been written before rollback"
@@ -1111,8 +1199,9 @@ EOF
   ' >/dev/null || fail "E13 altered D-2 proposed effects: $("$wh" effect ls --docket D-2 --json)"
   ok "[C1] T20 restore verified: feed 410, D-1 3/3 unknown(restored), D-2 3/3 stayed proposed"
 
-  # 3. Wait for real 120 s ABSENCE_AFTER_MS -> single effective publisher reconciles push & pr_create via E9!
-  step "[C1] T20: wait for real 120 s reconciliation -> complete manifest (0 dupes, Proposed untouched)"
+  # 3. Wait for real 120 s ABSENCE_AFTER_MS -> single effective publisher reconciles push & pr_create via E9,
+  #    and reviewers_request (PrRef::Parent) settles on its own right after pr_create confirms (no manual lookup)!
+  step "[C1] T20: wait for real 120 s reconciliation -> complete manifest (0 dupes, child confirms on its own)"
   for _ in $(seq 300); do
     "$wh" effect ls --docket D-1 --json 2>/dev/null | jq -e '
       any(.effects[]; .kind == "push" and .state == "confirmed") and
@@ -1120,21 +1209,15 @@ EOF
     ' >/dev/null 2>&1 && break
     sleep 0.5
   done
-  # If reviewers_request backed off while waiting for its ParentRef parent during the 120 s window,
-  # wake it now via `wh effect lookup` once pr_create resolved its target to acme/api#45.
-  local eid_rr_now
-  eid_rr_now=$("$wh" effect ls --docket D-1 --json | jq -r '.effects[] | select(.kind == "reviewers_request" and .state == "unknown") | .effect // empty')
-  if [ -n "$eid_rr_now" ]; then
-    "$wh" effect lookup "$eid_rr_now" --json >/dev/null || true
-  fi
-  for _ in $(seq 60); do
+  # Child must confirm on its own within ~15 s of its parent confirming (no wh effect lookup nudge).
+  for _ in $(seq 30); do
     "$wh" effect ls --docket D-1 --json 2>/dev/null | jq -e '([.effects[] | select(.state == "confirmed")] | length) == 3' >/dev/null 2>&1 && break
     sleep 0.5
   done
   local manifest_d1
   manifest_d1=$("$wh" effect ls --docket D-1 --json)
   jq -e '([.effects[] | select(.state == "confirmed")] | length) == 3' <<<"$manifest_d1" >/dev/null ||
-    fail "T20 D-1 chain did not reconcile to 3 confirmed effects: $manifest_d1"
+    fail "T20 D-1 chain did not reconcile to 3 confirmed effects on its own: $manifest_d1"
   # Verify complete reconciliation manifest via `wh effect show` for every D-1 effect!
   local eid_push eid_pr eid_rr
   eid_push=$(jq -r '.effects[] | select(.kind == "push") | .effect' <<<"$manifest_d1")
@@ -1144,8 +1227,8 @@ EOF
     fail "T20 push manifest missing found lookup: $("$wh" effect show "$eid_push" --json)"
   "$wh" effect show "$eid_pr" --json | jq -e '.state == "confirmed" and .receipt.kind == "pr" and .receipt.number == 45 and any(.lookups[]; .found == "found")' >/dev/null ||
     fail "T20 pr_create manifest missing found lookup: $("$wh" effect show "$eid_pr" --json)"
-  "$wh" effect show "$eid_rr" --json | jq -e '.state == "confirmed" and .receipt.kind == "requested"' >/dev/null ||
-    fail "T20 reviewers_request manifest missing receipt: $("$wh" effect show "$eid_rr" --json)"
+  "$wh" effect show "$eid_rr" --json | jq -e '.state == "confirmed" and .receipt.kind == "requested" and ([.lookups[] | select(.found == "failed")] | length) == 0' >/dev/null ||
+    fail "T20 reviewers_request manifest unexpected: $("$wh" effect show "$eid_rr" --json)"
   # Zero duplicate PR writes; exactly 1 rerequest sent after reconciliation; D-2 still proposed!
   jq -se '[.[] | select(.kind == "pr")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "T20 duplicated PR write!"
   jq -se '[.[] | select(.kind == "rerequest")] | length == 1' "$g/gh/writes.jsonl" >/dev/null || fail "T20 expected 1 rerequest write!"
@@ -1245,13 +1328,13 @@ EOF
   ask_id=$(api "$base/api/state" | jq -r '[.messages[] | select(.docket == "D-1" and (.options | index("Open PR")))][0].id // empty')
   api -X POST "$base/api/messages/$ask_id/reply" -d '{"body": "", "choice": "Open PR"}' >/dev/null
 
-  m4_wait_exit "$(cat "$g/pid")" 60 || fail "c2 hub did not abort at publisher.sending"
+  m4_wait_fault "$(cat "$g/pid")" "publisher.sending" "$g/hub.log" 60 || fail "c2 hub did not abort at publisher.sending"
   rm -f "$g/pid"
   # Verify nothing was pushed to bare origin before publisher.sending abort!
   local extra_refs
   extra_refs=$(git --git-dir="$origin_api" for-each-ref --format='%(refname:short)' refs/heads/ | grep -v '^main$' || true)
   [ -z "$extra_refs" ] || fail "publisher.sending leaked a branch push ($extra_refs)"
-  ok "[C2] studio-ps aborted at publisher.sending before git push (0 branches pushed)"
+  ok "[C2] studio-ps aborted at publisher.sending (SIGABRT + fault log) before git push (0 branches pushed)"
 
   # Restart armed with WH_FAULT=publisher.confirmed@2:
   # @1 = push E6 (after 120 s absence proof -> E10 -> E5 -> push -> E6);
@@ -1260,7 +1343,7 @@ EOF
   start_c2 "publisher.confirmed@2"
   "$wh" effect ls --docket D-1 --json | jq -e 'any(.effects[]; .kind == "push" and .state == "unknown" and .reason == "publisher_restarted")' >/dev/null ||
     fail "push not unknown(publisher_restarted) after publisher.sending: $("$wh" effect ls --docket D-1 --json)"
-  m4_wait_exit "$(cat "$g/pid")" 180 || fail "c2 hub did not abort at publisher.confirmed@2"
+  m4_wait_fault "$(cat "$g/pid")" "publisher.confirmed@2" "$g/hub.log" 180 || fail "c2 hub did not abort at publisher.confirmed@2"
   rm -f "$g/pid"
   # Push landed once and PR #45 was created once before publisher.confirmed aborted!
   local br_c2

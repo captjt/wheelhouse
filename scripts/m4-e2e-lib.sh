@@ -20,13 +20,41 @@ m4_wait_hub() { # url [tries]
   return 1
 }
 
-# Wait until a process exits (e.g. after hitting WH_FAULT), returning 0 once gone.
-m4_wait_exit() { # pid [seconds]
-  local pid=$1 secs=${2:-60}
+# Wait until a hub aborts at a WH_FAULT kill point (`point` or `point@N`),
+# requiring SIGABRT (exit 134) and the exact fault line from `src/fault.rs` in `log`.
+m4_wait_fault() { # pid point log [seconds]
+  local pid=$1 spec=$2 log=$3 secs=${4:-60}
+  local pname=${spec%@*} pnth=1 rc=0
+  if [[ "$spec" == *@* ]]; then
+    pnth=${spec#*@}
+  fi
   for _ in $(seq $((secs * 4))); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      wait "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || rc=$?
+      [ "$rc" -eq 134 ] || {
+        printf 'm4_wait_fault(%s): expected SIGABRT (134), got exit %s\n' "$spec" "$rc" >&2
+        return 1
+      }
+      grep -qF -- "fault: ${pname} (time ${pnth}): a fault point aborts the hub here" "$log" || {
+        printf 'm4_wait_fault(%s): fault line missing in %s\n' "$spec" "$log" >&2
+        return 1
+      }
       return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+# Wait until a hub stops cleanly (exit 0), e.g. after POST /api/hub/stop.
+m4_wait_stop() { # pid [seconds]
+  local pid=$1 secs=${2:-30} rc=0
+  for _ in $(seq $((secs * 4))); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || rc=$?
+      [ "$rc" -eq 0 ] && return 0
+      printf 'm4_wait_stop: expected exit 0, got %s\n' "$rc" >&2
+      return 1
     fi
     sleep 0.25
   done
