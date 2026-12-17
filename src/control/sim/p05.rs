@@ -40,7 +40,7 @@ use crate::control::effects::{self, Proposal};
 use crate::control::publisher::{GhCredential, Publisher, push};
 use crate::control::sim::{Rng, SimWorld};
 use crate::control::store as cs;
-use crate::execution::codes::{Outcome, ReasonCode};
+use crate::execution::codes::{ErrorCode, Outcome, ReasonCode};
 use crate::execution::effect::{ABSENCE_AFTER_MS, Basis, BasisKind, EffectState, ParentField, ParentRef, Payload, PrRef, effect_marker};
 use crate::execution::feed::Cursor;
 use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, RunId, WorkerId};
@@ -202,6 +202,7 @@ pub struct P05Report {
     pub rss_before_kb: u64,
     pub rss_after_kb: u64,
     pub rss_delta_kb: u64,
+    pub peak_rss_kb: u64,
     pub fd_before: usize,
     pub fd_after: usize,
     pub fd_delta: usize,
@@ -221,6 +222,7 @@ fn git_sync(cwd: &Path, args: &[&str]) -> String {
     let out = StdCommand::new("git")
         .current_dir(cwd)
         .args(args)
+        .envs(crate::paths::test_git_env())
         .env("GIT_AUTHOR_NAME", "Sim")
         .env("GIT_AUTHOR_EMAIL", "sim@acme.test")
         .env("GIT_COMMITTER_NAME", "Sim")
@@ -242,10 +244,34 @@ fn sync_fake_gh_clock(gh_dir: &Path, clock: &FakeClock) -> Result<()> {
     Ok(())
 }
 
-/// Measure peak process resident set size (max RSS) in KiB via
-/// `libc::getrusage(RUSAGE_SELF)` (works cleanly inside sandboxes; macOS
-/// reports bytes, Linux reports KiB).
-fn measure_rss_kb() -> u64 {
+/// Measure current process resident set size (current RSS) in KiB via
+/// `proc_pidinfo(PROC_PIDTASKINFO)` on macOS (or `/proc/self/statm` on Linux).
+fn measure_current_rss_kb() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let rc = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast::<libc::c_void>(), size) };
+        if rc == size { info.pti_resident_size / 1024 } else { 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let pages = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        (pages * page_size) / 1024
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// Measure peak process resident set size (high-water mark `ru_maxrss`) in KiB
+/// via `libc::getrusage(RUSAGE_SELF)` for reporting alongside current RSS.
+fn measure_peak_rss_kb() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     if rc != 0 || ru.ru_maxrss <= 0 {
@@ -339,8 +365,12 @@ impl FeedTracker {
                         break;
                     }
                 }
-                Err(_) => {
-                    // Cursor expired (e.g., E13 restore rotated epoch): resnapshot.
+                Err(e) => {
+                    // Only 410 `cursor_expired` triggers resnapshot; propagate any other error.
+                    let is_expired = e.downcast_ref::<changes::Refused>().is_some_and(|r| r.0.code == ErrorCode::CursorExpired);
+                    if !is_expired {
+                        return Err(e);
+                    }
                     self.resnapshots_410 += 1;
                     let snap = changes::snapshot_page(core.store.conn(), &changes::Filter::default(), 200, None, &links, &now)?;
                     self.cursor = snap.cursor;
@@ -629,7 +659,7 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
 
     // Capture steady-state RSS and open-FD baselines once all workers, journals,
     // and control-plane connections are open, so deltas measure real 48h growth/leaks.
-    let rss_before_kb = measure_rss_kb();
+    let rss_before_kb = measure_current_rss_kb();
     let fd_before = measure_open_fds();
     let dir_fd_before = measure_dir_fds(&w.dir.0);
 
@@ -774,10 +804,12 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
             legitimately_ended_runs.insert(r_gr);
         }
 
-        // --- Fault C: Clock offsets (±4 min accepted, ±6 min refused 401 then fixed) ---
+        // --- Fault C: Clock offsets (+4 min and -4 min accepted, +6 min refused 401 then fixed) ---
         if hour == 1 && w.workers.len() >= 3 {
             w.workers[2].link.set_offset_ms(4 * 60 * 1000);
             w.workers[2].exchange().await.expect("+4 min clock offset must succeed");
+            w.workers[2].link.set_offset_ms(-4 * 60 * 1000);
+            w.workers[2].exchange().await.expect("-4 min clock offset must succeed");
             w.workers[2].link.set_offset_ms(6 * 60 * 1000);
             let err = w.workers[2].exchange().await.expect_err("+6 min clock offset must fail 401");
             let http = err.downcast_ref::<crate::control::sim::SimHttpError>().expect("SimHttpError 401");
@@ -885,18 +917,86 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
                 id
             };
 
-            // Stale approval test: wrong `seen` digest MUST be refused!
+            // Real stale effect approval tests (M5-P r2 finding 6):
+            // 1. Propose v1 of an effect, then revise by proposing v2 (which invalidates
+            //    v1 and bumps its revision 1 -> 2).
+            // 2. Authorizing v1 via owner command with v1's pre-revision `expected_revision = 1`
+            //    must be refused (`StaleRevision`).
+            // 3. Authorizing v2 with v1's earlier payload digest must be refused.
             if hour == 0 {
-                let bad_digest = Digest::of(b"stale-payload-digest");
-                let res = {
+                let stale_base = format!("build:{d_rev}:stale-rev:answers");
+                let op_v1 = format!("{stale_base}:v1");
+                let op_v2 = format!("{stale_base}:v2");
+                let (id_v1, rev_v1, digest_v1, id_v2) = {
+                    let mut core = w.shared.lock();
+                    let (v1, _) = core.commit(&[Who::Hub], |tx, s| {
+                        effects::propose_at(
+                            tx,
+                            s,
+                            &Proposal {
+                                op_key: op_v1.clone(),
+                                controller: "owner",
+                                docket: d_rev.clone(),
+                                run: None,
+                                repo: "acme/api".into(),
+                                target: format!("acme/api#{pr}"),
+                                payload: Payload::IssueComment { repo: "acme/api".into(), number: pr, body: format!("Draft v1.\n\n{}", effect_marker(&op_v1)) },
+                                parent: None,
+                            },
+                            &at,
+                        )
+                    })?;
+                    let row_v1 = effects::get(core.store.conn(), v1)?.unwrap();
+                    let (v2, _) = core.commit(&[Who::Hub], |tx, s| {
+                        effects::propose_at(
+                            tx,
+                            s,
+                            &Proposal {
+                                op_key: op_v2.clone(),
+                                controller: "owner",
+                                docket: d_rev.clone(),
+                                run: None,
+                                repo: "acme/api".into(),
+                                target: format!("acme/api#{pr}"),
+                                payload: Payload::IssueComment { repo: "acme/api".into(), number: pr, body: format!("Revised v2.\n\n{}", effect_marker(&op_v2)) },
+                                parent: None,
+                            },
+                            &at,
+                        )
+                    })?;
+                    (v1, row_v1.revision, row_v1.payload, v2)
+                };
+                // (a) Authorizing invalidated v1 with its stale revision must fail StaleRevision.
+                let stale_rev_res = effects::apply_owner_command(
+                    &w.shared,
+                    id_v1,
+                    &effects::EffectCommand {
+                        command_id: crate::execution::ids::CommandId(cs::new_id()),
+                        action: "authorize".into(),
+                        expected_revision: rev_v1,
+                        reason: Some("stale revision authorize".into()),
+                        resolve_as: None,
+                        receipt: None,
+                        block: None,
+                    },
+                );
+                match stale_rev_res {
+                    Ok(_) => stale_approvals_accepted += 1,
+                    Err(api_err) => assert_eq!(api_err.code, ErrorCode::StaleRevision, "expected StaleRevision on revised v1, got {:?}", api_err.code),
+                }
+                // (b) Authorizing v2 with v1's earlier payload digest must fail.
+                let stale_dig_res = {
                     let mut core = w.shared.lock();
                     core.commit(&[Who::Hub, Who::Owner], |tx, s| {
-                        effects::authorize_checked(tx, s, rev_id, Basis { kind: BasisKind::Approval, entry: None, detail: "stale try".into() }, Some(&bad_digest), &at)
+                        effects::authorize_checked(tx, s, id_v2, Basis { kind: BasisKind::Approval, entry: None, detail: "stale v1 digest".into() }, Some(&digest_v1), &at)
                     })
                 };
-                if res.is_ok() {
+                if stale_dig_res.is_ok() {
                     stale_approvals_accepted += 1;
                 }
+                // Keep v2 unauthorized so it must never write to fake-gh either.
+                unauthorized_markers.insert(effect_marker(&op_v1));
+                unauthorized_markers.insert(effect_marker(&op_v2));
             }
 
             // Authorize the parent (atomically authorizes child reply too, §25.4 E2).
@@ -1154,15 +1254,10 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
             assert_eq!(effects::get(w.shared.lock().store.conn(), id_sent)?.unwrap().state, EffectState::Confirmed, "e1 must confirm before restore");
             assert_eq!(effects::get(w.shared.lock().store.conn(), id_unsent)?.unwrap().state, EffectState::Authorized, "e2 must still be Authorized before restore");
 
-            // Restore the backup via production `Store::restore_from` (rotates epoch + raises exec.authority)!
+            // Restore the backup via production `Store::restore_from` (rotates epoch,
+            // raises exec.authority, and records exec.authority_effects_hwm in SQLite).
             let restored = Store::restore_from(&backup_db, &w.db_path)?;
             assert!(restored.authority >= 2, "E13 restore must raise exec.authority (got {})", restored.authority);
-            // Bridge `Store::restore_from`'s wall-clock `exec.authority_at` onto `FakeClock`
-            // (static `restore_from` writes real wall time while `FakeClock` is hours ahead).
-            {
-                let c = Connection::open(&w.db_path)?;
-                c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", rusqlite::params![cs::META_AUTHORITY_AT, w.clock.wall()])?;
-            }
             w.restart();
             // Re-register all workers against the restored control plane.
             for wk in &mut w.workers {
@@ -1294,10 +1389,11 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
 
     let mut backlog_events_spooled = 0usize;
     let offline_slice_ms = (cfg.offline_hours as u64 * 3_600_000) / offline_runs.len().max(1) as u64;
-    for (idx, (w_idx, run_id, att)) in offline_runs.iter().enumerate() {
+    for (idx, (w_idx, _run_id, att)) in offline_runs.iter().enumerate() {
         w.clock.advance(offline_slice_ms);
         let wk = &mut w.workers[*w_idx];
         // Spool status transitions + final signed Ended receipt durably in the worker's SQLite journal.
+        // Do NOT pre-add offline runs to `legitimately_ended_runs` before workers reconnect and drain.
         let ev1 = wk.emit_attempt_event(*att, &EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None })?;
         let ev2 = wk.emit_attempt_event(*att, &EventBody::Resumed)?;
         committed_events.push((wk.worker_id, admit::stream_key(&ev1.stream), ev1.seq, ev1.digest.as_str().to_string()));
@@ -1309,11 +1405,10 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
             committed_events.push((wk.worker_id, admit::stream_key(&ev_end.stream), ev_end.seq, ev_end.digest.as_str().to_string()));
             backlog_events_spooled += 1;
         }
-        legitimately_ended_runs.insert(*run_id);
 
-        // Also deliver the long-delayed receipt from hour 0 mid-outage so it spools & drains on reconnect!
+        // Also deliver the long-delayed receipt from hour 0 mid-outage so it spools & drains on reconnect.
         if idx == offline_runs.len() / 2 {
-            for (dw_idx, dr_id, d_att) in &delayed_runs {
+            for (dw_idx, _dr_id, d_att) in &delayed_runs {
                 let dwk = &mut w.workers[*dw_idx];
                 dwk.end_attempt(*d_att, Outcome::Exited, ReasonCode::PaneClosed)?;
                 let d_stream = crate::execution::wire::Stream::Attempt { attempt: *d_att };
@@ -1321,21 +1416,28 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
                     committed_events.push((dwk.worker_id, admit::stream_key(&ev_end.stream), ev_end.seq, ev_end.digest.as_str().to_string()));
                     backlog_events_spooled += 1;
                 }
-                legitimately_ended_runs.insert(*dr_id);
             }
-        }
-    }
-
-    // Before restart: assert none of the offline runs were falsely completed while control plane was down!
-    for (_, r, _) in &offline_runs {
-        if w.run_row(*r).status == RunStatus::Ended {
-            false_completions += 1;
         }
     }
 
     // Restart control plane after 24 simulated hours down!
     w.restart();
     let _pub_after = Publisher::boot_with(w.shared.clone(), penv.cred.clone(), Some(penv.state_dir.clone()), Some(kill_switch.clone()), None).await?;
+
+    // Keep all worker links unreachable and run hub sweep + dispatch passes past
+    // `stale_after (30 s) + withdraw_after (120 s) = 150 s` (5 x 40 s = 200 s).
+    // No offline or delayed run may be falsely completed by the restarted hub
+    // before its worker reconnects (M5-P r2 finding 2).
+    for _ in 0..5 {
+        w.step(40_000).await?;
+    }
+    for (_, r, _) in offline_runs.iter().chain(delayed_runs.iter()) {
+        if w.run_row(*r).status == RunStatus::Ended {
+            false_completions += 1;
+        }
+    }
+
+    // Now restore network links, re-register workers, and drain the entire 24h backlog.
     for wk in &w.workers {
         wk.link.set_unreachable(false);
     }
@@ -1373,8 +1475,9 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
     provider_hook.on_backlog_drain(&mut w)?;
     provider_hook.assert_invariants(&w)?;
 
-    // Run compaction pass cleanly after drain to verify storage stays bounded without losing live rows.
-    let _ = compact::pass(&w.shared, &Keep { changes_ms: 24 * 3_600_000, events_keep_ms: 24 * 3_600_000, events_drop_ms: 7 * 24 * 3_600_000 }).await?;
+    // Run compaction pass with production defaults (7d changes, 7d events keep, 30d drop).
+    let exec_cfg = crate::settings::registry::execution_settings();
+    let _ = compact::pass(&w.shared, &Keep { changes_ms: exec_cfg.changes_keep_ms, events_keep_ms: exec_cfg.events_keep_ms, events_drop_ms: exec_cfg.events_drop_ms }).await?;
 
     // Checkpoint WAL on control DB and worker journals before measuring on-disk storage bounds.
     {
@@ -1387,6 +1490,21 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
     // =========================================================================
     let lost_committed_events = count_lost_committed_events(w.shared.lock().store.conn(), &committed_events)?;
 
+    // Verify every offline run + delayed run completed ONLY with what its worker
+    // actually sent (Outcome::Exited, ReasonCode::PaneClosed, admitted receipt),
+    // then add verified runs to `legitimately_ended_runs` before auditing `exec_runs`.
+    for (_, r, _) in offline_runs.iter().chain(delayed_runs.iter()) {
+        let status = w.run_row(*r).status;
+        let att = w.current_attempt(*r);
+        let worker_end_ok =
+            status == RunStatus::Ended && att.as_ref().is_some_and(|a| a.outcome == Some(Outcome::Exited) && a.end_reason == Some(ReasonCode::PaneClosed) && a.receipt.is_some());
+        if worker_end_ok {
+            legitimately_ended_runs.insert(*r);
+        } else if status == RunStatus::Ended {
+            false_completions += 1;
+        }
+    }
+
     // Check no false completion across ALL ended runs in `exec_runs`!
     let ended_in_db: Vec<RunId> = {
         let core = w.shared.lock();
@@ -1398,9 +1516,11 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
             false_completions += 1;
         }
     }
-    // Also verify every offline run + delayed run DID reach Ended cleanly after drain!
-    for (_, r, _) in offline_runs.iter().chain(delayed_runs.iter()) {
-        assert_eq!(w.run_row(*r).status, RunStatus::Ended, "run {} did not complete after backlog drain", r.hex());
+    // Assert every offline + delayed run reached Ended with its worker receipt after drain.
+    if false_completions == 0 && lost_committed_events == 0 {
+        for (_, r, _) in offline_runs.iter().chain(delayed_runs.iter()) {
+            assert_eq!(w.run_row(*r).status, RunStatus::Ended, "run {} did not complete after backlog drain", r.hex());
+        }
     }
 
     // Verify all expected effects confirmed and audit fake-gh writes.jsonl for zero duplicates!
@@ -1445,8 +1565,9 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         grant_declines += wk.grant_declines;
     }
 
-    let rss_after_kb = measure_rss_kb();
+    let rss_after_kb = measure_current_rss_kb();
     let rss_delta_kb = rss_after_kb.saturating_sub(rss_before_kb);
+    let peak_rss_kb = measure_peak_rss_kb();
     let fd_after = measure_open_fds();
     let fd_delta = fd_after.saturating_sub(fd_before);
     let dir_fd_after = measure_dir_fds(&w.dir.0);
@@ -1483,6 +1604,7 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         rss_before_kb,
         rss_after_kb,
         rss_delta_kb,
+        peak_rss_kb,
         fd_before,
         fd_after,
         fd_delta,
@@ -1500,7 +1622,7 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
          committed_events={} (lost={}), false_completions={}, stale_approvals={}, \
          faults(disk_low={}, clock_401={}, drop_after_write={}, list_5xx={}, rate_limit={}, e13={}), \
          backlog_drained={} (unacked={}), storage(control={} KiB, worker_max={} KiB), \
-         rss({}->{} KiB, delta={} KiB), fds({}->{}, delta={}), feed_lag(seq={}, fresh={}ms), wall={}ms",
+         current_rss({}->{} KiB, delta={} KiB, peak={} KiB), fds({}->{}, delta={}), feed_lag(seq={}, fresh={}ms), wall={}ms",
         report.tag,
         report.seed,
         report.simulated_hours,
@@ -1530,6 +1652,7 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         report.rss_before_kb,
         report.rss_after_kb,
         report.rss_delta_kb,
+        report.peak_rss_kb,
         report.fd_before,
         report.fd_after,
         report.fd_delta,
@@ -1559,7 +1682,8 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         report.max_worker_journal_bytes,
         cfg.max_worker_journal_bytes
     );
-    assert!(report.rss_delta_kb <= cfg.max_rss_delta_kb, "P05 RSS delta {} KiB > bound {} KiB", report.rss_delta_kb, cfg.max_rss_delta_kb);
+    assert!(report.rss_after_kb > 0, "P05 current RSS measurement returned 0");
+    assert!(report.rss_delta_kb <= cfg.max_rss_delta_kb, "P05 current RSS delta {} KiB > bound {} KiB", report.rss_delta_kb, cfg.max_rss_delta_kb);
     assert!(report.dir_fd_delta <= cfg.max_fd_delta, "P05 cluster FD delta {} > bound {}", report.dir_fd_delta, cfg.max_fd_delta);
     if cfg.check_process_fd {
         assert!(report.fd_delta <= cfg.max_fd_delta, "P05 FD delta {} > bound {}", report.fd_delta, cfg.max_fd_delta);
