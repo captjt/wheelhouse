@@ -62,7 +62,9 @@ routes:
   "auto"` while other agents are refused.
 - **Hub setup and admin:** stopping the hub (`POST /api/hub/stop`), Setup writes
   (`POST /api/setup/*`: `secret`, `hooks`, `skill`, `memory/model`, `tailnet`,
-  `push/unsubscribe`), Team writes (`POST /api/team/*`: `create`, `invite`,
+  `push/unsubscribe`), push subscription management (`POST /api/push/subscribe`,
+  `POST /api/push/unsubscribe`), importing review config (`POST /api/import/rex-reviewer`),
+  Team writes (`POST /api/team/*`: `create`, `invite`,
   `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`,
   `dockets/{id}/{follow,people,trust}`), Fleet membership
   (`POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`), and worker
@@ -76,14 +78,17 @@ routes:
   /api/fleet/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
   with `/decide`), and applying a call proposal (`POST /api/dockets/{id}/proposals/{n}`)
   ("An agent can't answer for you; you do.").
-- **Agent attribution on messages, notes, intent, pen, artifacts, share, send and compose:**
+- **Agent attribution on messages, notes, intent, pen, artifacts, share, memory, send and compose:**
   on `POST /api/messages`, `POST /api/messages/{n}/reply`, `POST /api/dockets/{id}/note`,
   `POST /api/dockets/{id}/intent`, `POST /api/dockets/{id}/artifacts`,
-  `POST /api/share`, `POST /api/share/stop`, and composer notes or `/ask`, a
+  `POST /api/share`, `POST /api/share/stop`, `POST /api/memory`,
+  `POST /api/memory/forget`, and composer notes or `/ask`, a
   caller classified as an agent is always attributed to its verified pane, never
   `me` or `source: "person"` (or refused with 403 if it has no live agent pane).
-  Owner-only typing, task prompts, and pen moves (`POST /api/dockets/{id}/send`,
-  `POST /api/dockets/{id}/pen`, `POST /api/dockets/{id}/work`, composer `@agent`
+  Owner-only typing, task prompts, pen moves, and memory acceptance or conflict
+  resolution (`POST /api/dockets/{id}/send`,
+  `POST /api/dockets/{id}/pen`, `POST /api/dockets/{id}/work`,
+  `POST /api/memory/accept`, `POST /api/memory/keep`, composer `@agent`
   and `/task`) are refused with 403 for agents. On `POST /api/messages/{n}/done`,
   an agent may close only messages addressed to it or sent by it, and never asks
   addressed to `me`.
@@ -223,8 +228,8 @@ reviews. Running as you, an agent can:
   do. The process-tree check stops an agent's direct tools from acting as you
   on the socket, 127.0.0.1, or the tailnet listener, and stops a classified
   agent from passing as `me` by omitting `block` on the classified routes
-  (messages, notes, intent, pen, artifacts, share, compose, send, Review post,
-  and closing messages), but gaps remain:
+  (messages, notes, intent, pen, artifacts, share, memory, compose, send,
+  Review post, and closing messages), but gaps remain:
   - an agent process not traced to a pane (a detached daemon, or a `launchd` job);
   - on the tailnet, the `tailscale-user-login` header is what grants owner, so
     a worker Mac or remote caller with that login passes as the owner;

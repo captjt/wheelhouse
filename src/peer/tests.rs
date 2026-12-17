@@ -1091,6 +1091,9 @@ async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
         "/api/setup/memory/model",
         "/api/setup/tailnet",
         "/api/setup/push/unsubscribe",
+        "/api/push/subscribe",
+        "/api/push/unsubscribe",
+        "/api/import/rex-reviewer",
         "/api/team/create",
         "/api/team/invite",
         "/api/team/join",
@@ -1337,4 +1340,160 @@ async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_ask
         assert_eq!(intent.data["source"], "person");
         assert_eq!(core.store.message(owner_ask).unwrap().unwrap().status, "done");
     }
+}
+
+/// Round 2 item 5: memory write routes never trust a self-reported `block` from
+/// a classified agent. `memory_accept` and `memory_keep` refuse agents with 403,
+/// `memory_remember` and `memory_forget` attribute classified agents to their
+/// verified pane (refusing untraceable agents with 403), and owner callers are
+/// unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_r2_memory_routes_attribute_agents_and_refuse_owner_actions() {
+    let hub = Hub::new(std::process::id()).await;
+    let (owner_mem, agent_mem) = {
+        let mut core = hub.shared.lock();
+        let om = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Owner,
+            crate::memory::Write {
+                repo: "acme/api".into(),
+                body: "Owner accepted rule for memory attribution test.".into(),
+                typ: Some("convention".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let am = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write {
+                repo: "acme/api".into(),
+                body: "Agent proposed note pending owner acceptance.".into(),
+                typ: Some("gotcha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (om["id"].as_str().unwrap().to_string(), am["id"].as_str().unwrap().to_string())
+    };
+
+    // 1. Agent calling /api/memory with no block -> recorded as agent's verified pane (tier "agent"), never accepted/owner.
+    let (st, resp) = post(&hub.sock, "/api/memory", &json!({ "repo": "acme/api", "body": "Agent note omitting block." }).to_string()).await;
+    assert_eq!(st, 200, "agent memory_remember must succeed: {resp}");
+    let body_json: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+    assert_eq!(body_json["tier"], "agent", "agent remember without block must stay agent tier, never accepted: {body_json}");
+    let created_id = body_json["id"].as_str().unwrap().to_string();
+    {
+        let core = hub.shared.lock();
+        let mem = crate::memory::get(core.store.conn(), &created_id).unwrap().unwrap();
+        assert_eq!(mem.tier, "agent");
+        assert!(mem.actor.contains("claude-code") || mem.actor.contains("block:91"), "unexpected actor: {}", mem.actor);
+    }
+
+    // 2. Agent calling /api/memory/accept and /api/memory/keep with NO block -> refused 403.
+    let (st, resp) = post(&hub.sock, "/api/memory/accept", &json!({ "id": agent_mem }).to_string()).await;
+    assert_eq!(st, 403, "agent memory_accept without block must 403: {resp}");
+    let (st, resp) = post(&hub.sock, "/api/memory/keep", &json!({ "id": agent_mem }).to_string()).await;
+    assert_eq!(st, 403, "agent memory_keep without block must 403: {resp}");
+
+    // 3. Agent calling /api/memory/forget on owner's accepted memory with NO block -> refused (never acts as owner).
+    let (st, resp) = post(&hub.sock, "/api/memory/forget", &json!({ "id": owner_mem, "why": "stale" }).to_string()).await;
+    assert_eq!(st, 400, "agent must not forget owner's accepted memory by omitting block: {resp}");
+    // Agent forgetting its own memory without passing block still succeeds via its verified pane.
+    let (st, resp) = post(&hub.sock, "/api/memory/forget", &json!({ "id": created_id, "why": "superseded" }).to_string()).await;
+    assert_eq!(st, 200, "agent should forget its own memory via verified pane: {resp}");
+
+    // 4. Untraceable agent (no live agent record) -> 403 on all 4 memory write routes.
+    {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "mem-orphan", json!({})).unwrap();
+        core.mirror.panes.get_mut("block:91").unwrap().records.clear();
+        core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    }
+    for (label, path, body) in [
+        ("remember", "/api/memory", json!({ "repo": "acme/api", "body": "orphan memory" }).to_string()),
+        ("forget", "/api/memory/forget", json!({ "id": agent_mem }).to_string()),
+        ("accept", "/api/memory/accept", json!({ "id": agent_mem }).to_string()),
+        ("keep", "/api/memory/keep", json!({ "id": agent_mem }).to_string()),
+    ] {
+        let (st, resp) = post(&hub.sock, path, &body).await;
+        assert_eq!(st, 403, "untraceable agent on memory {label} must 403: {resp}");
+    }
+
+    // 5. Owner caller (plain shell) is unchanged: remember is accepted, accept & keep succeed.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (pending_id, pending_keep_id) = {
+        let mut core = owner_hub.shared.lock();
+        let a = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write { repo: "acme/api".into(), body: "Pending for owner accept.".into(), ..Default::default() },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let k = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write { repo: "acme/api".into(), body: "Pending for owner keep.".into(), ..Default::default() },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (a, k)
+    };
+    let (st_r, resp_r) = post(&owner_hub.sock, "/api/memory", &json!({ "repo": "acme/api", "body": "Owner memory stays accepted." }).to_string()).await;
+    let (st_a, resp_a) = post(&owner_hub.sock, "/api/memory/accept", &json!({ "id": pending_id }).to_string()).await;
+    let (st_k, resp_k) = post(&owner_hub.sock, "/api/memory/keep", &json!({ "id": pending_keep_id }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st_r, 200, "owner remember: {resp_r}");
+    assert!(resp_r.contains("\"tier\":\"accepted\""), "owner remember must stay accepted: {resp_r}");
+    assert_eq!(st_a, 200, "owner accept: {resp_a}");
+    assert_eq!(st_k, 200, "owner keep: {resp_k}");
+}
+
+/// Round 2 item 6: percent-encoded message ids on `POST /api/messages/{n}/reply`
+/// cannot bypass the owner-reply guard, and `messages_reply` also enforces the
+/// `to_addr == "me"` refusal inside the handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_r2_owner_reply_guard_blocks_percent_encoded_message_id() {
+    let hub = Hub::new(std::process::id()).await;
+    let n = {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "pct-reply", json!({})).unwrap();
+        let self_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        core.store
+            .insert_message(&crate::store::Message {
+                from_addr: self_addr,
+                from_block: Some("block:91".into()),
+                to_addr: "me".into(),
+                docket: Some(d),
+                body: "Merge?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let enc: String = n.to_string().bytes().map(|b| format!("%{b:02X}")).collect();
+    let enc_lower: String = n.to_string().bytes().map(|b| format!("%{b:02x}")).collect();
+    for path in [
+        format!("/api/messages/{n}/reply"),
+        format!("/api/messages/{enc}/reply"),
+        format!("/api/messages/{enc_lower}/reply"),
+        format!("/api/messages/+{n}/reply"),
+        format!("/api/messages/0{n}/reply"),
+    ] {
+        let (st, resp) = post(&hub.sock, &path, &json!({ "choice": "Yes", "body": "Yes" }).to_string()).await;
+        assert_eq!(st, 403, "agent POST {path} must be refused 403: {resp}");
+        assert!(resp.contains(AGENT_OWNER_REPLY.trim_end_matches('.')), "agent POST {path}: {resp}");
+    }
+    let core = hub.shared.lock();
+    assert_eq!(core.store.message(n).unwrap().unwrap().status, "open", "owner ask must stay open");
+    assert!(core.store.messages_where("reply_to = ?1", [n]).unwrap().is_empty(), "no reply may be written to owner ask");
 }

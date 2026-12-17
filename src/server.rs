@@ -2113,6 +2113,9 @@ async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, agent:
     // written here only once it took it: asleep, nothing is written.
     let fleet = {
         let core = shared.lock();
+        if agent.is_some() && core.store.message(n).map_err(internal)?.is_some_and(|m| m.to_addr == crate::messages::ME) {
+            return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
+        }
         let from = resolved_caller(&core, req.block.as_deref(), agent)?;
         let by = crate::fleet::api::by_of(&core, from.block.as_deref());
         crate::messages::fleet_reply_to(&core, &from, n).map_err(bad)?.map(|(node, entry, subject)| (node, entry, subject, from, by))
@@ -3420,11 +3423,16 @@ struct MemoryWrite {
     block: Option<String>,
 }
 
-async fn memory_remember(State(shared): State<Shared>, Json(mut req): Json<MemoryWrite>) -> ApiResult {
+async fn memory_remember(
+    State(shared): State<Shared>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(mut req): Json<MemoryWrite>,
+) -> ApiResult {
     req.write.repo = repo_in(Some(&req.write.repo), req.cwd.as_deref()).await?;
+    let agent = agent.as_deref();
     let done = {
         let mut core = shared.lock();
-        let who = who_in(&core, req.block.as_deref());
+        let who = if agent.is_some() { resolved_caller(&core, req.block.as_deref(), agent)?.who } else { who_in(&core, req.block.as_deref()) };
         crate::memory::remember(&mut core, &who, req.write).map_err(refused)?
     };
     // Embed it, and give it other words, in the background.
@@ -3499,9 +3507,14 @@ struct MemoryId {
     block: Option<String>,
 }
 
-async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_forget(
+    State(shared): State<Shared>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(req): Json<MemoryId>,
+) -> ApiResult {
+    let agent = agent.as_deref();
     let mut core = shared.lock();
-    let who = who_in(&core, req.block.as_deref());
+    let who = if agent.is_some() { resolved_caller(&core, req.block.as_deref(), agent)?.who } else { who_in(&core, req.block.as_deref()) };
     let done = crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map_err(refused)?;
     drop(core);
     // No vector kept for what isn't handed out any more.
@@ -3510,9 +3523,13 @@ async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) 
 }
 
 /// A person settles a conflict: keeps this version (Spec: "Memory across Macs").
-async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_keep(
+    State(shared): State<Shared>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(req): Json<MemoryId>,
+) -> ApiResult {
     let mut core = shared.lock();
-    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+    if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person settles a conflict between memories: from the app, or a shell that isn't an agent's"));
     }
     let done = crate::memory::keep(&mut core, &req.id).map_err(refused)?;
@@ -3521,9 +3538,13 @@ async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) ->
     Ok(Json(done))
 }
 
-async fn memory_accept(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_accept(
+    State(shared): State<Shared>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(req): Json<MemoryId>,
+) -> ApiResult {
     let mut core = shared.lock();
-    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+    if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person accepts a memory: from the app, or a shell that isn't an agent's"));
     }
     let done = crate::memory::accept(&mut core, &req.id).map_err(refused)?;

@@ -227,6 +227,27 @@ pub fn replies_via_fleet(method: &Method, path: &str) -> bool {
     matches!(parts.as_slice(), ["", "api", "fleet", "reply"])
 }
 
+fn percent_decode_segment(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// If a request is `POST /api/messages/{n}/reply`, return message id `n` so
 /// `no_agent_answers` can guard replies to messages addressed to `me` (r2-P4).
 pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
@@ -235,7 +256,7 @@ pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     match parts.as_slice() {
-        ["", "api", "messages", n, "reply"] => n.parse::<i64>().ok(),
+        ["", "api", "messages", n, "reply"] => percent_decode_segment(n)?.parse::<i64>().ok(),
         _ => None,
     }
 }
@@ -253,6 +274,8 @@ pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
 /// Whether a request acts on hub setup or admin routes (Jordan's #78):
 /// - `POST /api/hub/stop`
 /// - `POST /api/setup/*` (`secret`, `hooks`, `skill`, `memory/model`, `tailnet`, `push/unsubscribe`)
+/// - `POST /api/push/{subscribe,unsubscribe}`
+/// - `POST /api/import/rex-reviewer`
 /// - `POST /api/team/*` (`create`, `invite`, `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`, `dockets/{id}/{follow,people,trust}`)
 /// - `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`
 /// - `POST /api/v1/worker/{enroll,leave,rotate}`
@@ -265,6 +288,8 @@ pub fn acts_on_admin(method: &Method, path: &str) -> bool {
         parts.as_slice(),
         ["", "api", "hub", "stop"]
             | ["", "api", "setup", _, ..]
+            | ["", "api", "push", "subscribe" | "unsubscribe"]
+            | ["", "api", "import", "rex-reviewer"]
             | ["", "api", "team", _, ..]
             | ["", "api", "fleet", "init" | "join" | "add" | "leave" | "revoke"]
             | ["", "api", "fleet", "add", "fetch"]
@@ -289,6 +314,8 @@ pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
             | ["", "api", "dockets", _, "pen"]
             | ["", "api", "dockets", _, "work"]
             | ["", "api", "dockets", _, "artifacts"]
+            | ["", "api", "memory"]
+            | ["", "api", "memory", "forget" | "keep" | "accept"]
             | ["", "api", "messages"]
             | ["", "api", "messages", _, "reply"]
             | ["", "api", "messages", _, "done"]
