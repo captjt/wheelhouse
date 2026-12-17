@@ -1168,6 +1168,22 @@ impl Links {
         lock(&self.0.seen).contains_key(&PeerKey::Worker(w))
     }
 
+    /// Test helpers (R4-5): whether per-worker maps hold an entry for `w`.
+    #[cfg(test)]
+    pub fn has_last_worker(&self, w: WorkerId) -> bool {
+        lock(&self.0.last).contains_key(&PeerKey::Worker(w))
+    }
+
+    #[cfg(test)]
+    pub fn has_boot_worker(&self, w: WorkerId) -> bool {
+        lock(&self.0.boots).keys().any(|(p, _)| *p == PeerKey::Worker(w))
+    }
+
+    #[cfg(test)]
+    pub fn has_waiter_worker(&self, w: WorkerId) -> bool {
+        lock(&self.0.waiters).contains_key(&cs::worker_principal(w))
+    }
+
     /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
     pub fn exchange_seq(&self, w: WorkerId) -> u64 {
         lock(&self.0.exchange_seq).get(&PeerKey::Worker(w)).copied().unwrap_or(0)
@@ -2429,10 +2445,15 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     if h.v != wire::PROTOCOL_MAJOR || h.control != who.control || h.authority != who.authority || h.principal != who.principal() {
         return Err(unauthenticated("The exchange's header isn't this peer's, at this control plane and enrollment.").into());
     }
-    if let AuthedKind::Sandbox { boot: cred_boot, .. } = who.kind
-        && h.boot != cred_boot
-    {
-        return Err(unauthenticated("The exchange names another boot than its sandbox credential.").into());
+    if let AuthedKind::Sandbox { boot: cred_boot, row_exists, .. } = who.kind {
+        // R4-5 (S1): refuse an exchange from a row-less sandbox name before
+        // `links.begin` / `seen_now_peer` so ghost names leave no per-name memory.
+        if !row_exists {
+            return Err(unauthenticated("Register first: this sandbox has no session yet.").into());
+        }
+        if h.boot != cred_boot {
+            return Err(unauthenticated("The exchange names another boot than its sandbox credential.").into());
+        }
     }
     if req.events.len() > tuning.max_events as usize {
         return Err(api_error(ErrorCode::Malformed, format!("An exchange carries at most {} events.", tuning.max_events)).into());

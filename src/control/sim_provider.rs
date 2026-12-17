@@ -2712,4 +2712,73 @@ mod tests {
         assert!(!world.shared.lock().runs.has_offer_queued(a), "refused A2 must clear offer_queued");
         assert!(after > before, "refused A2 must notify runs.changed");
     }
+
+    /// R4 Item 5 (`m5a3_s1_rowless_names_still_leave_per_name_memory`): 20 row-less
+    /// sandbox names sending `/worker/v1/exchange` and `/worker/v1/register` (with
+    /// no offer) are refused and leave zero per-name entries in `Links` (`seen`,
+    /// `last`, `exchange_seq`, `boots`, `waiters`).
+    #[tokio::test]
+    async fn r4_5_rowless_sandbox_names_leave_no_per_name_memory() {
+        let mut world = SimWorld::new("m5-r4-5", 407);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let provider = world.providers[pidx].provider_id;
+        let control = world.providers[pidx].control;
+        let authority = cs::authority(world.shared.lock().store.conn()).unwrap();
+        let links = world.shared.lock().workers.clone();
+
+        for i in 0..20 {
+            let sandbox = format!("ghost-x-{i:03}");
+            let w = enroll::sandbox_worker(provider, &sandbox);
+            let boot = BootId(random_id());
+            let cred = world.providers[pidx].mint_credential(&sandbox, boot, SIM_CRED_TTL_S);
+            let auth = vec![("authorization".to_string(), format!("Bearer {cred}"))];
+
+            // 1. Row-less exchange must be refused before `links.begin` / `seen_now_peer`.
+            let header = Header {
+                v: wire::PROTOCOL_MAJOR,
+                minor: 0,
+                control,
+                authority,
+                principal: Principal::Worker { worker: w, enrollment: 1 },
+                session: crate::execution::ids::SessionId(random_id()),
+                connection: 1,
+                boot,
+            };
+            let ex_body = serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+            let (st_ex, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth.clone(), ex_body).await.unwrap();
+            assert_eq!(st_ex, StatusCode::UNAUTHORIZED);
+
+            // 2. Row-less register (no unbound offer) must be refused without entering `boots`.
+            let reg = Register {
+                v: wire::PROTOCOL_MAJOR,
+                minor_min: 0,
+                minor_max: wire::PROTOCOL_MINOR,
+                control,
+                principal: Principal::Worker { worker: w, enrollment: 0 },
+                boot,
+                capabilities: None,
+                pools: vec![],
+                inventory: Inventory {
+                    revision: 1,
+                    base: None,
+                    runtimes: vec![],
+                    reservations: vec![],
+                    launches: vec![],
+                    capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                },
+                cursors: Cursors { commands_acked: 0, written: vec![] },
+            };
+            let (st_reg, _) = post_raw(world.shared.clone(), "/worker/v1/register", auth, serde_json::to_vec(&reg).unwrap()).await.unwrap();
+            assert_eq!(st_reg, StatusCode::UNAUTHORIZED);
+
+            assert_eq!(links.exchange_seq(w), 0, "row-less sandbox {sandbox} must leave no exchange_seq entry");
+            assert!(!links.has_seen_worker(w), "row-less sandbox {sandbox} must leave no seen entry");
+            assert!(!links.has_last_worker(w), "row-less sandbox {sandbox} must leave no last entry");
+            assert!(!links.has_boot_worker(w), "row-less sandbox {sandbox} must leave no boots entry");
+            assert!(!links.has_waiter_worker(w), "row-less sandbox {sandbox} must leave no waiters entry");
+        }
+        let rows: i64 = world.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+    }
 }

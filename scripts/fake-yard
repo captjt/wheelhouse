@@ -406,6 +406,8 @@ class FakeYard:
         self.released_offers: list[str] = []
         self.draining = False
         self.revoked = False
+        self.released_via_final_401 = False
+        self.drop_next_replies = 0
         self.last_provider_status: int | None = None
         self._last_time_ms = 0
 
@@ -552,6 +554,7 @@ class FakeYard:
 
     def _release_all_on_revoke_locked(self) -> None:
         self.revoked = True
+        self.released_via_final_401 = True
         self.header = None
         for sname, sbx in self.sandboxes.items():
             if not sbx.gone:
@@ -645,6 +648,9 @@ class FakeYard:
         st, resp = http_req(f"{self.server}/worker/v1/exchange", "POST", hdrs, body)
         with self.lock:
             self.last_provider_status = st
+            if st == 200 and self.drop_next_replies > 0:
+                self.drop_next_replies -= 1
+                return
             if st == 401:
                 self.header = None
                 if self._is_final_revoked(resp):
@@ -988,6 +994,7 @@ class FakeYard:
                 "control": self.control,
                 "draining": self.draining,
                 "revoked": self.revoked,
+                "released_via_final_401": self.released_via_final_401,
                 "go_quiet": self.go_quiet,
                 "stale_cred": self.stale_cred,
                 "last_provider_status": self.last_provider_status,
@@ -1074,6 +1081,10 @@ def start_control_server(yard: FakeYard, port: int) -> ThreadingHTTPServer:
                 with yard.lock:
                     yard.stale_cred = bool(body.get("stale", True))
                 self._send(200, {"stale_cred": yard.stale_cred})
+            elif self.path == "/drop-next-reply":
+                with yard.lock:
+                    yard.drop_next_replies = int(body.get("count", 1))
+                self._send(200, {"drop_next_replies": yard.drop_next_replies})
             elif self.path == "/probe":
                 self._send(200, yard.probe_sandbox(body.get("sandbox")))
             else:

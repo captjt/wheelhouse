@@ -25,8 +25,10 @@ port=${PORT:-7820}
 port_yard=$((port + 2))
 a_url="http://127.0.0.1:$port"
 yard_url="http://127.0.0.1:$port_yard"
+yard2_url="http://127.0.0.1:$port_yard"
 pid_a=""
 pid_yard=""
+pid_yard2=""
 
 stop() { # pid variable name
   local p=${!1}
@@ -37,6 +39,7 @@ stop() { # pid variable name
   eval "$1=''"
 }
 cleanup() {
+  stop pid_yard2
   stop pid_yard
   stop pid_a
   [ -z "${sock_a:-}" ] || pkill -f -- "--socket $sock_a" 2>/dev/null || true
@@ -293,5 +296,52 @@ p4=$(attempt_phase "$RUN4")
 chg=$(api "/api/v1/changes?cursor=$CURSOR&kinds=provider") || fail "changes after revoke"
 jq -e --arg p "$PROV_ID" '.changes | any(.subject.kind == "provider" and .subject.provider == $p and .op == "remove")' <<<"$chg" >/dev/null || fail "provider removal missing from changes: $chg"
 ok "revoked provider refused sandbox & run token 401 immediately, moved run 2 to unknown (A22), and emitted feed remove"
+
+step "fake-yard lost-200 revoke reply -> final 401 revoked releases every sandbox (R4-8 / S4)"
+stop pid_yard
+mkdir -p "$t/yard2"
+inv2=$(on a "$wh" workers invite yard2 --provider --pool yard2:rex-claude --projects 'acme/*' --roles agent --json) || fail "invite yard2: $inv2"
+code2=$(jq -r .code <<<"$inv2")
+printf '%s\n' "$code2" >"$t/yard2/code"
+chmod 600 "$t/yard2/code"
+
+python3 "$here/fake-yard" \
+  --server "$a_url" \
+  --code-file "$t/yard2/code" \
+  --label yard2 \
+  --template rex-claude \
+  --max 4 \
+  --state-dir "$t/yard2/state" \
+  --control-port "$port_yard" \
+  --queue-s 0 \
+  >>"$t/yard2.log" 2>&1 &
+pid_yard2=$!
+
+until_ "fake-yard2 control port up" 15 curl -fsS "$yard2_url/status"
+until_ "provider yard2 registered" 15 bash -c "
+  WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' \
+    '$wh' providers show yard2 --json | jq -e '.state == \"active\" and .observation.quality == \"current\"'
+"
+D2=$(api "/api/dockets" -X POST -d '{"title":"Yard2 final-401 revoke test"}' | jq -r .docket)
+r5=$(on a "$wh" run start --docket "$D2" --repo acme/api --head "$SHA" --pool yard2:rex-claude --json "Run on yard2") || fail "start run 5: $r5"
+RUN5=$(jq -r .run.run <<<"$r5")
+until_ "run 5 reaches running on yard2" 25 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN5' --json | jq -r '.attempts[-1].phase')\" = running ]"
+SBX2="sb-$(printf '%s' "$D2" | tr '[:upper:]' '[:lower:]')"
+
+# Pause polling deterministically, revoke yard2, drop the one signed 200 reply,
+# then resume polling so yard2 retries into final 401 `revoked` and releases all sandboxes.
+curl -fsS -H 'content-type: application/json' "$yard2_url/go-quiet" -X POST -d '{"quiet":true}' >/dev/null
+on a "$wh" providers revoke yard2 --reason "lost 200 reply test" --json | jq -e '.state == "revoked"' >/dev/null || fail "revoke yard2"
+curl -fsS -H 'content-type: application/json' "$yard2_url/drop-next-reply" -X POST -d '{"count":1}' >/dev/null
+curl -fsS -H 'content-type: application/json' "$yard2_url/go-quiet" -X POST -d '{"quiet":false}' >/dev/null
+
+until_ "yard2 released sandbox via final 401 revoked" 15 bash -c "
+  curl -fsS '$yard2_url/status' | jq -e --arg s '$SBX2' '
+    .revoked == true and .released_via_final_401 == true and .last_provider_status == 401
+    and (.releases | any(.sandbox == \$s and .keep_volume == false))
+    and .sandboxes[\$s].gone == true
+  '
+"
+ok "fake-yard dropped the signed 200 revoke reply, received final 401 revoked, and released every sandbox"
 
 printf '\nALL PROVIDERS E2E CHECKS PASSED\n'
