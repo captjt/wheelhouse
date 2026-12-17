@@ -6,7 +6,7 @@
 //! `started_embedded` is the embedded worker's `/exec` admission (B2, N1,
 //! V3).
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -14,7 +14,7 @@ use super::record_outbox::{self, RunEntry, Written};
 use super::store::{self as cs, AttemptRow, Queue, RunRow};
 use crate::execution::binding::BindingState;
 use crate::execution::codes::{Outcome, ReasonCode};
-use crate::execution::ids::{ActivationId, AttemptRef, BindingGen, BindingId, CorrelationId, Digest, WorkerId};
+use crate::execution::ids::{ActivationId, AttemptRef, BindingGen, BindingId, CorrelationId, Digest, ProviderId, WorkerId};
 use crate::execution::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt};
 use crate::execution::state::{AttemptPhase, Desired, RunStatus};
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event, Step};
@@ -162,16 +162,37 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
     // §18.7, §18.9: a suspended agent is no load, so A16 releases its slot
-    // and keeps its permits and workspace. Any edge out of Suspended to a
-    // phase that charges a slot (woken: A17, A17w; Unknown: A22;
-    // Quarantined: A26; Stopping: A20) charges it again, whatever else its
-    // worker took meanwhile: Unknown and Quarantined are never a free slot.
-    if let Some(w) = a.worker_id {
-        if step.edge == Edge::A16 {
+    // (and provider pool allocation, if any) and keeps its permits and workspace.
+    // Any edge out of Suspended to a phase that charges a slot (woken: A17,
+    // A17w; Unknown: A22; Quarantined: A26; Stopping: A20) charges it again,
+    // whatever else its worker took meanwhile: Unknown and Quarantined are never
+    // a free slot.
+    let pool_alloc_class: Option<String> = a.provider_id.and_then(|p| {
+        run.spec().ok().and_then(|s| match s.placement {
+            crate::execution::spec::Placement::Pool { pool, .. } => Some(cs::pool_class(p, &pool)),
+            _ => None,
+        })
+    });
+    if step.edge == Edge::A16 {
+        c.execute("UPDATE exec_attempts SET obs_quality = 'suspended', obs_reason = 'paused', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
+        if let Some(w) = a.worker_id {
             cs::release_class(c, me, &cs::slot_class(w), &at)?;
-        } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended && step.to.charges_slot() {
+        }
+        if let Some(pc) = &pool_alloc_class {
+            cs::release_class(c, me, pc, &at)?;
+        }
+    } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended {
+        if matches!(step.edge, Edge::A17 | Edge::A17w) {
+            c.execute("UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
+        }
+        if step.to.charges_slot() {
             let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
-            cs::allocate(c, me, &cs::slot_class(w), slots, "claimed", &at)?;
+            if let Some(w) = a.worker_id {
+                cs::allocate(c, me, &cs::slot_class(w), slots, "claimed", &at)?;
+            }
+            if let Some(pc) = &pool_alloc_class {
+                cs::allocate(c, me, pc, slots, "claimed", &at)?;
+            }
         }
     }
 
@@ -204,6 +225,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             }
         } else if let Some(st) = tr::status_of(step.to) {
             r.status = st;
+            if step.edge == Edge::A2 {
+                r.queue = None;
+            }
         }
     }
     let r = cs::put_run_moved(c, run, &r, &at, a.phase != step.to && run.current_n == Some(a.n))?;
@@ -615,7 +639,6 @@ pub fn conflict_key(s: &Stream) -> String {
 /// database error fails the batch, and then nothing of it is kept.
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
-    let Principal::Worker { worker, .. } = *principal else { bail!("providers come with M2") };
     // A remote binding's hooks keep its view here (B6, `control::live`).
     let live = core.live.clone();
     let at = core.clock.wall();
@@ -627,16 +650,30 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             if stopped.contains(&key) {
                 continue;
             }
-            // Sec-1 (M2-A r1): an attempt stream is its worker's alone. An
-            // event on another worker's attempt, or on one that doesn't
-            // exist, is dropped here: nothing of it is kept, no cursor
-            // moves, no attempt is touched.
-            if let Stream::Attempt { attempt } = ev.stream
-                && !cs::attempt(tx.conn(), attempt)?.is_some_and(|a| a.worker_id == Some(worker))
-            {
-                out.dropped.push((ev.stream.clone(), ev.seq));
-                continue;
-            }
+            // Sec-1 (M2-A r1): an attempt stream belongs only to its worker
+            // (or, for a provider's merged stream per §10.9, a sandbox owned by
+            // that provider). Anything else is dropped without moving cursors.
+            let attempt_worker: Option<WorkerId> = match (*principal, &ev.stream) {
+                (Principal::Worker { worker, .. }, Stream::Attempt { attempt }) => {
+                    if !cs::attempt(tx.conn(), *attempt)?.is_some_and(|a| a.worker_id == Some(worker)) {
+                        out.dropped.push((ev.stream.clone(), ev.seq));
+                        continue;
+                    }
+                    Some(worker)
+                }
+                (Principal::Provider { provider, .. }, Stream::Attempt { attempt }) => {
+                    let owned = cs::attempt(tx.conn(), *attempt)?
+                        .and_then(|a| a.worker_id)
+                        .filter(|w| cs::sandbox_worker_info(tx.conn(), *w).ok().flatten().is_some_and(|(p, _)| p == provider));
+                    let Some(w) = owned else {
+                        out.dropped.push((ev.stream.clone(), ev.seq));
+                        continue;
+                    };
+                    Some(w)
+                }
+                (Principal::Worker { worker, .. }, Stream::Principal) => Some(worker),
+                (Principal::Provider { .. }, Stream::Principal) => None,
+            };
             let c = tx.conn();
             let committed: u64 = c
                 .query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, key], |r| r.get::<_, i64>(0))
@@ -655,9 +692,9 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 // Another event at a place already taken: the stream stops,
                 // its marker keeps the conflicting bytes, and its attempt is
                 // quarantined (A26). The place stays acknowledged, so the
-                // worker trims it and waits again (M2-A r1).
+                // sender trims it and waits again (M2-A r1).
                 stopped.push(key.clone());
-                out.taken.push(conflict(tx, s, ev, worker, &tag)?);
+                out.taken.push(conflict(tx, s, ev, attempt_worker, &tag)?);
                 continue;
             }
             // §21.6 (M3-D's line): a resend at or below the stream's floor,
@@ -672,9 +709,8 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 out.need.push(wire::Need { stream: ev.stream.clone(), from_seq: committed + 1 });
                 continue;
             }
-            // An event ID this worker used before, at a new place: the same
-            // contradiction (review round 1, B-1). Another worker's IDs are
-            // its own.
+            // An event ID this principal used before, at a new place: the same
+            // contradiction (review round 1, B-1).
             let reused: bool = tx.conn().query_row(
                 "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND event_id = ?2)",
                 params![tag, ev.event.hex()],
@@ -686,7 +722,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2)", params![tag, conflict_key(&ev.stream)], |r| r.get(0))?;
             if reused || was_stopped {
                 if reused {
-                    conflict(tx, s, ev, worker, &tag)?;
+                    conflict(tx, s, ev, attempt_worker, &tag)?;
                 }
                 tx.conn().execute(
                     "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, 'stream_conflict', ?7)",
@@ -701,10 +737,13 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition, reason: Some(ReasonCode::StreamConflict) });
                 continue;
             }
-            // Nothing in a worker's event fails the batch, only the
-            // database: what fails on it is refused, and its part of the
-            // transaction undone (B-2).
-            let (disposition, reason, entry) = match tx.savepoint(|tx| admit_one(tx, s, &live, worker, ev, &at)) {
+            // Nothing in a peer's event fails the batch, only the database:
+            // what fails on it is refused, and its part of the transaction undone (B-2).
+            let (disposition, reason, entry) = match tx.savepoint(|tx| match (*principal, attempt_worker) {
+                (Principal::Provider { provider, .. }, None) => admit_provider(tx, s, provider, ev, &at),
+                (_, Some(w)) => admit_one(tx, s, &live, w, ev, &at),
+                _ => refused(ReasonCode::NoEdge),
+            }) {
                 Ok(x) => x,
                 Err(e) if from_the_database(&e) => return Err(e),
                 Err(e) => {
@@ -783,13 +822,13 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
 /// conflicting bytes (`conflict_key`), so the stream refuses what comes
 /// after; its attempt is quarantined, unless it's Ended or Quarantined
 /// already, and only when the sender holds it (Sec-1).
-fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: WorkerId, tag: &str) -> Result<Taken> {
+fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: Option<WorkerId>, tag: &str) -> Result<Taken> {
     tx.conn().execute(
         "INSERT OR IGNORE INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'conflict', 'stream_conflict', ?7)",
         params![tag, conflict_key(&ev.stream), ev.seq as i64, cs::new_id().hex(), ev.digest.as_str(), ev.bytes, crate::time::now_ms()],
     )?;
-    if let Stream::Attempt { attempt } = ev.stream
-        && let Some(a) = cs::attempt(tx.conn(), attempt)?
+    if let (Stream::Attempt { attempt }, Some(worker)) = (&ev.stream, worker)
+        && let Some(a) = cs::attempt(tx.conn(), *attempt)?
         && a.worker_id == Some(worker)
         && let Some(run) = cs::run(tx.conn(), attempt.run)?
         && let Ok(step) = tr::step(&a.attempt(), &Event::Conflict, Actor::Observer)
@@ -797,6 +836,176 @@ fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: WorkerI
         apply(tx, s, &run, &a, step, Effects { reason: Some(ReasonCode::StreamConflict), ..Default::default() })?;
     }
     Ok(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Conflict, reason: Some(ReasonCode::StreamConflict) })
+}
+
+/// Admit one event from a provider's principal stream (§10.9):
+/// `CapacityQueued`, `CapacityReserved` (A2 + derived sandbox upsert),
+/// `CapacityDeclined` (A3), `SandboxSuspended` (A16), `SandboxResumed`,
+/// `SandboxGone` (positive-proof reconciliation), `Drained`, `CommandRejected`.
+fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev: &WireEvent, at: &str) -> Result<One> {
+    if !ev.digest_matches() {
+        return refused(ReasonCode::Other);
+    }
+    let Ok(body) = serde_json::from_str::<EventBody>(&ev.bytes) else { return refused(ReasonCode::Other) };
+    let c = tx.conn();
+    match body {
+        EventBody::CommandRejected { command, .. } => {
+            c.execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::provider_principal(provider)])?;
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::Drained { .. } => Ok((Disposition::Admitted, None, None)),
+        EventBody::CapacityQueued { offer, position } => {
+            let Some(a) = cs::attempt_by_offer(c, offer)? else { return refused(ReasonCode::IdentityConflict) };
+            if a.provider_id != Some(provider) {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            if a.phase == AttemptPhase::Ended {
+                return Ok((Disposition::Late, None, None));
+            }
+            if a.phase != AttemptPhase::Offered || a.worker_id.is_some() {
+                return refused(ReasonCode::NoEdge);
+            }
+            let text = match position {
+                Some(pos) => format!("Waiting · queued at provider (position {pos})"),
+                None => "Waiting · queued at provider".into(),
+            };
+            c.execute(
+                "UPDATE exec_attempts SET obs_quality = 'unknown', obs_reason = 'provider_queued', obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
+                params![a.run_id.hex(), a.n, at],
+            )?;
+            c.execute(
+                "UPDATE exec_runs SET queue_code = 'provider_queued', queue_stage = 'provider', queue_text = ?2, queue_since = COALESCE(queue_since, ?3), updated_at = ?3
+                 WHERE run_id = ?1 AND current_n = ?4",
+                params![a.run_id.hex(), text, at, a.n],
+            )?;
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::CapacityReserved { offer, sandbox, worker, receipt_key } => {
+            if super::enroll::sandbox_worker(provider, &sandbox) != worker {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            if crate::record::keys::public_from_keyid(&receipt_key).is_none() {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            let Some(a) = cs::attempt_by_offer(c, offer)? else { return refused(ReasonCode::IdentityConflict) };
+            if a.provider_id != Some(provider) {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            let Some(run) = cs::run(c, a.run_id)? else { return refused(ReasonCode::Other) };
+            if tr::is_late(a.n, run.current_n) || a.phase == AttemptPhase::Ended {
+                return Ok((Disposition::Late, None, None));
+            }
+            let step = match tr::step(&a.attempt(), &Event::CapacityReserved, Actor::Provider) {
+                Ok(st) => st,
+                Err(e) => return refused(e.reason.into()),
+            };
+            let pool_caps = cs::provider(c, provider)?.and_then(|p| p.pools).and_then(|s| serde_json::from_str::<Vec<wire::PoolOffer>>(&s).ok()).and_then(|offers| {
+                let want = match run.spec().ok()?.placement {
+                    crate::execution::spec::Placement::Pool { pool, .. } => pool,
+                    _ => return None,
+                };
+                offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
+            });
+            super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
+            c.execute(
+                "UPDATE exec_attempts SET worker_id = ?3, enrollment = 1, first_enrollment = 1, obs_quality = 'current', obs_reason = NULL, obs_at = ?4
+                 WHERE run_id = ?1 AND n = ?2",
+                params![a.run_id.hex(), a.n, worker.hex(), at],
+            )?;
+            let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
+            cs::allocate(c, a.attempt_ref(), &cs::slot_class(worker), slots, "claimed", at)?;
+            let a = cs::attempt(c, a.attempt_ref())?.unwrap_or(a);
+            apply(tx, s, &run, &a, step, Effects { at: Some(at.to_string()), ..Default::default() })?;
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::CapacityDeclined { offer, reason } => {
+            let Some(a) = cs::attempt_by_offer(c, offer)? else { return refused(ReasonCode::IdentityConflict) };
+            if a.provider_id != Some(provider) {
+                return refused(ReasonCode::IdentityConflict);
+            }
+            let Some(run) = cs::run(c, a.run_id)? else { return refused(ReasonCode::Other) };
+            if tr::is_late(a.n, run.current_n) || a.phase == AttemptPhase::Ended {
+                return Ok((Disposition::Late, None, None));
+            }
+            let step = match tr::step(&a.attempt(), &Event::CapacityDeclined, Actor::Provider) {
+                Ok(st) => st,
+                Err(e) => return refused(e.reason.into()),
+            };
+            let counted = !matches!(reason, ReasonCode::GrantProject | ReasonCode::GrantRole | ReasonCode::WorkerDraining | ReasonCode::Contended);
+            let end = End { retryable: true, counted, ..End::new(Outcome::NotStarted, reason) };
+            apply(tx, s, &run, &a, step, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::SandboxSuspended { sandbox } => {
+            let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
+            let rows: Vec<(String, u32)> = {
+                let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('running', 'waiting')")?;
+                st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+            for (run_hex, n) in rows {
+                let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
+                let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+                if let Ok(step) = tr::step(&a.attempt(), &Event::SandboxSuspended, Actor::Provider) {
+                    apply(tx, s, &run, &a, step, Effects { at: Some(at.to_string()), ..Default::default() })?;
+                }
+            }
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::SandboxResumed { sandbox } => {
+            let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
+            c.execute(
+                "UPDATE exec_attempts SET obs_quality = 'unknown', obs_reason = 'woken', obs_at = ?2 WHERE worker_id = ?1 AND phase = 'suspended'",
+                params![worker.hex(), at],
+            )?;
+            Ok((Disposition::Admitted, None, None))
+        }
+        EventBody::SandboxGone { sandbox, volume_kept } => {
+            let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
+            if volume_kept {
+                // Pod deleted with volume kept: any live Running/Waiting attempt
+                // pauses (A16); already Suspended attempts keep Suspended.
+                let rows: Vec<(String, u32)> = {
+                    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('running', 'waiting')")?;
+                    st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+                };
+                for (run_hex, n) in rows {
+                    let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
+                    let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+                    if let Ok(step) = tr::step(&a.attempt(), &Event::SandboxSuspended, Actor::Provider) {
+                        apply(tx, s, &run, &a, step, Effects { at: Some(at.to_string()), ..Default::default() })?;
+                    }
+                }
+            } else {
+                // Volume deleted: mark sandbox worker revoked so verify_sandbox
+                // sees gone = true, revoke run tokens, end unbound via A3, and
+                // reconcile live attempts to Lost or NotStarted by positive proof.
+                let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1)", [worker.hex()], |r| r.get(0))?;
+                if !exists {
+                    super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, None, None, at)?;
+                }
+                c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+                super::agent_api::revoke_worker(c, worker, at)?;
+                let rows: Vec<(String, u32)> = {
+                    let mut st = tx.conn().prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'")?;
+                    st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+                };
+                for (run_hex, n) in rows {
+                    let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
+                    let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+                    if matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing) {
+                        if let Ok(step) = tr::step(&a.attempt(), &Event::Revoked, Actor::Observer) {
+                            let end = End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::Lost) };
+                            apply(tx, s, &run, &a, step, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
+                        }
+                    } else {
+                        super::worker_api::reconcile_sandbox_missing(tx, s, &run, &a, at)?;
+                    }
+                }
+            }
+            Ok((Disposition::Admitted, None, None))
+        }
+        _ => refused(ReasonCode::NoEdge),
+    }
 }
 
 /// Whether an error is the database's own (a full disk, a broken file),
@@ -1026,7 +1235,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         }
         EventBody::Resumed => Event::Resumed,
         EventBody::Suspended { .. } => Event::Suspended,
-        EventBody::Woken => Event::Woken { waiting: false },
+        EventBody::Woken => {
+            let waiting = binding.as_ref().is_some_and(|b| live.get(b.binding_id).is_some_and(|v| v.prompt.is_some()));
+            Event::Woken { waiting }
+        }
         EventBody::Finishing => Event::Finishing,
         EventBody::Ended { receipt } => {
             let Some(r) = verified_receipt(c, worker, me, receipt)? else { return refused(ReasonCode::IdentityConflict) };
@@ -1202,6 +1414,13 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     };
     if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
         super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
+    }
+    // §10.9 End step: when a sandbox attempt ends (A19, A21, A21u) and the
+    // sandbox has no other live attempts, release the sandbox to its provider
+    // with `keep_volume` matching the docket's state (open -> true, closed -> false).
+    if step.to == AttemptPhase::Ended && a.provider_id.is_some() {
+        let keep_volume = tx.state(&run.docket)?.is_some_and(|st| st.is_open());
+        let _ = super::providers::release_sandbox_if_idle(tx.conn(), worker, keep_volume, at)?;
     }
     follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
