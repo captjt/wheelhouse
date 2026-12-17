@@ -60,8 +60,7 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   each agent on whichever of your Macs you choose, or wherever it fits.
   Answer them all from one Inbox, on any Mac or your phone; a laptop that
   sleeps mid-run picks up where it was; and only the Studio writes to
-  GitHub. Paired hubs and the pen, the old way, still work until they're
-  removed.
+  GitHub.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
   with your teammates, see who's on each, people and agents alike, and let
   your agents work with theirs across Macs, on one signed record. Your
@@ -244,35 +243,20 @@ as a **worker**, and runs what the Studio places on it, in its own Rex.
   reviewer, checker and builder on a worker. Every push, PR and review is
   an effect, sent once by the Studio (`wh effect ls`).
 
-Or **pair two hubs**. There's no server between them: each Mac
-writes its own dockets (`D-12` on one, `S-7` on the other) and follows the
-other's over Tailscale, read only, checking every entry's signature.
-
-- **Pair them once.** Give each Mac a node id and docket prefix
-  (`fleet.node`, `fleet.prefix`), then `wh fleet init` on one Mac, back up
-  its root key with `wh fleet backup-root`, `wh fleet join` on the other,
-  and `wh fleet add` here, typing the six words the other Mac shows.
-- **Serve what you choose.** `fleet.serve` names the repos whose dockets
-  the other Mac copies: memory only until you say more.
-- **One Inbox.** The other Mac's agents' prompts and questions show in
-  yours, answered from here when it allows (`fleet.answer`), and your phone
-  can hear both Macs through one (`fleet.phone_origin`). A Mac that's
-  asleep shows as asleep, with nothing to press.
-- **The pen.** One Mac writes a docket at a time. `wh pen give D-12` hands
-  it to the other Mac with its work, in a worktree of its own there;
-  `wh pen ask D-12` brings it back.
-
 <table>
   <tr>
-    <td><img src="docs/images/fleet-inbox-light.png" alt="The Inbox on the MacBook Pro: the Mac Studio's agent asks to run the catalog import's tests, with Approve and Deny, and another asks a question, each marked Mac Studio"></td>
-    <td><img src="docs/images/fleet-pen-away-dark.png" alt="A docket in dark mode on the MacBook Pro: on Mac Studio's pen, with Ask for it, as the agent on the Mac Studio works it"></td>
+    <td><img src="docs/images/fleet-start-on-light.png" alt="Start an agent on the Mac Studio: Where lists Auto, This Mac, mbp (chosen) and the mac pool, and it would start on mbp, pinned, with 3 of 4 slots free"></td>
+    <td><img src="docs/images/fleet-run-inbox-dark.png" alt="The Inbox in dark mode on the Mac Studio, under On other Macs: S-6/r1 on mbp asks to run its tests, with Approve and Deny"></td>
   </tr>
 </table>
+
+Paired hubs and the pen, the old way to make a fleet, still work for Macs
+paired today, until they're removed.
 
 [getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
 is the guide, and [docs/fleet.md](docs/fleet.md) is how fleets work, for
 whoever runs one or works on the code: the control plane and its workers,
-and paired hubs.
+and the legacy paired hubs.
 
 ## Teams
 
