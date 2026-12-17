@@ -5248,9 +5248,10 @@ async fn e13_restore_sweeps_pre_backup_rows_whose_created_at_exceeds_restore_clo
         cs::rotate_meta(core.store.conn()).unwrap();
     }
 
-    // Propose and authorize a fresh row AFTER rotation (even with an earlier
-    // timestamp) to verify r5-N1 holds by rowid without comparing timestamps.
-    let post_id = {
+    // Propose a fresh Authorized row AND a fresh Proposed row AFTER rotation
+    // (both with an earlier timestamp) to verify r5-N1 holds by rowid without
+    // comparing timestamps for both the Authorized move and Proposed reset paths.
+    let (post_id, post_prop_id) = {
         let mut core = w.shared.lock();
         let earlier = "2020-01-01T00:00:00.000Z";
         core.commit(&[Who::Hub], |tx, s| {
@@ -5270,7 +5271,23 @@ async fn e13_restore_sweeps_pre_backup_rows_whose_created_at_exceeds_restore_clo
                 earlier,
             )?;
             authorize_checked(tx, s, id, policy_basis("auto"), None, earlier)?;
-            Ok(id)
+            let pp = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-50:a1:post-prop:v1".into(),
+                    controller: "build",
+                    docket: "D-50".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#50".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 50, body: format!("Post-prop.\n\n{}", effect_marker("build:D-50:a1:post-prop:v1")) },
+                    parent: None,
+                },
+                earlier,
+            )?;
+            tx.conn().execute("UPDATE exec_effects SET absent_at = ?2 WHERE effect_id = ?1", params![pp.hex(), earlier])?;
+            Ok((id, pp))
         })
         .unwrap()
         .0
@@ -5290,4 +5307,8 @@ async fn e13_restore_sweeps_pre_backup_rows_whose_created_at_exceeds_restore_clo
     let post = get(post_id);
     assert_eq!(post.state, EffectState::Authorized, "post-restore row (rowid > hwm) must stay Authorized regardless of created_at");
     assert_ne!(post.reason, Some(ReasonCode::Restored));
+
+    let post_prop = get(post_prop_id);
+    assert_eq!(post_prop.state, EffectState::Proposed);
+    assert_eq!(post_prop.absent_at.as_deref(), Some("2020-01-01T00:00:00.000Z"), "post-restore Proposed row (rowid > hwm) must keep its absent_at");
 }

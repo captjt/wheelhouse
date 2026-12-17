@@ -37,7 +37,7 @@ use crate::control::{accept, dispatch};
 use crate::execution::binding::{Binding, BindingState};
 use crate::execution::codes::{Outcome, ReasonCode};
 use crate::execution::ids::{
-    ActivationId, AttemptRef, BindingGen, BindingId, BootId, ControlId, CorrelationId, DeliveryId, EnrollmentGen, GitOid, OfferId, RequestId, RunId, WorkerId,
+    ActivationId, AttemptRef, BindingGen, BindingId, BootId, CommandId, ControlId, CorrelationId, DeliveryId, EnrollmentGen, GitOid, OfferId, RequestId, RunId, WorkerId,
 };
 use crate::execution::input::{Answer, DeliveryDisposition};
 use crate::execution::journal::{CreateOutcome, JournalLaunch, JournalReservation, ReservationState, WrapperRegistration};
@@ -421,10 +421,11 @@ pub struct SimWorker {
     pub grant_declines: usize,
     /// Actuation counter per binding for `Command::Answer` (must never repeat for one prompt/nonce).
     pub actuations: BTreeMap<BindingId, u32>,
-    /// Pre-dedupe count of every `Command::Answer` received over the wire for
+    /// Pre-dedupe set of distinct `CommandId`s received over the wire for each
     /// `(binding, nonce)` (recorded before `wj_commands` and `wj_deliveries`
-    /// deduplication so hub-driven resends cannot be masked by the stand-in).
-    pub answer_commands_received: BTreeMap<(BindingId, DeliveryId), u32>,
+    /// deduplication so at-least-once resend of the same command ID is allowed
+    /// while a hub-issued second command ID for the same nonce is caught).
+    pub answer_commands_received: BTreeMap<(BindingId, DeliveryId), BTreeSet<CommandId>>,
     /// Count of `DeliveryDisposition::Duplicate` replies emitted by this worker.
     pub duplicate_answer_dispositions: usize,
     /// Active bindings by attempt (`(binding, generation, block)`).
@@ -813,10 +814,12 @@ impl SimWorker {
     }
 
     fn apply_command(&mut self, cmd: &WireCommand) -> Result<()> {
-        // Count every `Command::Answer` arriving from the hub BEFORE any
-        // stand-in command/delivery dedupe so a hub-driven repeat cannot hide.
+        // Record every distinct `CommandId` arriving for `(binding, nonce)`
+        // BEFORE any stand-in command/delivery dedupe so a hub-issued repeat
+        // command cannot hide while allowing at-least-once redelivery of the
+        // exact same command ID.
         if let Command::Answer(ans) = &cmd.body {
-            *self.answer_commands_received.entry((ans.binding, ans.nonce)).or_insert(0) += 1;
+            self.answer_commands_received.entry((ans.binding, ans.nonce)).or_default().insert(cmd.command);
         }
         let already = self.journal.read(|t| Ok(t.command(self.control, cmd)?.is_some() || t.retired_command(self.control, cmd)?.is_some()))?;
         if already {

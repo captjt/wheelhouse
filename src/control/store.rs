@@ -1069,6 +1069,12 @@ pub fn rotate_instance(c: &Connection, file: &std::path::Path) -> Result<Instanc
 /// The store's half of a rotation, in one transaction: a new feed epoch, a
 /// new store instance and the authority raised by one. What it wrote:
 /// (epoch, instance, authority). The file beside the store is the caller's.
+///
+/// Invariant for `exec.authority_effects_hwm`: `exec_effects` rows are never
+/// deleted or replaced in place, so SQLite rowids grow monotonically and every
+/// post-restore insert lands strictly above `hwm`. If settled effects are ever
+/// compacted or deleted, replace this rowid mark with a per-row
+/// `created_authority` column.
 pub fn rotate_meta(c: &Connection) -> Result<(String, String, u64)> {
     let (epoch, made) = (new_epoch(), new_instance());
     let tx = c.unchecked_transaction()?;

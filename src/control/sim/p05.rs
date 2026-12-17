@@ -983,15 +983,19 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
                     Ok(_) => stale_approvals_accepted += 1,
                     Err(api_err) => assert_eq!(api_err.code, ErrorCode::StaleRevision, "expected StaleRevision on revised v1, got {:?}", api_err.code),
                 }
-                // (b) Authorizing v2 with v1's earlier payload digest must fail.
+                // (b) Authorizing v2 with v1's earlier payload digest must fail StaleRevision.
                 let stale_dig_res = {
                     let mut core = w.shared.lock();
                     core.commit(&[Who::Hub, Who::Owner], |tx, s| {
                         effects::authorize_checked(tx, s, id_v2, Basis { kind: BasisKind::Approval, entry: None, detail: "stale v1 digest".into() }, Some(&digest_v1), &at)
                     })
                 };
-                if stale_dig_res.is_ok() {
-                    stale_approvals_accepted += 1;
+                match stale_dig_res {
+                    Ok(_) => stale_approvals_accepted += 1,
+                    Err(err) => {
+                        let refused = err.downcast_ref::<effects::Refused>().unwrap_or_else(|| panic!("expected effects::Refused(StaleRevision) on stale v1 digest, got {err:#}"));
+                        assert_eq!(refused.0.code, ErrorCode::StaleRevision, "expected StaleRevision on stale v1 digest, got {:?}", refused.0.code);
+                    }
                 }
                 // Keep v2 unauthorized so it must never write to fake-gh either.
                 unauthorized_markers.insert(effect_marker(&op_v1));
@@ -1474,8 +1478,9 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
     provider_hook.on_backlog_drain(&mut w)?;
     provider_hook.assert_invariants(&w)?;
 
-    // Run compaction pass with production defaults (7d changes, 7d events keep, 30d drop).
-    let exec_cfg = crate::settings::registry::execution_settings();
+    // Run compaction pass with production defaults (7d changes, 7d events keep, 30d drop)
+    // without touching process environment settings (`WH_SETTINGS`).
+    let exec_cfg = crate::settings::registry::execution_settings_from(&json!({}));
     let _ = compact::pass(&w.shared, &Keep { changes_ms: exec_cfg.changes_keep_ms, events_keep_ms: exec_cfg.events_keep_ms, events_drop_ms: exec_cfg.events_drop_ms }).await?;
 
     // Checkpoint WAL on control DB and worker journals before measuring on-disk storage bounds.
