@@ -4923,3 +4923,127 @@ async fn publisher_run_gh_panics_without_override_in_tests() {
     let cred = GhCredential { gh_override: None, gh_config_dir: None, owner_gh_dir: None, extra_env: Vec::new() };
     let _ = cred.run_gh_raw(&["--version"], None).await;
 }
+
+/// After an E13 restore, a `ReviewersRequest` child whose PR comes from its
+/// parent (`PrRef::Parent`) must not be looked up or backed off while its parent
+/// is still `Unknown`. As soon as its parent confirms, the child must become
+/// eligible and settle without waiting for an earlier backoff or manual lookup.
+#[tokio::test]
+async fn unknown_parent_ref_child_waits_without_backoff_and_confirms_on_parent_confirm() {
+    let w = TestWorld::new("m4q-children-next-at", "2026-12-13T11:30:00.000Z");
+    let body_digest = Digest::of(b"PR body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"PR body", &w.clock.wall()).unwrap();
+    let _p0 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    let (push_id, pr_id, rev_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-40:open:push:wh/D-40:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-40".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-40".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:pr:wh/D-40:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-40)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-40".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            let rev_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-40:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-40".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: String::new(),
+                    payload: Payload::ReviewersRequest {
+                        repo: "acme/api".into(),
+                        pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                        reviewers: vec!["dana".into()],
+                    },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("approved"), None, &at)?;
+            Ok((push_id, pr_id, rev_id))
+        })
+        .unwrap()
+        .0
+    };
+
+    // The push and PR landed on GitHub after the backup.
+    let pc = w.pub_clone();
+    let lref = push::prepare_bundle_ref(&pc, "acme/api", push_id, &w.bundle_bytes, &w.bundle_digest, &w.tip_sha, None, false, &w.cred.git_env()).await.unwrap();
+    w.cred.git_push(&pc, "acme/api", "wh/D-40", &lref, None).await.unwrap();
+    std::fs::write(
+        w.gh_dir.join("prs.json"),
+        json!([{ "number": 88, "repo": "acme/api", "state": "open", "head": {"ref": "wh/D-40", "sha": w.tip_sha.as_str()}, "base": {"ref": "main"}, "url": "https://github.com/acme/api/pull/88" }]).to_string(),
+    )
+    .unwrap();
+
+    // Restore: authority 1 -> 2; boot runs E13.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    let get = |id| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(get(rev_id).state, EffectState::Unknown, "E13 must move the child to Unknown");
+
+    // t=0 and t=60s: parent is still Unknown, so child must not back off or record failed lookups.
+    p.tick().await.unwrap();
+    assert_eq!(get(rev_id).next_at, None, "child must not set next_at while parent is unconfirmed");
+    assert!(effects::recent_lookups(rev_id).is_empty(), "child must not record failed lookups while parent is unconfirmed");
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    assert_eq!(get(rev_id).next_at, None, "child must still have no next_at at t=60s");
+    assert!(effects::recent_lookups(rev_id).is_empty(), "child must still have zero failed lookups at t=60s");
+
+    // t=120s: parents confirm via E9, resolve_children fills target, and child settles immediately.
+    w.clock.advance(60_000);
+    w.sync_fake_gh_now();
+    p.tick().await.unwrap();
+    p.tick().await.unwrap();
+    let pr = get(pr_id);
+    let child = get(rev_id);
+    assert_eq!(pr.state, EffectState::Confirmed);
+    assert_eq!(child.target, "acme/api#88");
+    assert_eq!(child.state, EffectState::Confirmed, "child must confirm right after its parent confirms");
+}
