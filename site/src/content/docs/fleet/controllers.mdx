@@ -1,6 +1,6 @@
 ---
-title: Move Review and Build
-description: Run Review and Build's intake on the other Mac, from its own clones, and move them back, with nothing reviewed or taken in twice.
+title: Review and Build in a fleet
+description: The Studio takes in every PR and issue, places each reviewer, checker and builder on a worker that can run it, and is the only Mac that writes to GitHub. How a Build's work moves between Macs, and how to move intake between paired hubs.
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
@@ -8,22 +8,132 @@ import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
 
-Review and Build's intake act for you on GitHub and Linear, so they run on
-one Mac at a time. Each is on in one Mac's settings, and stays there until
-you move it: nothing moves it when a Mac sleeps.
+[Review](/features/review/) and [Build](/features/build/) decide which
+agents to start and what to write to GitHub for you. In a fleet, the Studio
+runs them for every Mac: it takes in the PRs and issues, starts each agent
+as a [run](/fleet/runs/) on a worker that can take it, and makes every write
+to GitHub itself.
 
-- **Review**: `wh review on`. It finds the PRs that ask for your review,
-  runs rounds and posts.
-- **Build's intake**: Build resumed (`wh build resume`) on a Mac whose
-  `build.lua` has a GitHub label or Linear teams. A Mac without either runs
-  its own Builds and takes nothing in. With two Macs, a label added to
-  `build.lua` doesn't start it: `wh build resume` does, once the other
-  Mac's intake is off.
+## The Studio takes in new work
 
-The Recap, Linear following and everything else run on each Mac for
-itself, and never move.
+Turn Review and Build's intake on where they've always been turned on, on
+the Studio: `wh review on`, and `wh build resume` with a GitHub label or
+Linear teams in `build.lua`.
 
-## Where they run
+On an enrolled laptop, both are refused: "Review and Build take new work on
+the Studio (studio): turn them on there". Reviews and Builds the laptop
+already had in flight finish there, as they started.
+
+## Each role is a run
+
+Each reviewer, checker, planner and builder is a run, placed like any other.
+Where each repo's roles may go is a setting, under **Review** and **Build**
+in Settings, or with `wh settings set`:
+
+| Key | Means | Default |
+| --- | --- | --- |
+| `review.repos.<repo>.placement`, `build.repos.<repo>.placement` | `auto`, `pool:<name>` or `pin:<label>` | `auto` |
+| `review.repos.<repo>.requires`, `build.repos.<repo>.requires` | What a worker needs for this repo's roles, such as `xcode` or `os:macos` | none |
+
+A worker takes a role only when its [grant](/fleet/workers/#what-a-worker-may-run)
+allows it: the repo in `--projects`, and the role in `--roles` (`reviewer`
+and `checker` for Review, `builder` and `checker` for Build). A role that
+can't go anywhere yet waits in the queue, and Review's or Build's progress
+says it's waiting for a worker: `wh run why` says why.
+
+- **Reviewers can't see each other.** Each reviewer gets a checkout of its
+  own, at the round's head, made for it and removed after: not a worktree of
+  a shared clone. Its `wh` can't read or message another reviewer's run in
+  the round. Reviewers can be on different Macs.
+- **A fresh checker.** The checker is a new run, in a clean checkout, given
+  the drafts the reviewers handed back.
+- **What a role hands back** (a draft, a plan, a verdict) goes to the Studio
+  when its marker says it's ready, read twice to be sure it isn't half
+  written. A reviewer that ends without its draft says so: "codex ended
+  without a draft: retry it, or check with the drafts there are".
+
+## Only the Studio writes to GitHub
+
+Every push, PR, review, reply and comment for the fleet goes out from the
+Studio, with the Studio's own `gh` login. No worker holds GitHub credentials
+for this work, and an agent's environment has them taken out. Nothing in
+Wheelhouse merges.
+
+Each write is an **effect**, kept before it's sent:
+
+1. **Proposed**, by Review or Build: the exact bytes it would send.
+2. **Authorized** by you (Post, Open PR, Push and reply), or by a standing
+   order your config sets. What you approve is what's sent, byte for byte.
+3. **Sent**, then **confirmed** when GitHub answers.
+
+If GitHub doesn't answer, the effect is **unknown**, and Wheelhouse looks on
+GitHub for it before it ever sends it again: a review or a reply goes out
+once. One still unknown after 10 minutes is in Attention ("D-40's PR may
+have opened: GitHub didn't answer. Look, then resolve it."), with **Look**,
+**Look again** and **Resolve**.
+
+**Effects**, in the sidebar of both apps, lists every write: **Needs
+attention**, **Pending** and **Settled**, with each one's lookups and what
+you can do now. From a shell:
+
+| Command | Does |
+| --- | --- |
+| `wh effect ls [--docket D] [--state S]` | The effects, newest first |
+| `wh effect show EFFECT` | One, with its last 10 lookups |
+| `wh effect authorize EFFECT`, `wh effect deny EFFECT` | Send a proposed one, or don't |
+| `wh effect lookup EFFECT` | Look for an unknown one on GitHub now |
+| `wh effect resolve EFFECT --as confirmed\|failed --reason "…"` | Settle an unknown one on your word. `--pr N` names the PR it opened |
+| `wh effect retry EFFECT` | Try a failed one again, made again from where things are now |
+
+To stop every write at once, hold the publisher: `wh settings set
+execution.publisher hold` (Settings → Agents). Nothing is sent while it's
+held; lookups still run. `on` sends again.
+
+## A Build's work moves with it
+
+A Build keeps one working copy, its **lineage**, on one worker at a time,
+from its plan to its last review round. Each time a builder's turn ends, its
+worker sends the Studio a **checkpoint**: the commits, as a git bundle, and
+every changed and untracked file. The Studio checks it, file by file, before
+it counts.
+
+If the lineage's Mac is revoked, or is away for 30 minutes
+(`execution.lineage_auto_move`) while a run waits for it, the lineage moves
+to another worker, from its last checkpoint, on its own. It moves on its own
+only when nothing but ignored files would be left behind. Otherwise it
+waits, and you decide:
+
+| Command | Does |
+| --- | --- |
+| `wh lineage show build:D-40` | Its home worker, state, last writer and checkpoint |
+| `wh lineage preview build:D-40` | What a move would restore, and what it would leave out: files over 25 MiB, ignored files, LFS objects, submodules, links out of the folder |
+| `wh lineage move build:D-40 [--to mbp]` | Move it. It shows the preview and asks first |
+| `wh lineage move build:D-40 --accept-loss` | Move it from an older checkpoint, when the last turn's never arrived. The record says what was lost |
+| `wh lineage restore build:D-40 --from-branch --reason "…"` | Start it again from its branch on GitHub, when there's no checkpoint to move |
+
+Nothing uncommitted is lost without your word: it's restored, or the
+preview lists it.
+
+### Checks on a worker
+
+A repo's [witnessed checks](/features/verify/) run where the Build's
+checkout is. On another Mac, they're **reported**: said, not witnessed, and
+they open no gate. The Studio then runs them again itself, at the same
+commit, in its own walled runner, and those count. A check that passed on
+the laptop and failed on the Studio shows both.
+
+## Older work and Herdr
+
+- Reviews and Builds already in flight when you update Wheelhouse finish as
+  they started: on the Mac that started them, with its own `gh`.
+- On a Mac whose new agents open in Herdr, Review and Build work as before,
+  on that Mac only. A fleet runs agents in Rex.
+
+## Moving intake between paired hubs
+
+With [paired hubs](/fleet/pair/) and no worker enrolled, Review and Build's
+intake run on one hub at a time, and you move them between the two by hand,
+with their working state. Nothing moves them when a Mac sleeps.
 
 ```sh
 wh fleet controllers
@@ -32,10 +142,6 @@ wh fleet controllers
 It says where each is on and since when, whether the other Mac is awake,
 and whether moving it here is safe now. If it isn't, it says why: a round
 in flight there, or a repo this Mac's config doesn't review.
-
-## Move them
-
-Between rounds, with both Macs awake and on the same version.
 
 <Steps>
 
@@ -58,14 +164,9 @@ Between rounds, with both Macs awake and on the same version.
    ```
 
    Each PR's review goes on where it was: its next round is round 4 here if
-   the other Mac ran three. Its docket here says where those were, and the
-   other Mac's says the next round is here.
+   the other Mac ran three.
 
 </Steps>
-
-Moving them back is the same, the other way.
-
-## What's refused
 
 | You run | While | You're told |
 | --- | --- | --- |
@@ -76,33 +177,12 @@ Moving them back is the same, the other way.
 | Either | The other Mac is asleep | To wake it, so its working state comes with it |
 
 `--drop-repos` turns it on anyway, saying which repos stop being reviewed.
-
-## A Mac that's gone
-
-If the other Mac is lost, or off for good:
-
-```sh
-wh review on --peer-away
-```
-
-Review runs here without what the other Mac knew. It starts from GitHub: a
-PR the other Mac already posted on doesn't ask for your review any more,
-so it isn't reviewed again until its author asks. If that Mac comes back
-with Review on, it stays off there and says so, because this turn-on is
-later: turn it off there.
+If the other Mac is gone for good, `wh review on --peer-away` turns Review on
+here without its working state: a PR it already posted on isn't reviewed
+again until its author asks.
 
 <Aside>
   If both Macs ever have one on, the one turned on later runs and the other
   stays off, saying so in Attention and in `wh review`, even once the first
   is turned off: turn it on there again to move it, with its working state.
 </Aside>
-
-## Commands
-
-| Command | Does |
-| --- | --- |
-| `wh fleet controllers` | Where Review and Build's intake run, and whether moving them here is safe now |
-| `wh review on` | Turn Review on here, taking the other Mac's working state |
-| `wh build resume` | Turn Build's intake on here, the same way |
-| `--drop-repos` | Turn it on although the other Mac reviews or takes in repos this one doesn't |
-| `--peer-away` | Turn it on with the other Mac gone, without its working state |

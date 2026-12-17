@@ -1,12 +1,50 @@
 ---
-title: Pair your Macs
-description: Give each Mac its node id and prefix, make the fleet on one, back up its root key, pair the other by six words read off its screen, and choose what each Mac serves and who answers its agents.
+title: Pair two hubs
+description: Pair the hubs on two Macs so each follows the other's own dockets, read only, and answers its agents. Give each Mac its node id and prefix, make the fleet on one, back up its root key, pair the other by six words read off its screen, and choose what each serves.
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
+import FleetDiagram from "../../../components/FleetDiagram.astro";
 import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
+
+[Workers](/fleet/workers/) run the Studio's work on your other Macs. Pairing
+is for each Mac's **own** dockets: the two hubs each keep their own record,
+follow the other's read only, answer each other's agents, and hand a
+docket's [pen](/fleet/pen/) between them, its work with it. Each Mac shows
+the other's dockets, and your phone can hear both through one.
+
+You don't need to pair to use workers, and you don't need workers to pair.
+With both, the pen and the copies go on as below for each Mac's own dockets,
+and runs go as [Start runs on any Mac](/fleet/runs/) says.
+
+<FleetDiagram kind="model" />
+
+## What crosses
+
+Each Mac numbers its own dockets under its own letter, the MacBook Pro `D-12`
+and the Mac Studio `S-7`, and writes only those, unless you hand it a
+docket's pen. What a Mac **serves** goes to the other as a signed copy, read
+only there. You choose what's served, repo by repo: unless you say
+otherwise, that's memory and nothing else. There's no server between them:
+the hubs reach each other over Tailscale, and check every entry's signature
+before they keep it.
+
+| From the other Mac | What you get here |
+| --- | --- |
+| Its dockets you served | Each one, its record and its files, read only |
+| Its agents' prompts and messages to you | In your Inbox, answered from here once that Mac takes your answers |
+| Its reviews and builds that need you | In your Inbox and Attention, read only: you answer them there |
+| Its memory | Recalled here, labelled with the Mac it came from |
+| Whether it's awake | On its items: "Mac Studio asleep" when it isn't heard from |
+
+| Word | Means |
+| --- | --- |
+| Root key | The key that adds a Mac to the fleet or removes one. It's on the Mac that made the fleet, with a sealed backup you keep elsewhere |
+| Fleet log | `F-0`: the fleet's own docket. It lists each Mac and its keys, signed by the root key |
+| Serve | Send a docket to the other Mac, read only. `fleet.serve` says which |
+| Pen | Which Mac writes a docket now |
 
 Pairing takes ten minutes, at both Macs. This page calls them the MacBook
 Pro and the Mac Studio. The MacBook Pro makes the fleet and holds its root

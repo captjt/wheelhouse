@@ -9,7 +9,12 @@ the phone through one of them (phase 5), the pen, which moves the
 writing of one docket, its work with it (phase 6), Review and Build's
 intake on either Mac, moved by hand (phase 7), and one app on the phone
 (phase 8). A third Mac comes later. The user's guide is on
-getwheelhouse.dev, under "Two Macs" (`site/src/content/docs/fleet/`).
+getwheelhouse.dev, under "Fleet" (`site/src/content/docs/fleet/`).
+
+This page is about paired hubs. A fleet's other half, the Studio as a
+control plane with other Macs enrolled as its workers, runs and their
+placement, and the publisher, has its own design; the guide covers it in
+"Add a Mac as a worker" and the pages after it.
 
 Until a Mac's hub has its own node id and prefix, don't start a hub there:
 keep it a Rex host of the other Mac's hub (phase 1). An unpaired hub with
@@ -1154,7 +1159,7 @@ moving work, "Working state off the record"):
 | `exec_checkpoints` | Node-local | Verified and pending workspace checkpoints per lineage, by manifest digest. Essential for recovery |
 | `exec_results` | Node-local | Role results handed back by workers (drafts, verdicts, plans, bundles). Essential for recovery |
 
-The `exec_*` tables are Fleet v2's control plane ([fleet-v2.md](fleet-v2.md)
+The `exec_*` tables are the fleet's control plane ([its contract](fleet-v2.md)
 §5.2, §5.6): every one is this node's own, never sent to a peer and never
 taken from one, and each is still essential to recovery, since the signed
 record can't rebuild runs in flight, cursors, pending commands or

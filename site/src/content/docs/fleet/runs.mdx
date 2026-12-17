@@ -1,0 +1,201 @@
+---
+title: Start runs on any Mac
+description: Start an agent as a run, on a Mac you pick or wherever it fits, from the CLI, the web app or your phone. Follow it by its name, see why it waits, answer it from anywhere, and cancel or retry it.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+A **run** is an agent's work on a docket. Every agent Wheelhouse starts is
+one, even on a single Mac: `wh start`, Start an agent in the apps, and
+Review's and Build's agents all go through the same place. In a fleet, that
+place is the Studio, and a run can go to any worker.
+
+A run is named after its docket: `S-12/r1` is S-12's first run, and `S-12/r2`
+its second. The name is kept for good, and every command takes it. A run has
+one **attempt**, one try on one worker, unless you retry it: `S-12/r1.2` is
+its second. A docket's **Runs** panel lists its runs, in both apps.
+
+## Start one
+
+From a shell, on the Studio:
+
+```sh
+wh run start --on mbp -C ~/code/acme-api "Fix the flaky retry test"
+```
+
+```txt
+S-12/r1 queued (request d799ea38)
+```
+
+It's queued until a worker takes it, then it starts, usually within
+seconds. `--wait` follows it until its agent runs. `--docket S-9` puts it on
+a docket you have instead of a new one, and `--codex`, `--agy` or `--pi`
+starts that agent in place of Claude Code.
+
+### Where it goes
+
+| Flag | Where |
+| --- | --- |
+| `--on mbp` | That worker, by name (`wh workers ls`). It waits for it if it's away |
+| `--auto` | A Git workspace goes wherever it fits. A folder is on one Mac, so it stays on the Mac the run is made on: the Studio, for a run sent from the laptop |
+| `--pool mac` | One of the pool's workers. A Git workspace only |
+| None of these | A folder runs on this Mac, where the folder is. A Git workspace goes wherever it fits |
+
+Narrow it with `--requires`: a tool the worker has (`--requires rust`), its
+OS (`os:macos`), or a label you gave it (`label:gpu`). Repeat it for more.
+`--priority normal` or `background` lets interactive work go first; a
+waiting run moves up over time.
+
+`--preview` says where it would start, or why it would wait, and starts
+nothing.
+
+### A folder or a Git workspace
+
+- **A folder** (`-C DIR`) is a path on the Mac the run goes to. With `--on`,
+  name a folder that's on that Mac: the agent works there, in place. A
+  folder that isn't there doesn't start: "/Users/you/code/api isn't a folder
+  on this Mac".
+- **A Git workspace** (`--repo acme/api --head SHA`) is a checkout of that
+  commit of its own, made for the run on whichever worker takes it, and
+  removed once the run ends and its pane closes. The worker makes it from its
+  clone of the repo (the one Review and Build use there), or from a bundle
+  the Studio sends. `--head` is a full commit SHA. This is the workspace `--auto` and a
+  pool can move between Macs. A worker takes one only for a repo its grant
+  names (`--projects`).
+
+## From the web app and your phone
+
+**New docket** (Agent) and **Start an agent** open the start sheet. Choose a
+**Workspace**:
+
+- **Git repo**: the repo and the commit (its full SHA), then **Where**:
+  **Auto**, **This Mac**, each worker (whether it's reachable, and its slots
+  in use), and each pool. **Requires** and **Priority** are there too. A line
+  under them says where it would start, or why it would wait, before you
+  start it.
+- **Folder**: a folder on this Mac, or on a [Rex host or Herdr
+  machine](/concepts/runtimes/#agents-on-other-hosts). The start sheet
+  offers no worker for a folder: "A folder runs on this Mac only."
+
+<Aside type="note" title="Limits today">
+  The start sheet offers workers only for a Git repo workspace. To run in a
+  folder on another Mac, use `wh run start --on mbp -C DIR` from a shell.
+  Wheelhouse.app starts agents on this Mac or a Rex host, as before.
+</Aside>
+
+## Start from the laptop
+
+On an enrolled laptop, `wh run start` and `wh start` with no `--docket` the
+laptop writes make the run on the Studio, and it runs on the laptop: it's
+"This Mac" to you. With `--auto`, the Studio places it: a Git workspace
+anywhere it fits, a folder on the Studio.
+
+On the laptop, `--on` doesn't reach the Studio's workers yet: it looks the
+name up on the laptop's own hub, and says "There's no worker studio." Leave
+it out to run on the laptop, use `--auto` to let the Studio place it, or
+start the run on the Studio to pick a worker.
+
+## Follow it
+
+| Command | Says |
+| --- | --- |
+| `wh run ls` | The live runs, newest first. A queued one says why it waits. `--all` lists every run; `--docket`, `--worker`, `--project` and `--status queued` narrow it |
+| `wh run show S-12/r1` | One run and each of its attempts: where, what phase, what's been seen of it, and what you can do now |
+| `wh run why S-12/r1` | Why it waits, or why it went where it did: each worker and pool it could go to, eligible or why not, with its slots, and its place in the queue |
+| `wh run follow S-12/r1` | Each change, until it ends |
+
+```txt
+S-12/r1  running  (run 7c1e5a0b, revision 6)
+    agent on S-12, requested 2026-12-17 08:44:10.120Z
+  S-12/r1.1  running on mbp · pane 01a2…
+  can: cancel
+```
+
+A run is `queued`, then `starting`, then `running`, and `ended` with an
+outcome: `exited` or `completed`, `failed`, `canceled`, `lost`, `not
+started` or `superseded`. While Wheelhouse can't tell whether its agent
+still runs, it's `uncertain`. In the apps, the run's detail shows the
+same, with **Why** for the list of workers it could go to.
+
+### Why a run waits
+
+| It says | Means | You can |
+| --- | --- | --- |
+| Waiting · pinned to mbp, which isn't reporting | Its worker is asleep or off the network | Wake it, or cancel and start it elsewhere |
+| Waiting · no worker has rust | No worker matches its `--requires` | Start it again without that, or grant a worker the label |
+| Waiting · no free slot: … | Every worker it may use is full | Wait. Raise `execution.slots`, or a worker's `--slots` |
+| Waiting · the claude account is at its limit (6 of 6) | An account in `execution.accounts` has as many agents as it allows | Wait, or raise its `max` |
+| Waiting · other runs took the free slots first this pass | Fair turns across projects | Nothing: its turn comes |
+
+## Answer it from anywhere
+
+What a run's agent waits on shows in the Studio's app, in the Inbox and in
+Attention, on any Mac or your phone, marked with the worker it's on.
+
+- **A permission prompt** (Claude Code's, Antigravity's): **Approve** or
+  **Deny**. The answer names the prompt you saw and the session in its pane.
+  If either changed, it's refused: "It changed: look again." If the worker
+  took the key and then didn't say, you're told "It may have gone in": look
+  before you answer again.
+- **A message the agent sent you** (`wh send --to me`): its options, or
+  **Reply**, as on any docket.
+- **A message to the agent**: from the docket's Chat. It goes in once, when
+  the agent is ready for it.
+- **An image**: attach it to a note or a message on the run's docket, with
+  the composer's paperclip. The agent gets it with `wh images`, on
+  whichever Mac it runs.
+
+Some things are answered only in the agent's pane, on the Mac it runs on:
+
+- **A question Claude Code asks in its pane**, with its own picker, and Codex's
+  or Pi's prompts. The Inbox says the run "is waiting: answer it in its
+  pane".
+- **A prompt from a worker that's asleep.** It shows with when the worker
+  was last heard, and nothing to press, until it's back.
+
+The pane itself is in that Mac's Rex: open Rex there to see it.
+
+## What the agent's wh can do
+
+A run's agent uses `wh` as any agent does: `wh brief`, `wh recall`, `wh
+remember`, `wh note`, `wh attach`, `wh images`, `wh send`, `wh share`. On a
+worker, its `wh` reaches the Studio through its worker, with a token for
+that run alone, and:
+
+- messages only you, and its own docket and the agents on it: "This run's
+  wh reaches its own docket (S-12) and you: message other dockets from the
+  Studio.";
+- recalls and remembers for the run's own repo;
+- reports a `wh check` as said, never witnessed (see [Review and Build in a
+  fleet](/fleet/controllers/#checks-on-a-worker));
+- can't approve, change Settings, move a pen, or start or cancel a run.
+
+The token ends with the run.
+
+## Cancel, retry, settle
+
+| Command | Does |
+| --- | --- |
+| `wh run cancel S-12/r1 [--reason "…"]` | Cancel it. Its pane closes, unless `--keep-pane` |
+| `wh run retry S-12/r1` | A new attempt of a run that failed, was lost, never started or was superseded. `--supersede` first ends an uncertain or quarantined attempt |
+| `wh run mark-lost S-12/r1 --reason "…"` | Say an uncertain or quarantined run's agent is gone: it ends lost, with no new attempt |
+| `wh run resolve S-12/r1 --as lost\|canceled --reason "…"` | End a quarantined run, once its pane is closed |
+
+Each takes `--json`. A command that crossed a change (the run moved on since
+you read it) is refused, shows the run as it is, and asks again.
+
+A start that can't say how it went (the answer was lost on the way) prints
+its request ID and the run to look at. `wh run start --request-id` with that
+ID answers the same run, never a second one.
+
+## Agents at once
+
+| Setting | Does |
+| --- | --- |
+| `execution.slots` | How many runs this Mac's worker takes at once. 0, the default, is no limit. An enrolled worker's limit is its grant's `--slots` |
+| `execution.accounts` | Accounts whose agents are limited, such as a Claude subscription: a name, the apps it covers, the workers, and how many agents at once. A run that would go over waits |
+
+The rest of the placement settings are in [Settings](/reference/settings/#runs-and-workers).
