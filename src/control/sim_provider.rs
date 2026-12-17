@@ -1534,4 +1534,177 @@ mod tests {
             "provider new-boot Register must void lost acked offers via A3 (NewBoot)"
         );
     }
+
+    /// P3: canceling a provider-queued run ends it `canceled` (A20 + A3w),
+    /// matching how a host run canceled while Offered ends.
+    #[tokio::test]
+    async fn r2_p3_cancel_provider_offered_matches_host_offered() {
+        let mut world = SimWorld::new("m5-r2-p3", 203);
+        seed_default_bundle(&world);
+        // 1. Provider run canceled while Offered (ProviderQueued).
+        let _pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(60_000).build(&mut world).await.unwrap();
+        let dp = world.open_docket("P3 provider");
+        let spec_p = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req_p = world.rng.req_id();
+        let run_p = world.submit(&dp, spec_p, &req_p).unwrap();
+        world.run_until(3_000, 250, |w| w.run_row(run_p).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+        crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run_p,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, Some("owner cancel".into())),
+        )
+        .unwrap();
+        let rp = world.run_row(run_p);
+        let ap = world.attempts(run_p).into_iter().last().unwrap();
+
+        // 2. Host run canceled while Offered (host worker goes dark before answering Offer -> A20 then A3w).
+        let h_idx = world.add_worker("mini", 2, &["acme/api"], &[], &[]).await.unwrap();
+        let h_id = world.workers[h_idx].worker_id;
+        world.workers[h_idx].link.set_unreachable(true);
+        let dh = world.open_docket("P3 host");
+        let spec_h = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pin { worker: h_id, requires: BTreeSet::new() });
+        let req_h = world.rng.req_id();
+        let run_h = world.submit(&dh, spec_h, &req_h).unwrap();
+        let _ = crate::control::dispatch::pass(&world.shared);
+        assert_eq!(world.phase(run_h), Some(AttemptPhase::Offered));
+        crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run_h,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, Some("owner cancel".into())),
+        )
+        .unwrap();
+        world.step(160_000).await.unwrap();
+        let rh = world.run_row(run_h);
+        let ah = world.attempts(run_h).into_iter().last().unwrap();
+
+        assert_eq!((rp.status, rp.outcome), (RunStatus::Ended, Some(Outcome::Canceled)), "provider cancel must end run Canceled");
+        assert_eq!((rp.status, rp.outcome), (rh.status, rh.outcome), "provider and host cancels must produce the same run outcome");
+        assert_eq!((ap.phase, ap.outcome, ap.end_reason), (ah.phase, ah.outcome, ah.end_reason), "provider and host cancels must produce the same attempt end");
+    }
+
+    /// P4: `SandboxGone { volume_kept: true }` updates the observation only,
+    /// taking no transition edge (stays Running, does not take A16).
+    #[tokio::test]
+    async fn r2_p4_sandbox_gone_volume_kept_updates_observation_only() {
+        let mut world = SimWorld::new("m5-r2-p4", 204);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("P4");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        world.providers[pidx].queue_principal_event(Lane::Run, &EventBody::SandboxGone { sandbox: name, volume_kept: true }).unwrap();
+        world.providers[pidx].exchange().await.unwrap();
+        assert_eq!(world.phase(run), Some(AttemptPhase::Running), "SandboxGone(volume_kept=true) must not take A16");
+        let a = world.current_attempt(run).unwrap();
+        let row = world.run_row(run);
+        let obs = cs::attempt_state(world.shared.lock().store.conn(), &row, &a).unwrap().observation;
+        assert_eq!(obs, Observation::Unknown { reason: ReasonCode::Paused }, "observation reflects pod gone with volume kept");
+    }
+
+    /// P6: answering a permission prompt on a Suspended sandbox queues `Wake { sandbox }`
+    /// to its provider (as `deliver_in` does).
+    #[tokio::test]
+    async fn r2_p6_answer_on_suspended_sandbox_queues_wake() {
+        let mut world = SimWorld::new("m5-r2-p6", 206);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("P6 answer wake");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a = world.current_attempt(run).unwrap();
+        let b = cs::binding_of(world.shared.lock().store.conn(), a.attempt_ref()).unwrap().unwrap();
+        world.providers[pidx].suspend_sandbox(&sbx_name).unwrap();
+        world.run_until(3_000, 250, |w| w.phase(run) == Some(AttemptPhase::Suspended)).await.unwrap();
+
+        let shared = world.shared.clone();
+        let nonce = DeliveryId(random_id());
+        let ans_task = tokio::spawn(async move {
+            bindings::answer(
+                &shared,
+                b.binding_id,
+                &bindings::AnswerRequest { nonce, generation: b.generation, prompt: Digest::of(b"prompt"), choice: crate::execution::input::AnswerChoice::Approve },
+                bindings::Shown::default(),
+            )
+            .await
+        });
+        // Give answer() a moment to commit the Answer + Wake commands to the outbox.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let prov_pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(world.providers[pidx].provider_id)).unwrap();
+        ans_task.abort();
+        assert!(
+            prov_pending.iter().any(|c| matches!(&c.body, Command::Wake(w) if w.sandbox == sbx_name)),
+            "answering a prompt on a Suspended sandbox must queue Wake to provider: {prov_pending:?}"
+        );
+    }
+
+    /// P7: provider-sent events on a sandbox's attempt stream are refused and dropped
+    /// (merged stream is Yard step 4, not M5).
+    #[tokio::test]
+    async fn r2_p7_provider_attempt_stream_event_is_refused() {
+        let mut world = SimWorld::new("m5-r2-p7", 207);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("P7");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let a = world.current_attempt(run).unwrap();
+        let raw = serde_json::to_string(&EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None }).unwrap();
+        let ev = WireEvent {
+            stream: Stream::Attempt { attempt: a.attempt_ref() },
+            seq: 1,
+            event: EventId(random_id()),
+            lane: Lane::Run,
+            digest: Digest::of(raw.as_bytes()),
+            bytes: raw,
+        };
+        let principal = Principal::Provider { provider: world.providers[pidx].provider_id, enrollment: 1 };
+        let mut core = world.shared.lock();
+        let batch = crate::control::admit::batch(&mut core, &principal, &[ev]).unwrap();
+        drop(core);
+        assert_eq!(batch.dropped.len(), 1, "provider attempt-stream event must be dropped: {batch:?}");
+        assert_eq!(world.phase(run), Some(AttemptPhase::Running), "provider attempt-stream event must not move the attempt");
+    }
+
+    /// P9: `keep_volume` is decided from the docket's state BEFORE A19's writes:
+    /// an ordinary open docket keeps its volume (`keep_volume == true`), and a
+    /// closed docket drops it (`keep_volume == false`).
+    #[tokio::test]
+    async fn r2_p9_keep_volume_reads_docket_before_a19_writes() {
+        let mut world = SimWorld::new("m5-r2-p9", 209);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        // Plain ordinary docket (`protocol: none`), NOT a review docket!
+        let d_open = world.open_docket("P9 ordinary open docket");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&d_open, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let a1 = world.current_attempt(run1).unwrap();
+        let s1 = format!("sb-{}", d_open.to_ascii_lowercase());
+        world.providers[pidx].complete_attempt(&s1, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| !w.providers[pidx].releases.is_empty()).await.unwrap();
+        assert_eq!(world.providers[pidx].releases[0], (s1, true), "ordinary open docket keeps volume before A19's writes");
+
+        // Second docket closed before A19 arrives -> keep_volume == false.
+        let d_closed = world.open_docket("P9 closed docket");
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&d_closed, spec, &req2).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap();
+        let s2 = format!("sb-{}", d_closed.to_ascii_lowercase());
+        world.shared.lock().append_with(&d_closed, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": "done" }), vec![]).unwrap();
+        world.providers[pidx].complete_attempt(&s2, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.providers[pidx].releases.len() >= 2).await.unwrap();
+        assert_eq!(world.providers[pidx].releases[1], (s2, false), "closed docket drops volume");
+    }
 }

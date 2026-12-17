@@ -3424,9 +3424,9 @@ A provider is one enrolled principal speaking the same `register` and `exchange`
 | Prepare, Bind, Activate | As for a host, addressed to the sandbox worker; code as `Bundle` only | | Clones from the bundle, creates with the idempotency key, `DeliveryGate` activation |
 | Pause | A16 on `SandboxSuspended` | Idle pause (pod deleted, volume kept) | Stops exchanging (paused) |
 | Wake | `Wake {sandbox}` when a command or a person needs it | Resumes the pod | New boot: `register`, inventory, A17 or A17w |
-| End | A19 or A21; `ReleaseSandbox {keep_volume}` by the docket's state | Pauses or deletes it | |
+| End | A19 or A21; `ReleaseSandbox {keep_volume}` decided from the docket's state read before A19's writes: keep the volume while the docket stays open, whatever its kind, and drop it only when the docket is already closed or dropped | Pauses or deletes it | |
 
-A provider may also send events for its sandboxes on their behalf (Yard step 4's merged stream): it puts them on the sandbox's stream with that sandbox's sequence, signed as itself, and the control plane admits them only for sandboxes it owns. Never two senders for one stream at once: the provider claims a stream with `Register` for that sandbox, or the sandbox does, not both.
+A provider may also send events for its sandboxes on their behalf (Yard step 4's merged stream, not M5): it puts them on the sandbox's stream with that sandbox's sequence, signed as itself, and the control plane admits them only for sandboxes it owns. Never two senders for one stream at once: the provider claims a stream with `Register` for that sandbox, or the sandbox does, not both. Until Yard step 4 builds that claim, M5 refuses and drops provider-sent events on a sandbox's attempt stream.
 
 ## 11. Q1: one driver on the MacBook Pro
 

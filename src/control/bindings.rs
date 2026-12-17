@@ -842,15 +842,19 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     ttl_ms: ANSWER_TTL_MS,
                 };
                 let at = crate::time::now_ms();
-                core.store
+                let wake_provider = core
+                    .store
                     .write(|tx| {
                         insert(tx.conn(), req.nonce, b, req.generation, answer_kind(req.choice), digest.as_str(), "queued", None, Some(req.prompt.as_str()))?;
                         cs::outbox_push(tx.conn(), &t.principal, Lane::Input, Some(t.binding.attempt_ref()), None, Command::Answer(a), &at)?;
-                        Ok(())
+                        if t.wake_provider.is_some() { super::providers::wake_sandbox(tx.conn(), t.binding.worker_id, &at) } else { Ok(None) }
                     })
                     .map_err(store_err)?;
                 shown_put(req.nonce, shown);
                 poke(&core, &t.principal);
+                if let Some(p) = wake_provider {
+                    poke(&core, &cs::provider_principal(p));
+                }
                 // Expired on time even when this caller goes away first (a
                 // phone's request timed out): never pressed late (M2-D r1).
                 let (sh, id, wait) = (shared.clone(), req.nonce, answer_wait());

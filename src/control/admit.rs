@@ -662,14 +662,12 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                     Some(worker)
                 }
                 (Principal::Provider { provider, .. }, Stream::Attempt { attempt }) => {
-                    let owned = cs::attempt(tx.conn(), *attempt)?
-                        .and_then(|a| a.worker_id)
-                        .filter(|w| cs::sandbox_worker_info(tx.conn(), *w).ok().flatten().is_some_and(|(p, _)| p == provider));
-                    let Some(w) = owned else {
-                        out.dropped.push((ev.stream.clone(), ev.seq));
-                        continue;
-                    };
-                    Some(w)
+                    // P7 (§10.9): provider-sent attempt-stream events (Yard step 4's merged
+                    // stream) are not supported in M5: log, refuse, and drop without moving cursors.
+                    say!("providers: {} sent attempt-stream event for {} (merged stream is Yard step 4, not M5): refused", provider.short(), attempt);
+                    out.dropped.push((ev.stream.clone(), ev.seq));
+                    out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Refused, reason: Some(ReasonCode::IdentityConflict) });
+                    continue;
                 }
                 (Principal::Worker { worker, .. }, Stream::Principal) => Some(worker),
                 (Principal::Provider { .. }, Stream::Principal) => None,
@@ -965,19 +963,13 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
         EventBody::SandboxGone { sandbox, volume_kept } => {
             let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
             if volume_kept {
-                // Pod deleted with volume kept: any live Running/Waiting attempt
-                // pauses (A16); already Suspended attempts keep Suspended.
-                let rows: Vec<(String, u32)> = {
-                    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('running', 'waiting')")?;
-                    st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-                };
-                for (run_hex, n) in rows {
-                    let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
-                    let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
-                    if let Ok(step) = tr::step(&a.attempt(), &Event::SandboxSuspended, Actor::Provider) {
-                        apply(tx, s, &run, &a, step, Effects { at: Some(at.to_string()), ..Default::default() })?;
-                    }
-                }
+                // P4 (§4.2): `SandboxGone { volume_kept: true }` updates the
+                // observation only and never takes A16.
+                c.execute(
+                    "UPDATE exec_attempts SET obs_quality = 'unknown', obs_reason = 'paused', obs_at = ?2
+                     WHERE worker_id = ?1 AND phase NOT IN ('ended', 'suspended')",
+                    params![worker.hex(), at],
+                )?;
             } else {
                 // Volume deleted: unknown sandbox names are a no-op (S1); for a known
                 // sandbox row, mark it revoked so verify_sandbox sees gone = true, revoke
@@ -1412,6 +1404,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if remote_start {
         remote_started(tx, s, &run, binding.as_ref())?;
     }
+    // P9 (§10.9): decide `keep_volume` from the docket's state read BEFORE
+    // A19's own status rule runs: keep the volume while the docket stays open,
+    // whatever its kind; drop it only when the docket is already closed/dropped.
+    let keep_volume = if step.to == AttemptPhase::Ended && a.provider_id.is_some() { tx.state(&run.docket)?.is_some_and(|st| st.is_open()) } else { false };
     // A remote end of an agent that ran (A19, and A21 or A21u with its
     // process gone): the tracker's status rule for a release, the one the
     // embedded path's A19t takes, V12's included (Proto-S4).
@@ -1422,11 +1418,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
         super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
     }
-    // §10.9 End step: when a sandbox attempt ends (A19, A21, A21u) and the
-    // sandbox has no other live attempts, release the sandbox to its provider
-    // with `keep_volume` matching the docket's state (open -> true, closed -> false).
     if step.to == AttemptPhase::Ended && a.provider_id.is_some() {
-        let keep_volume = tx.state(&run.docket)?.is_some_and(|st| st.is_open());
         let _ = super::providers::release_sandbox_if_idle(tx.conn(), worker, keep_volume, at)?;
     }
     follow_up(tx, s, &run, &applied, step, &body)?;

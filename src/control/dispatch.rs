@@ -2768,13 +2768,21 @@ fn cancel_tx(
         after.outbox = a.kind.dispatched();
         return Ok(());
     }
-    // An attempt still Offered at a provider (no worker yet): release the
-    // offer (rewriting pending ReserveCapacity in place per V16, or pushing
-    // ReleaseOffer if acked) and end via A3 so the run ends Canceled cleanly
-    // without violating exec_attempts' CHECK constraint.
+    // P3: an attempt still Offered at a provider (no worker yet): validate A20
+    // (Owner/Controller cancel), release the offer (V16 in-place rewrite or fresh
+    // ReleaseOffer), and end via A3w (`canceled`), matching a host run canceled
+    // while Offered without using `void` or violating exec_attempts' CHECK.
     if a.worker_id.is_none()
         && let Some(p) = a.provider_id
     {
+        let a20 = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
+            let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
+            api.revision = Some(r.revision);
+            Refused(api)
+        })?;
+        let mut stopping_att = a.attempt();
+        stopping_att.phase = a20.to;
+        let a3w = tr::step(&stopping_att, &Event::Withdraw, Actor::Scheduler).map_err(|e| anyhow!("A3w after A20 failed: {:?}", e.reason))?;
         let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
         let mut want = r.clone();
         want.desired = Desired::Cancel;
@@ -2799,10 +2807,8 @@ fn cancel_tx(
             }
             after.outbox = true;
         }
-        if let Ok(step) = tr::step(&a.attempt(), &Event::Void, Actor::Observer) {
-            let end = admit::End { retryable: false, ..admit::End::new(Outcome::NotStarted, reason_code) };
-            admit::apply(tx, s, &want, &a, step, Effects { end: Some(end), at: Some(at.clone()), ..Default::default() })?;
-        }
+        let end = admit::End { retryable: false, ..admit::End::new(Outcome::Canceled, reason_code) };
+        admit::apply(tx, s, &want, &a, a3w, Effects { end: Some(end), at: Some(at.clone()), ..Default::default() })?;
         return Ok(());
     }
     // A20: Stopping. The cancel commits first (§4.4).
