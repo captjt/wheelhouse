@@ -549,3 +549,45 @@ async fn m3f_the_studios_429_reaches_the_laptops_start() {
     assert!((1..=1250).contains(&ms), "{ms}");
     assert_eq!((b.panes().len(), b.runs()), (panes, 0), "nothing started");
 }
+
+/// Enrolling while a review round is running on the laptop: the pin is
+/// kept, but `execution.control` isn't set, and the route says why, so `wh
+/// worker enroll` can say it rather than print success. A posted review
+/// (waiting on its author) holds nothing: the Mac that found one weeks ago
+/// still switches.
+#[tokio::test]
+async fn enrolling_says_why_the_control_switch_was_refused() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    for (tag, state, set) in [("enr-reviewing", "reviewing", false), ("enr-posted", "posted", true)] {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-{tag}-{}", cs::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings = dir.0.join("settings.json");
+        std::fs::write(&settings, "{}\n").unwrap();
+        let guard = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings))]);
+        let a = Plane::start(&dir.0.join("studio")).await;
+        let s = Scratch::new(tag, json!({})).await;
+        s.shared
+            .lock()
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#7', 'acme/api', 7, 'D-7', ?1, '2026-12-17T12:00:00Z')",
+                [json!({ "state": state, "phase": "awaiting" }).to_string()],
+            )
+            .unwrap();
+        let links = tokio::spawn(crate::worker::remote::run(s.w.clone()));
+        let b = Laptop { s, links, _settings: guard };
+        let code = a.invite("mbp");
+        let (status, v) = b.call("POST", "/api/v1/worker/enroll", Some(json!({ "server": a.url(), "code": code, "name": "mbp" }))).await;
+        assert_eq!(status, 200, "{state}: the pin is kept either way: {v}");
+        assert_eq!(v["control_set"], set, "{state}: {v}");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved["execution"]["control"].is_string(), set, "{state}: {saved}");
+        if set {
+            assert!(v["control_error"].is_null(), "{v}");
+        } else {
+            let why = v["control_error"].as_str().unwrap_or_default();
+            assert!(why.contains("fleet rounds are live") && why.contains("Review acme/api#7"), "{why}");
+        }
+    }
+}

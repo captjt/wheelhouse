@@ -142,7 +142,11 @@ fn default_live_review_rounds(c: &Connection) -> Vec<LiveRound> {
             continue;
         }
         let state = v.get("state").and_then(Value::as_str).unwrap_or("");
-        if !matches!(state, "merged" | "closed" | "cleaned" | "dismissed" | "done" | "ended") {
+        // A posted review waits on the PR's author, and an unrequested one on
+        // a new request: no round runs. A linked hub never starts their next
+        // round (`review::watch::apply`), so they don't hold the switch, and
+        // `wh review dismiss` couldn't clear them if they did.
+        if !matches!(state, "merged" | "closed" | "cleaned" | "dismissed" | "done" | "ended" | "posted" | "unrequested") {
             out.push(LiveRound { controller: "Review".into(), label: key });
         }
     }
@@ -393,5 +397,32 @@ mod tests {
 
         let live = live_v2_rounds(c);
         assert_eq!(live, vec![LiveRound { controller: "Review".into(), label: "acme/api#201".into() }, LiveRound { controller: "Build".into(), label: "D-202".into() },]);
+    }
+
+    /// A review that's posted (waiting on the author) or unrequested runs no
+    /// round, so it doesn't hold `execution.control`; queued and reviewing do.
+    /// A MacBook Pro with reviews posted weeks ago could never enroll for real.
+    #[test]
+    fn posted_and_unrequested_reviews_dont_hold_the_control_switch() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        for (n, state, phase) in [(301, "posted", Some("awaiting")), (302, "posted", None), (303, "unrequested", None), (304, "queued", None), (305, "reviewing", Some("checking"))]
+        {
+            let mut body = json!({ "state": state });
+            if let Some(p) = phase {
+                body["phase"] = json!(p);
+            }
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', ?2, ?3, ?4, '2026-12-17T12:00:00Z')",
+                rusqlite::params![format!("acme/api#{n}"), n, format!("D-{n}"), body.to_string()],
+            )
+            .unwrap();
+        }
+        let live: Vec<String> = live_v2_rounds(c).into_iter().map(|r| r.label).collect();
+        assert_eq!(live, vec!["acme/api#304".to_string(), "acme/api#305".to_string()]);
+        let next = json!({ "execution": { "control": "https://studio.ts.net" } });
+        let msg = control_change_refusal(&core, &json!({}), &next).expect("queued and reviewing still refuse");
+        assert!(!msg.contains("#301") && !msg.contains("#302") && !msg.contains("#303"), "{msg}");
     }
 }
