@@ -45,6 +45,7 @@ use crate::control::publisher::{GhCredential, Publisher, push};
 use crate::control::sim::{Rng, SimWorld};
 use crate::control::sim_provider::{SIM_CRED_TTL_S, SimProviderBuilder};
 use crate::control::store as cs;
+use crate::control::worker_api;
 use crate::execution::codes::{ErrorCode, Outcome, ReasonCode};
 use crate::execution::effect::{ABSENCE_AFTER_MS, Basis, BasisKind, EffectState, ParentField, ParentRef, Payload, PrRef, effect_marker};
 use crate::execution::feed::Cursor;
@@ -86,17 +87,42 @@ fn active_attempt_allocs(w: &SimWorld, att: AttemptRef) -> i64 {
         .unwrap_or(0)
 }
 
+fn refusal_code(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v["refusal"].as_str().map(str::to_string))
+}
+
+fn error_message_contains_revoked(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v["error"]["message"].as_str().map(|s| s.to_ascii_lowercase().contains("revoked"))).unwrap_or(false)
+}
+
+/// Step `w` up to `max_ms` waiting for `pred`; returns `Ok(true)` if met or
+/// `Ok(false)` on timeout so lost provider runs are caught by `ProviderAudit::runs_lost`
+/// with a named failure message rather than an opaque simulator timeout.
+async fn wait_for_run(w: &mut SimWorld, max_ms: u64, step_ms: u64, mut pred: impl FnMut(&SimWorld) -> bool) -> Result<bool> {
+    let mut elapsed = 0u64;
+    while !pred(w) {
+        if elapsed >= max_ms {
+            return Ok(false);
+        }
+        w.step(step_ms).await?;
+        elapsed += step_ms;
+    }
+    Ok(true)
+}
+
 /// Audit summary produced by [`SimProviderSoak`] at the end of P05.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderAudit {
     pub runs_submitted: usize,
     pub runs_completed: usize,
     pub runs_lost: usize,
+    pub lost_run_ids: Vec<String>,
     pub false_completions: usize,
     pub wake_cycles: usize,
     pub start_allowance_expiries: usize,
     pub recreated_sandboxes: usize,
     pub provider_revokes: usize,
+    pub e13_release_ack_verified: bool,
     pub closed_dockets_tracked: usize,
     pub closed_dockets_released_once: usize,
     pub duplicate_releases: usize,
@@ -135,8 +161,9 @@ pub struct SimProviderSoak {
     start_allowance_expiries: usize,
     recreated_sandboxes: usize,
     provider_revokes: usize,
-    retired_key_cred: Option<String>,
-    revoked_provider_cred: Option<String>,
+    e13_release_ack_verified: bool,
+    retired_key_info: Option<(String, BootId, String)>,
+    revoked_provider_info: Option<(String, BootId)>,
     revoked_run_token: Option<String>,
     outage_suspended: Option<(String, String, RunId, AttemptRef, BootId)>,
 }
@@ -170,13 +197,19 @@ impl SimProviderSoak {
     ) -> Result<(RunId, String)> {
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
         let run = w.submit(docket, spec, &rng.req_id())?;
-        w.run_until(10_000, 250, |world| world.phase(run) == Some(AttemptPhase::Running)).await?;
+        // Track at submission (M5-P r4 finding 5) so any lost run fails through
+        // `ProviderAudit::runs_lost` rather than an opaque simulator timeout.
+        self.runs_expected_ended.push(run);
         let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        if !wait_for_run(w, 10_000, 250, |world| world.phase(run) == Some(AttemptPhase::Running)).await? {
+            return Ok((run, sbx_name));
+        }
         let att = w.current_attempt(run).ok_or_else(|| anyhow!("missing attempt for provider run {run}"))?.attempt_ref();
         w.providers[self.yard_idx].complete_attempt(&sbx_name, att, Outcome::Exited, 0)?;
-        w.run_until(10_000, 250, |world| world.run_row(run).status == RunStatus::Ended).await?;
+        if !wait_for_run(w, 10_000, 250, |world| world.run_row(run).status == RunStatus::Ended).await? {
+            return Ok((run, sbx_name));
+        }
         w.step(500).await?;
-        self.runs_expected_ended.push(run);
         legitimately_ended.insert(run);
 
         if let Some(status) = close_mode {
@@ -188,6 +221,60 @@ impl SimProviderSoak {
         }
         self.closed_dockets.push((self.yard_idx, docket.to_string(), sbx_name.clone()));
         Ok((run, sbx_name))
+    }
+
+    /// Finding 4 (M5-P r4): run a review docket on `yard` to completion, close it
+    /// so `ReleaseSandbox { keep_volume: false }` is pushed to `exec_outbox` and
+    /// `volume_released_at` is stamped BEFORE the E13 backup, without letting
+    /// `yard` exchange yet. Returns `(docket, sandbox_name)`.
+    pub async fn prepare_e13_pending_release(&mut self, w: &mut SimWorld, rng: &mut Rng, legitimately_ended: &mut BTreeSet<RunId>) -> Result<(String, String)> {
+        let docket = w.shared.lock().open(&Who::Hub, "P05 provider E13 pending release", json!({ "protocol": "review" }))?;
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let run = w.submit(&docket, spec, &rng.req_id())?;
+        self.runs_expected_ended.push(run);
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        if wait_for_run(w, 10_000, 250, |world| world.phase(run) == Some(AttemptPhase::Running)).await? {
+            let att = w.current_attempt(run).unwrap().attempt_ref();
+            w.providers[self.yard_idx].complete_attempt(&sbx_name, att, Outcome::Exited, 0)?;
+            if wait_for_run(w, 10_000, 250, |world| world.run_row(run).status == RunStatus::Ended).await? {
+                w.step(500).await?;
+                legitimately_ended.insert(run);
+            }
+        }
+        // Close the review docket WITHOUT calling `yard.exchange()` yet: `exec_outbox`
+        // holds the pending `ReleaseSandbox(false)` and `volume_released_at` is set,
+        // both captured in the upcoming `VACUUM INTO backup-e13.db`.
+        w.shared.lock().append(&docket, "set", &Who::Owner, None, json!({ "status": "done" }))?;
+        let before_cnt = w.providers[self.yard_idx].releases.iter().filter(|(n, keep)| n == &sbx_name && !keep).count();
+        assert_eq!(before_cnt, 0, "E13 pending release must not be delivered to yard before backup");
+        let pending_in_outbox = cs::outbox_pending(w.shared.lock().store.conn(), &cs::provider_principal(w.providers[self.yard_idx].provider_id))?;
+        assert!(
+            pending_in_outbox.iter().any(|c| matches!(&c.body, crate::execution::wire::Command::ReleaseSandbox(r) if r.sandbox == sbx_name && !r.keep_volume)),
+            "E13 backup must contain pending ReleaseSandbox(keep_volume=false) for {sbx_name}"
+        );
+        Ok((docket, sbx_name))
+    }
+
+    /// Deliver the pending `ReleaseSandbox(false)` and send the acknowledging
+    /// exchange to the live control plane BETWEEN `VACUUM INTO` and `Store::restore_from`.
+    pub async fn ack_e13_release_between_backup_and_restore(&mut self, w: &mut SimWorld, sbx_name: &str) -> Result<()> {
+        let _ = w.providers[self.yard_idx].exchange().await?;
+        let _ = w.providers[self.yard_idx].exchange().await?;
+        let cnt = w.providers[self.yard_idx].releases.iter().filter(|(n, keep)| n == sbx_name && !keep).count();
+        assert_eq!(cnt, 1, "yard must receive ReleaseSandbox(false) for {sbx_name} once before E13 restore (got {cnt})");
+        Ok(())
+    }
+
+    /// After `Store::restore_from`, restart, re-registration, and a closed-docket
+    /// sweep, verify the already-acknowledged `ReleaseSandbox(false)` was neither
+    /// re-delivered nor missed.
+    pub async fn verify_e13_release_after_restore(&mut self, w: &mut SimWorld, docket: String, sbx_name: String) -> Result<()> {
+        w.step(1_000).await?;
+        let cnt = w.providers[self.yard_idx].releases.iter().filter(|(n, keep)| n == &sbx_name && !keep).count();
+        assert_eq!(cnt, 1, "E13 restore must neither re-send nor miss ReleaseSandbox(false) for {sbx_name} (got {cnt})");
+        self.closed_dockets.push((self.yard_idx, docket, sbx_name));
+        self.e13_release_ack_verified = true;
+        Ok(())
     }
 
     pub async fn on_hour(&mut self, hour: usize, w: &mut SimWorld, rng: &mut Rng, legitimately_ended: &mut BTreeSet<RunId>) -> Result<()> {
@@ -210,136 +297,155 @@ impl SimProviderSoak {
             let d_wake = w.open_docket("P05 provider idle-suspend wake");
             let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
             let r_wake = w.submit(&d_wake, spec, &rng.req_id())?;
-            w.run_until(10_000, 250, |world| world.phase(r_wake) == Some(AttemptPhase::Running)).await?;
+            self.runs_expected_ended.push(r_wake);
             let sbx_wake = format!("sb-{}", d_wake.to_ascii_lowercase());
-            let boot_before = w.providers[self.yard_idx].sandboxes[&sbx_wake].boot;
-            let a_wake = w.current_attempt(r_wake).unwrap().attempt_ref();
-            let b_wake = cs::binding_of(w.shared.lock().store.conn(), a_wake)?.ok_or_else(|| anyhow!("missing binding for wake run"))?;
-            // Advance past `idle_suspend_ms` (60 s) so SimProvider auto-suspends the sandbox.
-            for _ in 0..8 {
-                w.step(10_000).await?;
-                if w.phase(r_wake) == Some(AttemptPhase::Suspended) {
-                    break;
+            if wait_for_run(w, 10_000, 250, |world| world.phase(r_wake) == Some(AttemptPhase::Running)).await? {
+                let boot_before = w.providers[self.yard_idx].sandboxes[&sbx_wake].boot;
+                let a_wake = w.current_attempt(r_wake).unwrap().attempt_ref();
+                let b_wake = cs::binding_of(w.shared.lock().store.conn(), a_wake)?.ok_or_else(|| anyhow!("missing binding for wake run"))?;
+                // Advance past `idle_suspend_ms` (60 s) so SimProvider auto-suspends the sandbox.
+                for _ in 0..8 {
+                    w.step(10_000).await?;
+                    if w.phase(r_wake) == Some(AttemptPhase::Suspended) {
+                        break;
+                    }
+                }
+                assert_eq!(w.phase(r_wake), Some(AttemptPhase::Suspended), "sandbox must auto-suspend on idle");
+                bindings::deliver(
+                    &w.shared,
+                    b_wake.binding_id,
+                    &bindings::DeliveryRequest {
+                        delivery_id: DeliveryId(random_id()),
+                        generation: b_wake.generation,
+                        kind: DeliveryKind::Message,
+                        text: "p05-wake-ping".into(),
+                        wait_ms: 5_000,
+                    },
+                )
+                .map_err(|e| anyhow!("deliver to wake suspended sandbox failed: {e:?}"))?;
+                if wait_for_run(w, 10_000, 250, |world| {
+                    world.phase(r_wake) == Some(AttemptPhase::Running)
+                        && world.providers[self.yard_idx].sandboxes.get(&sbx_wake).is_some_and(|s| s.delivered_texts.iter().any(|t| t == "p05-wake-ping"))
+                })
+                .await?
+                {
+                    let boot_after = w.providers[self.yard_idx].sandboxes[&sbx_wake].boot;
+                    assert_ne!(boot_after, boot_before, "woken sandbox must register a new boot ID");
+                    w.providers[self.yard_idx].complete_attempt(&sbx_wake, a_wake, Outcome::Exited, 0)?;
+                    if wait_for_run(w, 10_000, 250, |world| world.run_row(r_wake).status == RunStatus::Ended).await? {
+                        w.step(500).await?;
+                        legitimately_ended.insert(r_wake);
+                        self.closed_dockets.push((self.yard_idx, d_wake, sbx_wake));
+                        self.wake_cycles += 1;
+                    }
                 }
             }
-            assert_eq!(w.phase(r_wake), Some(AttemptPhase::Suspended), "sandbox must auto-suspend on idle");
-            bindings::deliver(
-                &w.shared,
-                b_wake.binding_id,
-                &bindings::DeliveryRequest {
-                    delivery_id: DeliveryId(random_id()),
-                    generation: b_wake.generation,
-                    kind: DeliveryKind::Message,
-                    text: "p05-wake-ping".into(),
-                    wait_ms: 5_000,
-                },
-            )
-            .map_err(|e| anyhow!("deliver to wake suspended sandbox failed: {e:?}"))?;
-            w.run_until(10_000, 250, |world| {
-                world.phase(r_wake) == Some(AttemptPhase::Running)
-                    && world.providers[self.yard_idx].sandboxes.get(&sbx_wake).is_some_and(|s| s.delivered_texts.iter().any(|t| t == "p05-wake-ping"))
-            })
-            .await?;
-            let boot_after = w.providers[self.yard_idx].sandboxes[&sbx_wake].boot;
-            assert_ne!(boot_after, boot_before, "woken sandbox must register a new boot ID");
-            w.providers[self.yard_idx].complete_attempt(&sbx_wake, a_wake, Outcome::Exited, 0)?;
-            w.run_until(10_000, 250, |world| world.run_row(r_wake).status == RunStatus::Ended).await?;
-            w.step(500).await?;
-            self.runs_expected_ended.push(r_wake);
-            legitimately_ended.insert(r_wake);
-            self.closed_dockets.push((self.yard_idx, d_wake, sbx_wake));
-            self.wake_cycles += 1;
 
             // (b) Start-allowance expiry (`sandbox_start_after = 600 s`) on `slowyard`, then
             //     clear delay so attempt 2 completes cleanly (zero lost runs, zero leaked allocs).
             let d_slow = w.open_docket("P05 provider start-allowance expiry");
             let slow_spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "slowyard:rex-claude".into(), requires: BTreeSet::new() });
             let r_slow = w.submit(&d_slow, slow_spec, &rng.req_id())?;
-            w.run_until(10_000, 250, |world| world.phase(r_slow) == Some(AttemptPhase::Reserved)).await?;
-            let a1_ref = w.attempts(r_slow)[0].attempt_ref();
-            // Step past 600 s allowance (63 x 10 s = 630 s).
-            for _ in 0..63 {
-                w.step(10_000).await?;
-                if w.attempts(r_slow)[0].phase == AttemptPhase::Ended {
-                    break;
+            self.runs_expected_ended.push(r_slow);
+            if wait_for_run(w, 10_000, 250, |world| world.phase(r_slow) == Some(AttemptPhase::Reserved)).await? {
+                let a1_ref = w.attempts(r_slow)[0].attempt_ref();
+                // Step past 600 s allowance (63 x 10 s = 630 s).
+                for _ in 0..63 {
+                    w.step(10_000).await?;
+                    if w.attempts(r_slow)[0].phase == AttemptPhase::Ended {
+                        break;
+                    }
+                }
+                let a1 = &w.attempts(r_slow)[0];
+                assert_eq!(a1.phase, AttemptPhase::Ended, "unregistered sandbox attempt 1 must expire within sandbox_start_after");
+                assert_eq!(a1.outcome, Some(Outcome::NotStarted), "start-allowance expiry must end NotStarted");
+                assert_eq!(a1.end_reason, Some(ReasonCode::SandboxStartTimeout), "start-allowance expiry must record SandboxStartTimeout");
+                assert_eq!(active_attempt_allocs(w, a1_ref), 0, "expired attempt 1 must leak zero slot/pool allocations");
+                self.expired_attempts.push(a1_ref);
+                self.start_allowance_expiries += 1;
+
+                // Now clear the start delay so attempt 2 registers, runs, and completes cleanly.
+                w.providers[self.slow_idx].set_sandbox_register_delay_ms(0);
+                let sbx_slow = format!("sb-{}", d_slow.to_ascii_lowercase());
+                if wait_for_run(w, 15_000, 250, |world| world.phase(r_slow) == Some(AttemptPhase::Running)).await? {
+                    let a2_ref = w.current_attempt(r_slow).unwrap().attempt_ref();
+                    assert!(a2_ref.n >= 2, "recovered run must advance to attempt >= 2 after start-allowance expiry");
+                    w.providers[self.slow_idx].complete_attempt(&sbx_slow, a2_ref, Outcome::Exited, 0)?;
+                    if wait_for_run(w, 10_000, 250, |world| world.run_row(r_slow).status == RunStatus::Ended).await? {
+                        w.step(500).await?;
+                        legitimately_ended.insert(r_slow);
+                        self.closed_dockets.push((self.slow_idx, d_slow, sbx_slow));
+                    }
                 }
             }
-            let a1 = &w.attempts(r_slow)[0];
-            assert_eq!(a1.phase, AttemptPhase::Ended, "unregistered sandbox attempt 1 must expire within sandbox_start_after");
-            assert_eq!(a1.outcome, Some(Outcome::NotStarted), "start-allowance expiry must end NotStarted");
-            assert_eq!(a1.end_reason, Some(ReasonCode::SandboxStartTimeout), "start-allowance expiry must record SandboxStartTimeout");
-            assert_eq!(active_attempt_allocs(w, a1_ref), 0, "expired attempt 1 must leak zero slot/pool allocations");
-            self.expired_attempts.push(a1_ref);
-            self.start_allowance_expiries += 1;
-
-            // Now clear the start delay so attempt 2 registers, runs, and completes cleanly.
-            w.providers[self.slow_idx].set_sandbox_register_delay_ms(0);
-            let sbx_slow = format!("sb-{}", d_slow.to_ascii_lowercase());
-            w.run_until(15_000, 250, |world| world.phase(r_slow) == Some(AttemptPhase::Running)).await?;
-            let a2_ref = w.current_attempt(r_slow).unwrap().attempt_ref();
-            assert!(a2_ref.n >= 2, "recovered run must advance to attempt >= 2 after start-allowance expiry");
-            w.providers[self.slow_idx].complete_attempt(&sbx_slow, a2_ref, Outcome::Exited, 0)?;
-            w.run_until(10_000, 250, |world| world.run_row(r_slow).status == RunStatus::Ended).await?;
-            w.step(500).await?;
-            self.runs_expected_ended.push(r_slow);
-            legitimately_ended.insert(r_slow);
-            self.closed_dockets.push((self.slow_idx, d_slow, sbx_slow));
         }
 
-        // 3. Recreated sandbox (new receipt key, enrollment 1 -> 2, V26 retired-key 401).
+        // 3. Recreated sandbox (new receipt key, enrollment 1 -> 2, V26 retired-key final 401 not_enrolled).
         if hour == self.recreate_hour {
             let d_rec = w.shared.lock().open(&Who::Hub, "P05 provider recreated sandbox", json!({ "protocol": "review" }))?;
             let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
             let r1 = w.submit(&d_rec, spec.clone(), &rng.req_id())?;
-            w.run_until(10_000, 250, |world| world.phase(r1) == Some(AttemptPhase::Running)).await?;
-            let sbx_name = format!("sb-{}", d_rec.to_ascii_lowercase());
-            let (boot1, rk1, wid) = {
-                let s = &w.providers[self.yard_idx].sandboxes[&sbx_name];
-                (s.boot, s.receipt_key(), s.worker_id)
-            };
-            let a1 = w.current_attempt(r1).unwrap().attempt_ref();
-            w.providers[self.yard_idx].complete_attempt(&sbx_name, a1, Outcome::Exited, 0)?;
-            w.run_until(10_000, 250, |world| world.run_row(r1).status == RunStatus::Ended).await?;
             self.runs_expected_ended.push(r1);
-            legitimately_ended.insert(r1);
+            let sbx_name = format!("sb-{}", d_rec.to_ascii_lowercase());
+            if wait_for_run(w, 10_000, 250, |world| world.phase(r1) == Some(AttemptPhase::Running)).await? {
+                let (boot1, rk1, wid) = {
+                    let s = &w.providers[self.yard_idx].sandboxes[&sbx_name];
+                    (s.boot, s.receipt_key(), s.worker_id)
+                };
+                let a1 = w.current_attempt(r1).unwrap().attempt_ref();
+                w.providers[self.yard_idx].complete_attempt(&sbx_name, a1, Outcome::Exited, 0)?;
+                if wait_for_run(w, 10_000, 250, |world| world.run_row(r1).status == RunStatus::Ended).await? {
+                    legitimately_ended.insert(r1);
+                }
 
-            // External volume deletion -> SandboxGone revokes sandbox worker at enrollment 1.
-            w.providers[self.yard_idx].delete_volume(&sbx_name, true)?;
-            w.step(1_000).await?;
-            let row_gone = cs::worker(w.shared.lock().store.conn(), wid)?.ok_or_else(|| anyhow!("missing sandbox worker row after SandboxGone"))?;
-            assert_eq!(row_gone.state, "revoked", "SandboxGone must revoke sandbox worker row");
-            assert_eq!(row_gone.enrollment, 1);
+                // External volume deletion -> SandboxGone revokes sandbox worker at enrollment 1.
+                w.providers[self.yard_idx].delete_volume(&sbx_name, true)?;
+                w.step(1_000).await?;
+                let row_gone = cs::worker(w.shared.lock().store.conn(), wid)?.ok_or_else(|| anyhow!("missing sandbox worker row after SandboxGone"))?;
+                assert_eq!(row_gone.state, "revoked", "SandboxGone must revoke sandbox worker row");
+                assert_eq!(row_gone.enrollment, 1);
 
-            // Second run on the same docket recreates the sandbox with a fresh receipt key
-            // and learns raised enrollment 2 from Welcome.
-            let r2 = w.submit(&d_rec, spec, &rng.req_id())?;
-            w.run_until(5_000, 100, |world| matches!(world.phase(r2), Some(AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running))).await?;
-            if let Some(sbx) = w.providers[self.yard_idx].sandboxes.get_mut(&sbx_name) {
-                sbx.enrollment = 0;
-                sbx.header = None;
+                // Second run on the same docket recreates the sandbox with a fresh receipt key
+                // and learns raised enrollment 2 from Welcome.
+                let r2 = w.submit(&d_rec, spec, &rng.req_id())?;
+                self.runs_expected_ended.push(r2);
+                if wait_for_run(w, 5_000, 100, |world| matches!(world.phase(r2), Some(AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running))).await? {
+                    if let Some(sbx) = w.providers[self.yard_idx].sandboxes.get_mut(&sbx_name) {
+                        sbx.enrollment = 0;
+                        sbx.header = None;
+                    }
+                    if wait_for_run(w, 10_000, 250, |world| world.phase(r2) == Some(AttemptPhase::Running)).await? {
+                        let rk2 = w.providers[self.yard_idx].sandboxes[&sbx_name].receipt_key();
+                        assert_ne!(rk2, rk1, "recreated sandbox must generate a new receipt key");
+                        assert_eq!(w.providers[self.yard_idx].sandboxes[&sbx_name].enrollment, 2, "recreated sandbox must learn enrollment 2 from Welcome");
+                        let a2 = w.current_attempt(r2).unwrap().attempt_ref();
+                        w.providers[self.yard_idx].complete_attempt(&sbx_name, a2, Outcome::Exited, 0)?;
+                        if wait_for_run(w, 10_000, 250, |world| world.run_row(r2).status == RunStatus::Ended).await? {
+                            legitimately_ended.insert(r2);
+                        }
+
+                        // V26: credential bound to the retired incarnation's receipt key MUST get final 401 `not_enrolled`.
+                        let retired_cred = w.providers[self.yard_idx].mint_credential_with_key(&sbx_name, boot1, &rk1, SIM_CRED_TTL_S);
+                        let (st_old, body_old) =
+                            provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {retired_cred}"))], b"{}".to_vec())
+                                .await?;
+                        assert_eq!(st_old, axum::http::StatusCode::UNAUTHORIZED, "V26 retired sandbox receipt key must be refused 401");
+                        assert_eq!(
+                            refusal_code(&body_old).as_deref(),
+                            Some(worker_api::NOT_ENROLLED),
+                            "V26 retired sandbox receipt key must carry final refusal=not_enrolled, got {}",
+                            String::from_utf8_lossy(&body_old)
+                        );
+                        self.retired_key_info = Some((sbx_name.clone(), boot1, rk1));
+
+                        // Close review docket -> releases recreated sandbox volume once.
+                        w.shared.lock().append(&d_rec, "set", &Who::Owner, None, json!({ "status": "done" }))?;
+                        w.step(500).await?;
+                        self.closed_dockets.push((self.yard_idx, d_rec, sbx_name));
+                        self.recreated_sandboxes += 1;
+                    }
+                }
             }
-            w.run_until(10_000, 250, |world| world.phase(r2) == Some(AttemptPhase::Running)).await?;
-            let rk2 = w.providers[self.yard_idx].sandboxes[&sbx_name].receipt_key();
-            assert_ne!(rk2, rk1, "recreated sandbox must generate a new receipt key");
-            assert_eq!(w.providers[self.yard_idx].sandboxes[&sbx_name].enrollment, 2, "recreated sandbox must learn enrollment 2 from Welcome");
-            let a2 = w.current_attempt(r2).unwrap().attempt_ref();
-            w.providers[self.yard_idx].complete_attempt(&sbx_name, a2, Outcome::Exited, 0)?;
-            w.run_until(10_000, 250, |world| world.run_row(r2).status == RunStatus::Ended).await?;
-            self.runs_expected_ended.push(r2);
-            legitimately_ended.insert(r2);
-
-            // V26: credential bound to the retired incarnation's receipt key MUST be refused 401.
-            let retired_cred = w.providers[self.yard_idx].mint_credential_with_key(&sbx_name, boot1, &rk1, SIM_CRED_TTL_S);
-            let (st_old, _) =
-                provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {retired_cred}"))], b"{}".to_vec()).await?;
-            assert_eq!(st_old, axum::http::StatusCode::UNAUTHORIZED, "V26 retired sandbox receipt key must be refused 401");
-            self.retired_key_cred = Some(retired_cred);
-
-            // Close review docket -> releases recreated sandbox volume once.
-            w.shared.lock().append(&d_rec, "set", &Who::Owner, None, json!({ "status": "done" }))?;
-            w.step(500).await?;
-            self.closed_dockets.push((self.yard_idx, d_rec, sbx_name));
-            self.recreated_sandboxes += 1;
         }
 
         // 4. One provider revoke (V25) on `tempyard` with two live sandboxes and a claimed run token.
@@ -388,11 +494,18 @@ impl SimProviderSoak {
             )
             .map_err(|e| anyhow!("provider revoke failed: {e:?}"))?;
 
-            // V25 immediate checks: run token and whsbx1 refused 401 at once; live attempts move via A22 to Unknown.
-            let (st_brief_after, _) = provider_http_raw(w.shared.clone(), "GET", "/agent/v1/brief", agent_hdrs, Vec::new()).await?;
+            // V25 immediate checks: run token and whsbx1 refused 401 with revoked reason at once; live attempts move via A22 to Unknown.
+            let (st_brief_after, body_brief_after) = provider_http_raw(w.shared.clone(), "GET", "/agent/v1/brief", agent_hdrs, Vec::new()).await?;
             assert_eq!(st_brief_after, axum::http::StatusCode::UNAUTHORIZED, "V25 revoked provider must refuse run token immediately");
-            let (st_ex_after, _) = provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", auth_v1, b"{}".to_vec()).await?;
+            assert!(error_message_contains_revoked(&body_brief_after), "V25 revoked run token refusal must report revoked, got {}", String::from_utf8_lossy(&body_brief_after));
+            let (st_ex_after, body_ex_after) = provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", auth_v1, b"{}".to_vec()).await?;
             assert_eq!(st_ex_after, axum::http::StatusCode::UNAUTHORIZED, "V25 revoked provider must refuse whsbx1 exchange immediately");
+            assert_eq!(
+                refusal_code(&body_ex_after).as_deref(),
+                Some(worker_api::REVOKED),
+                "V25 revoked provider whsbx1 refusal must carry final refusal=revoked, got {}",
+                String::from_utf8_lossy(&body_ex_after)
+            );
             for r in [r_v1, r_v2] {
                 let a = w.current_attempt(r).unwrap();
                 assert_eq!(a.phase, AttemptPhase::Unknown, "V25 revoke must move live sandbox attempt through A22 to Unknown");
@@ -408,7 +521,7 @@ impl SimProviderSoak {
             assert!(w.providers[self.temp_idx].sandboxes[&s1].gone && w.providers[self.temp_idx].sandboxes[&s2].gone);
 
             self.revoked_runs.extend([r_v1, r_v2]);
-            self.revoked_provider_cred = Some(cred_v1);
+            self.revoked_provider_info = Some((s1, boot_v1));
             self.revoked_run_token = Some(secret);
             self.provider_revokes += 1;
         }
@@ -421,6 +534,7 @@ impl SimProviderSoak {
         let d_out = w.open_docket("P05 provider outage suspended");
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
         let r_out = w.submit(&d_out, spec, &rng.req_id())?;
+        self.runs_expected_ended.push(r_out);
         w.run_until(10_000, 250, |world| world.phase(r_out) == Some(AttemptPhase::Running)).await?;
         let sbx_out = format!("sb-{}", d_out.to_ascii_lowercase());
         let att_out = w.current_attempt(r_out).unwrap().attempt_ref();
@@ -472,20 +586,22 @@ impl SimProviderSoak {
                 },
             )
             .map_err(|e| anyhow!("deliver to wake post-outage sandbox failed: {e:?}"))?;
-            w.run_until(10_000, 250, |world| {
+            if wait_for_run(w, 10_000, 250, |world| {
                 world.phase(r_out) == Some(AttemptPhase::Running)
                     && world.providers[self.yard_idx].sandboxes.get(&sbx_out).is_some_and(|s| s.delivered_texts.iter().any(|t| t == "p05-post-outage-wake"))
             })
-            .await?;
-            let boot_after = w.providers[self.yard_idx].sandboxes[&sbx_out].boot;
-            assert_ne!(boot_after, boot_before, "post-outage woken sandbox must boot a fresh boot ID");
-            w.providers[self.yard_idx].complete_attempt(&sbx_out, att_out, Outcome::Exited, 0)?;
-            w.run_until(10_000, 250, |world| world.run_row(r_out).status == RunStatus::Ended).await?;
-            w.step(500).await?;
-            self.runs_expected_ended.push(r_out);
-            legitimately_ended.insert(r_out);
-            self.closed_dockets.push((self.yard_idx, d_out, sbx_out));
-            self.wake_cycles += 1;
+            .await?
+            {
+                let boot_after = w.providers[self.yard_idx].sandboxes[&sbx_out].boot;
+                assert_ne!(boot_after, boot_before, "post-outage woken sandbox must boot a fresh boot ID");
+                w.providers[self.yard_idx].complete_attempt(&sbx_out, att_out, Outcome::Exited, 0)?;
+                if wait_for_run(w, 10_000, 250, |world| world.run_row(r_out).status == RunStatus::Ended).await? {
+                    w.step(500).await?;
+                    legitimately_ended.insert(r_out);
+                    self.closed_dockets.push((self.yard_idx, d_out, sbx_out));
+                    self.wake_cycles += 1;
+                }
+            }
         }
         // Run one extra sweep pass so any closed-docket sandbox release settles cleanly.
         w.step(1_000).await?;
@@ -500,6 +616,7 @@ impl SimProviderSoak {
             start_allowance_expiries: self.start_allowance_expiries,
             recreated_sandboxes: self.recreated_sandboxes,
             provider_revokes: self.provider_revokes,
+            e13_release_ack_verified: self.e13_release_ack_verified,
             closed_dockets_tracked: self.closed_dockets.len(),
             ..Default::default()
         };
@@ -514,6 +631,7 @@ impl SimProviderSoak {
                 a.runs_completed += 1;
             } else {
                 a.runs_lost += 1;
+                a.lost_run_ids.push(r.hex());
                 if status == RunStatus::Ended {
                     a.false_completions += 1;
                 }
@@ -567,21 +685,25 @@ impl SimProviderSoak {
                 }
             }
         }
-        if let Some(cred) = &self.revoked_provider_cred {
-            let (st, _) = provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], b"{}".to_vec()).await?;
-            if st != axum::http::StatusCode::UNAUTHORIZED {
+        if let Some((sbx, boot)) = &self.revoked_provider_info {
+            let fresh_cred = w.providers[self.temp_idx].mint_credential(sbx, *boot, SIM_CRED_TTL_S);
+            let (st, body) =
+                provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {fresh_cred}"))], b"{}".to_vec()).await?;
+            if st != axum::http::StatusCode::UNAUTHORIZED || refusal_code(&body).as_deref() != Some(worker_api::REVOKED) {
                 a.stale_state_errors += 1;
             }
         }
         if let Some(tok) = &self.revoked_run_token {
-            let (st, _) = provider_http_raw(w.shared.clone(), "GET", "/agent/v1/brief", vec![("authorization".into(), format!("Bearer {tok}"))], Vec::new()).await?;
-            if st != axum::http::StatusCode::UNAUTHORIZED {
+            let (st, body) = provider_http_raw(w.shared.clone(), "GET", "/agent/v1/brief", vec![("authorization".into(), format!("Bearer {tok}"))], Vec::new()).await?;
+            if st != axum::http::StatusCode::UNAUTHORIZED || !error_message_contains_revoked(&body) {
                 a.stale_state_errors += 1;
             }
         }
-        if let Some(cred) = &self.retired_key_cred {
-            let (st, _) = provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], b"{}".to_vec()).await?;
-            if st != axum::http::StatusCode::UNAUTHORIZED {
+        if let Some((sbx, boot, rk)) = &self.retired_key_info {
+            let fresh_cred = w.providers[self.yard_idx].mint_credential_with_key(sbx, *boot, rk, SIM_CRED_TTL_S);
+            let (st, body) =
+                provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {fresh_cred}"))], b"{}".to_vec()).await?;
+            if st != axum::http::StatusCode::UNAUTHORIZED || refusal_code(&body).as_deref() != Some(worker_api::NOT_ENROLLED) {
                 a.stale_state_errors += 1;
             }
         }
@@ -1737,16 +1859,24 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                 (e2, e3)
             };
 
+            // Prepare a closed review docket whose `ReleaseSandbox(false)` is pending in
+            // `exec_outbox` before the E13 backup, then deliver + ack it between backup and restore
+            // (M5-P r4 finding 4).
+            let (d_e13_sbx, sbx_e13) = provider_soak.prepare_e13_pending_release(&mut w, &mut rng, &mut legitimately_ended_runs).await?;
+
             // Sync feed cursor BEFORE restore so we verify real epoch rotation (410).
             let _ = feed.catch_up(&w.shared)?;
             let pre_resnapshots = feed.resnapshots_410;
 
-            // Take a consistent SQLite backup (`VACUUM INTO`) BEFORE e1 sends!
+            // Take a consistent SQLite backup (`VACUUM INTO`) BEFORE e1 sends and BEFORE yard acks ReleaseSandbox!
             let backup_db = w.dir.0.join("backup-e13.db");
             {
                 let core = w.shared.lock();
                 core.store.conn().execute("VACUUM INTO ?1", [backup_db.to_string_lossy()])?;
             }
+
+            // Deliver and acknowledge the pending ReleaseSandbox between backup and restore.
+            provider_soak.ack_e13_release_between_backup_and_restore(&mut w, &sbx_e13).await?;
 
             // Now let e1 send to fake-gh (oldest eligible on acme/api; e2 waits because one-in-flight per repo).
             penv.set_fault("list-lag-s", Some("90"))?;
@@ -1769,6 +1899,8 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                     let _ = p.register().await?;
                 }
             }
+            // Verify the pre-restore acknowledged ReleaseSandbox was neither re-sent nor missed.
+            provider_soak.verify_e13_release_after_restore(&mut w, d_e13_sbx, sbx_e13).await?;
             // Boot fresh Publisher: E13 boot sweep moves Authorized -> Unknown (restored), leaves Proposed alone!
             pub_inst = Publisher::boot_with(w.shared.clone(), penv.cred.clone(), Some(penv.state_dir.clone()), Some(kill_switch.clone()), None).await?;
             {
@@ -2191,7 +2323,8 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
 
     // Every P05 measure (including M5-A provider soak invariants) is a hard assertion.
     assert_eq!(report.lost_committed_events, 0, "P05 lost {} committed events", report.lost_committed_events);
-    assert_eq!(report.provider.runs_lost, 0, "P05 lost {} provider runs", report.provider.runs_lost);
+    assert_eq!(report.provider.runs_lost, 0, "P05 lost {} provider runs: {:?}", report.provider.runs_lost, report.provider.lost_run_ids);
+    assert!(report.provider.e13_release_ack_verified, "P05 must verify ReleaseSandbox ack across E13 backup/restore");
     assert_eq!(report.false_completions, 0, "P05 detected {} false completions", report.false_completions);
     assert_eq!(report.duplicate_effects, 0, "P05 detected {} duplicate fake-gh writes", report.duplicate_effects);
     assert_eq!(report.provider.duplicate_releases, 0, "P05 detected {} duplicate sandbox releases", report.provider.duplicate_releases);

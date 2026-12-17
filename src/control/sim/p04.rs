@@ -705,13 +705,15 @@ fn collect_run_change_seqs(conn: &Connection, after_seq: u64) -> Result<(u64, BT
 /// smoke, freshly built `wh serve` subprocess for full) and assert every §30.3
 /// measure.
 pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
-    let run_t0 = Instant::now();
     let mut rng = Rng::new(cfg.seed);
     let clock = Arc::new(FakeClock::at(&crate::time::now_ms()));
 
     // In-process smoke sets process env vars (`WH_REX`, `WH_WORLD`, `WH_SETTINGS`,
     // `WH_STATE`) via `EnvGuard`, so serialize with other env-mutating tests.
+    // Start `run_t0` AFTER acquiring `ENV_LOCK` so time spent waiting on a sibling
+    // test (such as P02) is never charged against P04's own wall-time budget.
     let _env_lock = if cfg.in_process_server { Some(crate::settings::ENV_LOCK.lock().await) } else { None };
+    let run_t0 = Instant::now();
 
     let dir = SimDir(std::env::temp_dir().join(format!("wh-p04-{}-{}", cfg.tag, random_id().short())));
     let home = dir.0.join("home");
