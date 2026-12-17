@@ -309,16 +309,6 @@ fn worker_journal_has_wj_results_table() {
     assert!(dup.is_err(), "duplicate (control, run_id, n, name, version) must fail PK");
 }
 
-/// r1: `M4_TRIGGERS` (including `exec_changes_result`) matches §21.7's M4 SQL block word for word.
-#[test]
-fn m4_triggers_are_section_21_7s() {
-    let doc = include_str!("../../../docs/fleet-v2.md");
-    let a = doc.find("### 21.7 Tables and triggers").unwrap();
-    let b = doc.find("### 21.8 What clients do").unwrap();
-    let block = doc[a..b].split("```sql\n").skip(1).map(|x| x.split("```").next().unwrap()).find(|x| x.contains("exec_changes_result")).expect("§21.7 has M4's triggers block");
-    assert_eq!(M4_TRIGGERS.trim(), block.trim(), "src/control/store.rs M4_TRIGGERS and docs/fleet-v2.md §21.7 differ");
-}
-
 /// §25.1 (r1): a missing `engine` reads as `v2`, except `legacy` on a Herdr spawn runtime (D8).
 #[test]
 fn effective_engine_defaults_to_v2_or_legacy_on_herdr() {

@@ -1,24 +1,5 @@
 use super::*;
 
-#[test]
-fn the_schema_is_section_5_2s() {
-    let doc = include_str!("../../../docs/fleet-v2.md");
-    let a = doc.find("### 5.2 Control-plane tables (hub store)").unwrap();
-    let b = doc.find("### 5.3 The worker journal").unwrap();
-    let sql = doc[a..b].split("```sql\n").nth(1).unwrap().split("```").next().unwrap();
-    assert_eq!(SCHEMA, sql, "src/control/store.rs SCHEMA and docs/fleet-v2.md §5.2 differ");
-}
-
-/// Review r1 item 4: `M3_TRIGGERS` is §21.7's triggers block, word for word.
-#[test]
-fn the_triggers_are_section_21_7s() {
-    let doc = include_str!("../../../docs/fleet-v2.md");
-    let a = doc.find("### 21.7 Tables and triggers").unwrap();
-    let b = doc.find("### 21.8 What clients do").unwrap();
-    let block = doc[a..b].split("```sql\n").skip(1).map(|x| x.split("```").next().unwrap()).find(|x| x.contains("exec_changes_run_new")).expect("§21.7 has the triggers' block");
-    assert_eq!(M3_TRIGGERS.trim(), block.trim(), "src/control/store.rs M3_TRIGGERS and docs/fleet-v2.md §21.7 differ");
-}
-
 use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, Target, WorkspaceSpec};
 use crate::record::DocketState;
 

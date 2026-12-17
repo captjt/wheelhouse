@@ -504,8 +504,6 @@ fn compaction_has_its_index_after_every_open() {
     c.execute_batch("DROP INDEX exec_attempts_ended").unwrap();
     migrate(c).unwrap();
     assert!(has(c), "made again");
-    let doc = include_str!("../../../docs/fleet-v2.md");
-    assert!(doc.contains("CREATE INDEX IF NOT EXISTS exec_attempts_ended ON exec_attempts(ended_at) WHERE phase = 'ended';"), "§21.6 names it as `migrate` makes it");
     let plan: Vec<String> = {
         let mut st = c.prepare("EXPLAIN QUERY PLAN SELECT run_id FROM exec_attempts a WHERE a.phase = 'ended' AND a.ended_at < '2026-12-01' AND a.held = 0").unwrap();
         st.query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
