@@ -5,6 +5,8 @@ description: Start an agent as a run, on a Mac you pick or wherever it fits, fro
 
 import { Aside } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
+import Shots from "../../../components/Shots.astro";
 
 <Experimental of="fleet" />
 
@@ -80,6 +82,14 @@ nothing.
   machine](/concepts/runtimes/#agents-on-other-hosts). The start sheet
   offers no worker for a folder: "A folder runs on this Mac only."
 
+<Shot name="fleet-start-on" alt="Start an agent on S-8, Search ranking for partial SKUs, on the Mac Studio: the workspace a Git repo, acme/storefront at a full commit SHA, and Where listing Auto (the best worker for each run), This Mac (3 of 4 free), mbp (3 of 4 free, chosen) and the pool mac (1 worker, mbp). Requires left empty, priority Interactive, and the line Would start on mbp, pinned, checkout here, 3 of 4 free; Claude Code as the agent, and Start agent" />
+
+On a phone, **Where** opens a sheet of its own:
+
+<Shots>
+  <Shot name="phone-fleet-start-on" alt="Start an agent on a phone, for a Git repo, acme/storefront: Where says mbp, 3 of 4 free, and its sheet, Where to run, lists Auto, This Mac, mbp (chosen) and the pool mac" />
+</Shots>
+
 <Aside type="note" title="Limits today">
   The start sheet offers workers only for a Git repo workspace. To run in a
   folder on another Mac, use `wh run start --on mbp -C DIR` from a shell.
@@ -114,11 +124,15 @@ S-12/r1  running  (run 7c1e5a0b, revision 6)
   can: cancel
 ```
 
+<Shot name="fleet-run" alt="S-6, Retry failed webhook deliveries, on the Mac Studio: under its title, In progress and Waiting on mbp. Its Runs panel, 1 live and 1 in all, lists S-6/r1 running on mbp, attempt r1.1 running. Its Activity says the run was requested and Claude Code started, then your prompt and a note; the inspector says Waiting on mbp" />
+
 A run is `queued`, then `starting`, then `running`, and `ended` with an
 outcome: `exited` or `completed`, `failed`, `canceled`, `lost`, `not
 started` or `superseded`. While Wheelhouse can't tell whether its agent
 still runs, it's `uncertain`. In the apps, the run's detail shows the
 same, with **Why** for the list of workers it could go to.
+
+<Shot name="fleet-run-detail" alt="The run S-6/r1, running, open over its docket: agent on S-6, repo acme/api, interactive; placed on mbp, pinned, checkout here; its agent on mbp asks to run Bash: pnpm test --filter webhooks, with Approve and Deny; attempt S-6/r1.1 running on mbp, with its pane; and Cancel run" />
 
 ### Why a run waits
 
@@ -147,6 +161,12 @@ Attention, on any Mac or your phone, marked with the worker it's on.
 - **An image**: attach it to a note or a message on the run's docket, with
   the composer's paperclip. The agent gets it with `wh images`, on
   whichever Mac it runs.
+
+<Shot name="fleet-run-inbox" alt="The Inbox on the Mac Studio, under On other Macs: Retry failed webhook deliveries, S-6/r1 on mbp asks to run Bash: pnpm test --filter webhooks, with Approve and Deny. Beside it the docket's Chat: the prompt, a note, and S-6/r1 on mbp is waiting on a permission prompt, with Approve and Deny again, and a box to message the agent on mbp" />
+
+<Shots>
+  <Shot name="phone-fleet-run-inbox" alt="The Inbox on a phone, through the Mac Studio: S-6/r1 on mbp asks to run Bash: pnpm test --filter webhooks, with Approve and Deny" />
+</Shots>
 
 Some things are answered only in the agent's pane, on the Mac it runs on:
 

@@ -5,6 +5,7 @@ description: Close the laptop's lid mid-run and its run goes unreachable, keeps 
 
 import { Aside } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
 
 <Experimental of="fleet" />
 
@@ -25,6 +26,8 @@ A worker reports to the Studio every 10 seconds or so. One the Studio
 hasn't heard from for 30 seconds is **unreachable**: its lid is closed, or
 it's off the network. Its runs keep their place, and show as unreachable
 until it's back.
+
+<Shot name="fleet-run-asleep" alt="S-6, Retry failed webhook deliveries, on the Mac Studio with the MacBook Pro asleep: under its title, Not heard from mbp since the time it was last heard; its Runs panel lists S-6/r1 still running on mbp, attempt r1.1 running, seen unreachable, and the inspector says the same" />
 
 When the laptop wakes, its worker connects again and tells the Studio what
 it holds. Each run it still has goes on as it was: one attempt, the same
@@ -48,6 +51,8 @@ cancel one, or let it wait.
   stays in the Inbox with when the laptop was last heard, and nothing to
   press: "S-7/r1 on mbp (last heard 4m ago) asks: …". Answer it once
   it's back.
+
+  <Shot name="fleet-run-asleep-inbox" alt="The Inbox on the Mac Studio with the MacBook Pro asleep: Retry failed webhook deliveries, S-6/r1 on mbp, with when it was last heard, asks to run Bash: pnpm test, with no Approve or Deny; beside it the docket's Chat and its message box say Not heard from mbp since then" />
 - **Its slots stay taken.** A sleeping run still counts against the laptop's
   slots and any account limit, since it may still be running.
 - **Nothing starts from it.** A closed laptop can't start anything. Awake but

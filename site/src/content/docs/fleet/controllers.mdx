@@ -5,6 +5,7 @@ description: The Studio takes in every PR and issue, places each reviewer, check
 
 import { Aside, Steps } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
 
 <Experimental of="fleet" />
 
@@ -74,7 +75,11 @@ have opened: GitHub didn't answer. Look, then resolve it."), with **Look**,
 
 **Effects**, in the sidebar of both apps, lists every write: **Needs
 attention**, **Pending** and **Settled**, with each one's lookups and what
-you can do now. From a shell:
+you can do now.
+
+<Shot name="fleet-effects" alt="Effects on the Mac Studio, 3 needing attention, with one open: Push branch, proposed, from the Build on S-9 in acme/api. It says Waiting for your approval: ready to push the branch wh/s-9-paginate-the-orders-export to acme/api, and nothing goes to GitHub until you authorize it. Below, its target, its op key, 0 of 3 sends, the payload digest and the run S-9/r2, with Authorize and Deny. Behind it the list: Request reviewers, Open pull request and Push branch, each proposed" />
+
+From a shell:
 
 | Command | Does |
 | --- | --- |
