@@ -5,6 +5,7 @@ description: Invite a Mac from the Studio, enroll its worker with the one-use co
 
 import { Aside, Steps } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
 
 <Experimental of="fleet" />
 
@@ -51,6 +52,8 @@ Macs awake.
    choose what it may run, then **Make the invite**. The code shows once,
    with **Copy** and the command to run on the laptop.
 
+   <Shot name="fleet-invite" alt="Settings, Workers, on the Mac Studio, with Invite a Mac open: its name, as runs will say it, mini; the projects it may run, acme/*; of the roles reviewer, checker, builder and helper, only agent ticked; the host pool mac ticked; no labels; the slot limit left at its default of 4; and the code working for 15 minutes. Cancel and Make the invite at its foot, and below it the workers mbp and studio, both active, each with 1 live run" />
+
 2. **Enroll**, on the MacBook Pro, with the address the invite named:
 
    ```sh
@@ -89,6 +92,12 @@ Enrolling sets `execution.control` on the laptop to the Studio's address.
 
   Settings → **Workers** shows the same, with each worker's link and live
   runs.
+
+  <Shot name="fleet-workers" alt="Settings, Workers, on the Mac Studio: mbp active, in the pool mac, a Mac, seen current, 3 of 4 slots free, with 1 live run. Open, it lists its kind (a host its owner trusts), its slots, its pool, no labels, its grant (agent, acme/*), what it runs on (macOS on Apple silicon, Rex, Claude Code, Codex, Antigravity and Pi), its repos acme/api and acme/storefront, its link and when it was last heard, then its live attempt, S-6 r1.1 running, with Edit grant, Rotate key, Drain and Revoke. Below it studio, this Mac's own, active with 1 live run, then Pools with mac" />
+
+In Wheelhouse.app, it's the **Workers** tab of Settings:
+
+<Shot name="mac-fleet-workers" alt="Wheelhouse.app's Settings window, on its Workers tab: 2 workers and Invite a Mac. studio, this Mac's own, active; mbp, active, in the pool mac, open to show the same as the web app, its kind, slots, pool, projects acme/*, role agent, link, runtimes, what it runs on and when it was last heard, its attempt S-6/r1.1 running, and Edit grant, Rotate key, Drain and Revoke" />
 
 - On the laptop, `wh worker status`:
 
@@ -172,6 +181,8 @@ A pool can narrow what its runs may be for (`--projects`, `--roles`) beyond
 what each member's grant allows. `wh pools rm mac` removes it, and is
 refused while a worker, an unused invite or a live run names it. Settings →
 **Pools** does the same.
+
+<Shot name="fleet-pools" alt="Settings, Pools, on the Mac Studio: the host pool mac, The Macs, with 1 member, for projects acme/* and any role, its member mbp, and Edit and Remove; Add host pool above it" />
 
 ## Drain, revoke, leave
 
