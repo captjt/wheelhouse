@@ -264,8 +264,17 @@ impl Runs {
         }
     }
 
-    fn watch(&mut self, run: RunId) -> watch::Receiver<u64> {
+    pub(crate) fn watch(&mut self, run: RunId) -> watch::Receiver<u64> {
         self.watches.entry(run).or_insert_with(|| watch::Sender::new(0)).subscribe()
+    }
+
+    pub(crate) fn clear_offer_queued(&mut self, me: AttemptRef) {
+        self.offer_queued.remove(&me);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_offer_queued(&self, me: AttemptRef) -> bool {
+        self.offer_queued.contains_key(&me)
     }
 
     /// Wake the loop: something may be placed, or driven.
@@ -2559,6 +2568,8 @@ struct After {
     interrupt: Vec<(String, String)>,
     /// Panes the tracker let go of in the commit.
     forget: Vec<String>,
+    /// Attempts ended in this commit whose in-memory offer tracking must be cleared (P5).
+    ended_attempts: Vec<AttemptRef>,
     outbox: bool,
 }
 
@@ -2679,6 +2690,16 @@ fn cancel_tx(
         return Err(Refused(api).into());
     }
     if r.status == RunStatus::Ended {
+        // P4 (V11): a provider-queued offer ended immediately in cancel_tx (collapsed
+        // A20 + A3w) answers a repeated cancel with 200 and the run, matching a host
+        // run canceled while Offered.
+        if r.desired == Desired::Cancel
+            && r.outcome == Some(Outcome::Canceled)
+            && let Some(n) = r.current_n
+            && cs::attempt(c, AttemptRef { run: r.run_id, n })?.is_some_and(|a| a.provider_id.is_some() && a.worker_id.is_none())
+        {
+            return Ok(());
+        }
         let mut api =
             api_error(ErrorCode::AlreadyEnded, format!("{} ended already ({}).", r.alias(), r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| "ended".into())));
         api.run = Some(r.run_id);
@@ -2816,6 +2837,7 @@ fn cancel_tx(
         }
         let end = admit::End { retryable: false, ..admit::End::new(Outcome::Canceled, reason_code) };
         admit::apply(tx, s, &want, &a, a3w, Effects { end: Some(end), at: Some(at.clone()), ..Default::default() })?;
+        after.ended_attempts.push(a.attempt_ref());
         return Ok(());
     }
     // A20: Stopping. The cancel commits first (§4.4).
@@ -2861,6 +2883,10 @@ fn cancel_tx(
 /// panes it let go of, the link and the loop wake, and the runtime calls
 /// (close, interrupt) run off the lock.
 fn finish_cancel(core: &mut Core, run: RunId, after: After) {
+    for me in &after.ended_attempts {
+        core.runs.offer_queued.remove(me);
+        core.workers.clear_offer_tracking(*me);
+    }
     for b in &after.forget {
         core.agents.by_block.remove(b);
     }

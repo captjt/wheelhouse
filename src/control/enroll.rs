@@ -1073,7 +1073,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             .optional()?;
         if let Some((sub, d, response)) = had {
             if sub == subject && d == digest {
-                return Ok((worker, response, false));
+                return Ok((worker, Vec::new(), response, false));
             }
             return Err(refused(ErrorCode::RequestConflict, "This command ID was used for another command: make a new one."));
         }
@@ -1095,6 +1095,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
         let at = crate::time::now_ms();
         let reason = cmd.reason.clone().unwrap_or_default();
         let principal = cs::worker_principal(worker);
+        let mut ended_attempts = Vec::new();
         match (cmd.action, state.as_str()) {
             (_, "revoked") => return Err(refused(ErrorCode::InvalidState, format!("{} is revoked.", row.label))),
             (WorkerAction::Drain, "draining") | (WorkerAction::Undrain, "active") => {}
@@ -1136,7 +1137,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 // Its rotation invite dies with it (review r1 N7).
                 c.execute("UPDATE exec_invites SET used_at = ?2, used_by = 'revoked' WHERE rotates = ?1 AND used_at IS NULL", params![worker.hex(), at])?;
-                revoked(tx, s, worker)?;
+                ended_attempts.extend(revoked(tx, s, worker)?);
                 // M3r1-S7: revoking fences its runtime instance, which is
                 // isolation proof: every held attempt on it lets go of its
                 // allocations and its workspace lock, in this transaction.
@@ -1159,12 +1160,17 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
             params![cmd.command_id.hex(), subject, digest, view, at],
         )?;
-        Ok((worker, view, true))
+        Ok((worker, ended_attempts, view, true))
     });
     match res {
-        Ok(((worker, view, fresh), _)) => {
+        Ok(((worker, ended_attempts, view, fresh), _)) => {
             if fresh {
                 let links = core.workers.clone();
+                for me in &ended_attempts {
+                    core.runs.clear_offer_queued(*me);
+                    links.clear_offer_tracking(*me);
+                    core.runs.changed(me.run);
+                }
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
                 // The host follower looks again: a revoked worker's Rex is a
@@ -1196,12 +1202,13 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
 /// or preparing ends `not_started` (A3, `worker_revoked`, queued again);
 /// a live one goes Unknown (A22, `worker_revoked`) until stop proof, an
 /// owner, or the worker enrolled again and reconciled shows where it is.
-pub(crate) fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, worker: WorkerId) -> Result<()> {
+pub(crate) fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, worker: WorkerId) -> Result<Vec<AttemptRef>> {
     let live: Vec<(String, u32)> = {
         let c = tx.conn();
         let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase NOT IN ('ended', 'unknown', 'quarantined') ORDER BY created_at")?;
         st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let mut moved = Vec::new();
     for (run, n) in live {
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         let (Some(r), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
@@ -1214,11 +1221,12 @@ pub(crate) fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<
         match tr::step(&a.attempt(), &event, Actor::Observer) {
             Ok(step) => {
                 admit::apply(tx, s, &r, &a, step, fx)?;
+                moved.push(me);
             }
             Err(e) => say!("workers: {me} stays {:?} as its worker is revoked: {:?}", a.phase, e.reason),
         }
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// A worker quarantined because it shared a Rex with `revoked` (I06) is

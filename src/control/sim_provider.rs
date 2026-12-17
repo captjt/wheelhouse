@@ -2025,8 +2025,7 @@ mod tests {
             assert_eq!(a1.outcome, Some(Outcome::NotStarted));
             assert_eq!(attempt_allocs(&world, a1.attempt_ref()), 0, "allocations released after refused A2");
             let pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(provider)).unwrap();
-            let rel_sent =
-                world.providers[pidx].released_offers.iter().any(|o| *o == q.offer) || pending.iter().any(|c| matches!(&c.body, Command::ReleaseOffer(ro) if ro.offer == q.offer));
+            let rel_sent = world.providers[pidx].released_offers.contains(&q.offer) || pending.iter().any(|c| matches!(&c.body, Command::ReleaseOffer(ro) if ro.offer == q.offer));
             assert!(rel_sent, "provider must receive ReleaseOffer when A2 onto {state} row is refused");
             assert_eq!(world.run_row(run).status, RunStatus::Queued, "run requeues after refused A2");
 
@@ -2323,5 +2322,130 @@ mod tests {
         // Verify the CLI revoke text for a sandbox worker mentions using a new sandbox name.
         let msg = crate::runs_cli::worker_command_done_text("revoke", &serde_json::json!({ "kind": "sandbox", "label": format!("yard:{name}") }));
         assert!(msg.to_ascii_lowercase().contains("new sandbox name"), "CLI revoke message for sandbox must tell provider to use a new sandbox name, got: {msg}");
+    }
+
+    /// R3 P3: an ordinary docket's sandbox volume is kept (`keep_volume: true`) when
+    /// its run ends, then released (`keep_volume: false`) when the docket is closed
+    /// or dropped.
+    #[tokio::test]
+    async fn r3_p3_kept_volume_released_when_docket_closes_or_drops() {
+        let mut world = SimWorld::new("m5-r3-p3", 315);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+
+        for (i, target_status) in ["done", "dropped"].iter().enumerate() {
+            let docket = world.open_docket(&format!("R3 P3 ordinary {target_status} {i}"));
+            let req = world.rng.req_id();
+            let run = world.submit(&docket, spec.clone(), &req).unwrap();
+            world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+            let name = format!("sb-{}", docket.to_ascii_lowercase());
+            let a = world.current_attempt(run).unwrap();
+            world.providers[pidx].complete_attempt(&name, a.attempt_ref(), Outcome::Exited, 0).unwrap();
+            world.run_until(5_000, 250, |w| w.run_row(run).status == RunStatus::Ended).await.unwrap();
+            world.step(500).await.unwrap();
+            assert!(world.providers[pidx].releases.contains(&(name.clone(), true)), "sandbox kept when run ends on open ordinary docket");
+            assert!(!world.providers[pidx].releases.contains(&(name.clone(), false)), "volume not dropped yet before docket close/drop");
+
+            // Owner closes or drops the docket -> ReleaseSandbox { keep_volume: false } queued & delivered.
+            world.shared.lock().append(&docket, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": target_status })).unwrap();
+            world.step(500).await.unwrap();
+            assert!(
+                world.providers[pidx].releases.contains(&(name.clone(), false)),
+                "setting docket to {target_status} must send ReleaseSandbox{{keep_volume:false}} for idle sandbox {name}"
+            );
+        }
+    }
+
+    /// R3 P4 (probe P2): canceling an already-canceled provider-queued run is an
+    /// idempotent 200 no-op (V11), not 409 `already_ended`.
+    #[tokio::test]
+    async fn r3_p4_cancel_already_canceled_provider_queued_run_is_idempotent_200() {
+        let mut world = SimWorld::new("m5-r3-p4", 316);
+        seed_default_bundle(&world);
+        let _pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(60_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R3 P4");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(3_000, 250, |w| w.run_row(run).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+
+        let first = crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, Some("first".into())),
+        )
+        .unwrap();
+        assert_eq!(first.status, RunStatus::Ended);
+        assert_eq!(first.outcome, Some(Outcome::Canceled));
+
+        // Second cancel (V11 no-op) must succeed with the run, not 409 AlreadyEnded.
+        let second = crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        );
+        assert!(second.is_ok(), "second cancel of provider-queued canceled run must be 200 V11 no-op, got: {second:?}");
+        let st2 = second.unwrap();
+        assert_eq!(st2.status, RunStatus::Ended);
+        assert_eq!(st2.outcome, Some(Outcome::Canceled));
+    }
+
+    /// R3 P5: `sandbox_reserved_at` and `offer_deadlines` are cleared on bind/end/cancel/new-boot,
+    /// and `void_unused_provider` notifies `runs.changed` and clears `offer_queued`.
+    #[tokio::test]
+    async fn r3_p5_offer_tracking_cleared_and_void_unused_provider_notifies() {
+        let mut world = SimWorld::new("m5-r3-p5", 317);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+
+        // Part A: once a sandbox attempt binds & reaches Running, its sandbox_reserved_at & offer_deadline are cleared.
+        let d1 = world.open_docket("R3 P5a");
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&d1, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let a1 = world.current_attempt(run1).unwrap().attempt_ref();
+        let links = world.shared.lock().workers.clone();
+        assert_eq!(links.sandbox_reserved_at(a1), None, "sandbox_reserved_at must be cleared once attempt leaves Reserved/Preparing");
+        assert_eq!(links.offer_deadline(a1), None, "offer_deadline must be cleared once attempt moves past Offered");
+
+        // Part B: canceling a provider-queued offer clears offer_deadline and offer_queued.
+        world.providers[pidx].queue_delay_ms = 60_000;
+        let d2 = world.open_docket("R3 P5b");
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&d2, spec.clone(), &req2).unwrap();
+        world.run_until(3_000, 250, |w| w.run_row(run2).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap().attempt_ref();
+        assert!(links.offer_deadline(a2).is_some());
+        crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run2,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        )
+        .unwrap();
+        assert_eq!(links.offer_deadline(a2), None, "cancel must clear offer_deadline");
+        assert!(!world.shared.lock().runs.has_offer_queued(a2), "cancel must clear offer_queued");
+
+        // Part C: provider new-boot Register calling void_unused_provider notifies runs.changed and clears tracking.
+        let d3 = world.open_docket("R3 P5c");
+        let req3 = world.rng.req_id();
+        let run3 = world.submit(&d3, spec, &req3).unwrap();
+        world.run_until(3_000, 250, |w| w.run_row(run3).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+        let a3 = world.current_attempt(run3).unwrap().attempt_ref();
+        let mut rx = world.shared.lock().runs.watch(run3);
+        let before_ver = *rx.borrow_and_update();
+        // Provider restarts with a new boot and empty inventory (lost the acked offer).
+        world.providers[pidx].queued_offers.clear();
+        world.providers[pidx].boot = BootId(random_id());
+        world.providers[pidx].header = None;
+        world.providers[pidx].register().await.unwrap();
+        let after_ver = *rx.borrow();
+        assert!(after_ver > before_ver, "void_unused_provider must notify runs.changed(run)");
+        assert_eq!(links.offer_deadline(a3), None, "void_unused_provider must clear offer_deadline");
+        assert!(!world.shared.lock().runs.has_offer_queued(a3), "void_unused_provider must clear offer_queued");
     }
 }

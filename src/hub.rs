@@ -495,10 +495,19 @@ impl Core {
         if kind == crate::record::fold::PEN {
             self.pen_ok(docket, who, &data)?;
         }
-        let (stored, _) = self.commit(std::slice::from_ref(who), |tx, s| {
+        let closing = kind == "set" && matches!(data.get("status").and_then(|v| v.as_str()), Some("done" | "dropped"));
+        let ((stored, release_providers), _) = self.commit(std::slice::from_ref(who), |tx, s| {
             let staged = s.sign_entry(tx, docket, kind, who, body, data, blobs, replaces)?;
-            tx.append_staged(&staged)
+            let stored = tx.append_staged(&staged)?;
+            let providers = if closing { crate::control::providers::release_docket_sandboxes(tx.conn(), docket, &crate::time::now_ms())? } else { Vec::new() };
+            Ok((stored, providers))
         })?;
+        if !release_providers.is_empty() {
+            self.runs.outbox.notify_waiters();
+            for p in release_providers {
+                self.workers.poke(&crate::control::store::provider_principal(p));
+            }
+        }
         Ok(stored)
     }
 

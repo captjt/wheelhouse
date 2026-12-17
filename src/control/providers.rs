@@ -212,7 +212,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
             .optional()?;
         if let Some((sub, d, response)) = had {
             if sub == subject && d == digest {
-                return Ok((provider, Vec::new(), response, false));
+                return Ok((provider, Vec::new(), Vec::new(), response, false));
             }
             return Err(refused(ErrorCode::RequestConflict, "This command ID was used for another command: make a new one."));
         }
@@ -228,6 +228,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
         let at = now.clone();
         let reason = cmd.reason.clone().unwrap_or_default();
         let mut revoked_sandboxes = Vec::new();
+        let mut ended_attempts = Vec::new();
         match (cmd.action, row.state.as_str()) {
             (_, "revoked") => return Err(refused(ErrorCode::InvalidState, format!("{} is revoked.", row.label))),
             (WorkerAction::Drain, "draining") | (WorkerAction::Undrain, "active") => {}
@@ -275,6 +276,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                             step,
                             Effects { end: Some(End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::WorkerRevoked) }), ..Default::default() },
                         )?;
+                        ended_attempts.push(me);
                     }
                 }
                 // V25: revoke all sandboxes owned by this provider, their tokens,
@@ -289,7 +291,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                     tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&wp])?;
                     tx.conn().execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![w.hex(), at])?;
                     super::agent_api::revoke_worker(tx.conn(), w, &at)?;
-                    enroll::revoked(tx, s, w)?;
+                    ended_attempts.extend(enroll::revoked(tx, s, w)?);
                     for a in cs::held_on_worker(tx.conn(), w)? {
                         cs::release_held(tx.conn(), a, &at)?;
                     }
@@ -314,12 +316,17 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
             "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
             params![cmd.command_id.hex(), subject, digest, view, at],
         )?;
-        Ok((provider, revoked_sandboxes, view, true))
+        Ok((provider, revoked_sandboxes, ended_attempts, view, true))
     });
     match res {
-        Ok(((provider, revoked_sandboxes, view, fresh), _)) => {
+        Ok(((provider, revoked_sandboxes, ended_attempts, view, fresh), _)) => {
             if fresh {
                 let links = core.workers.clone();
+                for me in &ended_attempts {
+                    core.runs.clear_offer_queued(*me);
+                    links.clear_offer_tracking(*me);
+                    core.runs.changed(me.run);
+                }
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
                 if cmd.action == WorkerAction::Revoke {
@@ -502,6 +509,59 @@ pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bo
     let principal = cs::provider_principal(provider);
     cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume }), at)?;
     Ok(Some(provider))
+}
+
+/// P3 (§10.9): when a docket is closed (`done`) or dropped (`dropped`), queue
+/// `ReleaseSandbox { keep_volume: false }` for every idle sandbox whose latest
+/// attempt affinity is that docket. Returns the providers to poke.
+pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Result<Vec<ProviderId>> {
+    let workers: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT DISTINCT w.worker_id
+             FROM exec_workers w
+             JOIN exec_attempts a ON a.worker_id = w.worker_id
+             JOIN exec_runs r ON r.run_id = a.run_id
+             WHERE w.kind = 'sandbox'
+               AND w.state <> 'revoked'
+               AND r.docket = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM exec_attempts live
+                 WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM exec_attempts newer
+                 JOIN exec_runs nr ON nr.run_id = newer.run_id
+                 WHERE newer.worker_id = w.worker_id
+                   AND newer.created_at > a.created_at
+                   AND nr.docket <> ?1
+               )",
+        )?;
+        st.query_map([docket], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut providers = Vec::new();
+    for wid in workers {
+        let w = WorkerId::parse(&wid).map_err(|e| anyhow!("{e}"))?;
+        let Some((provider, sandbox)) = cs::sandbox_worker_info(c, w)? else { continue };
+        let principal = cs::provider_principal(provider);
+        let already: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending'
+               AND json_valid(body)
+               AND json_extract(body, '$.body.type') = 'release_sandbox'
+               AND json_extract(body, '$.body.body.sandbox') = ?2
+               AND json_extract(body, '$.body.body.keep_volume') = 0)",
+            params![principal, sandbox],
+            |r| r.get(0),
+        )?;
+        if already {
+            continue;
+        }
+        if let Some(p) = release_sandbox_if_idle(c, w, false, at)?
+            && !providers.contains(&p)
+        {
+            providers.push(p);
+        }
+    }
+    Ok(providers)
 }
 
 #[cfg(test)]

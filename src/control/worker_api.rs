@@ -1989,9 +1989,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         // P2 (§10.4): a provider's new-boot Register reconciles its inventory;
         // acknowledged Offered attempts it no longer holds take A3 (`new_boot`).
         let new_boot = old_boot.as_deref().is_some_and(|b| b != r.boot.hex());
-        if new_boot {
-            void_unused_provider(tx, s, p, &r)?;
-        }
+        let voided = if new_boot { void_unused_provider(tx, s, p, &r)? } else { Vec::new() };
         let c = tx.conn();
         let mut resume = Vec::new();
         for resv in &r.inventory.reservations {
@@ -2008,13 +2006,18 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts_principal(c, &provider_principal)?;
-        Ok(Ok((connection as u64, acks, resume, grant, counts, features)))
+        Ok(Ok((connection as u64, acks, resume, grant, counts, features, voided)))
     });
-    let (connection, acks, resume, grant, (pending, stopped), features) = match res {
+    let (connection, acks, resume, grant, (pending, stopped), features, voided) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a provider register", &e).into()),
     };
+    for me in &voided {
+        core.runs.clear_offer_queued(*me);
+        links.clear_offer_tracking(*me);
+        core.runs.changed(me.run);
+    }
     core.runs.outbox.notify_waiters();
     core.runs.wake();
     core.live_changed();
@@ -2055,8 +2058,9 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
 }
 
 /// P2 (§10.4): a provider's new boot voids acknowledged Offered attempts it no
-/// longer holds in its Register inventory (A3, `new_boot`, retryable).
-fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, p: ProviderId, r: &Register) -> Result<()> {
+/// longer holds in its Register inventory (A3, `new_boot`, retryable). Returns
+/// the ended attempts so the caller clears in-memory tracking and notifies watchers.
+fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, p: ProviderId, r: &Register) -> Result<Vec<AttemptRef>> {
     let held: BTreeSet<AttemptRef> = r.inventory.reservations.iter().map(|x| x.attempt).collect();
     let rows: Vec<(String, u32)> = {
         let c = tx.conn();
@@ -2067,6 +2071,7 @@ fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signe
         )?;
         st.query_map(params![p.hex(), cs::provider_principal(p)], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
+    let mut ended = Vec::new();
     for (run, n) in rows {
         let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         if held.contains(&me) {
@@ -2075,9 +2080,10 @@ fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signe
         let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
         if let Ok(step) = tr::step(&a.attempt(), &Event::NewBoot, Actor::Observer) {
             admit::apply(tx, s, &run, &a, step, Effects { end: Some(End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::NewBoot) }), ..Default::default() })?;
+            ended.push(me);
         }
     }
-    Ok(())
+    Ok(ended)
 }
 
 /// Queue `Inspect {attempt}` for `worker` unless one is pending for it
@@ -2713,6 +2719,14 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     }
     for t in &b.taken {
         if let Stream::Attempt { attempt } = t.stream {
+            // P5: clear offer/reserved in-memory tracking once an attempt moves
+            // past the pre-bind phases or ends.
+            if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt)
+                && !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping)
+            {
+                links.clear_offer_tracking(attempt);
+                core.runs.clear_offer_queued(attempt);
+            }
             core.runs.changed(attempt.run);
         }
     }
@@ -2799,6 +2813,7 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
                 }
                 wire::EventBody::CapacityReserved { offer, .. } => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        core.runs.clear_offer_queued(a.attempt_ref());
                         if a.phase == AttemptPhase::Reserved {
                             links.record_sandbox_reserved(a.attempt_ref());
                         } else {
@@ -2808,7 +2823,26 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
                 }
                 wire::EventBody::CapacityDeclined { offer, .. } => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        core.runs.clear_offer_queued(a.attempt_ref());
                         links.clear_offer_tracking(a.attempt_ref());
+                    }
+                }
+                wire::EventBody::SandboxGone { sandbox, volume_kept: false } => {
+                    let w = enroll::sandbox_worker(p, &sandbox);
+                    let ended: Vec<AttemptRef> = core
+                        .store
+                        .conn()
+                        .prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase = 'ended'")
+                        .ok()
+                        .and_then(|mut st| {
+                            st.query_map([w.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+                                .ok()
+                                .map(|rows| rows.flatten().filter_map(|(h, n)| crate::execution::ids::RunId::parse(&h).ok().map(|run| AttemptRef { run, n })).collect())
+                        })
+                        .unwrap_or_default();
+                    for me in ended {
+                        core.runs.clear_offer_queued(me);
+                        links.clear_offer_tracking(me);
                     }
                 }
                 _ => {}
