@@ -354,6 +354,49 @@ pub(crate) fn set_status(wt: &Path, s: &str) -> Result<()> {
     super::write_atomic(&wt.join(".tmp/status.txt"), &format!("{s}\n"))
 }
 
+/// A status written for a step that may not start, and put back as it was
+/// when the guard drops unless `keep` is called. Without it a checker that
+/// didn't start left VERIFYING over the reviewer's READY_TO_POST, so the
+/// retry read a finished reviewer as one that went idle without finishing.
+struct HeldStatus {
+    wt: PathBuf,
+    before: String,
+    kept: bool,
+}
+
+impl HeldStatus {
+    fn set(wt: &Path, s: &str) -> Result<Self> {
+        let before = std::fs::read_to_string(wt.join(".tmp/status.txt")).unwrap_or_default();
+        set_status(wt, s)?;
+        Ok(Self { wt: wt.to_path_buf(), before, kept: false })
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for HeldStatus {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let path = self.wt.join(".tmp/status.txt");
+        // There was none: there's none again.
+        let back = if self.before.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow!(e)),
+                _ => Ok(()),
+            }
+        } else {
+            super::write_atomic(&path, &self.before)
+        };
+        if let Err(err) = back {
+            say!("review: {}: putting its status back: {err:#}", self.wt.display());
+        }
+    }
+}
+
 fn status_mtime(wt: &Path) -> Option<i64> {
     std::fs::metadata(wt.join(".tmp/status.txt")).ok().map(|m| m.mtime())
 }
@@ -1125,7 +1168,7 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     if cfg.merge_risk_enabled(&e.repo, &serde_json::to_value(&e)?) {
         super::write_atomic(&primary.join(format!("{out}/merge-risk.md")), &render(&brief("merge-risk.md"), &v))?;
     }
-    set_status(&primary, &format!("VERIFYING round {round}"))?;
+    let status_held = HeldStatus::set(&primary, &format!("VERIFYING round {round}"))?;
     let check_label = label(&e, &cfg, Some("check"));
     if let (Some(b), Some(s)) = (pane_block(shared, &e, e.checker_block.as_deref(), Some(&check_label)), e.session_id.clone().or_else(|| panes::session(shared))) {
         panes::close(&s, &b).await;
@@ -1152,6 +1195,8 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
         panes::close(&created.session_id, &created.block_id).await;
         bail!("the checker ({}) didn't start: {why:#}\n{}", program(&cfg.checker), last_lines(&tail, 6));
     }
+    // The checker is at work: VERIFYING is its status now.
+    status_held.keep();
     let session = if cfg.checker == "codex" {
         wait_codex_thread(&primary, since).await
     } else if cfg.checker == "agy" {
@@ -2833,6 +2878,29 @@ esac
         let note = push_note(&e, &rs, "fa3f931bbbb", &v).unwrap();
         assert!(note.ends_with("A checker had already checked the drafts before the head moved: `.tmp/rounds/2/review.verified-532aff7.json`. Start from it, but check each finding again at fa3f931."), "{note}");
         assert!(push_note(&e, &rs[1..], "fa3f931bbbb", &v).unwrap().starts_with("A checker had already"), "after the reviewers caught up, the prior check alone");
+    }
+
+    #[test]
+    fn a_checker_that_didnt_start_leaves_the_reviewers_status_as_it_was() {
+        let wt = std::env::temp_dir().join(format!("wh-held-{}", std::process::id()));
+        let _gone = crate::hub::TestDir(wt.clone());
+        std::fs::create_dir_all(wt.join(".tmp")).unwrap();
+        set_status(&wt, "READY_TO_POST").unwrap();
+        // Didn't start: back to the reviewer's word, so the retry reads it
+        // as done, not as idle without finishing.
+        {
+            let held = HeldStatus::set(&wt, "VERIFYING round 4").unwrap();
+            assert_eq!(status(&wt), "VERIFYING round 4");
+            drop(held);
+        }
+        assert_eq!(status(&wt), "READY_TO_POST");
+        // Started: the checker's status stays.
+        HeldStatus::set(&wt, "VERIFYING round 4").unwrap().keep();
+        assert_eq!(status(&wt), "VERIFYING round 4");
+        // None before: none after.
+        std::fs::remove_file(wt.join(".tmp/status.txt")).unwrap();
+        drop(HeldStatus::set(&wt, "VERIFYING round 1").unwrap());
+        assert!(!wt.join(".tmp/status.txt").exists());
     }
 
     #[tokio::test]
