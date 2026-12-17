@@ -48,6 +48,9 @@ use crate::worker::journal::{Journal, Reservation, random_id};
 use crate::worker::link::{BoxFut, ControlLink};
 use crate::worker::signer::ReceiptSigner;
 
+#[allow(unused_imports)]
+pub use super::sim_provider::{SIM_CRED_TTL_S, SimProvider, SimProviderBuilder, SimSandbox, sandbox_capabilities};
+
 /// Deterministic SplitMix64 generator: every run records its seed.
 #[derive(Clone, Debug)]
 pub struct Rng {
@@ -936,6 +939,7 @@ pub struct SimWorld {
     pub shared: Shared,
     pub control: ControlId,
     pub workers: Vec<SimWorker>,
+    pub providers: Vec<SimProvider>,
     pub rng: Rng,
     pub timing: SimTiming,
     seed: u64,
@@ -955,7 +959,7 @@ impl SimWorld {
             let c = shared.lock();
             cs::control_id(c.store.conn()).unwrap()
         };
-        SimWorld { dir, db_path, keys_dir, clock, shared, control, workers: Vec::new(), rng, timing: SimTiming::default(), seed }
+        SimWorld { dir, db_path, keys_dir, clock, shared, control, workers: Vec::new(), providers: Vec::new(), rng, timing: SimTiming::default(), seed }
     }
 
     fn open_control(db_path: &std::path::Path, keys_dir: &std::path::Path, clock: Arc<FakeClock>) -> Shared {
@@ -980,6 +984,9 @@ impl SimWorld {
         for w in &mut self.workers {
             w.link.rebind(fresh.clone());
             w.header = None;
+        }
+        for p in &mut self.providers {
+            p.rebind(fresh.clone());
         }
     }
 
@@ -1133,6 +1140,9 @@ impl SimWorld {
             if w.header.is_some() {
                 let _ = w.exchange().await;
             }
+        }
+        for p in &mut self.providers {
+            let _ = p.tick_and_drive().await;
         }
         // Drive any newly received events (Reserved -> Prepare, Prepared -> Bind, Bound -> Activate).
         {

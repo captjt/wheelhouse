@@ -82,6 +82,8 @@ pub mod results;
 pub mod role;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;
+#[cfg(any(test, feature = "faults"))]
+pub mod sim_provider;
 pub mod store;
 pub mod views;
 pub mod worker_api;

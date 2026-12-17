@@ -1,0 +1,1320 @@
+//! In-process simulated provider and sandbox workers for `control::sim`
+//! (docs/fleet-v2.md §10.9, §30.5 M5-A, V24, V25).
+//!
+//! `SimProvider` enrolls as a real provider principal (`kind: "provider"`),
+//! registers `PoolOffer`s with `x-wh-provider`, and runs simulated sandboxes
+//! inside it. Each sandbox authenticates against the control plane's real HTTP
+//! router with a `whsbx1.` bearer credential the provider minted, fetches its
+//! `CodeSource::Bundle` blob, drives Prepare -> Bind -> Activate -> Deliver ->
+//! Ended (with a DSSE receipt signed by its `receipt_key`), suspends on idle,
+//! and wakes on `Wake {sandbox}` with a new boot ID.
+//!
+//! ## Builder API (for M5-P's P05 soak and M5-A tests)
+//!
+//! ```ignore
+//! let prov_idx = SimProviderBuilder::new("yard", "rex-claude")
+//!     .max(Some(8))
+//!     .queue_delay_ms(5_000)
+//!     .idle_suspend_ms(Some(60_000))
+//!     .build(&mut world)
+//!     .await?;
+//! ```
+
+#![allow(dead_code)]
+
+use anyhow::{Context, Result, anyhow};
+use axum::http::StatusCode;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+use crate::clock::{Clock, FakeClock};
+use crate::control::enroll::{self, Enroll, EnrollKind, GrantInput, InviteRequest, SandboxClaim};
+use crate::control::sim::{Rng, SimWorld};
+use crate::control::store as cs;
+use crate::control::worker_api::{self, sign_provider_request};
+use crate::execution::binding::{Binding, BindingState};
+use crate::execution::codes::{Outcome, ReasonCode};
+use crate::execution::ids::{AttemptRef, BindingId, BootId, ControlId, CorrelationId, Digest, EnrollmentGen, EventId, OfferId, ProviderId, WorkerId};
+use crate::execution::input::DeliveryDisposition;
+use crate::execution::journal::{CreateOutcome, JournalLaunch, JournalReservation, ReservationState, WrapperRegistration};
+use crate::execution::receipt::{Receipt, ReceiptClass};
+use crate::execution::spec::{AgentApp, IsolationMode, RoleKind};
+use crate::execution::wire::{
+    self, CapacityNow, Command, Coverage, Cursors, EventBody, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, PaneSeen, PoolOffer, Principal, PromptSeen, Register,
+    RuntimeInventory, Stream, Welcome, WireCommand, WireEvent, WorkspaceDisposition,
+};
+use crate::execution::worker::{Affinity, AgentCap, Capabilities, CreateIdempotency, InputCaps, Limits, ProtocolRange, RuntimeCap, RuntimeKind, WorkspaceCaps};
+use crate::execution::workspace::CodeSource;
+use crate::hub::Shared;
+use crate::record::keys::Key;
+use crate::worker::journal::random_id;
+use crate::worker::signer::ReceiptSigner;
+
+/// Default TTL minted for simulated sandbox credentials (8 minutes, well inside V25's 600 s max).
+pub const SIM_CRED_TTL_S: i64 = 480;
+
+/// Builder for a [`SimProvider`] attached to a [`SimWorld`].
+#[derive(Clone, Debug)]
+pub struct SimProviderBuilder {
+    label: String,
+    template: String,
+    max: Option<u32>,
+    projects: BTreeSet<String>,
+    roles: BTreeSet<RoleKind>,
+    labels: BTreeSet<String>,
+    queue_delay_ms: u64,
+    idle_suspend_ms: Option<u64>,
+    activation_feature: String,
+}
+
+impl SimProviderBuilder {
+    /// Start a builder for provider `label` offering pool `<label>:<template>`.
+    pub fn new(label: impl Into<String>, template: impl Into<String>) -> Self {
+        SimProviderBuilder {
+            label: label.into(),
+            template: template.into(),
+            max: Some(4),
+            projects: ["*".to_string()].into(),
+            roles: [RoleKind::Agent, RoleKind::Reviewer, RoleKind::Checker, RoleKind::Builder, RoleKind::Helper].into(),
+            labels: BTreeSet::new(),
+            queue_delay_ms: 0,
+            idle_suspend_ms: None,
+            activation_feature: "activation.delivery_gate".into(),
+        }
+    }
+
+    /// Pool capacity cap (`PoolOffer.max`).
+    pub fn max(mut self, max: Option<u32>) -> Self {
+        self.max = max;
+        self
+    }
+
+    /// Projects allowed in the provider's grant.
+    pub fn projects(mut self, projects: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.projects = projects.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Roles allowed in the provider's grant.
+    pub fn roles(mut self, roles: impl IntoIterator<Item = RoleKind>) -> Self {
+        self.roles = roles.into_iter().collect();
+        self
+    }
+
+    /// Labels carried in the provider's grant.
+    pub fn labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Simulated queueing delay before `CapacityReserved`: when > 0, the
+    /// provider emits `CapacityQueued {position: Some(1)}` immediately and
+    /// emits `CapacityReserved` after `ms` on the world's `FakeClock`.
+    pub fn queue_delay_ms(mut self, ms: u64) -> Self {
+        self.queue_delay_ms = ms;
+        self
+    }
+
+    /// Automatic idle-suspend timer for running sandboxes on the `FakeClock`.
+    pub fn idle_suspend_ms(mut self, ms: Option<u64>) -> Self {
+        self.idle_suspend_ms = ms;
+        self
+    }
+
+    /// Activation feature advertised by the pool's sandboxes (default `activation.delivery_gate`).
+    pub fn activation_feature(mut self, feature: impl Into<String>) -> Self {
+        self.activation_feature = feature.into();
+        self
+    }
+
+    /// Invite, enroll (`kind: "provider"`), register, and attach to `world`.
+    pub async fn build(self, world: &mut SimWorld) -> Result<usize> {
+        let pool_name = format!("{}:{}", self.label, self.template);
+        let grant = GrantInput {
+            projects: self.projects.clone(),
+            roles: self.roles.clone(),
+            pools: [pool_name.clone()].into(),
+            max_slots: Some(0),
+            trust: Some(crate::execution::worker::TrustClass::Sandbox),
+            labels: self.labels.clone(),
+            ..Default::default()
+        };
+        let inv = enroll::invite(&world.shared, InviteRequest { label: self.label.clone(), kind: EnrollKind::Provider, rotate: false, grant: Some(grant), ttl_s: None })
+            .map_err(|e| anyhow!("provider invite {}: {:?}", self.label, e))?;
+        let key = Key::from_seed("provider", &world.rng.seed32())?;
+        let enroll_body =
+            serde_json::to_vec(&Enroll { v: 1, code: inv.code, kind: EnrollKind::Provider, key: key.keyid(), label: self.label.clone(), capabilities: None, prior: None })?;
+        let (status, bytes) = post_raw(world.shared.clone(), "/worker/v1/enroll", Vec::new(), enroll_body).await?;
+        if status != StatusCode::OK {
+            return Err(anyhow!("provider enroll {} failed ({status}): {}", self.label, String::from_utf8_lossy(&bytes)));
+        }
+        let enrolled: enroll::Enrolled = serde_json::from_slice(&bytes)?;
+        let provider_id = ProviderId(enrolled.worker.0);
+        let pool_caps = sandbox_capabilities(&self.label, &self.activation_feature);
+        let offer = PoolOffer { pool: pool_name, template: self.template, capabilities: pool_caps, affinity: Affinity::Docket, max: self.max };
+        let seed = world.rng.next_u64();
+        let mut p = SimProvider {
+            label: self.label,
+            provider_id,
+            enrollment: enrolled.enrollment,
+            control: world.control,
+            boot: BootId(random_id()),
+            key,
+            header: None,
+            shared: world.shared.clone(),
+            clock: world.clock.clone(),
+            rng: Rng::new(seed),
+            pools: vec![offer],
+            cmd_acked: 0,
+            principal_seq: 0,
+            pending_events: Vec::new(),
+            queue_delay_ms: self.queue_delay_ms,
+            idle_suspend_ms: self.idle_suspend_ms,
+            unreachable: false,
+            queued_offers: Vec::new(),
+            sandboxes: BTreeMap::new(),
+            releases: Vec::new(),
+            released_offers: Vec::new(),
+            revoked: false,
+            activation_feature: self.activation_feature,
+            sign_offset_ms: 0,
+        };
+        p.register().await?;
+        let idx = world.providers.len();
+        world.providers.push(p);
+        Ok(idx)
+    }
+}
+
+/// Standard capabilities advertised by a simulated sandbox pool and its sandboxes.
+pub fn sandbox_capabilities(instance_prefix: &str, activation_feature: &str) -> Capabilities {
+    Capabilities {
+        protocol: ProtocolRange { major: wire::PROTOCOL_MAJOR, minor_min: 0, minor_max: wire::PROTOCOL_MINOR },
+        features: [
+            activation_feature.to_string(),
+            "inputs.v1".into(),
+            "results.v1".into(),
+            "checkpoints.v1".into(),
+            "refresh.v1".into(),
+            "checks.v1".into(),
+            "lineages.v1".into(),
+            "finish.v1".into(),
+        ]
+        .into(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        runtimes: vec![RuntimeCap {
+            kind: RuntimeKind::Rex,
+            version: "1.0.1".into(),
+            instance: format!("sbx-{instance_prefix}"),
+            boot: "boot-1".into(),
+            create_idempotency: CreateIdempotency::ServerLifetime,
+            coverage: true,
+            input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode, AgentApp::Codex] },
+        }],
+        agents: vec![
+            AgentCap { app: AgentApp::ClaudeCode, version: Some("2.0.0".into()), models: vec![], hooks: true },
+            AgentCap { app: AgentApp::Codex, version: Some("0.1.0".into()), models: vec![], hooks: true },
+        ],
+        tools: ["git".into(), "rust".into()].into(),
+        workspace: WorkspaceCaps {
+            folder: false,
+            modes: [IsolationMode::Isolated, IsolationMode::Writable, IsolationMode::Blind].into(),
+            local_clone: false,
+            bundles: true,
+            repos: BTreeSet::new(),
+        },
+        limits: Limits { slots: 1, disk_free_mb: 32_768, max_bundle_mb: 256 },
+        ephemeral: true,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueuedOffer {
+    offer: OfferId,
+    attempt: AttemptRef,
+    pool: String,
+    affinity_key: String,
+    ready_at_ms: u64,
+    queued_sent: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SandboxAttempt {
+    attempt: AttemptRef,
+    offer: OfferId,
+    binding: Option<BindingId>,
+    generation: u32,
+    correlation: Option<CorrelationId>,
+    block: Option<String>,
+    label: String,
+    started: bool,
+    waiting_on_prompt: bool,
+    last_activity_ms: u64,
+    source_was_bundle: bool,
+    fetched_bundle: bool,
+}
+
+/// One simulated sandbox worker running inside a [`SimProvider`].
+pub struct SimSandbox {
+    pub sandbox: String,
+    pub worker_id: WorkerId,
+    pub boot: BootId,
+    pub receipt_signer: ReceiptSigner,
+    pub suspended: bool,
+    pub volume_wiped: bool,
+    pub gone: bool,
+    pub header: Option<Header>,
+    pub cmd_acked: u64,
+    pub inv_rev: u64,
+    pub seen_commands: BTreeSet<crate::execution::ids::CommandId>,
+    pub delivered_texts: Vec<String>,
+    pub last_status: Option<StatusCode>,
+    pub source_bundles_seen: Vec<CodeSource>,
+    attempt_seqs: BTreeMap<AttemptRef, u64>,
+    principal_seq: u64,
+    pending_events: Vec<WireEvent>,
+    attempts: BTreeMap<AttemptRef, SandboxAttempt>,
+    next_block: u64,
+    cred_ttl_override_s: Option<i64>,
+}
+
+impl SimSandbox {
+    fn new(provider: ProviderId, sandbox: String, seed: [u8; 32]) -> Result<Self> {
+        let worker_id = enroll::sandbox_worker(provider, &sandbox);
+        let key = Key::from_seed("sandbox-receipt", &seed)?;
+        Ok(SimSandbox {
+            sandbox,
+            worker_id,
+            boot: BootId(random_id()),
+            receipt_signer: ReceiptSigner::new(key),
+            suspended: false,
+            volume_wiped: false,
+            gone: false,
+            header: None,
+            cmd_acked: 0,
+            inv_rev: 0,
+            seen_commands: BTreeSet::new(),
+            delivered_texts: Vec::new(),
+            last_status: None,
+            source_bundles_seen: Vec::new(),
+            attempt_seqs: BTreeMap::new(),
+            principal_seq: 0,
+            pending_events: Vec::new(),
+            attempts: BTreeMap::new(),
+            next_block: 1,
+            cred_ttl_override_s: None,
+        })
+    }
+
+    pub fn receipt_key(&self) -> String {
+        self.receipt_signer.key().keyid()
+    }
+
+    fn queue_attempt_event(&mut self, attempt: AttemptRef, lane: Lane, body: &EventBody) -> Result<()> {
+        let seq = self.attempt_seqs.entry(attempt).or_insert(0);
+        *seq += 1;
+        let bytes = serde_json::to_string(body)?;
+        self.pending_events.push(WireEvent { stream: Stream::Attempt { attempt }, seq: *seq, event: EventId(random_id()), lane, digest: Digest::of(bytes.as_bytes()), bytes });
+        Ok(())
+    }
+
+    fn queue_principal_event(&mut self, lane: Lane, body: &EventBody) -> Result<()> {
+        self.principal_seq += 1;
+        let bytes = serde_json::to_string(body)?;
+        self.pending_events.push(WireEvent { stream: Stream::Principal, seq: self.principal_seq, event: EventId(random_id()), lane, digest: Digest::of(bytes.as_bytes()), bytes });
+        Ok(())
+    }
+
+    fn inventory(&mut self, instance: &str) -> Inventory {
+        self.inv_rev += 1;
+        let mut reservations = Vec::new();
+        let mut launches = Vec::new();
+        let mut panes = Vec::new();
+        if !self.volume_wiped {
+            for a in self.attempts.values() {
+                reservations.push(JournalReservation {
+                    offer: a.offer,
+                    attempt: a.attempt,
+                    slots: 1,
+                    workspace: Some(crate::execution::workspace::WorkspaceKey(format!("git:acme/api:isolated:{}.{}", a.attempt.run.hex(), a.attempt.n))),
+                    state: if a.binding.is_some() { ReservationState::Launched } else { ReservationState::Held },
+                    boot: self.boot,
+                    lease_until_mono_ms: 0,
+                });
+                if let (Some(b), Some(corr), Some(block)) = (a.binding, a.correlation, a.block.as_ref()) {
+                    launches.push(JournalLaunch {
+                        binding: b,
+                        attempt: a.attempt,
+                        generation: a.generation,
+                        spawn: 1,
+                        correlation: corr,
+                        idempotency_key: Some(format!("wh-{}-1", b.hex())),
+                        intent_at: crate::time::now_ms(),
+                        create: CreateOutcome::Created { session: "wheelhouse".into(), window: Some("1".into()), block: block.clone() },
+                        registered: Some(WrapperRegistration { block: block.clone(), pid: 4242, at: crate::time::now_ms() }),
+                        activation: None,
+                        void: None,
+                    });
+                    panes.push(PaneSeen {
+                        block: block.clone(),
+                        session: "wheelhouse".into(),
+                        label: a.label.clone(),
+                        binding: Some((b, a.generation)),
+                        correlation: Some(corr),
+                        state: Some(if a.waiting_on_prompt { "blocked".into() } else { "working".into() }),
+                        input: None,
+                        prompt: a.waiting_on_prompt.then(|| PromptSeen {
+                            record: "p1".into(),
+                            updated_at: crate::time::now_ms(),
+                            kind: "permission".into(),
+                            words: Some("Allow command?".into()),
+                            digest: Digest::of(b"Allow command?"),
+                        }),
+                    });
+                }
+            }
+        }
+        let used = self.attempts.len() as u32;
+        Inventory {
+            revision: self.inv_rev,
+            base: None,
+            runtimes: vec![RuntimeInventory { instance: instance.into(), boot: self.boot.hex(), coverage: Coverage::Complete, panes, unmanaged: 0 }],
+            reservations,
+            launches,
+            capacity: CapacityNow { slots_total: 1, slots_free: 1u32.saturating_sub(used), unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+        }
+    }
+}
+
+/// In-process simulated Yard provider and its sandboxes.
+pub struct SimProvider {
+    pub label: String,
+    pub provider_id: ProviderId,
+    pub enrollment: EnrollmentGen,
+    pub control: ControlId,
+    pub boot: BootId,
+    pub key: Key,
+    pub header: Option<Header>,
+    shared: Shared,
+    clock: Arc<FakeClock>,
+    rng: Rng,
+    pub pools: Vec<PoolOffer>,
+    pub cmd_acked: u64,
+    principal_seq: u64,
+    pending_events: Vec<WireEvent>,
+    pub queue_delay_ms: u64,
+    pub idle_suspend_ms: Option<u64>,
+    pub unreachable: bool,
+    queued_offers: Vec<QueuedOffer>,
+    pub sandboxes: BTreeMap<String, SimSandbox>,
+    /// History of `ReleaseSandbox { sandbox, keep_volume }` commands received.
+    pub releases: Vec<(String, bool)>,
+    /// History of `ReleaseOffer` offer IDs received.
+    pub released_offers: Vec<OfferId>,
+    pub revoked: bool,
+    activation_feature: String,
+    pub sign_offset_ms: i64,
+}
+
+impl SimProvider {
+    pub fn rebind(&mut self, shared: Shared) {
+        self.shared = shared;
+        self.header = None;
+        for s in self.sandboxes.values_mut() {
+            s.header = None;
+        }
+    }
+
+    pub fn set_unreachable(&mut self, down: bool) {
+        self.unreachable = down;
+    }
+
+    /// Mint a `whsbx1.` bearer credential signed by this provider's key.
+    pub fn mint_credential(&self, sandbox: &str, boot: BootId, ttl_s: i64) -> String {
+        let now_s = crate::fleet::link::now_ms().div_euclid(1000);
+        let worker = enroll::sandbox_worker(self.provider_id, sandbox);
+        enroll::sandbox_credential(&self.key, &SandboxClaim { v: 1, control: self.control, provider: self.provider_id, sandbox: sandbox.into(), worker, boot, exp: now_s + ttl_s })
+    }
+
+    /// Find the sandbox associated with `docket` (affinity key), if created.
+    pub fn sandbox_for_docket(&self, docket: &str) -> Option<&SimSandbox> {
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        self.sandboxes.get(&name)
+    }
+
+    pub fn sandbox_for_docket_mut(&mut self, docket: &str) -> Option<&mut SimSandbox> {
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        self.sandboxes.get_mut(&name)
+    }
+
+    /// Manually suspend `sandbox`: stops its polling and emits `SandboxSuspended`.
+    pub fn suspend_sandbox(&mut self, sandbox: &str) -> Result<()> {
+        if let Some(sbx) = self.sandboxes.get_mut(sandbox) {
+            sbx.suspended = true;
+            sbx.header = None;
+        }
+        self.queue_principal_event(Lane::Run, &EventBody::SandboxSuspended { sandbox: sandbox.into() })
+    }
+
+    /// Fault: delete `sandbox`'s volume.
+    /// - `emit_gone = true`: emits `SandboxGone { sandbox, volume_kept: false }` on provider stream.
+    /// - `emit_gone = false`: wipes sandbox volume state so on next `Wake` its new boot registers
+    ///   with a complete empty inventory (testing new-boot proof reconciliation).
+    pub fn delete_volume(&mut self, sandbox: &str, emit_gone: bool) -> Result<()> {
+        if let Some(sbx) = self.sandboxes.get_mut(sandbox) {
+            sbx.volume_wiped = true;
+            if emit_gone {
+                sbx.gone = true;
+                sbx.suspended = true;
+                sbx.header = None;
+            }
+        }
+        if emit_gone {
+            self.queue_principal_event(Lane::Run, &EventBody::SandboxGone { sandbox: sandbox.into(), volume_kept: false })?;
+        }
+        Ok(())
+    }
+
+    /// Mark an active attempt on `sandbox` as waiting on a prompt (for A17w wake testing).
+    pub fn set_waiting_prompt(&mut self, sandbox: &str, attempt: AttemptRef, waiting: bool) {
+        if let Some(sbx) = self.sandboxes.get_mut(sandbox)
+            && let Some(a) = sbx.attempts.get_mut(&attempt)
+        {
+            a.waiting_on_prompt = waiting;
+        }
+    }
+
+    /// Complete an attempt on `sandbox` with a signed DSSE `Receipt` (A19).
+    pub fn complete_attempt(&mut self, sandbox: &str, attempt: AttemptRef, outcome: Outcome, exit: i32) -> Result<()> {
+        let Some(sbx) = self.sandboxes.get_mut(sandbox) else {
+            return Err(anyhow!("no sandbox {sandbox}"));
+        };
+        let Some(a) = sbx.attempts.remove(&attempt) else {
+            return Err(anyhow!("sandbox {sandbox} does not hold attempt {attempt}"));
+        };
+        let now = self.clock.wall();
+        let events_through = sbx.attempt_seqs.get(&attempt).copied().unwrap_or(0);
+        let receipt = Receipt {
+            v: 1,
+            class: ReceiptClass::Worker,
+            control: self.control,
+            worker: sbx.worker_id,
+            enrollment: 1,
+            boot: sbx.boot,
+            attempt,
+            binding: a.binding.map(|b| (b, a.generation)),
+            outcome,
+            reason: if outcome == Outcome::Failed { ReasonCode::ExecFailed } else { ReasonCode::AgentExited },
+            exit: Some(exit),
+            events_through,
+            workspace: WorkspaceDisposition::Kept,
+            outputs: vec![],
+            at: now,
+        };
+        let raw = sbx.receipt_signer.sign(&receipt);
+        sbx.queue_attempt_event(attempt, Lane::Run, &EventBody::Ended { receipt: raw })
+    }
+
+    /// Force `sandbox` to send a stale/expired `whsbx1` credential on its next request.
+    pub fn set_sandbox_cred_ttl(&mut self, sandbox: &str, ttl_s: Option<i64>) {
+        if let Some(sbx) = self.sandboxes.get_mut(sandbox) {
+            sbx.cred_ttl_override_s = ttl_s;
+        }
+    }
+
+    fn queue_principal_event(&mut self, lane: Lane, body: &EventBody) -> Result<()> {
+        self.principal_seq += 1;
+        let bytes = serde_json::to_string(body)?;
+        self.pending_events.push(WireEvent { stream: Stream::Principal, seq: self.principal_seq, event: EventId(random_id()), lane, digest: Digest::of(bytes.as_bytes()), bytes });
+        Ok(())
+    }
+
+    async fn post_provider_signed(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
+        let now = crate::fleet::link::now_ms() + self.sign_offset_ms;
+        let hdrs: Vec<(String, String)> =
+            sign_provider_request(&self.key, self.control, self.provider_id, self.enrollment, "POST", path, &body, now).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        post_raw(self.shared.clone(), path, hdrs, body).await
+    }
+
+    /// Register this provider and its `PoolOffer`s with the control plane.
+    pub async fn register(&mut self) -> Result<Welcome> {
+        let reg = Register {
+            v: wire::PROTOCOL_MAJOR,
+            minor_min: 0,
+            minor_max: wire::PROTOCOL_MINOR,
+            control: self.control,
+            principal: Principal::Provider { provider: self.provider_id, enrollment: self.enrollment },
+            boot: self.boot,
+            capabilities: None,
+            pools: self.pools.clone(),
+            inventory: Inventory {
+                revision: 0,
+                base: None,
+                runtimes: vec![],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_total: 0, slots_free: 0, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
+            },
+            cursors: Cursors {
+                commands_acked: self.cmd_acked,
+                written: if self.principal_seq > 0 { vec![wire::StreamCursor { stream: Stream::Principal, seq: self.principal_seq }] } else { vec![] },
+            },
+        };
+        let (status, bytes) = self.post_provider_signed("/worker/v1/register", serde_json::to_vec(&reg)?).await?;
+        if status != StatusCode::OK {
+            return Err(anyhow!("provider register failed ({status}): {}", String::from_utf8_lossy(&bytes)));
+        }
+        let w: Welcome = serde_json::from_slice(&bytes)?;
+        self.header = Some(w.header.clone());
+        Ok(w)
+    }
+
+    /// Run one provider exchange + process any commands received.
+    pub async fn exchange(&mut self) -> Result<Option<ExchangeResponse>> {
+        if self.unreachable || self.revoked {
+            return Ok(None);
+        }
+        if self.header.is_none() {
+            let _ = self.register().await;
+        }
+        let Some(header) = self.header.clone() else { return Ok(None) };
+        let req = ExchangeRequest { header, ack_commands: self.cmd_acked, events: self.pending_events.clone(), inventory: None, wait_ms: 0 };
+        let (status, bytes) = self.post_provider_signed("/worker/v1/exchange", serde_json::to_vec(&req)?).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            self.header = None;
+            return Ok(None);
+        }
+        if status != StatusCode::OK {
+            return Err(anyhow!("provider exchange failed ({status}): {}", String::from_utf8_lossy(&bytes)));
+        }
+        let resp: ExchangeResponse = serde_json::from_slice(&bytes)?;
+        for ack in &resp.acks {
+            if ack.stream == Stream::Principal {
+                self.pending_events.retain(|e| e.stream != Stream::Principal || e.seq > ack.seq);
+            }
+        }
+        let cmds = resp.commands.clone();
+        for cmd in cmds {
+            self.apply_command(cmd)?;
+        }
+        Ok(Some(resp))
+    }
+
+    fn apply_command(&mut self, cmd: WireCommand) -> Result<()> {
+        if cmd.cmd_seq <= self.cmd_acked {
+            return Ok(());
+        }
+        self.cmd_acked = cmd.cmd_seq;
+        let now_mono = self.clock.mono_ms();
+        match cmd.body {
+            Command::ReserveCapacity(rc) => {
+                self.queued_offers.push(QueuedOffer {
+                    offer: rc.offer,
+                    attempt: rc.attempt,
+                    pool: rc.pool,
+                    affinity_key: rc.affinity_key,
+                    ready_at_ms: now_mono.saturating_add(self.queue_delay_ms),
+                    queued_sent: false,
+                });
+            }
+            Command::ReleaseOffer(ro) => {
+                self.released_offers.push(ro.offer);
+                if let Some(pos) = self.queued_offers.iter().position(|q| q.offer == ro.offer) {
+                    self.queued_offers.remove(pos);
+                    self.queue_principal_event(Lane::Run, &EventBody::CapacityDeclined { offer: ro.offer, reason: ReasonCode::OfferExpired })?;
+                }
+            }
+            Command::Wake(w) => {
+                if let Some(sbx) = self.sandboxes.get_mut(&w.sandbox)
+                    && !sbx.gone
+                {
+                    sbx.suspended = false;
+                    sbx.boot = BootId(random_id());
+                    sbx.header = None;
+                    for a in sbx.attempts.values_mut() {
+                        a.last_activity_ms = now_mono;
+                    }
+                    self.queue_principal_event(Lane::Control, &EventBody::SandboxResumed { sandbox: w.sandbox })?;
+                }
+            }
+            Command::ReleaseSandbox(rs) => {
+                self.releases.push((rs.sandbox.clone(), rs.keep_volume));
+                if let Some(sbx) = self.sandboxes.get_mut(&rs.sandbox) {
+                    sbx.suspended = true;
+                    sbx.header = None;
+                    if !rs.keep_volume {
+                        sbx.gone = true;
+                        sbx.attempts.clear();
+                    }
+                }
+            }
+            Command::Revoke(_) => {
+                self.revoked = true;
+                self.header = None;
+            }
+            Command::Drain(_) | Command::Undrain => {
+                let active: Vec<AttemptRef> = self.sandboxes.values().filter(|s| !s.suspended && !s.gone).flat_map(|s| s.attempts.keys().copied()).collect();
+                self.queue_principal_event(Lane::Control, &EventBody::Drained { active })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Advance queued capacity reservations, idle-suspend timers, and active sandboxes.
+    pub async fn tick_and_drive(&mut self) -> Result<()> {
+        let now_mono = self.clock.mono_ms();
+        // 1. Advance queued offers (CapacityQueued / CapacityReserved).
+        let mut ready = Vec::new();
+        let mut newly_queued = Vec::new();
+        for q in &mut self.queued_offers {
+            if now_mono >= q.ready_at_ms {
+                ready.push(q.clone());
+            } else if !q.queued_sent {
+                q.queued_sent = true;
+                newly_queued.push(q.offer);
+            }
+        }
+        self.queued_offers.retain(|q| now_mono < q.ready_at_ms);
+        for offer in newly_queued {
+            self.queue_principal_event(Lane::Run, &EventBody::CapacityQueued { offer, position: Some(1) })?;
+        }
+        for q in ready {
+            let sbx_name = format!("sb-{}", q.affinity_key.to_ascii_lowercase());
+            let mut created_or_woken = false;
+            if !self.sandboxes.contains_key(&sbx_name) || self.sandboxes.get(&sbx_name).is_some_and(|s| s.gone) {
+                let sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
+                self.sandboxes.insert(sbx_name.clone(), sbx);
+                created_or_woken = true;
+            }
+            let sbx = self.sandboxes.get_mut(&sbx_name).unwrap();
+            if sbx.suspended {
+                sbx.suspended = false;
+                sbx.boot = BootId(random_id());
+                sbx.header = None;
+                created_or_woken = true;
+            }
+            let _ = created_or_woken;
+            let worker = sbx.worker_id;
+            let receipt_key = sbx.receipt_key();
+            sbx.attempts.insert(
+                q.attempt,
+                SandboxAttempt {
+                    attempt: q.attempt,
+                    offer: q.offer,
+                    binding: None,
+                    generation: 1,
+                    correlation: None,
+                    block: None,
+                    label: q.affinity_key.clone(),
+                    started: false,
+                    waiting_on_prompt: false,
+                    last_activity_ms: now_mono,
+                    source_was_bundle: false,
+                    fetched_bundle: false,
+                },
+            );
+            self.queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx_name, worker, receipt_key })?;
+        }
+        // 2. Idle-suspend active sandboxes when configured.
+        if let Some(idle_ms) = self.idle_suspend_ms {
+            let to_suspend: Vec<String> = self
+                .sandboxes
+                .iter()
+                .filter(|(_, s)| {
+                    !s.suspended && !s.gone && !s.attempts.is_empty() && s.attempts.values().all(|a| a.started && now_mono.saturating_sub(a.last_activity_ms) >= idle_ms)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in to_suspend {
+                self.suspend_sandbox(&name)?;
+            }
+        }
+        // 3. Exchange as the provider itself.
+        let _ = self.exchange().await;
+        // 4. Drive every awake, non-gone sandbox over real `whsbx1` HTTP auth.
+        if !self.unreachable {
+            let names: Vec<String> = self.sandboxes.iter().filter(|(_, s)| !s.suspended && !s.gone).map(|(n, _)| n.clone()).collect();
+            for name in names {
+                self.drive_sandbox(&name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drive_sandbox(&mut self, name: &str) -> Result<()> {
+        let now_mono = self.clock.mono_ms();
+        let (boot, ttl) = {
+            let sbx = self.sandboxes.get(name).unwrap();
+            (sbx.boot, sbx.cred_ttl_override_s.unwrap_or(SIM_CRED_TTL_S))
+        };
+        let cred = self.mint_credential(name, boot, ttl);
+        let auth_hdr = vec![("authorization".to_string(), format!("Bearer {cred}"))];
+        let instance = format!("sbx-{}-{name}", self.label);
+
+        // Register if no session yet.
+        let needs_reg = self.sandboxes.get(name).is_some_and(|s| s.header.is_none());
+        if needs_reg {
+            let reg = {
+                let sbx = self.sandboxes.get_mut(name).unwrap();
+                let mut caps = sandbox_capabilities(&format!("{}-{name}", self.label), &self.activation_feature);
+                if let Some(rt) = caps.runtimes.first_mut() {
+                    rt.instance = instance.clone();
+                    rt.boot = sbx.boot.hex();
+                }
+                Register {
+                    v: wire::PROTOCOL_MAJOR,
+                    minor_min: 0,
+                    minor_max: wire::PROTOCOL_MINOR,
+                    control: self.control,
+                    principal: Principal::Worker { worker: sbx.worker_id, enrollment: 1 },
+                    boot: sbx.boot,
+                    capabilities: Some(caps),
+                    pools: vec![],
+                    inventory: sbx.inventory(&instance),
+                    cursors: Cursors { commands_acked: sbx.cmd_acked, written: vec![] },
+                }
+            };
+            let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/register", auth_hdr.clone(), serde_json::to_vec(&reg)?).await?;
+            self.sandboxes.get_mut(name).unwrap().last_status = Some(status);
+            if status != StatusCode::OK {
+                return Ok(());
+            }
+            let welcome: Welcome = serde_json::from_slice(&bytes)?;
+            let sbx = self.sandboxes.get_mut(name).unwrap();
+            sbx.header = Some(welcome.header);
+        }
+
+        // Exchange.
+        let req = {
+            let sbx = self.sandboxes.get_mut(name).unwrap();
+            let Some(header) = sbx.header.clone() else { return Ok(()) };
+            let inv = if !sbx.attempts.is_empty() { Some(sbx.inventory(&instance)) } else { None };
+            ExchangeRequest { header, ack_commands: sbx.cmd_acked, events: sbx.pending_events.clone(), inventory: inv, wait_ms: 0 }
+        };
+        let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/exchange", auth_hdr.clone(), serde_json::to_vec(&req)?).await?;
+        self.sandboxes.get_mut(name).unwrap().last_status = Some(status);
+        if status == StatusCode::UNAUTHORIZED {
+            self.sandboxes.get_mut(name).unwrap().header = None;
+            return Ok(());
+        }
+        if status != StatusCode::OK {
+            return Ok(());
+        }
+        let resp: ExchangeResponse = serde_json::from_slice(&bytes)?;
+        {
+            let sbx = self.sandboxes.get_mut(name).unwrap();
+            for ack in &resp.acks {
+                sbx.pending_events.retain(|e| e.stream != ack.stream || e.seq > ack.seq);
+            }
+        }
+        // Apply commands.
+        for cmd in resp.commands {
+            let already = {
+                let sbx = self.sandboxes.get_mut(name).unwrap();
+                if cmd.cmd_seq > sbx.cmd_acked {
+                    sbx.cmd_acked = cmd.cmd_seq;
+                }
+                !sbx.seen_commands.insert(cmd.command)
+            };
+            if already {
+                continue;
+            }
+            match cmd.body {
+                Command::Prepare(p) => {
+                    let mut fetched = false;
+                    let mut was_bundle = false;
+                    if let Some(src) = &p.source {
+                        self.sandboxes.get_mut(name).unwrap().source_bundles_seen.push(src.clone());
+                        if let CodeSource::Bundle { digest, .. } = src {
+                            was_bundle = true;
+                            let path = format!("/worker/v1/blobs/{}?attempt={}.{}", digest.as_str(), p.attempt.run.hex(), p.attempt.n);
+                            let (gs, gbytes) = get_raw(self.shared.clone(), &path, auth_hdr.clone()).await?;
+                            if gs == StatusCode::OK && Digest::of(&gbytes) == *digest {
+                                fetched = true;
+                            }
+                        }
+                    }
+                    let sbx = self.sandboxes.get_mut(name).unwrap();
+                    if let Some(a) = sbx.attempts.get_mut(&p.attempt) {
+                        a.source_was_bundle = was_bundle;
+                        a.fetched_bundle = fetched;
+                        a.last_activity_ms = now_mono;
+                    }
+                    sbx.queue_attempt_event(p.attempt, Lane::Run, &EventBody::Preparing { lease_ms: 120_000 })?;
+                    sbx.queue_attempt_event(p.attempt, Lane::Run, &EventBody::Prepared { cwd: format!("/workspace/{}", p.attempt.run.short()), head: None, tree: None })?;
+                }
+                Command::Bind(b) => {
+                    let sbx = self.sandboxes.get_mut(name).unwrap();
+                    let block = format!("sbx-blk-{}", sbx.next_block);
+                    sbx.next_block += 1;
+                    if let Some(a) = sbx.attempts.get_mut(&b.attempt) {
+                        a.binding = Some(b.binding);
+                        a.generation = b.generation;
+                        a.correlation = Some(b.correlation);
+                        a.block = Some(block.clone());
+                        a.label = b.label.clone();
+                        a.last_activity_ms = now_mono;
+                    }
+                    let binding = Binding {
+                        binding: b.binding,
+                        attempt: b.attempt,
+                        generation: b.generation,
+                        worker: sbx.worker_id,
+                        runtime: RuntimeKind::Rex,
+                        instance: instance.clone(),
+                        session: "wheelhouse".into(),
+                        window: Some("1".into()),
+                        block: block.clone(),
+                        label: b.label,
+                        agent_session: None,
+                        correlation: Some(b.correlation),
+                        state: BindingState::Pending,
+                    };
+                    sbx.queue_attempt_event(b.attempt, Lane::Run, &EventBody::Bound { binding })?;
+                    sbx.queue_attempt_event(b.attempt, Lane::Run, &EventBody::Registered { binding: b.binding, block })?;
+                }
+                Command::Activate(act) => {
+                    let sbx = self.sandboxes.get_mut(name).unwrap();
+                    if let Some(a) = sbx.attempts.get_mut(&act.attempt) {
+                        a.started = true;
+                        a.last_activity_ms = now_mono;
+                    }
+                    sbx.queue_attempt_event(act.attempt, Lane::Control, &EventBody::Started { binding: act.binding, activation: act.activation, generation: act.generation })?;
+                }
+                Command::Deliver(del) => {
+                    let sbx = self.sandboxes.get_mut(name).unwrap();
+                    sbx.delivered_texts.push(del.text.clone());
+                    for a in sbx.attempts.values_mut() {
+                        if a.binding == Some(del.binding) {
+                            a.last_activity_ms = now_mono;
+                        }
+                    }
+                    sbx.queue_principal_event(Lane::Input, &EventBody::Delivered { delivery: del.delivery, disposition: DeliveryDisposition::Delivered { started: true } })?;
+                }
+                Command::Cancel(c) => {
+                    let sbx = self.sandboxes.get_mut(name).unwrap();
+                    let was_started = sbx.attempts.remove(&c.attempt).is_some_and(|a| a.started);
+                    sbx.queue_attempt_event(
+                        c.attempt,
+                        Lane::Control,
+                        &EventBody::Stopped { never_started: !was_started, process_gone: true, workspace: WorkspaceDisposition::Kept },
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn post_raw(shared: Shared, path: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
+    let mut b = axum::http::Request::builder().method("POST").uri(path).header("host", "127.0.0.1:7500").header("content-type", "application/json");
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    let req = b.body(axum::body::Body::from(body))?;
+    let res = crate::server::router(shared).oneshot(req).await.map_err(|e| anyhow!("router error: {e}"))?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 << 20).await.context("reading reply")?;
+    Ok((status, bytes.to_vec()))
+}
+
+async fn get_raw(shared: Shared, path: &str, headers: Vec<(String, String)>) -> Result<(StatusCode, Vec<u8>)> {
+    let mut b = axum::http::Request::builder().method("GET").uri(path).header("host", "127.0.0.1:7500");
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    let req = b.body(axum::body::Body::empty())?;
+    let res = crate::server::router(shared).oneshot(req).await.map_err(|e| anyhow!("router error: {e}"))?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 << 20).await.context("reading reply")?;
+    Ok((status, bytes.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{bindings, bundles, providers};
+    use crate::execution::ids::{CommandId, DeliveryId, GitOid};
+    use crate::execution::input::DeliveryKind;
+    use crate::execution::placement::Stage;
+    use crate::execution::spec::{Placement, Priority};
+    use crate::execution::state::{AttemptPhase, Observation, RunStatus};
+
+    fn seed_default_bundle(world: &SimWorld) {
+        let head = GitOid::parse(&"3".repeat(40)).unwrap();
+        let mut core = world.shared.lock();
+        bundles::seed_bundle(&mut core, "acme/api", &head, b"# v2 git bundle\nsimulated-bundle-payload\n").unwrap();
+    }
+
+    /// §10.9 full lifecycle end-to-end on `SimProvider`:
+    /// Reserve -> Queue (`CapacityQueued`, stage `provider`) -> Reserved (A2, derived worker)
+    /// -> Prepare (Bundle only + blob GET) -> Bind -> Activate -> Running
+    /// -> Pause (`SandboxSuspended`, A16) -> A3w never withdraws Suspended
+    /// -> Deliver triggers `Wake` -> new boot registers -> A17 -> Running
+    /// -> Ended (receipt verified against `receipt_key`, A19) -> `ReleaseSandbox {keep_volume}`
+    /// -> second run on same docket reuses the same derived worker (1 `exec_workers` row).
+    #[tokio::test]
+    async fn section_10_9_provider_lifecycle_end_to_end() {
+        let mut world = SimWorld::new("m5-10-9", 101);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(2_000).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "Run on Yard", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+
+        // Step 1-2: Reserve + Queue (CapacityQueued sets obs unknown {provider_queued} and stage provider).
+        world.run_until(1_500, 250, |w| w.run_row(run1).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued && q.stage == Some(Stage::Provider))).await.unwrap();
+        let a_queued = world.current_attempt(run1).unwrap();
+        assert_eq!(a_queued.phase, AttemptPhase::Offered);
+        assert!(a_queued.worker_id.is_none());
+        let (st, plc, _) = world.api("GET", &format!("/api/v1/runs/{}/placement", run1.hex()), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(plc["stage"], "provider");
+        let run1_row = world.run_row(run1);
+        let obs = cs::attempt_state(world.shared.lock().store.conn(), &run1_row, &a_queued).unwrap().observation;
+        assert_eq!(obs, Observation::Unknown { reason: ReasonCode::ProviderQueued });
+
+        // Step 3-4: CapacityReserved (A2) -> Prepare (Bundle only) -> Bind -> Activate -> Running.
+        world.run_until(10_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let a_run = world.current_attempt(run1).unwrap();
+        let sbx_worker = a_run.worker_id.expect("sandbox worker bound");
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        assert_eq!(sbx_worker, enroll::sandbox_worker(world.providers[pidx].provider_id, &sbx_name));
+        let sbx = world.providers[pidx].sandboxes.get(&sbx_name).unwrap();
+        assert!(sbx.source_bundles_seen.iter().all(|s| matches!(s, CodeSource::Bundle { .. })), "sandboxes only receive Bundle sources");
+        assert!(sbx.attempts.get(&a_run.attempt_ref()).unwrap().fetched_bundle, "sandbox fetched bundle blob over whsbx1");
+
+        // Step 5: Pause (`SandboxSuspended` -> A16).
+        world.providers[pidx].suspend_sandbox(&sbx_name).unwrap();
+        world.run_until(3_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Suspended)).await.unwrap();
+        // A3w must NEVER withdraw a Suspended attempt even after stale_after + withdraw_after.
+        world.providers[pidx].set_unreachable(true);
+        world.step(200_000).await.unwrap();
+        assert_eq!(world.phase(run1), Some(AttemptPhase::Suspended), "A3w must never withdraw a Suspended attempt");
+        world.providers[pidx].set_unreachable(false);
+        world.step(250).await.unwrap();
+
+        // Step 6: Wake on Deliver (`Wake {sandbox}` -> new boot register -> A17 -> Deliver reaches sandbox).
+        let binding = cs::binding_of(world.shared.lock().store.conn(), a_run.attempt_ref()).unwrap().unwrap();
+        let del_id = DeliveryId(random_id());
+        let queued = bindings::deliver(
+            &world.shared,
+            binding.binding_id,
+            &bindings::DeliveryRequest { delivery_id: del_id, generation: binding.generation, kind: DeliveryKind::Message, text: "hello woken sandbox".into(), wait_ms: 5_000 },
+        )
+        .unwrap();
+        assert_eq!(queued.state, "queued");
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        world.run_until(5_000, 250, |w| w.providers[pidx].sandboxes.get(&sbx_name).is_some_and(|s| s.delivered_texts.iter().any(|t| t == "hello woken sandbox"))).await.unwrap();
+
+        // Step 7: End (A19 verified against receipt_key -> ReleaseSandbox { keep_volume: true } since docket is open).
+        world.providers[pidx].complete_attempt(&sbx_name, a_run.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+        assert_eq!(world.run_row(run1).outcome, Some(Outcome::Exited));
+        world.run_until(5_000, 250, |w| !w.providers[pidx].releases.is_empty()).await.unwrap();
+        assert_eq!(world.providers[pidx].releases[0], (sbx_name.clone(), true), "open docket keeps volume");
+
+        // Replaced/reused sandbox on same docket uses the SAME derived worker row (not new capacity).
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap();
+        assert_eq!(a2.worker_id, Some(sbx_worker), "same derived worker ID across runs");
+        let worker_rows: i64 = world
+            .shared
+            .lock()
+            .store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [world.providers[pidx].provider_id.hex()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(worker_rows, 1, "replaced/resumed sandbox is one exec_workers row");
+
+        // Close docket, then complete run2 -> ReleaseSandbox { keep_volume: false }.
+        world.shared.lock().append_with(&docket, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": "done" }), vec![]).unwrap();
+        world.providers[pidx].complete_attempt(&sbx_name, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.providers[pidx].releases.len() >= 2).await.unwrap();
+        assert_eq!(world.providers[pidx].releases[1], (sbx_name, false), "closed docket drops volume");
+    }
+
+    /// §10.9: deleted volume reconciles to Lost (when started) or NotStarted
+    /// (when never activated) by positive proof, never by time.
+    #[tokio::test]
+    async fn deleted_volume_reconciles_by_proof_never_by_time() {
+        let mut world = SimWorld::new("m5-vol-loss", 102);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("Volume loss test");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+
+        // Suspend and let long time pass with no proof: must NOT become Lost by time!
+        world.providers[pidx].suspend_sandbox(&sbx_name).unwrap();
+        world.run_until(3_000, 250, |w| w.phase(run) == Some(AttemptPhase::Suspended)).await.unwrap();
+        world.step(600_000).await.unwrap();
+        assert_eq!(world.phase(run), Some(AttemptPhase::Suspended), "time alone never reconciles a suspended sandbox to Lost");
+
+        // Positive proof: SandboxGone { volume_kept: false } reconciles started attempt to Lost.
+        world.providers[pidx].delete_volume(&sbx_name, true).unwrap();
+        world.run_until(3_000, 250, |w| w.run_row(run).status == RunStatus::Ended).await.unwrap();
+        let a = world.current_attempt(run).unwrap();
+        assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Lost), Some(ReasonCode::Lost)));
+
+        // Positive proof for an UNSTARTED attempt (Starting, never activated):
+        // deleted volume reconciles via A22 -> A24 to NotStarted (retryable).
+        let docket2 = world.open_docket("Unstarted volume loss");
+        let spec2 = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket2, spec2, &req2).unwrap();
+        // Advance until Reserved, then set Starting without activating, then delete volume.
+        world.run_until(5_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap();
+        let sbx2 = format!("sb-{}", docket2.to_ascii_lowercase());
+        // Simulate a Starting attempt with an unconsumed activation (never became live).
+        {
+            let core = world.shared.lock();
+            let c = core.store.conn();
+            c.execute("UPDATE exec_attempts SET phase = 'starting' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
+            c.execute("UPDATE exec_bindings SET state = 'pending' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
+            c.execute("UPDATE exec_activations SET state = 'issued' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
+        }
+        world.providers[pidx].delete_volume(&sbx2, true).unwrap();
+        world.run_until(3_000, 250, |w| w.attempts(run2)[0].phase == AttemptPhase::Ended).await.unwrap();
+        let ended2 = &world.attempts(run2)[0];
+        assert_eq!((ended2.outcome, ended2.end_reason), (Some(Outcome::NotStarted), Some(ReasonCode::Lost)), "unstarted sandbox with deleted volume reconciles to NotStarted");
+    }
+
+    /// §18.8 / V16: A3w withdraws a quiet provider's unbound offer, rewriting a
+    /// pending `ReserveCapacity` in place to `ReleaseOffer` (V16), or pushing
+    /// `ReleaseOffer` when already acknowledged.
+    #[tokio::test]
+    async fn quiet_provider_unbound_offer_withdrawn_with_release_offer() {
+        let mut world = SimWorld::new("m5-a3w", 103);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(60_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("Quiet provider test");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+
+        // Case 1: provider goes dark BEFORE acknowledging ReserveCapacity (V16 in-place rewrite).
+        world.providers[pidx].set_unreachable(true);
+        world.step(250).await.unwrap();
+        assert_eq!(world.phase(run), Some(AttemptPhase::Offered));
+        // Advance past stale_after + withdraw_after (150 s) -> A3w withdraws and rewrites in place.
+        world.step(160_000).await.unwrap();
+        let attempts = world.attempts(run);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!((attempts[0].phase, attempts[0].outcome, attempts[0].end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+        let pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(world.providers[pidx].provider_id)).unwrap();
+        assert_eq!(pending.len(), 1, "pending ReserveCapacity rewritten in place (V16)");
+        assert!(matches!(pending[0].body, Command::ReleaseOffer(_)), "rewritten body is ReleaseOffer: {:?}", pending[0]);
+        assert_eq!(pending[0].cmd_seq, 1, "cmd_seq preserved without holes");
+
+        // Case 2: provider reconnects, acks ReserveCapacity (queued for 60s), then goes dark -> A3w pushes ReleaseOffer.
+        world.providers[pidx].set_unreachable(false);
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Offered) && w.attempts(run).len() == 2).await.unwrap();
+        // Let provider ack the new ReserveCapacity and send CapacityQueued.
+        world.step(500).await.unwrap();
+        assert_eq!(world.run_row(run).queue.as_ref().map(|q| q.code), Some(ReasonCode::ProviderQueued));
+        // Now provider goes dark -> A3w withdraws and queues a fresh ReleaseOffer.
+        world.providers[pidx].set_unreachable(true);
+        world.step(160_000).await.unwrap();
+        let a2 = world.attempts(run).into_iter().last().unwrap();
+        assert_eq!((a2.phase, a2.outcome, a2.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+        let pending2 = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(world.providers[pidx].provider_id)).unwrap();
+        assert!(pending2.iter().any(|c| matches!(c.body, Command::ReleaseOffer(_))), "acked ReserveCapacity gets a new ReleaseOffer: {pending2:?}");
+    }
+
+    /// §10.2 auth checks: provider signing (`x-wh-provider`), wrong key, clock skew,
+    /// replay, body hash mismatch, cross-kind refusal (host key as provider & provider
+    /// key as host), and owner-only gate on `/api/v1/providers/{p}/commands`.
+    #[tokio::test]
+    async fn provider_auth_checks_and_owner_gate() {
+        let mut world = SimWorld::new("m5-auth", 104);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(2)).build(&mut world).await.unwrap();
+        let pid = world.providers[pidx].provider_id;
+        let pkey = world.providers[pidx].key.clone();
+        let control = world.control;
+        let now = crate::fleet::link::now_ms();
+        let body =
+            serde_json::to_vec(&ExchangeRequest { header: world.providers[pidx].header.clone().unwrap(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+
+        let to_vec = |h: [(&str, String); 4]| -> Vec<(String, String)> { h.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
+        // 1. Valid signed exchange succeeds once; exact replay is refused 401!
+        let hdrs = to_vec(sign_provider_request(&pkey, control, pid, 1, "POST", "/worker/v1/exchange", &body, now));
+        let (st1, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", hdrs.clone(), body.clone()).await.unwrap();
+        assert_eq!(st1, StatusCode::OK);
+        let (st_replay, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", hdrs, body.clone()).await.unwrap();
+        assert_eq!(st_replay, StatusCode::UNAUTHORIZED, "replayed provider request refused");
+
+        // 2. Wrong signing key refused 401.
+        let bad_key = Key::from_seed("wrong", &[99u8; 32]).unwrap();
+        let bad_hdrs = to_vec(sign_provider_request(&bad_key, control, pid, 1, "POST", "/worker/v1/exchange", &body, now + 1));
+        let (st_bad, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", bad_hdrs, body.clone()).await.unwrap();
+        assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
+        // 3. Clock skew (> 5 min) refused 401.
+        let skew_hdrs = to_vec(sign_provider_request(&pkey, control, pid, 1, "POST", "/worker/v1/exchange", &body, now - 400_000));
+        let (st_skew, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", skew_hdrs, body.clone()).await.unwrap();
+        assert_eq!(st_skew, StatusCode::UNAUTHORIZED);
+
+        // 4. Body hash mismatch refused 400/401.
+        let mismatch_hdrs = to_vec(sign_provider_request(&pkey, control, pid, 1, "POST", "/worker/v1/exchange", &body, now + 2));
+        let (st_mm, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", mismatch_hdrs, b"{}".to_vec()).await.unwrap();
+        assert!(st_mm.is_client_error(), "body hash mismatch refused: {st_mm}");
+
+        // 5. Provider key sent with x-wh-worker (wrong header) refused 401.
+        let cross_hdrs = to_vec(worker_api::sign_request(&pkey, control, WorkerId(pid.0), 1, "POST", "/worker/v1/exchange", &body, now + 3));
+        let (st_cross, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", cross_hdrs, body.clone()).await.unwrap();
+        assert_eq!(st_cross, StatusCode::UNAUTHORIZED, "provider cannot authenticate as host worker");
+
+        // 6. Owner-only gate: provider commands route is classified as OwnerGate by peer::acts_on_owner_gate.
+        assert!(crate::peer::acts_on_owner_gate(&axum::http::Method::POST, "/api/v1/providers/yard/commands"), "provider commands must be owner-gated");
+
+        // 7. Provider drain / undrain / grant with expected_revision check.
+        let (st_get, pv, _) = world.api("GET", "/api/v1/providers/yard", None).await;
+        assert_eq!(st_get, StatusCode::OK);
+        let rev = pv["revision"].as_u64().unwrap();
+        let cmd_ok = providers::ProviderCommand {
+            command_id: CommandId(random_id()),
+            action: enroll::WorkerAction::Drain,
+            expected_revision: rev,
+            reason: Some("maintenance".into()),
+            grant: None,
+        };
+        let v_str = providers::command(&world.shared, "yard", &cmd_ok).unwrap();
+        let v: Value = serde_json::from_str(&v_str).unwrap();
+        assert_eq!(v["state"], "draining");
+        let stale = providers::ProviderCommand { command_id: CommandId(random_id()), action: enroll::WorkerAction::Undrain, expected_revision: rev, reason: None, grant: None };
+        assert_eq!(providers::command(&world.shared, "yard", &stale).unwrap_err().code, crate::execution::codes::ErrorCode::StaleRevision);
+    }
+
+    /// §10.9 second positive-proof path: wiped volume followed by a fresh boot
+    /// registering a complete empty inventory reconciles the started attempt to `Lost`.
+    #[tokio::test]
+    async fn wiped_volume_new_boot_register_reconciles_to_lost() {
+        let mut world = SimWorld::new("m5-wiped-boot", 105);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("Wiped volume boot test");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+
+        // Suspend, then wipe volume WITHOUT emitting SandboxGone (simulates provider
+        // replacing the container with a fresh empty volume on Wake).
+        world.providers[pidx].suspend_sandbox(&sbx_name).unwrap();
+        world.run_until(3_000, 250, |w| w.phase(run) == Some(AttemptPhase::Suspended)).await.unwrap();
+        world.providers[pidx].delete_volume(&sbx_name, false).unwrap();
+        // Send a delivery so the control plane sends Wake; the sandbox boots fresh with
+        // a new boot id and complete empty inventory, reconciling the attempt to Lost.
+        let a_pre = world.current_attempt(run).unwrap();
+        let binding = cs::binding_of(world.shared.lock().store.conn(), a_pre.attempt_ref()).unwrap().unwrap();
+        bindings::deliver(
+            &world.shared,
+            binding.binding_id,
+            &bindings::DeliveryRequest {
+                delivery_id: DeliveryId(random_id()),
+                generation: binding.generation,
+                kind: DeliveryKind::Message,
+                text: "wake wiped sandbox".into(),
+                wait_ms: 5_000,
+            },
+        )
+        .unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run).status == RunStatus::Ended).await.unwrap();
+        let a = world.current_attempt(run).unwrap();
+        assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Lost), Some(ReasonCode::Lost)));
+    }
+
+    /// V15 + V25 end-to-end: sandbox claims its run token via `/worker/v1/tokens/claim`
+    /// with `whsbx1`, calls `/agent/v1/hook` while active; revoking the provider
+    /// immediately refuses sandbox register/exchange, refuses `/agent/v1/hook`, ends
+    /// the attempt, and queues `ReleaseSandbox { keep_volume: false }`.
+    #[tokio::test]
+    async fn v15_v25_sandbox_token_claim_and_provider_revoke_end_to_end() {
+        let mut world = SimWorld::new("m5-v15-v25", 106);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("V15 V25 sandbox token test");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+
+        let a = world.current_attempt(run).unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        let boot = world.providers[pidx].sandboxes.get(&sbx_name).unwrap().boot;
+        let cred = world.providers[pidx].mint_credential(&sbx_name, boot, SIM_CRED_TTL_S);
+        let auth = vec![("authorization".to_string(), format!("Bearer {cred}"))];
+
+        // Claim the run token over `/worker/v1/tokens/claim` (V15).
+        let (binding_id, generation, activation_id) = {
+            let core = world.shared.lock();
+            let c = core.store.conn();
+            let b = cs::binding_of(c, a.attempt_ref()).unwrap().unwrap();
+            let act: String = c.query_row("SELECT activation_id FROM exec_activations WHERE binding_id = ?1 LIMIT 1", [b.binding_id.hex()], |r| r.get(0)).unwrap();
+            (b.binding_id, b.generation, crate::execution::ids::ActivationId::parse(&act).unwrap())
+        };
+        let secret = crate::control::agent_api::mint(&world.providers[pidx].key, world.control, binding_id, generation);
+        let claim_body =
+            serde_json::to_vec(&crate::control::agent_api::ClaimReq { activation: activation_id, generation, hash: crate::control::agent_api::hash(&secret) }).unwrap();
+        let (st_claim, claim_bytes) = post_raw(world.shared.clone(), "/worker/v1/tokens/claim", auth.clone(), claim_body).await.unwrap();
+        assert_eq!(st_claim, StatusCode::OK, "sandbox claims run token over whsbx1: {}", String::from_utf8_lossy(&claim_bytes));
+
+        // `/agent/v1/brief` succeeds with the claimed token while provider is active (bearer alone, V15).
+        let agent_hdrs = vec![("authorization".to_string(), format!("Bearer {secret}"))];
+        let (st_brief, _) = get_raw(world.shared.clone(), "/agent/v1/brief", agent_hdrs.clone()).await.unwrap();
+        assert_eq!(st_brief, StatusCode::OK, "sandbox run token works on /agent/v1/brief");
+
+        // Revoke the provider.
+        let (_, pv, _) = world.api("GET", "/api/v1/providers/yard", None).await;
+        let rev = pv["revision"].as_u64().unwrap();
+        providers::command(
+            &world.shared,
+            "yard",
+            &providers::ProviderCommand {
+                command_id: CommandId(random_id()),
+                action: enroll::WorkerAction::Revoke,
+                expected_revision: rev,
+                reason: Some("key leak".into()),
+                grant: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Sandbox token on /agent/v1/brief is refused 401 immediately.
+        let (st_brief_after, _) = get_raw(world.shared.clone(), "/agent/v1/brief", agent_hdrs).await.unwrap();
+        assert_eq!(st_brief_after, StatusCode::UNAUTHORIZED, "revoked provider refuses sandbox run token immediately");
+
+        // 2. Sandbox register & exchange are refused 401 immediately.
+        let (st_reg_after, _) = post_raw(world.shared.clone(), "/worker/v1/register", auth.clone(), b"{}".to_vec()).await.unwrap();
+        assert_eq!(st_reg_after, StatusCode::UNAUTHORIZED, "revoked provider refuses sandbox register");
+        let (st_ex_after, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth, b"{}".to_vec()).await.unwrap();
+        assert_eq!(st_ex_after, StatusCode::UNAUTHORIZED, "revoked provider refuses sandbox exchange");
+
+        // 3. Running attempt moved through A22 to Unknown (`worker_revoked`).
+        let a_after = world.current_attempt(run).unwrap();
+        assert_eq!(a_after.phase, AttemptPhase::Unknown, "sandbox running attempt moves through A22 to Unknown on provider revoke");
+        assert_eq!(a_after.reason, Some(ReasonCode::WorkerRevoked));
+
+        // 4. ReleaseSandbox { keep_volume: false } and Revoke queued for the provider.
+        let pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(world.providers[pidx].provider_id)).unwrap();
+        assert!(
+            pending.iter().any(|c| matches!(&c.body, Command::ReleaseSandbox(r) if r.sandbox == sbx_name && !r.keep_volume)),
+            "ReleaseSandbox(keep_volume=false) queued: {pending:?}"
+        );
+        assert!(pending.iter().any(|c| matches!(&c.body, Command::Revoke(_))), "Revoke queued: {pending:?}");
+    }
+}

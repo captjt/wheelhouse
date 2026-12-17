@@ -2099,15 +2099,15 @@ fn verdicts(
 /// otherwise. Never guesses from time.
 pub(crate) fn reconcile_sandbox_missing(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, run: &cs::RunRow, a: &cs::AttemptRow, at: &str) -> Result<()> {
     let me = a.attempt_ref();
-    let cur = if a.phase != AttemptPhase::Unknown {
+    let (cur_run, cur) = if a.phase != AttemptPhase::Unknown {
         if let Ok(step) = tr::step(&a.attempt(), &Event::Reconcile(Evidence::Doubt), Actor::Observer) {
-            admit::apply(tx, s, run, a, step, Effects { reason: Some(ReasonCode::Lost), ..Default::default() })?;
-            cs::attempt(tx.conn(), me)?.unwrap_or_else(|| a.clone())
+            let applied = admit::apply(tx, s, run, a, step, Effects { reason: Some(ReasonCode::Lost), ..Default::default() })?;
+            (applied.run, applied.attempt)
         } else {
-            a.clone()
+            (run.clone(), a.clone())
         }
     } else {
-        a.clone()
+        (run.clone(), a.clone())
     };
     if cur.phase != AttemptPhase::Unknown {
         return Ok(());
@@ -2116,7 +2116,7 @@ pub(crate) fn reconcile_sandbox_missing(tx: &mut crate::store::Tx<'_>, s: &mut c
     let (ev, outcome) = if never_started { (Event::Reconcile(Evidence::Unstarted), Outcome::NotStarted) } else { (Event::Reconcile(Evidence::Gone), Outcome::Lost) };
     if let Ok(step) = tr::step(&cur.attempt(), &ev, Actor::Observer) {
         let end = End { retryable: never_started, ..End::new(outcome, ReasonCode::Lost) };
-        admit::apply(tx, s, run, &cur, step, Effects { end: Some(end), ..Default::default() })?;
+        admit::apply(tx, s, &cur_run, &cur, step, Effects { end: Some(end), ..Default::default() })?;
         let _ = at;
     }
     Ok(())
@@ -2125,7 +2125,8 @@ pub(crate) fn reconcile_sandbox_missing(tx: &mut crate::store::Tx<'_>, s: &mut c
 /// Whether `attempt` ever reached a consumed activation or live binding.
 fn attempt_was_activated(c: &rusqlite::Connection, attempt: AttemptRef) -> Result<bool> {
     let activated: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE run_id = ?1 AND n = ?2 AND (state IN ('live', 'ended') OR activation_state = 'consumed'))",
+        "SELECT EXISTS (SELECT 1 FROM exec_bindings WHERE run_id = ?1 AND n = ?2 AND state IN ('live', 'stale', 'released'))
+         OR EXISTS (SELECT 1 FROM exec_activations WHERE run_id = ?1 AND n = ?2 AND state = 'consumed')",
         params![attempt.run.hex(), attempt.n],
         |r| r.get(0),
     )?;
