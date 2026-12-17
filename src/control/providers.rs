@@ -398,6 +398,12 @@ pub fn upsert_sandbox_worker(
                 // Quarantine holds until an owner revokes it (M3r1-S10, S4/P8).
                 return Ok(row.enrollment);
             }
+            let owner_revoked: bool = c.query_row("SELECT owner_revoked <> 0 FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
+            if owner_revoked {
+                // S6: an owner's `wh workers revoke` on a sandbox row sticks permanently,
+                // whatever receipt key the provider later presents; it must pick a new sandbox name.
+                return Ok(row.enrollment);
+            }
             let key_changed = match (receipt_key, row.key.as_deref()) {
                 (Some(new_k), Some(old_k)) => new_k != old_k,
                 (Some(_), None) => row.state == "revoked", // fresh key after a keyless revoked row raises enrollment

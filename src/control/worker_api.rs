@@ -409,16 +409,24 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
             Some(_) => return Err(unauthenticated("This sandbox's provider isn't active or draining.").into()),
             None => return Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)),
         }
-        if let Some(wr) = row(c, claim.worker).map_err(|e| Deny::from(unavailable("reading a sandbox worker", &e)))? {
-            if wr.kind != "sandbox" || wr.provider_id.as_deref() != Some(claim.provider.hex().as_str()) {
-                return Err(unauthenticated("This sandbox credential doesn't match a sandbox worker of this provider.").into());
+        let wrow_exists = match row(c, claim.worker).map_err(|e| Deny::from(unavailable("reading a sandbox worker", &e)))? {
+            Some(wr) => {
+                if wr.kind != "sandbox" || wr.provider_id.as_deref() != Some(claim.provider.hex().as_str()) {
+                    return Err(unauthenticated("This sandbox credential doesn't match a sandbox worker of this provider.").into());
+                }
+                if wr.state == "revoked" {
+                    return Err(unauthenticated("The sandbox is gone.").into());
+                }
+                true
             }
-            if wr.state == "revoked" {
-                return Err(unauthenticated("The sandbox is gone.").into());
-            }
-        }
+            None => false,
+        };
         links.rate_limit_peer(PeerKey::Provider(claim.provider))?;
-        links.rate_limit_peer(PeerKey::Worker(claim.worker))?;
+        // S1: until the derived worker row exists, charge only the provider's
+        // rate bucket and keep no per-name entry in `Links.seen`.
+        if wrow_exists {
+            links.rate_limit_peer(PeerKey::Worker(claim.worker))?;
+        }
     }
     Ok(Authed {
         worker: claim.worker,
@@ -1153,6 +1161,12 @@ impl Links {
         lock(&self.0.offer_deadlines).remove(&me);
     }
 
+    /// Test helper (S1): whether `Links.seen` holds a bucket for `w`.
+    #[cfg(test)]
+    pub fn has_seen_worker(&self, w: WorkerId) -> bool {
+        lock(&self.0.seen).contains_key(&PeerKey::Worker(w))
+    }
+
     /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
     pub fn exchange_seq(&self, w: WorkerId) -> u64 {
         lock(&self.0.exchange_seq).get(&PeerKey::Worker(w)).copied().unwrap_or(0)
@@ -1743,14 +1757,19 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
                 }
             }
             // §10.3 + S1: a sandbox worker may register before its provider's
-            // CapacityReserved lands ONLY while its provider holds an unbound
-            // Offered attempt. Otherwise refuse with a transient 401 so a provider
-            // cannot mint unbounded sandbox rows.
+            // CapacityReserved lands ONLY while this provider's unassigned sandbox
+            // rows (ones with no attempt yet) number fewer than its unbound offers.
             let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1)", [w.hex()], |x| x.get(0))?;
             if !exists {
-                let has_unbound_offer: bool =
-                    c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE provider_id = ?1 AND worker_id IS NULL AND phase = 'offered')", [provider.hex()], |x| x.get(0))?;
-                if !has_unbound_offer {
+                let unassigned_rows: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM exec_workers w WHERE w.provider_id = ?1 AND w.kind = 'sandbox'
+                       AND NOT EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id)",
+                    [provider.hex()],
+                    |x| x.get(0),
+                )?;
+                let unbound_offers: i64 =
+                    c.query_row("SELECT COUNT(*) FROM exec_attempts WHERE provider_id = ?1 AND worker_id IS NULL AND phase = 'offered'", [provider.hex()], |x| x.get(0))?;
+                if unassigned_rows >= unbound_offers {
                     return Ok(Err(unauthenticated("No pending offer waits for this sandbox yet: register again after CapacityReserved.").into()));
                 }
                 super::providers::upsert_sandbox_worker(c, provider, sandbox, w, None, None, &at)?;
@@ -2665,40 +2684,6 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
-    // P1 & P2: update in-memory offer TTL deadlines on CapacityQueued and record
-    // A2 reserved timestamps on CapacityReserved for newly admitted events.
-    let ttl_ms = Tuning::default().offer_ttl_ms;
-    for t in &b.taken {
-        if t.disposition != admit::Disposition::Admitted || t.stream != Stream::Principal {
-            continue;
-        }
-        if let Some(ev) = sorted.iter().find(|e| e.stream == t.stream && e.seq == t.seq)
-            && let Ok(body) = serde_json::from_str::<wire::EventBody>(&ev.bytes)
-        {
-            match body {
-                wire::EventBody::CapacityQueued { offer, .. } => {
-                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        links.set_offer_deadline(a.attempt_ref(), ttl_ms);
-                    }
-                }
-                wire::EventBody::CapacityReserved { offer, .. } => {
-                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        if a.phase == AttemptPhase::Reserved {
-                            links.record_sandbox_reserved(a.attempt_ref());
-                        } else {
-                            links.clear_offer_tracking(a.attempt_ref());
-                        }
-                    }
-                }
-                wire::EventBody::CapacityDeclined { offer, .. } => {
-                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        links.clear_offer_tracking(a.attempt_ref());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     if !b.dropped.is_empty() {
         say!("workers: {} sent {} event(s) on attempts it doesn't hold: dropped", who.label, b.dropped.len());
     }

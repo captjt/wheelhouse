@@ -874,13 +874,14 @@ pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
     Ok(())
 }
 
-/// The columns M5 adds to `exec_providers` (§10.2, §10.4, §23.2).
+/// The columns M5 adds to `exec_providers` and `exec_workers` (§10.2, §10.4, §23.2).
 pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "last_seen_at TEXT"),
     ("exec_providers", "obs_quality TEXT NOT NULL DEFAULT 'unknown'"),
     ("exec_providers", "boot_id TEXT"),
     ("exec_providers", "minor INTEGER NOT NULL DEFAULT 0"),
     ("exec_providers", "features TEXT"),
+    ("exec_workers", "owner_revoked INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// M5's change-feed triggers: provider pool upserts and removals, plus

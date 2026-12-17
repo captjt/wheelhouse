@@ -1410,15 +1410,24 @@ fn worker_command_with(worker: &str, action: &str, reason: Option<String>, grant
     if json_out {
         println!("{}", a.body);
     } else {
-        let done = match action {
-            "drain" => "is draining: it gets no new runs".to_string(),
-            "undrain" => "takes runs again".to_string(),
-            "grant" => format!("takes, from now: {}", grant_words(&a.body["grant"])),
-            _ => "is revoked: its key stops working, and its live runs go uncertain until they're settled".to_string(),
-        };
+        let done = worker_command_done_text(action, &a.body);
         println!("{} {done}.", a.body["label"].as_str().unwrap_or(worker));
     }
     Ok(())
+}
+
+/// Summary sentence printed after a worker command succeeds.
+pub(crate) fn worker_command_done_text(action: &str, body: &Value) -> String {
+    match action {
+        "drain" => "is draining: it gets no new runs".to_string(),
+        "undrain" => "takes runs again".to_string(),
+        "grant" => format!("takes, from now: {}", grant_words(&body["grant"])),
+        _ if body["kind"].as_str() == Some("sandbox") => {
+            "is revoked: its key stops working, its live runs go uncertain until they're settled, and this sandbox name won't reactivate; the provider must use a new sandbox name"
+                .to_string()
+        }
+        _ => "is revoked: its key stops working, and its live runs go uncertain until they're settled".to_string(),
+    }
 }
 
 /// `wh worker enroll|status|leave` (§9.5): this hub's worker.

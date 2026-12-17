@@ -617,6 +617,12 @@ impl SimProvider {
             },
         };
         let (status, bytes) = self.post_provider_signed("/worker/v1/register", serde_json::to_vec(&reg)?).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            if Self::is_final_revoked(&bytes) {
+                self.release_all_on_revoke();
+            }
+            return Err(anyhow!("provider register failed ({status}): {}", String::from_utf8_lossy(&bytes)));
+        }
         if status != StatusCode::OK {
             return Err(anyhow!("provider register failed ({status}): {}", String::from_utf8_lossy(&bytes)));
         }
@@ -638,6 +644,9 @@ impl SimProvider {
         let (status, bytes) = self.post_provider_signed("/worker/v1/exchange", serde_json::to_vec(&req)?).await?;
         if status == StatusCode::UNAUTHORIZED {
             self.header = None;
+            if Self::is_final_revoked(&bytes) {
+                self.release_all_on_revoke();
+            }
             return Ok(None);
         }
         if status != StatusCode::OK {
@@ -723,6 +732,28 @@ impl SimProvider {
             _ => {}
         }
         Ok(())
+    }
+
+    fn is_final_revoked(bytes: &[u8]) -> bool {
+        serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|v| v["refusal"].as_str().map(str::to_string)).as_deref() == Some(super::worker_api::REVOKED)
+    }
+
+    /// S4 (§10.9): treat a final `401 {"refusal":"revoked"}` as "release every sandbox".
+    fn release_all_on_revoke(&mut self) {
+        self.revoked = true;
+        self.header = None;
+        let names: Vec<String> = self.sandboxes.keys().cloned().collect();
+        for name in names {
+            if let Some(sbx) = self.sandboxes.get_mut(&name) {
+                if !sbx.gone {
+                    self.releases.push((name.clone(), false));
+                }
+                sbx.suspended = true;
+                sbx.gone = true;
+                sbx.header = None;
+                sbx.attempts.clear();
+            }
+        }
     }
 
     /// Advance queued capacity reservations, idle-suspend timers, and active sandboxes.
@@ -2070,5 +2101,227 @@ mod tests {
         world.providers[pidx].complete_attempt(&name, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
         world.run_until(5_000, 250, |w| w.run_row(run2).status == RunStatus::Ended).await.unwrap();
         assert_eq!(world.run_row(run2).outcome, Some(Outcome::Exited));
+    }
+
+    /// R3 S1 (probe Q1): while a provider holds 1 unbound offer, register-before-reserve
+    /// creates at most 1 unassigned sandbox row, and rejected ghost names do not insert
+    /// per-name entries into `Links.seen`.
+    #[tokio::test]
+    async fn r3_s1_sandbox_rows_bounded_by_unbound_offers_and_no_seen_growth() {
+        let mut world = SimWorld::new("m5-r3-s1", 311);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(600_000).build(&mut world).await.unwrap();
+        let provider = world.providers[pidx].provider_id;
+        let docket = world.open_docket("R3 S1");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let _run = world.submit(&docket, spec, &req).unwrap();
+        let _ = crate::control::dispatch::pass(&world.shared);
+
+        let mut ok_count = 0usize;
+        let mut rejected_workers = Vec::new();
+        for i in 0..15 {
+            let name = format!("ghost-{i:03}");
+            let wid = enroll::sandbox_worker(provider, &name);
+            let boot = BootId(random_id());
+            let cred = world.providers[pidx].mint_credential(&name, boot, SIM_CRED_TTL_S);
+            let reg = Register {
+                v: wire::PROTOCOL_MAJOR,
+                minor_min: 0,
+                minor_max: wire::PROTOCOL_MINOR,
+                control: world.providers[pidx].control,
+                principal: Principal::Worker { worker: wid, enrollment: 1 },
+                boot,
+                capabilities: None,
+                pools: vec![],
+                inventory: Inventory {
+                    revision: 1,
+                    base: None,
+                    runtimes: vec![],
+                    reservations: vec![],
+                    launches: vec![],
+                    capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                },
+                cursors: Cursors { commands_acked: 0, written: vec![] },
+            };
+            let (st, _) =
+                post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], serde_json::to_vec(&reg).unwrap()).await.unwrap();
+            if st == StatusCode::OK {
+                ok_count += 1;
+            } else {
+                rejected_workers.push(wid);
+            }
+        }
+        let rows: i64 = world.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(ok_count, 1, "at most one register-before-reserve per unbound offer");
+        assert_eq!(rows, 1, "at most one sandbox row per unbound offer");
+        let links = world.shared.lock().workers.clone();
+        for wid in rejected_workers {
+            assert!(!links.has_seen_worker(wid), "nonexistent sandbox row must not allocate a Links.seen entry");
+        }
+    }
+
+    /// R3 S3 (probe Q2): a worker/sandbox principal cannot send provider-only
+    /// events (`Capacity*`, `Sandbox*`) and cannot touch another provider's offer
+    /// deadline or reservation tracking.
+    #[tokio::test]
+    async fn r3_s3_worker_principal_cannot_send_provider_only_events() {
+        let mut world = SimWorld::new("m5-r3-s3", 312);
+        seed_default_bundle(&world);
+        let pidx_a = SimProviderBuilder::new("yarda", "rex-claude").max(Some(4)).queue_delay_ms(600_000).build(&mut world).await.unwrap();
+        let pidx_b = SimProviderBuilder::new("yardb", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let da = world.open_docket("R3 S3 A");
+        let spec_a = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yarda:rex-claude".into(), requires: BTreeSet::new() });
+        let req_a = world.rng.req_id();
+        let run_a = world.submit(&da, spec_a, &req_a).unwrap();
+
+        // Start a real sandbox on provider B so it has an active session.
+        let db = world.open_docket("R3 S3 B");
+        let spec_b = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yardb:rex-claude".into(), requires: BTreeSet::new() });
+        let req_b = world.rng.req_id();
+        let run_b = world.submit(&db, spec_b, &req_b).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run_b) == Some(AttemptPhase::Running)).await.unwrap();
+        let sbx_b = format!("sb-{}", db.to_ascii_lowercase());
+        let wb = world.providers[pidx_b].sandboxes[&sbx_b].worker_id;
+        let rk = world.providers[pidx_b].sandboxes[&sbx_b].receipt_key();
+        let _ = pidx_a;
+
+        // Now capture provider A's live unbound offer and give it a short deadline.
+        let _ = crate::control::dispatch::pass(&world.shared);
+        let a_att = world.current_attempt(run_a).unwrap();
+        assert_eq!(a_att.phase, AttemptPhase::Offered);
+        let offer_a = a_att.offer_id.unwrap();
+        let links = world.shared.lock().workers.clone();
+        links.set_offer_deadline(a_att.attempt_ref(), 5);
+        let before_deadline = links.offer_deadline(a_att.attempt_ref()).unwrap();
+
+        // Sandbox B sends every provider-only event on its principal stream.
+        for body in [
+            EventBody::CapacityQueued { offer: offer_a, position: Some(1) },
+            EventBody::CapacityReserved { offer: offer_a, sandbox: sbx_b.clone(), worker: wb, receipt_key: rk },
+            EventBody::CapacityDeclined { offer: offer_a, reason: ReasonCode::NoCapacity },
+            EventBody::SandboxSuspended { sandbox: sbx_b.clone() },
+            EventBody::SandboxResumed { sandbox: sbx_b.clone() },
+            EventBody::SandboxGone { sandbox: sbx_b.clone(), volume_kept: false },
+        ] {
+            world.providers[pidx_b].sandboxes.get_mut(&sbx_b).unwrap().queue_principal_event(Lane::Run, &body).unwrap();
+        }
+        world.providers[pidx_b].drive_sandbox(&sbx_b).await.unwrap();
+
+        let disps: Vec<String> = {
+            let core = world.shared.lock();
+            let mut st = core.store.conn().prepare("SELECT disposition FROM exec_events WHERE principal = ?1 AND stream = 'principal' ORDER BY seq").unwrap();
+            st.query_map([cs::worker_principal(wb)], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(disps.len(), 6, "all 6 provider-only events should be logged");
+        assert!(disps.iter().all(|d| d == "refused"), "every provider-only event from a worker principal must be refused, got {disps:?}");
+        assert_eq!(links.offer_deadline(a_att.attempt_ref()), Some(before_deadline), "foreign offer deadline must not be renewed by a worker principal");
+        assert_eq!(links.sandbox_reserved_at(a_att.attempt_ref()), None, "foreign offer must not gain sandbox_reserved_at from a worker principal");
+    }
+
+    /// R3 S4 (probe Q4): if the revoked provider's one signed 200 carrying
+    /// `[ReleaseSandbox..., Revoke]` is lost in flight, its retry gets a final
+    /// `401 {"refusal":"revoked"}`, and the provider treats that as "release
+    /// every sandbox".
+    #[tokio::test]
+    async fn r3_s4_lost_revoke_200_reply_releases_all_sandboxes_on_final_401() {
+        let mut world = SimWorld::new("m5-r3-s4", 313);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let d1 = world.open_docket("R3 S4a");
+        let d2 = world.open_docket("R3 S4b");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let req2 = world.rng.req_id();
+        let run1 = world.submit(&d1, spec.clone(), &req1).unwrap();
+        let run2 = world.submit(&d2, spec, &req2).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running) && w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let s1 = format!("sb-{}", d1.to_ascii_lowercase());
+        let s2 = format!("sb-{}", d2.to_ascii_lowercase());
+
+        // Revoke the provider, then drop its one signed 200 reply.
+        let rev = cs::provider(world.shared.lock().store.conn(), world.providers[pidx].provider_id).unwrap().unwrap().revision;
+        providers::command(
+            &world.shared,
+            "yard",
+            &providers::ProviderCommand {
+                command_id: CommandId(random_id()),
+                action: enroll::WorkerAction::Revoke,
+                expected_revision: rev,
+                reason: Some("lost reply".into()),
+                grant: None,
+            },
+        )
+        .unwrap();
+        world.shared.lock().workers.clone().faults().drop_replies = 1;
+
+        // First exchange: reply lost (503). Second exchange: final 401 `revoked`.
+        let _ = world.providers[pidx].exchange().await;
+        assert!(!world.providers[pidx].revoked, "first exchange reply was dropped");
+        let _ = world.providers[pidx].exchange().await;
+
+        assert!(world.providers[pidx].revoked, "provider must mark itself revoked on final 401 revoked");
+        assert!(world.providers[pidx].releases.contains(&(s1.clone(), false)), "sandbox 1 released on final 401 revoked");
+        assert!(world.providers[pidx].releases.contains(&(s2.clone(), false)), "sandbox 2 released on final 401 revoked");
+        assert!(world.providers[pidx].sandboxes[&s1].gone && world.providers[pidx].sandboxes[&s2].gone, "all sandboxes marked gone");
+    }
+
+    /// R3 S6: an owner's `wh workers revoke` on a sandbox row sticks permanently:
+    /// `upsert_sandbox_worker` never reactivates it even with a brand-new receipt key,
+    /// and the CLI revoke summary tells the owner the provider must use a new name.
+    #[tokio::test]
+    async fn r3_s6_owner_revoked_sandbox_sticks_even_with_new_key_and_cli_says_new_name() {
+        let mut world = SimWorld::new("m5-r3-s6", 314);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let provider = world.providers[pidx].provider_id;
+        let docket = world.open_docket("R3 S6");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let wid = enroll::sandbox_worker(provider, &name);
+
+        // Owner revokes the sandbox worker row directly (`wh workers revoke`).
+        let enr = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().enrollment;
+        enroll::command(
+            &world.shared,
+            &wid.hex(),
+            &enroll::WorkerCommand {
+                command_id: CommandId(random_id()),
+                action: enroll::WorkerAction::Revoke,
+                expected_enrollment: enr,
+                reason: Some("owner revoked sandbox".into()),
+                grant: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().state, "revoked");
+
+        // Provider tries to reuse the same sandbox name with a BRAND NEW receipt key.
+        let fresh_key = Key::from_seed("fresh", &[99u8; 32]).unwrap();
+        let at = crate::time::now_ms();
+        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, &name, wid, Some(&fresh_key.keyid()), None, &at).unwrap();
+        let after = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(after.state, "revoked", "owner-revoked sandbox row must never reactivate even with a new key");
+        assert_eq!(after.enrollment, enr, "owner-revoked sandbox row must not bump enrollment");
+
+        // And a CapacityReserved naming that owner-revoked sandbox with a new key is refused via A3.
+        world.providers[pidx].queue_delay_ms = 1_000_000_000;
+        let d2 = world.open_docket("R3 S6b");
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&d2, spec, &req2).unwrap();
+        world.run_until(3_000, 250, |w| !w.providers[pidx].queued_offers.is_empty()).await.unwrap();
+        let q = world.providers[pidx].queued_offers.remove(0);
+        world.providers[pidx]
+            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker: wid, receipt_key: fresh_key.keyid() })
+            .unwrap();
+        world.providers[pidx].exchange().await.unwrap();
+        assert_eq!(world.attempts(run2)[0].phase, AttemptPhase::Ended, "CapacityReserved onto owner-revoked sandbox must be refused via A3");
+
+        // Verify the CLI revoke text for a sandbox worker mentions using a new sandbox name.
+        let msg = crate::runs_cli::worker_command_done_text("revoke", &serde_json::json!({ "kind": "sandbox", "label": format!("yard:{name}") }));
+        assert!(msg.to_ascii_lowercase().contains("new sandbox name"), "CLI revoke message for sandbox must tell provider to use a new sandbox name, got: {msg}");
     }
 }

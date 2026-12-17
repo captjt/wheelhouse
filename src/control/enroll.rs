@@ -1126,7 +1126,12 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 // What it had pending dies; Revoke itself goes on the exchange that waits now.
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&principal])?;
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
-                c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+                c.execute(
+                    "UPDATE exec_workers SET state = 'revoked', session_id = NULL,
+                       owner_revoked = CASE WHEN kind = 'sandbox' THEN 1 ELSE owner_revoked END,
+                       updated_at = ?2 WHERE worker_id = ?1",
+                    params![worker.hex(), at],
+                )?;
                 // Its runs' tokens die with it (M2-C r1, B2).
                 crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 // Its rotation invite dies with it (review r1 N7).

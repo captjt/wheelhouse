@@ -1037,6 +1037,18 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         return refused(ReasonCode::Other);
     }
     let Ok(body) = serde_json::from_str::<EventBody>(&ev.bytes) else { return refused(ReasonCode::Other) };
+    // S3: provider-only events are never valid from a worker or sandbox principal.
+    if matches!(
+        body,
+        EventBody::CapacityQueued { .. }
+            | EventBody::CapacityReserved { .. }
+            | EventBody::CapacityDeclined { .. }
+            | EventBody::SandboxSuspended { .. }
+            | EventBody::SandboxResumed { .. }
+            | EventBody::SandboxGone { .. }
+    ) {
+        return refused(ReasonCode::NoEdge);
+    }
     let on = match tr::classify(&body) {
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {

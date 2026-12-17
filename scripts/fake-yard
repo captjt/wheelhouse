@@ -539,7 +539,27 @@ class FakeYard:
                 print(f"fake-yard register_provider {st}: {resp.decode('utf-8', 'replace')}", file=sys.stderr, flush=True)
                 if st == 401:
                     self.header = None
+                    if self._is_final_revoked(resp):
+                        self._release_all_on_revoke_locked()
         return st
+
+    def _is_final_revoked(self, resp: bytes) -> bool:
+        try:
+            return json.loads(resp).get("refusal") == "revoked"
+        except Exception:
+            return False
+
+    def _release_all_on_revoke_locked(self) -> None:
+        self.revoked = True
+        self.header = None
+        for sname, sbx in self.sandboxes.items():
+            if not sbx.gone:
+                self.releases.append({"sandbox": sname, "keep_volume": False})
+            sbx.suspended = True
+            sbx.gone = True
+            sbx.header = None
+            sbx.attempts.clear()
+            sbx.volume_wiped = True
 
     def _emit_capacity_reserved(self, offer_id: str, attempt: dict[str, Any], affinity_key: str) -> None:
         sbx_name = f"sb-{affinity_key.lower()}"
@@ -617,6 +637,8 @@ class FakeYard:
             self.last_provider_status = st
             if st == 401:
                 self.header = None
+                if self._is_final_revoked(resp):
+                    self._release_all_on_revoke_locked()
                 return
             if st != 200:
                 return
