@@ -466,6 +466,11 @@ pub fn owner_command_hook(controller: &str) -> Option<Arc<dyn OwnerCommandHook>>
 }
 
 #[cfg(test)]
+pub(crate) fn has_scoped_owner_command_override(controller: &str) -> bool {
+    scoped_owner_command_overrides().read().expect("owner command overrides lock poisoned").contains_key(controller)
+}
+
+#[cfg(test)]
 type RetryOverrideMap = HashMap<String, Option<Arc<dyn RetryHandler>>>;
 
 #[cfg(test)]
@@ -2676,5 +2681,31 @@ mod tests {
         .unwrap();
         let meta_res = shared.lock().store.meta_get("test.owner_cmd_hook").unwrap().unwrap();
         assert!(meta_res.starts_with("resolve:Some(Confirmed):"), "unexpected resolve hook meta: {meta_res}");
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_command_hook_restores_on_drop() {
+        struct NoopRetry;
+        impl RetryHandler for NoopRetry {
+            fn retry(&self, _tx: &mut Tx<'_>, _s: &mut Signer<'_>, _old: &EffectView, _next_op_key: &str, _at: &str) -> Result<Option<EffectId>> {
+                Ok(None)
+            }
+        }
+        struct NoopOwner;
+        impl OwnerCommandHook for NoopOwner {
+            fn on_command(&self, _tx: &mut crate::store::Tx<'_>, _row: &EffectRow, _action: &str, _resolve_as: Option<ResolveAs>, _at: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctl = "scoped_owner_hook_test";
+        assert!(owner_command_hook(ctl).is_none());
+        {
+            let _guard = scoped_retry_handler(ctl, Arc::new(NoopRetry)).await.with_owner_command(Arc::new(NoopOwner));
+            assert!(has_scoped_owner_command_override(ctl));
+            assert!(owner_command_hook(ctl).is_some());
+        }
+        assert!(!has_scoped_owner_command_override(ctl));
+        assert!(owner_command_hook(ctl).is_none());
     }
 }

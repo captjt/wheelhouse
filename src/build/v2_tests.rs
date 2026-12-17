@@ -234,9 +234,7 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
 /// duration of a test, serialized under `control::effects::scoped_retry_handler`
 /// so no test leaks hooks into another test (P8).
 async fn scoped_build_hooks() -> cefx::RetryHandlerGuard {
-    let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler))
-        .await
-        .with_owner_command(std::sync::Arc::new(befx::BuildOwnerCommandHook));
+    let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await.with_owner_command(std::sync::Arc::new(befx::BuildOwnerCommandHook));
     crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
     guard
 }
@@ -3662,15 +3660,12 @@ async fn r5_nit5_transient_backoff_text_stable_and_survives_restart() {
 
 #[tokio::test]
 async fn scoped_build_hooks_restores_owner_command_hook_on_drop() {
-    let before = cefx::owner_command_hook("build");
     {
         let _guard = scoped_build_hooks().await;
-        assert!(cefx::owner_command_hook("build").is_some(), "scoped_build_hooks must install build owner hook");
+        assert!(cefx::has_scoped_owner_command_override("build"), "scoped_build_hooks must install a scoped owner-command override");
+        assert!(cefx::owner_command_hook("build").is_some(), "scoped_build_hooks must expose build owner hook while held");
     }
-    let after = cefx::owner_command_hook("build");
-    match (before, after) {
-        (None, None) => {}
-        (Some(b), Some(a)) => assert!(std::sync::Arc::ptr_eq(&b, &a), "scoped_build_hooks leaked a new owner hook into the global registry"),
-        (b, a) => panic!("scoped_build_hooks did not restore owner hook on drop (before={}, after={})", b.is_some(), a.is_some()),
-    }
+    // Acquire the registry lock so no concurrent scoped_build_hooks() is active when asserting cleanup.
+    let _reg = cefx::guard_retry_registry().await;
+    assert!(!cefx::has_scoped_owner_command_override("build"), "dropping scoped_build_hooks must clear its scoped owner-command override");
 }

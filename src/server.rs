@@ -3423,11 +3423,7 @@ struct MemoryWrite {
     block: Option<String>,
 }
 
-async fn memory_remember(
-    State(shared): State<Shared>,
-    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
-    Json(mut req): Json<MemoryWrite>,
-) -> ApiResult {
+async fn memory_remember(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(mut req): Json<MemoryWrite>) -> ApiResult {
     req.write.repo = repo_in(Some(&req.write.repo), req.cwd.as_deref()).await?;
     let agent = agent.as_deref();
     let done = {
@@ -3507,11 +3503,7 @@ struct MemoryId {
     block: Option<String>,
 }
 
-async fn memory_forget(
-    State(shared): State<Shared>,
-    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
-    Json(req): Json<MemoryId>,
-) -> ApiResult {
+async fn memory_forget(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let agent = agent.as_deref();
     let mut core = shared.lock();
     let who = if agent.is_some() { resolved_caller(&core, req.block.as_deref(), agent)?.who } else { who_in(&core, req.block.as_deref()) };
@@ -3523,11 +3515,7 @@ async fn memory_forget(
 }
 
 /// A person settles a conflict: keeps this version (Spec: "Memory across Macs").
-async fn memory_keep(
-    State(shared): State<Shared>,
-    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
-    Json(req): Json<MemoryId>,
-) -> ApiResult {
+async fn memory_keep(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
     if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person settles a conflict between memories: from the app, or a shell that isn't an agent's"));
@@ -3538,11 +3526,7 @@ async fn memory_keep(
     Ok(Json(done))
 }
 
-async fn memory_accept(
-    State(shared): State<Shared>,
-    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
-    Json(req): Json<MemoryId>,
-) -> ApiResult {
+async fn memory_accept(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
     if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person accepts a memory: from the app, or a shell that isn't an agent's"));

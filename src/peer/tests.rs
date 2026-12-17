@@ -1355,23 +1355,13 @@ async fn m4_q_r2_memory_routes_attribute_agents_and_refuse_owner_actions() {
         let om = crate::memory::remember(
             &mut core,
             &crate::hub::Who::Owner,
-            crate::memory::Write {
-                repo: "acme/api".into(),
-                body: "Owner accepted rule for memory attribution test.".into(),
-                typ: Some("convention".into()),
-                ..Default::default()
-            },
+            crate::memory::Write { repo: "acme/api".into(), body: "Owner accepted rule for memory attribution test.".into(), typ: Some("convention".into()), ..Default::default() },
         )
         .unwrap();
         let am = crate::memory::remember(
             &mut core,
             &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
-            crate::memory::Write {
-                repo: "acme/api".into(),
-                body: "Agent proposed note pending owner acceptance.".into(),
-                typ: Some("gotcha".into()),
-                ..Default::default()
-            },
+            crate::memory::Write { repo: "acme/api".into(), body: "Agent proposed note pending owner acceptance.".into(), typ: Some("gotcha".into()), ..Default::default() },
         )
         .unwrap();
         (om["id"].as_str().unwrap().to_string(), am["id"].as_str().unwrap().to_string())
