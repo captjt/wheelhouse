@@ -120,16 +120,19 @@ pub fn prompt_keys(app: &str) -> Option<Keys> {
 
 /// The keys for Claude Code's prompt on `screen`. Its permission prompts
 /// take [`prompt_keys`]'s ("1", Esc). Its trust dialog ("Accessing
-/// workspace:", 2.1.x) has no numbers and opens on "No, exit", where "1"
-/// does nothing: approving moves to "Yes, I trust this folder" first, read
+/// workspace:", 2.1.x), when it's at the bottom of the screen, has no
+/// numbers and opens on "No, exit", where "1" does nothing: approving moves to "Yes, I trust this folder" first, read
 /// off where the cursor is now; Esc is its "No, exit". None when the screen
 /// shows the trust dialog but not two options this code knows, with the
 /// cursor on one: no key is guessed there.
 pub fn claude_keys(screen: &str) -> Option<Keys> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    let Some(foot) = lines.iter().rposition(|l| l.trim() == "enter to confirm · esc to cancel") else {
+    // The prompt is what's at the bottom: a trust dialog further up is
+    // scrollback, above whatever asks now.
+    let foot = lines.len().saturating_sub(1);
+    if lines.get(foot).is_none_or(|l| l.trim() != "enter to confirm · esc to cancel") {
         return prompt_keys("claude-code");
-    };
+    }
     let above = &lines[foot.saturating_sub(20)..foot];
     if !above.iter().any(|l| l.trim() == "Accessing workspace:") {
         return prompt_keys("claude-code");
@@ -357,7 +360,8 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     // Keys that depend on the prompt come from the screen, read now too.
     let (yes, no) = match prompt_keys(&app) {
         Some(_) if app == "claude-code" => {
-            let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
+            // An empty screen, when the read fails, gives "1" as before.
+            let screen = runtime::for_id(&block).capture(&session, &block, 60).await.unwrap_or_default();
             claude_keys(&screen)
                 .ok_or_else(|| anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}."))?
         }
@@ -555,6 +559,12 @@ mod tests {
         assert_eq!(claude_keys(&trust.replace(" ❯ No, exit", "   No, exit")), None);
         // Options this code doesn't know under the trust title: no keys.
         assert_eq!(claude_keys(&trust.replace("Yes, I trust this folder", "Yes, and trust every folder")), None);
+        // An old trust dialog in the scrollback above a live permission
+        // prompt: the prompt at the bottom is the one answered, with "1".
+        let stacked = format!(
+            "{trust}\n Bash command\n\n   touch x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for touch commands\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend\n"
+        );
+        assert_eq!(claude_keys(&stacked), Some((&["1"][..], &["escape"][..])), "only the bottom of the screen is the prompt");
         // Its permission prompts, and anything else: "1" and Esc, as before.
         let ask = " Bash command\n\n   touch x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)\n";
         assert_eq!(claude_keys(ask), Some((&["1"][..], &["escape"][..])));

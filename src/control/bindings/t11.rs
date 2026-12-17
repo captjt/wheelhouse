@@ -719,3 +719,21 @@ async fn r1_s5_live_changed_for_emits_docket_scoped_live_event() {
     let ev = a.shared.lock().take_live_event().expect("scoped live event pending");
     assert_eq!(ev, json!({ "type": "live", "dockets": [docket] }), "live event names its docket");
 }
+
+/// Claude Code's trust dialog on a worker's pane (found in the two-Mac
+/// session): approving it from the phone presses Down then Enter, read off
+/// the worker's screen, not the "1" that does nothing there.
+#[tokio::test]
+async fn t11_claude_trust_dialog_through_the_worker() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("t11trust").await;
+    let (_docket, bound, block) = live(&a, &b, pin.worker).await;
+    let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
+    let trust = std::fs::read_to_string(format!("{}/tests/fixtures/claude/trust.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    pane(&b, &block, blocked("trust-1", "2099-12-13T11:00:01Z", "trust this folder", "claude-code"), Some(&trust)).await;
+    let d = digest("trust-1", "2099-12-13T11:00:01Z", "trust this folder");
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 1, "{v}");
+    assert_eq!(keys(&b, &block)[0]["keys"], json!(["down", "enter"]));
+}

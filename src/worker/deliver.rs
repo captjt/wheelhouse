@@ -256,6 +256,15 @@ impl Worker {
             return settle(refused(format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&app))));
         }
         let (yes, no) = match crate::approve::prompt_keys(&app) {
+            // Claude Code's trust dialog takes other keys, read off the screen
+            // (an empty one, when the read fails, gives "1" as before).
+            Some(_) if app == "claude-code" => {
+                let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();
+                let Some(k) = crate::approve::claude_keys(&screen) else {
+                    return settle(refused("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in Rex."));
+                };
+                k
+            }
             Some(k) => k,
             None => {
                 let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();

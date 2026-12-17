@@ -3537,7 +3537,7 @@ mod tests {
     }
 
     /// The worker's two keys (M1-C's report): their defaults are the
-    /// contract's (60 s, the CLI); a value Settings saved is taken; one
+    /// contract's (60 s, auto); a value Settings saved is taken; one
     /// this build doesn't take is its default.
     #[test]
     fn the_workers_settings_have_the_contracts_defaults() {
