@@ -184,8 +184,11 @@ pub fn code_hash(secret: &str) -> String {
 
 /// A sandbox credential's prefix.
 pub const SANDBOX_PREFIX: &str = "whsbx1.";
-/// The longest a sandbox credential may last from its issue.
-pub const SANDBOX_MAX_S: i64 = 15 * 60;
+/// V25 (§10.2, §10.3): maximum `exp` ahead of the control plane's clock
+/// (600 s). Together with §10.2's 300 s expiry allowance, no accepted
+/// credential can work for more than 15 minutes after the control plane first
+/// sees it, whatever the provider's clock.
+pub const SANDBOX_MAX_S: i64 = 10 * 60;
 
 /// What a `whsbx1` credential says (§10.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,9 +220,8 @@ fn sandbox_message(payload: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Make a credential (for tests and the contract's examples: nothing here
-/// issues one).
-#[cfg(test)]
+/// Make a credential (for tests and stand-in providers, V24).
+#[cfg(any(test, feature = "faults"))]
 pub fn sandbox_credential(provider_key: &Key, claim: &SandboxClaim) -> String {
     let payload = serde_json::to_vec(claim).expect("a claim serializes");
     let sig = provider_key.sign(&sandbox_message(&payload));
@@ -238,11 +240,11 @@ pub struct SandboxCheck<'a> {
     pub now_ms: i64,
 }
 
-/// §10.2's sandbox row: the provider's signature over the payload, `exp` not
-/// passed by this clock (with the 5-minute allowance), at most 15 minutes
-/// from issue, the worker its derived ID, this control plane, and a sandbox
-/// that isn't gone. `bearer` is the `Authorization` header's value after
-/// `Bearer `.
+/// §10.2's sandbox row (V25): the provider's signature over the payload, `exp`
+/// not passed by this clock (with the 5-minute allowance), `exp` at most 600 s
+/// past this clock (so total accepted life is at most 15 minutes), the worker
+/// its derived ID, this control plane, and a sandbox that isn't gone. `bearer`
+/// is the `Authorization` header's value after `Bearer `.
 pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim> {
     let rest = bearer.trim().strip_prefix(SANDBOX_PREFIX).ok_or_else(|| anyhow!("not a sandbox credential"))?;
     let (payload, sig) = rest.split_once('.').ok_or_else(|| anyhow!("a sandbox credential is a payload and a signature"))?;
@@ -259,7 +261,7 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     let now_s = c.now_ms.div_euclid(1000);
     let allowance = crate::fleet::wire::WINDOW_MS / 1000;
     anyhow::ensure!(claim.exp.saturating_add(allowance) >= now_s, "the credential expired");
-    anyhow::ensure!(claim.exp <= now_s.saturating_add(SANDBOX_MAX_S + allowance), "the credential lasts longer than 15 minutes");
+    anyhow::ensure!(claim.exp <= now_s.saturating_add(SANDBOX_MAX_S), "the credential lasts longer than 10 minutes");
     Ok(claim)
 }
 
@@ -379,6 +381,18 @@ impl GrantInput {
             labels: self.labels,
         }
     }
+
+    fn provider_grant(self) -> Grant {
+        Grant {
+            revision: self.revision.unwrap_or(1),
+            projects: self.projects,
+            roles: if self.roles.is_empty() { [RoleKind::Agent].into() } else { self.roles },
+            pools: self.pools,
+            max_slots: self.max_slots.unwrap_or(0),
+            trust: self.trust.unwrap_or(TrustClass::Sandbox),
+            labels: self.labels,
+        }
+    }
 }
 
 /// A grant's change (§19.2, `action: "grant"`): each field given replaces
@@ -440,6 +454,30 @@ pub fn check_grant(c: &Connection, g: &Grant, had: &BTreeSet<String>) -> Result<
     Ok(())
 }
 
+/// What a provider's grant may name (§19.1, §19.2): project patterns, labels,
+/// at least one role, and provider pools formatted `<label>:<template>` where
+/// `<template>` follows the pool name rule.
+pub(crate) fn check_provider_grant(label: &str, g: &Grant) -> Result<()> {
+    if let Some(p) = super::pools::bad_pattern(&g.projects) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("{p:?} isn't a project pattern: use *, owner/* or owner/name.")));
+    }
+    if let Some(l) = g.labels.iter().find(|l| !super::pools::name_ok(l)) {
+        return Err(refused(ErrorCode::InvalidSpec, format!("{l:?} isn't a label: 1 to 32 lowercase letters, digits and dashes.")));
+    }
+    if g.roles.is_empty() {
+        return Err(refused(ErrorCode::InvalidSpec, "A grant allows at least one role."));
+    }
+    for pool in &g.pools {
+        let Some((prov, tpl)) = pool.split_once(':') else {
+            return Err(refused(ErrorCode::InvalidSpec, format!("A provider pool is {label}:<template>, not {pool:?}.")));
+        };
+        if prov != label || !super::pools::name_ok(tpl) {
+            return Err(refused(ErrorCode::InvalidSpec, format!("{pool:?} isn't a pool of provider {label}: use {label}:<template>.")));
+        }
+    }
+    Ok(())
+}
+
 /// A label a person reads: 1 to 40 of letters, digits, `-`, `_` and `.`.
 pub fn label_ok(l: &str) -> bool {
     (1..=40).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -475,12 +513,15 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     if !label_ok(&label) {
         return Err(api_error(ErrorCode::Malformed, "A worker's name is 1 to 40 letters, digits, dashes, dots or underscores."));
     }
-    if req.kind == EnrollKind::Provider {
-        return Err(api_error(ErrorCode::UnsupportedFeature, "Providers enroll after M5: invite a host for now."));
+    if req.kind == EnrollKind::Provider && req.rotate {
+        return Err(api_error(ErrorCode::InvalidSpec, "Providers don't use rotation invites: invite a provider again after revoking it."));
     }
     // A rotation keeps the worker's grant unless one is given (§19.4).
     let given = req.grant.is_some();
-    let grant = req.grant.unwrap_or_default().grant();
+    let grant = match req.kind {
+        EnrollKind::Host => req.grant.unwrap_or_default().grant(),
+        EnrollKind::Provider => req.grant.unwrap_or_default().provider_grant(),
+    };
     let ttl = req.ttl_s.unwrap_or(INVITE_TTL_S);
     if !(60..=INVITE_TTL_MAX_S).contains(&ttl) {
         return Err(api_error(ErrorCode::Malformed, "An invite lasts from 1 minute to 24 hours."));
@@ -500,9 +541,10 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
             let c = tx.conn();
             let control = cs::control_id(c)?;
             if given {
-                // §19.4: an invite names pools that exist, and labels and
-                // patterns as a grant command does.
-                check_grant(c, &grant, &BTreeSet::new())?;
+                match req.kind {
+                    EnrollKind::Host => check_grant(c, &grant, &BTreeSet::new())?,
+                    EnrollKind::Provider => check_provider_grant(&label, &grant)?,
+                }
             }
             if req.rotate {
                 let w = rotation_invite(c, &label, &at)?;
@@ -514,6 +556,21 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
                 )?;
                 audit(c, "owner", "invite", &cs::worker_principal(w), Some("rotate"), &at)?;
                 return Ok((control, Some(w)));
+            }
+            if req.kind == EnrollKind::Provider {
+                let taken: Option<String> = c.query_row("SELECT label FROM exec_providers WHERE label = ?1 AND state <> 'revoked'", [&label], |r| r.get(0)).optional()?;
+                if taken.is_some() {
+                    return Err(refused(
+                        ErrorCode::LabelTaken,
+                        format!("A provider is enrolled as {label} already: pick another name, or revoke it first (wh providers revoke {label})."),
+                    ));
+                }
+                c.execute(
+                    "INSERT INTO exec_invites (invite_id, code_hash, kind, label, grant_json, expires_at, created_at) VALUES (?1, ?2, 'provider', ?3, ?4, ?5, ?6)",
+                    params![invite.hex(), hash, label, serde_json::to_string(&grant)?, expires_at, at],
+                )?;
+                audit(c, "owner", "invite", &format!("invite:{}", invite.hex()), Some(&format!("provider:{label}")), &at)?;
+                return Ok((control, None));
             }
             let taken: Option<String> = c.query_row("SELECT label FROM exec_workers WHERE label = ?1 AND state <> 'revoked'", [&label], |r| r.get(0)).optional()?;
             if taken.is_some() {
@@ -577,9 +634,6 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         return Err(bad(ErrorCode::UnsupportedVersion, "This control plane enrolls version 1 only."));
     }
     let Some((secret, _)) = parse_code(&req.code) else { return Err(NotEnrolled::Code) };
-    if req.kind != EnrollKind::Host {
-        return Err(bad(ErrorCode::UnsupportedFeature, "Providers enroll after M5."));
-    }
     if keys::public_from_keyid(&req.key).is_none() {
         return Err(bad(ErrorCode::Malformed, "A worker's key is ed25519:<64 hex digits>."));
     }
@@ -588,14 +642,21 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
     let key = control_key(&mut core).map_err(|e| NotEnrolled::Bad(unavailable("making the control key", &e)))?;
     let at = crate::time::now_ms();
     let caps = req.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| NotEnrolled::Bad(unavailable("enrolling", &e.into())))?;
+    let want_kind = match req.kind {
+        EnrollKind::Host => "host",
+        EnrollKind::Provider => "provider",
+    };
     let res = core.store.write(|tx| {
         let c = tx.conn();
         let inv: Option<Invite> = c
-            .query_row("SELECT invite_id, label, grant_json, expires_at, used_at, used_by, rotates FROM exec_invites WHERE code_hash = ?1", [&hash], |r| {
-                Ok(Invite { id: r.get(0)?, label: r.get(1)?, grant: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by: r.get(5)?, rotates: r.get(6)? })
+            .query_row("SELECT invite_id, kind, label, grant_json, expires_at, used_at, used_by, rotates FROM exec_invites WHERE code_hash = ?1", [&hash], |r| {
+                Ok(Invite { id: r.get(0)?, kind: r.get(1)?, label: r.get(2)?, grant: r.get(3)?, expires_at: r.get(4)?, used_at: r.get(5)?, used_by: r.get(6)?, rotates: r.get(7)? })
             })
             .optional()?;
         let Some(inv) = inv else { return Ok(Err(NotEnrolled::Code)) };
+        if inv.kind != want_kind {
+            return Ok(Err(NotEnrolled::Code));
+        }
         // §19.4: a rotation invite takes only a rotation, and a rotation only one.
         if inv.rotates.is_some() {
             return rotation(c, req, &inv, &at);
@@ -608,10 +669,55 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
             return Ok(Err(NotEnrolled::Code));
         }
         let grant: Grant = serde_json::from_str(&grant_json)?;
-        // A key that's a live worker's already is never a second worker (T07).
-        let holder: Option<String> = c.query_row("SELECT label FROM exec_workers WHERE key = ?1 AND state <> 'revoked'", [&req.key], |r| r.get(0)).optional()?;
+        // A key that's a live worker's or provider's already is never a second principal (T07).
+        let holder: Option<String> = c
+            .query_row("SELECT label FROM exec_workers WHERE key = ?1 AND state <> 'revoked'", [&req.key], |r| r.get(0))
+            .optional()?
+            .or(c.query_row("SELECT label FROM exec_providers WHERE key = ?1 AND state <> 'revoked'", [&req.key], |r| r.get(0)).optional()?);
         if let Some(h) = holder {
             return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::LabelTaken, format!("This key is enrolled already, as {h}: revoke {h} first.")))));
+        }
+        if req.kind == EnrollKind::Provider {
+            let live: Option<String> = c.query_row("SELECT provider_id FROM exec_providers WHERE label = ?1 AND state <> 'revoked'", [&label], |r| r.get(0)).optional()?;
+            if live.is_some() {
+                return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::LabelTaken, format!("A provider is enrolled as {label} already.")))));
+            }
+            // Re-enroll a revoked provider under its existing ID, raising enrollment.
+            let again: Option<(String, i64)> = c
+                .query_row("SELECT provider_id, enrollment FROM exec_providers WHERE label = ?1 AND state = 'revoked' ORDER BY updated_at DESC LIMIT 1", [&label], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let grant_s = serde_json::to_string(&grant)?;
+            let (provider, enrollment) = match again {
+                Some((id, n)) => {
+                    let provider = ProviderId::parse(&id).map_err(|e| anyhow!("{e}"))?;
+                    let enrollment = n as EnrollmentGen + 1;
+                    c.execute(
+                        "UPDATE exec_providers SET key = ?2, enrollment = ?3, state = 'active', grant_json = ?4, pools = NULL,
+                           session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, obs_quality = 'unknown', updated_at = ?5 WHERE provider_id = ?1",
+                        params![provider.hex(), req.key, enrollment as i64, grant_s, at],
+                    )?;
+                    let live = cs::provider_principal(provider);
+                    c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
+                    archive_principal(c, &live, n as EnrollmentGen)?;
+                    (provider, enrollment)
+                }
+                None => {
+                    let provider = ProviderId(cs::new_id());
+                    c.execute(
+                        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+                         VALUES (?1, 'yard', ?2, ?3, 1, 'active', ?4, ?5, ?5)",
+                        params![provider.hex(), label, req.key, grant_s, at],
+                    )?;
+                    (provider, 1 as EnrollmentGen)
+                }
+            };
+            c.execute("UPDATE exec_invites SET used_at = ?2, used_by = ?3 WHERE invite_id = ?1", params![invite, at, provider.hex()])?;
+            audit(c, &format!("invite:{invite}"), "enroll", &cs::provider_principal(provider), Some(&format!("{label}, enrollment {enrollment}")), &at)?;
+            let control = cs::control_id(c)?;
+            let authority = cs::authority(c)?;
+            return Ok(Ok(Done { control, authority, worker: WorkerId(provider.0), enrollment, grant, rotated: false }));
         }
         let live: Option<String> = c.query_row("SELECT worker_id FROM exec_workers WHERE label = ?1 AND state <> 'revoked'", [&label], |r| r.get(0)).optional()?;
         if live.is_some() {
@@ -701,6 +807,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
 /// An invite as `enroll` reads it.
 struct Invite {
     id: String,
+    kind: String,
     label: String,
     grant: String,
     expires_at: String,
@@ -811,16 +918,19 @@ pub(crate) fn worker_keys(c: &Connection, worker: WorkerId, retired: Option<(Enr
 }
 
 /// V14c: an enrollment's commands and principal stream kept apart under
-/// its own name (`worker:<id>#<n>`), so the next starts at `cmd_seq` 1 and
-/// principal `seq` 1. Attempt streams go on.
-fn archive(c: &Connection, worker: WorkerId, n: EnrollmentGen) -> Result<()> {
-    let live = cs::worker_principal(worker);
+/// its own name (`worker:<id>#<n>` or `provider:<id>#<n>`), so the next starts
+/// at `cmd_seq` 1 and principal `seq` 1. Attempt streams go on.
+pub(crate) fn archive_principal(c: &Connection, live: &str, n: EnrollmentGen) -> Result<()> {
     let old = format!("{live}#{n}");
     c.execute("UPDATE exec_outbox SET principal = ?2 WHERE principal = ?1", params![live, old])?;
     for t in ["exec_events", "exec_cursors"] {
         c.execute(&format!("UPDATE {t} SET principal = ?2 WHERE principal = ?1 AND stream IN ('principal', 'principal!conflict')"), params![live, old])?;
     }
     Ok(())
+}
+
+fn archive(c: &Connection, worker: WorkerId, n: EnrollmentGen) -> Result<()> {
+    archive_principal(c, &cs::worker_principal(worker), n)
 }
 
 /// A worker's live work moves from enrollment `from` to `to` (§19.4 step
@@ -1070,7 +1180,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
 /// or preparing ends `not_started` (A3, `worker_revoked`, queued again);
 /// a live one goes Unknown (A22, `worker_revoked`) until stop proof, an
 /// owner, or the worker enrolled again and reconciled shows where it is.
-fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, worker: WorkerId) -> Result<()> {
+pub(crate) fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, worker: WorkerId) -> Result<()> {
     let live: Vec<(String, u32)> = {
         let c = tx.conn();
         let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase NOT IN ('ended', 'unknown', 'quarantined') ORDER BY created_at")?;

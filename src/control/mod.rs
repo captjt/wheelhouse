@@ -75,6 +75,7 @@ pub mod normalize;
 pub mod outbox;
 pub mod placement;
 pub mod pools;
+pub mod providers;
 pub mod publisher;
 pub mod record_outbox;
 pub mod results;

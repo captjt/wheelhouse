@@ -70,9 +70,9 @@ async fn an_invite_shows_its_code_once_and_keeps_only_its_hash() {
     // Taken by a live worker: 409.
     enroll(&shared, &enroll_req(&i.code, &laptop_key())).unwrap();
     assert_eq!(invite(&shared, invite_req("mbp")).unwrap_err().code, ErrorCode::LabelTaken);
-    // A bad label, a provider, a pool there isn't (M3: §19.4), a TTL out of range: refused.
+    // A bad label, a provider rotation, a pool there isn't (M3: §19.4), a TTL out of range: refused.
     assert_eq!(invite(&shared, invite_req("no spaces")).unwrap_err().code, ErrorCode::Malformed);
-    assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "yard", "kind": "provider" })).unwrap()).unwrap_err().code, ErrorCode::UnsupportedFeature);
+    assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "yard", "kind": "provider", "rotate": true })).unwrap()).unwrap_err().code, ErrorCode::InvalidSpec);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "grant": { "pools": ["yard:x"] } })).unwrap()).unwrap_err().code, ErrorCode::InvalidSpec);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "ttl_s": 5 })).unwrap()).unwrap_err().code, ErrorCode::Malformed);
     let audit: i64 = shared.lock().store.conn().query_row("SELECT count(*) FROM exec_audit WHERE action IN ('invite', 'enroll')", [], |r| r.get(0)).unwrap();
@@ -281,8 +281,8 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
     // Expired past the allowance; within it, taken.
     assert!(err(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 - 301)), &check).contains("expired"));
     assert!(verify_sandbox(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 - 299)), &check).is_ok());
-    // Longer than 15 minutes from now.
-    assert!(err(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 + 16 * 60 + 300)), &check).contains("longer than 15"));
+    // Longer than 10 minutes from now (V25: total accepted life at most 15 minutes with the 5-min allowance).
+    assert!(err(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 + 10 * 60 + 1)), &check).contains("longer than 10"));
     // Another worker than its sandbox's; another control plane or provider; a gone sandbox.
     let mut wrong = good.clone();
     wrong.worker = WorkerId(cs::new_id());
@@ -296,4 +296,43 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
 
 fn check_clone<'a>(c: &SandboxCheck<'a>) -> SandboxCheck<'a> {
     SandboxCheck { control: c.control, provider: c.provider, provider_key: c.provider_key, gone: c.gone, now_ms: c.now_ms }
+}
+
+/// V25 (§10.2, §10.3): a sandbox credential with `exp > now + 600 s` is
+/// refused, and an accepted credential works until `exp + 300 s`, so its
+/// total accepted life after the control plane first sees it is at most
+/// 15 minutes (900 s), whatever the provider's clock.
+#[test]
+fn sandbox_credential_total_life_is_at_most_15_minutes() {
+    let provider_key = Key::from_seed("provider", &[15u8; 32]).unwrap();
+    let control = ControlId(cs::new_id());
+    let provider = ProviderId(cs::new_id());
+    let t0_s = 1_800_000_000i64;
+    let key = provider_key.keyid();
+    let check_at = |s: i64| SandboxCheck { control, provider, provider_key: &key, gone: false, now_ms: s * 1000 };
+    let mint = |exp: i64| {
+        sandbox_credential(
+            &provider_key,
+            &SandboxClaim {
+                v: 1,
+                control,
+                provider,
+                sandbox: "sb-bound".into(),
+                worker: sandbox_worker(provider, "sb-bound"),
+                boot: crate::execution::ids::BootId(cs::new_id()),
+                exp,
+            },
+        )
+    };
+    // V25 upper bound: exp <= now + 600 s (10 minutes).
+    let max_cred = mint(t0_s + 600);
+    assert!(verify_sandbox(&max_cred, &check_at(t0_s)).is_ok(), "exp = now + 600 s accepted");
+    assert!(verify_sandbox(&mint(t0_s + 601), &check_at(t0_s)).is_err(), "exp = now + 601 s must be refused");
+    assert!(verify_sandbox(&mint(t0_s + 900), &check_at(t0_s)).is_err(), "exp = now + 900 s must be refused");
+    // Total accepted life from t0: valid through exp + 300 s = t0 + 900 s, refused at t0 + 901 s.
+    assert!(verify_sandbox(&max_cred, &check_at(t0_s + 900)).is_ok(), "accepted at exactly 15 minutes (exp + 300 s)");
+    assert!(verify_sandbox(&max_cred, &check_at(t0_s + 901)).is_err(), "refused 1 s past 15 minutes");
+    // Lower bound: 300 s allowance past exp kept (§10.2).
+    assert!(verify_sandbox(&mint(t0_s - 300), &check_at(t0_s)).is_ok(), "300 s past exp accepted");
+    assert!(verify_sandbox(&mint(t0_s - 301), &check_at(t0_s)).is_err(), "301 s past exp refused");
 }

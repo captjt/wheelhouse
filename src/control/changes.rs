@@ -57,8 +57,8 @@ pub const MAX_WAIT_MS: u64 = 25_000;
 /// How long an ended run stays in a snapshot (§21.3): 7 days.
 const ENDED_SHOWN_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// The snapshot's kinds, in its order (§21.3).
-const KINDS: [&str; 6] = ["run", "worker", "pool", "docket", "effect", "lineage"];
+/// The snapshot's kinds, in its order (§21.3, M5).
+const KINDS: [&str; 7] = ["run", "worker", "provider", "pool", "docket", "effect", "lineage"];
 
 /// The `changes` hint comes at most this often (§21.4).
 const HINT_GAP: Duration = Duration::from_millis(250);
@@ -269,7 +269,7 @@ impl Token {
 /// (busy, full, broken) fails the page, to be asked again.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
     let Some(subject) = Subject::from_key(key) else { return Ok(None) };
-    if matches!(&subject, Subject::Provider { .. } | Subject::Other) || matches!(&subject, Subject::Pool { pool } if pool.contains(':')) {
+    if matches!(&subject, Subject::Other) {
         return Ok(None);
     }
     // A removal needs no object.
@@ -321,7 +321,11 @@ fn object(c: &Connection, subject: &Subject, key: &str, links: &dyn LinkSource, 
             Some(l) => Some((value(serde_json::to_value(&l))?, l.revision, false)),
             None => None,
         },
-        Subject::Provider { .. } | Subject::Other => None,
+        Subject::Provider { provider } => match views::provider_view(c, *provider, links, now)? {
+            Some(v) => Some((value(serde_json::to_value(&v))?, v.revision, v.state == WorkerState::Revoked)),
+            None => None,
+        },
+        Subject::Other => None,
     })
 }
 
@@ -429,9 +433,19 @@ fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, no
         // Workers and pools have no docket: `docket=` leaves them out, as
         // their change rows are.
         ("worker", None) => rows("SELECT worker_id FROM exec_workers WHERE state <> 'revoked' AND worker_id > ?1 ORDER BY worker_id LIMIT ?2", params![after, n]),
-        // Host pools only: a provider's pool waits for M5, which serves its
-        // change rows (M3-D r1).
-        ("pool", None) => rows("SELECT name FROM exec_pools WHERE name > ?1 ORDER BY name LIMIT ?2", params![after, n]),
+        ("provider", None) => rows("SELECT provider_id FROM exec_providers WHERE state <> 'revoked' AND provider_id > ?1 ORDER BY provider_id LIMIT ?2", params![after, n]),
+        ("pool", None) => {
+            let mut all = rows("SELECT name FROM exec_pools WHERE name > ?1 ORDER BY name", params![after])?;
+            for p in views::provider_pools(c)? {
+                if p.name.as_str() > after {
+                    all.push(p.name);
+                }
+            }
+            all.sort();
+            all.dedup();
+            all.truncate(n.max(0) as usize);
+            Ok(all)
+        }
         ("docket", Some(d)) => rows("SELECT id FROM dockets WHERE id = ?1 AND id > ?2", params![d, after]),
         ("docket", None) => rows(
             "SELECT id FROM dockets WHERE CASE WHEN json_valid(state) THEN COALESCE(json_extract(state, '$.status'), '') ELSE '' END NOT IN ('done', 'dropped')
