@@ -1,33 +1,791 @@
-# The fleet: one hub per Mac
+# Fleets
 
-Wheelhouse can run a hub on each of your Macs (the MacBook Pro and the
-Mac Studio), with no hosted database between them. This page is the
-design, and what's built of it: node ids and docket prefixes (phase
-2), pairing two hubs, each following the other, read only (phase 3),
-memory from either Mac (phase 4), one Inbox and answers across Macs, with
-the phone through one of them (phase 5), the pen, which moves the
-writing of one docket, its work with it (phase 6), Review and Build's
-intake on either Mac, moved by hand (phase 7), and one app on the phone
-(phase 8). A third Mac comes later. The user's guide is on
-getwheelhouse.dev, under "Fleet" (`site/src/content/docs/fleet/`).
+A fleet is your Macs working as one. Wheelhouse makes one in two ways, which
+work together or apart:
 
-This page is about paired hubs. A fleet's other half, the Studio as a
-control plane with other Macs enrolled as its workers, runs and their
-placement, and the publisher, has its own design; the guide covers it in
-"Add a Mac as a worker" and the pages after it.
+- **A control plane and its workers.** One Mac's hub, called the Studio
+  here, is the **control plane**. It keeps the dockets, decides where each
+  run goes, holds your approvals, and makes every write to GitHub. Your
+  other Macs **enroll** as its **workers**. Each runs the agents the Studio
+  places on it, in that Mac's own Rex, and reports on them.
+- **Paired hubs.** Two hubs, each with its own dockets, follow each other
+  read only, answer each other's agents, and hand a docket's **pen** (which
+  Mac writes it, with its work) between them, with no server in between.
 
-Until a Mac's hub has its own node id and prefix, don't start a hub there:
-keep it a Rex host of the other Mac's hub (phase 1). An unpaired hub with
-no node id writes `D-1` and `@local`, which clash with the MacBook Pro's.
+This page is for whoever keeps a fleet running or works on its code: how
+it works, what to run, and what happens when something fails. The user's
+guide is on getwheelhouse.dev, under "Fleet"
+(`site/src/content/docs/fleet/`), starting at [Your Macs, one
+fleet](https://getwheelhouse.dev/fleet/overview/). Its pages have the
+step-by-step how-tos, and this page links to them rather than repeat
+them. Fleets are experimental.
+
+## The model
+
+| | Control plane and workers | Paired hubs |
+| --- | --- | --- |
+| What crosses between Macs | Runs: the Studio places work on a worker, which reports back. No record is copied | The record: each hub copies the dockets the other serves it, read only |
+| Who writes a docket | The Studio, for every docket it numbers. A worker never writes the record | The Mac holding its pen |
+| Where an agent runs | Any worker, in that Mac's Rex | The Mac whose hub started it |
+| Where you answer it | The Studio's app, for every run on every Mac | Either Mac, when the Mac that runs it allows it (`fleet.answer`) |
+| GitHub writes | The Studio's publisher only | Each Mac with its own `gh`; Review and Build's intake on one Mac at a time |
+| Set up with | `wh workers invite`, `wh worker enroll` | `wh fleet init`, `wh fleet join`, `wh fleet add` |
+
+Both need Wheelhouse on each Mac, on the same build, with Tailscale signed
+in as you. A fleet runs agents in Rex only.
+
+### What lives where
+
+| Where | What it holds and does |
+| --- | --- |
+| The Studio's hub, the control plane | The dockets and their records. Every run and attempt, in the store's `exec_*` tables. Placement. The change feed the apps read. The effect ledger and the publisher, with the Studio's own `gh` login. Review and Build's intake. Build's checkpoints. Its control key (`exec-control`, in the hub's keyring), which signs every answer to a worker |
+| Every hub's embedded worker | Part of `wh serve`. It starts that hub's runs in its Mac's Rex. Its label is the hub's node id (`studio`), or `this-mac` |
+| An enrolled Mac's hub | Its own dockets and its own control plane, as before. Its worker is linked to the Studio too, with its own journal (`<WH_STATE>/worker/journal.db`) and key (`<WH_STATE>/worker/worker.seed`, never on the fleet log) |
+| Each Mac's Rex | The panes. One worker drives each Rex, so the Studio doesn't follow an enrolled Mac's Rex as a Rex host, and refuses a `--host rex:` start on it |
+
+Every hub is a control plane for its own Mac: a fleet of one. Every agent
+Wheelhouse starts is a run (`wh start`, Start an agent in the apps,
+Review's and Build's agents), placed on that hub's embedded worker. With
+`execution.slots` at 0, the default, nothing queues that didn't before.
+
+Enrolling a Mac adds a link to the Studio beside its own. The laptop's
+worker then takes runs from both, and its journal counts slots and
+workspace locks across both, so neither control plane can overbook the
+Mac. A start made on the laptop goes:
+
+- to the laptop's own control plane, when its docket is one the laptop
+  writes (its own `D-` dockets). It runs on the laptop, as before;
+- to the Studio otherwise: a new docket, an `S-` docket, or one whose pen
+  is the Studio's. The laptop's hub sends it to the Studio's `POST
+  /api/v1/runs` as you, with the same request ID, and relays the answer.
+  So a docket started on the laptop is `S-13`, and its run is placed on
+  the laptop unless you say otherwise.
+
+Some starts make no run, and take the path they always have:
+
+- **Herdr.** An agent started in Herdr (`--host herdr:<machine>`, or on a
+  Mac whose agents open in Herdr), and Review or Build on such a Mac.
+  `POST /api/v1/runs` refuses them: "A fleet runs agents in Rex only."
+- **A Teams workspace's shared docket** (`ACME-12`). A start, `wh join` or
+  `wh leave` on one works as it always has; `POST /api/v1/runs` refuses
+  it.
+
+Two kinds of run don't open a pane through a worker: `wh join` records a
+run on a pane that's already there (it starts running), and a start on a
+Rex host (`--host rex:<label>`) is a run on the hub's embedded worker,
+which drives that host's Rex itself, as before.
+
+## The control plane and its workers
+
+### Enrolling a Mac
+
+[Add a Mac as a worker](https://getwheelhouse.dev/fleet/workers/) is the
+how-to. In short:
+
+```sh
+wh workers invite mbp --projects 'acme/*' --roles agent,reviewer,checker   # on the Studio
+wh worker enroll --server https://studio.<tailnet>.ts.net:7500             # on the laptop
+```
+
+- **The invite** is a one-use code, `whinv1_<secret>.<fingerprint>`. The
+  fingerprint is the Studio's control key's. It's printed once, good for
+  15 minutes (`--ttl`, up to a day), and the Studio keeps only its hash
+  (`exec_invites`). `wh workers invite` also takes `--slots`, `--pool` and
+  `--label`, which become the worker's grant.
+- **The code never goes on a command line.** `wh worker enroll` asks for
+  it at a prompt that doesn't echo it; `--code -` reads it from stdin.
+  Logs never hold it: Wheelhouse redacts `whinv1_`, `whrun1_` and `whsbx1.`
+  tokens.
+- **Enrolling** makes the worker's key, then sends the code, the public key,
+  the label and what the Mac can do (`POST /worker/v1/enroll`). The Studio
+  marks the code used, adds the worker (`exec_workers`, enrollment 1, the
+  invite's grant), audits it (`exec_audit`), and answers, signed with its
+  control key over the code's hash. The laptop checks that signature
+  against the fingerprint in the code before it keeps anything, then pins
+  the Studio's ID, key and address in its journal, sets `execution.control`
+  to the Studio's address, and registers.
+- **What it refuses.** Before sending, a code whose fingerprint is its own
+  hub's (so the code isn't spent). After, an answer that names another
+  code, or one for a Studio it already pinned with another key, until `wh
+  worker leave` for it. A used, expired or unknown code gets 403 and
+  nothing more.
+
+Enrolling doesn't depend on pairing (`wh fleet add`), on node ids, or on
+`rex hosts`. If both Macs number `D-`, it still works: a run's name on the
+laptop means the laptop's own first, and a name both Macs have is refused,
+asking for the run's ID.
+
+**Grants.** A worker's grant says what the Studio may send it: repos
+(`--projects`, folders only when empty), roles (`agent` unless set;
+`reviewer`, `checker`, `builder`, `helper`), slots (4 unless set), pools
+and labels. `wh workers grant NAME` changes only the options given, and
+takes effect at the next placement: a narrower grant ends no run. The
+worker hears of it on its next exchange, before any command in it. Labels
+come only from you; what a worker has (its OS, `git`, `rust`, `xcode`) it
+reports itself.
+
+**Pools.** `wh pools set mac --projects 'acme/*'` makes a host pool, and
+`wh workers grant mbp --pools mac` puts a worker in it. A pool may narrow
+what its runs are for (`--projects`, `--roles`) beyond its members'
+grants. `wh pools rm` is refused while a worker, an unused invite or a live
+run names the pool. A pool removed and made again under its name is a new
+pool.
+
+### Drain, revoke, rotate, leave
+
+| To | Run | What happens |
+| --- | --- | --- |
+| Send it nothing new | `wh workers drain mbp` (`undrain` to undo), on the Studio | It takes no offers; what it runs goes on |
+| Remove it for good | `wh workers revoke mbp --reason "…"`, on the Studio | Below |
+| Give it a new key | `wh workers invite mbp --rotate` on the Studio, then `wh worker rotate` on the laptop | The laptop writes the new key beside the old (`worker.seed.next`) before it sends anything, and proves it with the old key. The Studio raises its enrollment, retires the old key (`exec_worker_keys` keeps both), and moves the worker's unacknowledged commands and its live attempts to the new enrollment. Its runs keep going |
+| Stop the laptop taking the Studio's work | `wh worker leave`, on the laptop | Refused while the Studio's runs there haven't ended. Clears `execution.control`. The Studio still lists the worker until you revoke it |
+
+**Revoking** stops the worker's key, its session and every run token it
+held, at once. Its waiting exchange is answered with a signed `Revoke`, and
+its next request gets a final 401. It takes nothing more and stops its link,
+keeping its journal for you to look at. On the Studio, its live attempts go
+uncertain, and offers it never started end not started. A revoke also
+counts as proof that its runs can't write any more, so `wh run mark-lost`
+on one frees its slot and workspace lock at once. A revoked Mac comes back
+only by enrolling again, with a new invite.
+
+**A copied Mac.** Two machines with one worker key (one restored from the
+other's backup) both report it, and both are quarantined: they take
+nothing. So are two workers that report the same Rex. Revoke the worker on
+the Studio, run `wh worker leave --new-key` on each Mac, then enroll each
+with an invite of its own. `--new-key` is refused while another control
+plane is still pinned, or while the hub's own runs are live there.
+
+### How a worker connects
+
+A worker connects out to the Studio, over HTTPS on the tailnet, at the
+address it enrolled with (`https://studio.<tailnet>.ts.net:7500`, from `wh
+web --publish`). The Studio never connects to a worker, and never follows
+its Rex. Everything goes over these routes:
+
+| Route | For |
+| --- | --- |
+| `POST /worker/v1/enroll` | Enrolling, and rotating a key |
+| `POST /worker/v1/register` | Each new connection: the worker's full inventory, and the Studio's verdict on each attempt |
+| `POST /worker/v1/exchange` | Steady state: a long poll of up to 10 s that brings commands one way and events the other. It's also the heartbeat |
+| `GET`, `PUT /worker/v1/blobs/{digest}` | Files a run needs (a bundle, an image) and files it hands back (a receipt, a result, a checkpoint), up to 25 MiB each |
+| `POST /worker/v1/tokens/claim` | A run's token for its agent's `wh` |
+
+**Signed both ways.** Each request carries the worker's ID and a signature
+by its Ed25519 key over the Studio's ID, the worker's ID and enrollment, the
+method, the path, the time and the body's SHA-256. The Studio checks it
+from the headers before it reads the body. A request from a revoked or
+replaced key, an old session, more than 5 minutes off the Studio's clock,
+or seen before (`fleet_seen`, kept across a restart) is refused. Each
+worker has its own rate (100 a second, bursts of 400), so one that floods
+gets 429 and no other does. Every answer is signed by the Studio's control
+key, and the worker checks it against the fingerprint it pinned before it
+acts on anything, so a proxy that ends TLS can't change a command.
+
+`/worker/v1/*` is outside the tailnet listener's owner check (a worker's
+request isn't one of yours from a browser): the signature is its check.
+
+**Registering.** At each new connection the worker sends everything it
+holds, and the Studio, in one transaction, starts a new session (older
+sessions' requests get 401), notes the worker's Rex (one driver each), and
+settles every attempt it has there: **continue** when the worker shows it
+live, **inspect** when it can't see it fully, **stop** when it was canceled
+meanwhile, **void** for an offer the Studio no longer holds. At most 8
+registers run at once; the 9th waits, told how long.
+
+**Nothing lost, nothing twice.** Commands to a worker are numbered per
+enrollment and kept (`exec_outbox`) until the worker says it journaled
+them; it applies each once, by its ID, and answers a repeat with its first
+answer. Events from a worker are numbered per stream (one per attempt), and
+journaled on the worker before they're sent, then sent again until the
+Studio acknowledges them. The Studio admits each in order, once: the same
+event again changes nothing; a gap is held (64 per stream) and asked for;
+different bytes under a number already taken stop that stream and
+quarantine its attempt (`stream_conflict`). Lanes keep a cancel ahead of
+anything else: control commands first, then input, then runs, then
+telemetry.
+
+**Versions.** At register the two agree on a protocol version and its
+features. A worker without a feature a run needs isn't offered it
+(`missing_feature`): Review and Build's roles need the newer features.
+Keep every Mac on the same build.
+
+### Runs and attempts
+
+A **run** is one piece of agent work on a docket, named after it: `S-12/r1`
+is S-12's first run. An **attempt** is one try of it on one worker:
+`S-12/r1.1`, then `S-12/r1.2` after a retry. Under the names, each has a
+32-hex ID; `wh run show` takes the name, the ID, or the ID's first 8
+characters. A run's name is given when it's accepted, and kept for good.
+
+| Command | Does |
+| --- | --- |
+| `wh run start [-C DIR \| --repo R --head SHA] [--on W \| --auto \| --pool P] [--requires X] [--priority P] "prompt"` | Starts one. Prints `S-12/r1 queued (request d799ea38)`. `--preview` says where it would go and starts nothing; `--wait` follows it until its agent runs |
+| `wh run ls [--all] [--docket D] [--worker W] [--status queued]` | Live runs, newest first, each queued one with why it waits. On an enrolled laptop, the Studio's runs there are listed apart |
+| `wh run show RUN` | The run, each attempt, where it is, what's been seen of it, and what you can do now |
+| `wh run why RUN` | Each worker and pool it could go to, eligible or why not, with slots and score; the accounts' permits; its place in the queue |
+| `wh run follow RUN` | Each change until it ends |
+| `wh run cancel RUN [--keep-pane]` | Cancels it. Its pane closes unless `--keep-pane` |
+| `wh run retry RUN [--supersede]` | A new attempt of a run that failed, was lost, never started or was superseded. `--supersede` first ends an uncertain or quarantined attempt |
+| `wh run mark-lost RUN --reason "…"` | Ends an uncertain or quarantined run as lost, with no new attempt |
+| `wh run resolve RUN --as lost\|canceled --reason "…"` | Ends a quarantined run, once its pane is closed |
+
+**Request IDs.** Every start carries one (`--request-id`, or a new one).
+The same ID again answers the same run, never a second one; the same ID
+with a different request is refused. A start whose answer was lost on the
+way prints its request ID and the command that shows the run. Commands on a
+run carry the revision they read, and one that crossed a change is refused
+and shows the run as it is now.
+
+`wh run` and `wh workers` exit 0 when done, 2 when refused, 3
+when it can't be said how it went (with the request ID), 4 when `follow` or
+`--wait` sees it end otherwise than `exited` or `completed`, and 1 on any
+other error. `--json` prints the answer, or the error, on stdout.
+
+#### What a user sees
+
+| Run status | Means |
+| --- | --- |
+| `queued` | Waiting for a worker; `wh run why` says why |
+| `placing` | Offered to a worker, which is reserving a slot and preparing its workspace |
+| `starting` | Its pane is opening |
+| `running`, `waiting` | Its agent runs; `waiting` while it waits on a person (a permission prompt) |
+| `finishing`, `stopping` | Its agent ended and its results are being collected; or a cancel is waiting for the pane to close |
+| `uncertain` | Wheelhouse can't tell whether its agent still runs |
+| `ended` | With an outcome: `exited` (an interactive agent left), `completed` (a role's result arrived), `failed`, `canceled`, `lost`, `not_started`, `superseded` |
+
+A run whose attempt never started for a reason worth retrying is queued
+again by itself, up to 3 times. `suspended` is for providers' sandboxes,
+which aren't supported yet.
+
+An attempt's own phase is finer: `offered`, `reserved`, `preparing`,
+`starting`, `running`, `waiting`, `finishing`, `stopping`, `unknown`,
+`quarantined`, `ended`. Beside it, each attempt shows how well it's seen:
+`current` (its worker reported in the last 30 s, seeing the pane fully),
+`stale` (it reports, but can't see this pane fully), `unreachable` (its
+worker hasn't reported for 30 s), or `unknown` (nothing trustworthy yet,
+as after a new boot).
+
+#### How an attempt starts
+
+The Studio **offers** the attempt to a worker, which reserves a slot and
+the workspace on its own, then **prepares** the workspace: a folder that
+must exist on that Mac and be one it allows, or a Git checkout of its own
+at the run's commit. Then it **binds** a pane in its Rex, which runs `wh
+__activate`: an inert wrapper, holding no task and no secret. The wrapper
+registers with its worker and waits. The Studio **activates** it once; the
+Studio writes the agent's claim on its docket before the wrapper runs the
+agent, so the agent's first hook finds its docket. A wrapper that doesn't
+register within 60 s (`execution.register_deadline`) has its pane closed,
+and the attempt ends not started. A pane whose start can't be confirmed
+never runs an agent.
+
+Every pane create is journaled on the worker before Rex is asked, with an
+idempotency key, so a create whose answer was lost is found by its pane,
+never made twice.
+
+#### Stalls and quarantine
+
+Elapsed time never ends an attempt by itself. Every minute the Studio
+looks for attempts stuck in `starting` or `stopping` for 10 minutes
+(`execution.starting_stall`), or `unknown` for 30 (`execution.unknown_stall`),
+and asks their worker to look again. If that settles nothing, the attempt is
+**quarantined**: it shows in Attention ("S-7/r1.1 stalled while uncertain:
+inspect it, retry it, or mark it lost") and keeps its slot until you act.
+A worker that can't be reached hasn't looked, so its attempts wait for it.
+
+A run you mark lost, or supersede while uncertain, keeps its slot, its
+account permit and its workspace lock until its pane is shown closed (or
+its worker is revoked), so an old agent that may still run never shares a
+workspace with a new one.
+
+#### On the record
+
+The hub writes a run's milestones on its docket, as itself, in the same
+transaction as the change: `observed` entries with `what: "run"`
+(`requested`, `retried`, `cancel-requested`, `ended`, and when it goes
+uncertain, is settled, or is quarantined), and the agent's `claim` and
+`release` with the run's fields. Offers, placement, capacity, heartbeats,
+tokens and grants stay off the record. What rests on a worker's word (an
+agent's hooks, a check it ran) carries `reported_by {worker, label}`, and
+shows as **said**, never witnessed. While a docket's pen is on another
+paired Mac, the entries wait in `exec_record_outbox` and are written when
+the pen comes back.
+
+#### The agent's own `wh`
+
+A run's agent uses `wh` as any agent does. On a worker, its `wh` reaches
+the worker's own socket, which checks that the caller descends from that
+run's agent and forwards to the Studio, signed by the worker, with a token
+for that run alone (`whrun1_…`, in a 0600 file; the Studio keeps its hash
+in `exec_tokens`). The token reaches only its own docket and you, recalls
+and remembers for the run's repo, reports a `wh check` as said, and can't
+approve, change Settings, move a pen, or start or cancel a run. It's
+renewed while the run lives, for 12 hours at a time, and dies with the
+attempt or the worker's revocation. On a worker the agent runs as your own
+user, so these checks keep an agent to the `wh` it was given; they can't
+contain a hostile one.
+
+### Placement
+
+| Placement | Goes to |
+| --- | --- |
+| Auto (`--auto`) | A Git workspace: any worker it fits. A folder stays on the Mac the run is made on |
+| This Mac (none given, for a folder) | The Mac the run is made on: a folder is a path on one Mac. From the phone or the web app, that's the Studio |
+| A worker (`--on mbp`) | That worker only; the run waits for it while it's away |
+| A pool (`--pool mac`) | One of the pool's members. A Git workspace only |
+
+A Git workspace (`--repo acme/api --head SHA`) is a checkout made for the
+run on whichever worker takes it, from that worker's clone of the repo, or
+from a bundle the Studio sends; it's removed once the run ends and its pane
+closes. A worker takes one only for a repo its grant names.
+
+Each pass, the dispatcher checks each worker in order: active (not
+draining or quarantined), reachable, in the pin or pool, the role and repo
+granted, the protocol features, the OS and tools and labels in
+`--requires`, the agent app, a Rex it can see fully, the workspace it can
+make, free disk (`execution.min_disk`), a free slot, the interactive
+reserve, room to prepare (`execution.max_preparing`), and a free account
+permit. The first check that fails is that worker's reason. Among the
+workers that pass, it prefers one that already holds the run's Build
+workspace, then one with a clone of the repo, then the Mac the run was made
+on, then the one with the most slots free; a hash of the run and worker
+breaks ties.
+
+**Slots.** A worker's slots are the lower of its grant's `--slots` and its
+own `execution.slots` (0 means no limit). Every attempt that may still run
+holds its slot: queued offers, uncertain and quarantined attempts, and
+those on a worker that's asleep. Agents in that Mac's Rex that Wheelhouse
+didn't start count against its slots too.
+
+**Accounts.** `execution.accounts` lists accounts whose agents are limited,
+such as a Claude subscription:
+
+```json
+[{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6}]
+```
+
+Each run on a worker an account covers takes one of its permits, across
+Review, Build and your own runs. Lowering `max` ends nothing; new work
+waits.
+
+**Fair turns.** Interactive runs (the default) are placed first, then
+`normal`, then `background`. A waiting run moves up over time
+(`execution.aging`: normal after 10 minutes, background after 30). Within
+a class, each project and role takes turns, one run each per round, so a
+Review fan-out doesn't starve a Build; a blocked run never holds up its
+project's others. Each worker keeps `execution.interactive_reserve` slots
+(1) for interactive work. `execution.project_max_active` caps one
+project's live runs.
+
+**Why a run waits.**
+
+| It says | Means | You can |
+| --- | --- | --- |
+| Waiting · pinned to mbp, which isn't reporting | Its worker is asleep or off the network | Wake it, or cancel and start it elsewhere |
+| Waiting · no worker has rust | No worker matches its `--requires` | Start it again without that, or grant a worker the label |
+| Waiting · no free slot: … | Every worker it may use is full | Wait, or raise `execution.slots` or a worker's `--slots` |
+| Waiting · the claude account is at its limit (6 of 6) | An account is full | Wait, or raise its `max` |
+| Waiting · other runs took the free slots first this pass | Fair turns | Nothing |
+| Pen away | Its docket's pen is on a paired Mac | `wh pen ask` |
+
+**Offers that go nowhere.** An offer the worker never acknowledges goes
+back after 10 s (`execution.offer_unacked_after`). An offer to a worker
+that then stops reporting goes back 2 minutes after it was last heard
+(`execution.withdraw_after`), as long as nothing was created there and the
+run isn't pinned to it. A worker that turned a run down isn't asked again
+for 10 minutes (`execution.declined_for`), unless it's the only one that
+could take it.
+
+**Too many at once.** New runs are limited per submitter (you, Review,
+Build) to 20 a second with bursts of 100, and to 1,000 queued in all and
+200 per project (`execution.admission`). Past that, a start gets 429 with
+how long to wait; `wh run start` and `wh start` wait and send it again with
+the same request ID, for up to 30 s, saying "Wheelhouse is busy: trying
+again in 6 s". Cancels, retries, worker commands, reads and a worker's
+exchanges are never refused this way.
+
+The rest of the placement settings, with their defaults, are in
+[settings.md](settings.md) and the site's [Settings
+reference](https://getwheelhouse.dev/reference/settings/#runs-and-workers).
+
+### Restarts, sleep and the network
+
+**The Studio's hub restarts.** Every worker session ends with it. Each
+worker's next exchange gets a 401 that isn't final; it backs off (1 s,
+doubling to 30 s) and registers again with its full inventory, and the
+Studio settles each attempt against it. Offers that were never acknowledged
+go back to the queue. Runs on workers keep their one attempt and their
+pane. On the Studio's own worker, the tracker finds its panes again as it
+always has. The publisher moves any write it was sending to unknown, and
+looks for it on GitHub before sending anything again.
+
+**A worker's hub restarts.** The worker gets a new boot ID, voids
+reservations from the last boot that never launched, and checks each launch
+in its journal against Rex: a pane still running its agent goes on; a
+wrapper that's gone or never activated is closed, and its attempt ends not
+started; anything it can't see fully stays unknown until it can. Then it
+registers with its full inventory. A run mid-turn keeps its attempt, its
+pane and its binding. A restart of the Mac's Rex is handled the same way,
+without a new boot.
+
+**A Mac sleeps, or loses its network.** [When a Mac
+sleeps](https://getwheelhouse.dev/fleet/asleep/) is the user's view.
+
+| When | What happens |
+| --- | --- |
+| About 30 s after its last exchange | The worker is unreachable, and so are its attempts: still `running`, observed `unreachable`. Its slots and permits stay taken. Nothing is ended for it |
+| Meanwhile | No new offer goes to it. A run pinned to it waits; an unstarted offer to it goes back after 2 more minutes. Its prompts stay in the Inbox with when it was last heard, and nothing to press; an answer is refused as unavailable, never queued |
+| It wakes | The worker registers (the same boot, if its hub kept running), and each run it still has goes on, on the same attempt, in the same pane. Events it journaled meanwhile are sent then |
+
+A run goes `uncertain` only when the worker, back, can't account for it:
+its Rex restarted while it slept and its pane can't be found, say. Then the
+stall rules above apply.
+
+**The laptop can't reach the Studio.** A new docket or a start that would
+go to the Studio is refused, and nothing starts on the laptop alone. The
+laptop's own dockets keep working. Runs already on it keep running, and
+their events wait in its journal.
+
+**The Studio is off.** There's no stand-in: nothing new starts on any
+worker, and no prompt can be answered. Workers keep their agents running
+and reconnect when it's back.
+
+### Answering from anywhere
+
+The Studio's app (on the Studio, the laptop, or your phone through its
+published address) shows every run's prompts, in the Inbox and Attention,
+marked with the worker. A worker reads what each of its panes waits on, and
+sends it with its inventory; the Studio keeps it in memory
+(`control::live`) and shows a prompt only when it's one Wheelhouse can
+answer: one permission prompt from Claude Code or Antigravity, with nothing
+hidden in its text. A question in Claude Code's own picker, and Codex's or
+Pi's prompts, show as "is waiting: answer it in its pane".
+
+**Approve and Deny** go to the binding (`POST
+/api/v1/bindings/{binding}/answer`), naming the binding's generation, a
+hash of the prompt you saw, and a nonce. The Studio sends the worker an
+`Answer` on its input lane. The worker reads the pane again, and presses a
+key only if it's the same prompt, the only one waiting, at the same
+generation, within the answer's time; it journals the nonce before the key,
+so a press goes in once. The answer comes back `confirmed`, `stale` ("It
+changed: look again"), `unavailable` (the worker is away: nothing is kept
+for later), or `uncertain` ("It may have gone in": look before you answer
+again).
+
+**Claude Code's trust dialog** ("Do you trust the contents of this
+project?" on a new folder) is answered the same way. Its keys come from
+the screen: Approve moves to "Yes, I trust this folder" and presses Enter,
+and Deny presses Escape. A dialog with options Wheelhouse doesn't know
+isn't answered from the app.
+
+**Messages to an agent** go as a delivery to its binding, typed in once
+when the agent is ready for input (an initial prompt waits up to 90 s). One
+whose fate is uncertain blocks more typing into that pane until you look at
+the pane and resolve it, in the docket's Chat. An image attached to a note
+or message reaches the agent through `wh images`, on whichever Mac it runs.
+
+### Effects and the publisher
+
+Only the Studio writes to GitHub, and only through its publisher: pushes,
+PRs, reviews, review comment replies, issue comments, and reviewer requests.
+It uses the Studio's own `gh` login, at a fixed path, from a bare clone of
+its own per repo (`<WH_STATE>/publisher/<owner>/<name>.git`), never a
+worker's workspace or a checkout an agent can reach. Every launch takes the
+GitHub tokens and the SSH agent out of the agent's environment, and a
+worker's own `gh` is never used for fleet work. Nothing in Wheelhouse
+merges.
+
+Each write is an **effect**, in the ledger (`exec_effects`) before it's
+sent:
+
+| State | Means |
+| --- | --- |
+| `proposed` | Review or Build made it: the exact bytes it would send, and where |
+| `authorized` | You approved it (Post, Open PR, Push and reply), or a standing order in your config did. What's sent is what you approved, byte for byte. One approval authorizes a whole chain (a push, its PR, its reviewers) |
+| `sending` | Committed before the request leaves |
+| `confirmed` | GitHub answered with what it made |
+| `unknown` | GitHub didn't answer, or the publisher restarted mid-send |
+| `failed`, `denied`, `invalidated` | GitHub refused it in a way that proves nothing was written; you denied it; or it no longer applies (the PR's head moved, a newer version replaced it) |
+
+**Written once.** Before every send, the publisher looks on GitHub for the
+effect, as a lookup would: a push whose branch already has the commit, a
+PR for that head, a review or comment carrying the effect's marker. An
+unknown effect counts as absent only after 2 minutes, and, for a review or
+comment, two reads 60 s apart; then it's sent again, at most 3 times in all,
+before you decide. A lookup that fails is never absence. Effects on one
+repo go one at a time, oldest first, a child only after its parent is
+confirmed. One unknown for 10 minutes is in Attention ("D-40's PR may have
+opened: GitHub didn't answer. Look, then resolve it.").
+
+**The hold switch.** `wh settings set execution.publisher hold` (Settings →
+Agents) stops every send; lookups go on, so unknown effects can still be
+confirmed. `on` sends again. A held docket holds its own effects the same
+way.
+
+| Command | Does |
+| --- | --- |
+| `wh effect ls [--docket D] [--state S]`, `wh effect show EFFECT` | The effects, or one with its last 10 lookups |
+| `wh effect authorize EFFECT`, `wh effect deny EFFECT` | Send a proposed one (and its waiting chain), or don't |
+| `wh effect lookup EFFECT` | Look for an unknown one on GitHub now |
+| `wh effect resolve EFFECT --as confirmed\|failed --reason "…" [--pr N]` | Settle an unknown one on your word |
+| `wh effect retry EFFECT` | Make a failed or invalidated one again from how things are now |
+
+**Effects**, in the sidebar of both apps, lists the same.
+
+### Review and Build as runs
+
+Review and Build take in new PRs and issues only on the control plane. On
+a hub with `execution.control` set (an enrolled laptop), `wh review on` and
+`wh build resume` are refused: "Review and Build take new work on the
+Studio (studio): turn them on there". Reviews and Builds a Mac had in
+flight when it enrolled finish there, as they started. Those in flight
+when a Mac updated to a fleet build finish as they started too, with that
+Mac's own `gh`.
+On a Mac whose agents open in Herdr, Review and Build work as before, on
+that Mac only.
+
+Every role is a run, placed like any other, at `normal` priority:
+
+| Role | Workspace | Hands back |
+| --- | --- | --- |
+| Review's reviewer | Blind: a clone of its own at the round's head | A draft (`review.json`, `report.md`) |
+| Review's checker | A fresh checkout at the round's head | The verified review |
+| Build's planner and builder | The Build's lineage (below) | The plan; then what it built, with a bundle of its commits |
+| Build's checker | A fresh checkout from the builder's bundle | Its verdict |
+| Build's pre-review reviewers | Blind | Drafts |
+
+`review.repos.<repo>.placement` and `build.repos.<repo>.placement` (`auto`,
+`pool:<name>` or `pin:<label>`), and `.requires`, say where each repo's
+roles go. A worker takes a role only when its grant names the repo and the
+role (`reviewer` and `checker` for Review, `builder` and `checker` for
+Build).
+
+- **Reviewers can't see each other.** Each has its own clone (shared
+  objects, no shared worktree list), its own token, and a `wh` that refuses
+  to reach another reviewer of the same round: "reviewers in a round don't
+  see each other's work". They can be on different Macs.
+- **Results.** A role's result is files its agent writes and a marker it
+  sets, as before (`READY_TO_POST <head>`). The worker checks the marker
+  every 2 s, reads the marker and files twice, 2 s apart, and hands them
+  over only when both reads agree, so a half-written file is never a
+  result. The Studio admits it (`exec_results`) and wakes the controller. A
+  role that ends without its result ends `exited`, `result_missing`, and
+  Review says so ("codex ended without a draft: retry it, or check with the
+  drafts there are").
+- **Posting** is an effect: the verified draft as you previewed it, or as
+  the standing order sent it. A head that moved invalidates it.
+
+### Lineages and checkpoints
+
+A Build keeps one writable workspace, its **lineage** (`build:D-40`), on one
+worker at a time, from its plan to its last address round, under
+`<WH_STATE>/worker/lineages/`. One run writes it at a time. Each time a
+builder's turn ends, its worker sends the Studio a **checkpoint**: the
+commits as a git bundle, and every changed and untracked file, with a
+manifest. The Studio checks it, file by file, before it counts it as
+verified (`exec_checkpoints`).
+
+If the lineage's worker is revoked, or unreachable for 30 minutes
+(`execution.lineage_auto_move`) while a run waits for it, the lineage moves
+to another worker from its last verified checkpoint, on its own, but only
+when nothing but ignored files would be left behind. Otherwise it waits
+for you. A checkpoint the Studio refuses leaves the lineage `parked`, with
+the reason.
+
+| Command | Does |
+| --- | --- |
+| `wh lineage show build:D-40` | Its home worker, state, last writer and verified checkpoint |
+| `wh lineage preview build:D-40` | What a move would restore, and what it would leave out: files over 25 MiB, ignored files, LFS objects, submodules, links out of the folder |
+| `wh lineage move build:D-40 [--to mbp] [--accept-loss]` | Move it, after the preview. `--accept-loss` moves it from an older checkpoint when the last never arrived; the record says what was lost |
+| `wh lineage restore build:D-40 --from-branch --reason "…"` | Start it again from its branch on GitHub, when there's no checkpoint |
+
+### Checks a worker reports
+
+A repo's witnessed checks ([verify.md](verify.md)) run where the Build's
+checkout is. On another Mac, the worker runs them in a scratch worktree at
+the head (never in the lineage's own), and the Studio writes each as an
+`observed` entry (`what: "check-report"`), marked said. A report never
+opens a gate. Once the required reports passed, the Studio runs the checks
+again itself, at the same commit, from the lineage's bundle, in a scratch
+worktree of its own clone (`<WH_STATE>/checks/<docket>`) and in its walled
+runner: those are `check` entries, witnessed, and they gate Build's open and
+push. A check that passed on the laptop and failed on the Studio shows
+both. A lineage on the Studio's own worker runs them in place, witnessed,
+with no repeat. A managed agent's `wh check` is always a report.
+
+### The admin gate
+
+Some routes are yours alone. On every Mac, the hub reads which process
+calls it (from the kernel on its socket; from the TCP port's owner on
+loopback and the tailnet listener), and refuses with 403 any caller that
+descends from one of that Mac's agent panes, on:
+
+- answering prompts, by docket or by binding;
+- Settings writes;
+- the owner gate: effects, lineages, pools, worker invites and commands,
+  typing into a run's pane, and resolving a delivery;
+- hub setup and admin: stopping the hub, Setup, push subscriptions, Teams,
+  fleet membership (`/api/fleet/{init,join,add,leave,revoke}`) and worker
+  enrollment (`/api/v1/worker/{enroll,leave,rotate}`): "An agent can't
+  change the hub's setup; you do.";
+- replies in your name.
+
+`POST /api/v1/runs/{run}/commands` stays open, so an agent can cancel its
+own run. The tailnet listener answers only your own Tailscale login, so a
+tagged device can enroll as a worker, but a run started from it is
+refused. A run's agent on a worker reaches the Studio only through its
+token, which has none of these routes. [security.md](security.md) lists
+every route and what it says.
+
+### The Rex backend
+
+A worker drives its Rex one of two ways, set by `execution.rex` on each Mac:
+
+| Value | Drives Rex by |
+| --- | --- |
+| `auto` (the default) | Rex's API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set (the tests' fake Rex). After 3 failed reconnects to the API in a row, it goes back to the command until Rex or the hub restarts |
+| `api` | The API only. A failure to connect is the worker's fault, shown by `wh worker status` and `wh doctor` |
+| `cli` | The `rex` command, always |
+
+The choice is made at the hub's start and at each Rex restart, and takes
+effect when the hub starts again. It also moves the hub's own follower of
+its local Rex to the API. `wh worker status` and `wh workers ls` show which
+is in use, and why. Rex hosts reached with `rex -S` stay on the command.
+
+### Storage
+
+| Store | Where | Holds |
+| --- | --- | --- |
+| The hub's store | `<WH_STATE>/wheelhouse.db` | The record, as always, and on the Studio the control plane's `exec_*` tables |
+| The worker's journal | `<WH_STATE>/worker/journal.db` (0600) | One worker's commands applied, reservations, launches, activations, deliveries, results, and events not yet acknowledged, per control plane. Its own file, even for the embedded worker |
+| The worker's key | `<WH_STATE>/worker/worker.seed` (0600) | Its Ed25519 key. Never in the hub's `keys/`, never on the fleet log |
+| The control key | The hub's keyring, `exec-control` | Signs the Studio's answers to workers. Workers pin its fingerprint |
+| Workspaces | `<WH_STATE>/worker/ws/`, `lineages/`, `bundle-cache/` | Runs' checkouts, Builds' lineages, bundles fetched |
+| The publisher | `<WH_STATE>/publisher/` | Its bare clones (0700) |
+
+The `exec_*` tables, by what they do (each is in [Every table,
+classed](#every-table-classed)):
+
+- **Workers:** `exec_workers` (each worker, its grant and state),
+  `exec_worker_keys`, `exec_runtimes` (which worker drives each Rex),
+  `exec_invites` (by hash), `exec_pools`, `exec_audit` (your actions on
+  workers, pools and invites), `exec_providers` (unused until providers).
+- **Runs:** `exec_requests` and `exec_owner_commands` (for answering a
+  replay), `exec_runs`, `exec_attempts`, `exec_bindings`,
+  `exec_activations`, `exec_allocations` (slots and permits held),
+  `exec_deliveries`, `exec_tokens` (by hash), `exec_canceled_lost`.
+- **The link:** `exec_outbox` (commands until acknowledged), `exec_events`
+  and `exec_cursors` (every worker event, by stream and number),
+  `exec_receipts` (signed receipts; their bytes are blobs the record names).
+- **Work that must not be lost:** `exec_effects`, `exec_lineages`,
+  `exec_checkpoints`, `exec_results`, and `exec_record_outbox`. The record
+  can't rebuild these: back up the whole store.
+- **Clients:** `exec_changes`, the change feed.
+
+None of them crosses to a paired hub, and none is ever taken from one.
+
+**The change feed.** The apps and `wh run follow` read
+`/api/v1/snapshot` once, then `/api/v1/changes` from its cursor (a long
+poll of up to 25 s), for runs, workers, pools, effects, lineages and
+docket hints. Each change row is written by a trigger in the same
+transaction as what changed. A cursor that's too old, from another epoch,
+or past the end gets 410, and the client takes a fresh snapshot.
+
+**Compaction and retention**, hourly, in batches under the hub lock:
+
+| What | Kept |
+| --- | --- |
+| The change feed | 7 days (`execution.changes_keep`), and always the newest 100,000 rows. Below that, a floor |
+| Worker events | Whole for 7 days after their attempt ended (`execution.events_keep`), then only their digest; dropped after 30 days (`execution.events_drop`), leaving a floor per stream. A resend below the floor is acknowledged and changes nothing |
+| An ended run's uploads | A worker may still send an ended run's outputs and checkpoint for 10 minutes (`execution.blob_grace`) |
+| Receipts | Never compacted: the record names them |
+
+**Restoring the store.** `wh store restore BACKUP`, with the hub stopped,
+checks the backup, keeps the store it replaces beside it
+(`wheelhouse.db.before-restore`), starts a new feed epoch, and raises the
+control plane's authority. After restoring the whole state folder (Time
+Machine, a copy of `WH_STATE`), run `wh store rotate`. The hub also notices
+a copied database by itself, from a `store-instance` file beside it. With
+the authority raised, every authorized or sending effect goes back to
+unknown, and the publisher looks for each on GitHub before it sends
+anything.
+
+### Operations and diagnostics
+
+| To see | Run |
+| --- | --- |
+| Every worker: kind, state, last heard, pools, slots, Rex backend, live runs | `wh workers ls`, `wh workers show mbp` |
+| A worker's own view: its links, Rex backend and why, journal, what it holds, its workspaces | `wh worker status` on that Mac (it reads its own journal, not the Studio) |
+| Why a run waits, or went where it did | `wh run why S-12/r1`, `wh run start --preview` |
+| A run and its attempts | `wh run show S-12/r1` |
+| The pools | `wh pools ls` |
+| The effects | `wh effect ls` |
+| What needs you | `wh attention` |
+| The hub's log | `wh logs`. The control plane's lines start with `runs:`, the workers' link with `workers:` ("workers: mbp hasn't exchanged for 30 s: its 4 live attempt(s) are unreachable") |
+
+`wh doctor` has a **Fleet** group, from `GET /api/v1/doctor`, each line
+with its fix:
+
+| Shown as | Warns when |
+| --- | --- |
+| control | The hub has no control plane ID, or its own worker isn't enrolled or linked (the fix: restart the hub; `wh logs` says why) |
+| workers | A worker unreachable for 10 minutes (bad after a day), one quarantined, one under `execution.min_disk`, or one with over 1,000 commands waiting |
+| rex | A Rex two workers report; a worker on the command while `auto` should use the API; the API failing under `api` |
+| key | This Mac's worker's new key is stuck mid-rotation |
+| clocks | A worker refused for its clock in the last hour |
+| runs | A quarantined attempt, one uncertain past `execution.unknown_stall`, or a run queued over 10 minutes with no worker that can take it |
+| accounts | An account full for 30 minutes with runs waiting on it |
+| events | A stream stopped by a conflict, `exec_events` over 1 GB, or resends below a floor |
+| feed | A client's cursor passed by the floor, or an object the feed can't build |
+| invites | Unused invites past their time |
+| effects | An effect unknown for over 10 minutes |
+| lineages | A lineage parked, or moving for 10 minutes without restoring |
+
+The bad ones that need you show in the Inbox's Attention too.
+
+### Limits and known gaps
+
+- **One control plane, no stand-in.** Nothing moves the control plane to
+  another Mac.
+- **The web start sheet offers workers only for a Git workspace.** A folder
+  run from the web app or the phone runs on the Studio. From a shell, `wh
+  run start --on mbp -C DIR` puts one on another Mac. Wheelhouse.app starts
+  agents on its own Mac or a Rex host, as before.
+- **`--on studio` from an enrolled laptop fails**: the laptop looks the
+  name up on its own hub ("There's no worker studio."). Leave `--on` out to
+  run on the laptop, use `--auto`, or start the run on the Studio.
+- **An agent's entries on a worker are labeled after the control plane**:
+  an agent running on `mbp` signs as `claude-code@studio`. Which worker ran
+  it is in the run and its `claim`.
+- **Antigravity hasn't run on the API backend on real hardware.** Claude
+  Code has, on both Macs.
+- **Answers in the pane.** Claude Code's own picker questions, and Codex's
+  and Pi's prompts, are answered in the agent's pane, on its Mac.
+- **Rex only.** Herdr agents don't run on workers.
+- **Shared dockets have no runs.** A Teams workspace's dockets keep their
+  own path.
+- **Agents run as you.** A host worker's agents can read the worker's key,
+  every run's token file and the hub's socket. Only a separate user or a
+  sandbox could contain a hostile agent.
+- **No providers.** Cloud providers and sandboxes aren't supported yet.
 
 ## Who a hub is
+
+Each hub has a node id and a docket prefix. Paired hubs need both. Workers
+don't, but a letter of its own for the Studio keeps your dockets apart:
+`S-12` there, `D-12` on the laptop.
+
+Until a Mac's hub has its own node id and prefix, don't start a hub there to
+pair it: keep it a Rex host of the other Mac's hub. An unpaired hub with no
+node id writes `D-1` and `@local`, which clash with the MacBook Pro's.
 
 Two settings, in `settings.json` (Settings → Hub):
 
 | Key | Example | Meaning |
 | --- | --- | --- |
 | `fleet.node` | `studio` | This Mac's node id. 2 to 12 lowercase letters and digits, starting with a letter: `mbp`, `studio`. Never the hostname, and not `local`, `hub`, `me` or another word Wheelhouse uses |
-| `fleet.prefix` | `S` | The capital letter this Mac numbers its dockets under: `D` on the MacBook Pro, `S` on the Studio. Unset means `D`. Never `F`: that's the fleet log's (`F-0`, phase 3), and a node numbering `F-1` would make `F-` mean two things |
+| `fleet.prefix` | `S` | The capital letter this Mac numbers its dockets under: `D` on the MacBook Pro, `S` on the Studio. Unset means `D`. Never `F`: that's the fleet log's (`F-0`), and a node numbering `F-1` would make `F-` mean two things |
 
 A new Mac's hub (a store with no dockets yet) names both, so it can't start
 as `D-` by leaving its prefix out. Write them before its first start, as
@@ -57,7 +815,7 @@ and names itself by its node in every entry it signs from then on:
 hub's own: on the Studio, `wh show 12` is `S-12`, as are `@12` in a message
 and `12` in the shell's completion.
 
-## On the MacBook Pro
+### On the MacBook Pro
 
 The MacBook Pro keeps `D` (its prefix unset means `D`), and takes the node
 id `mbp`:
@@ -80,10 +838,10 @@ Its keys don't change either. A key file's name
 Mac's label for its key, never compared with the actor an entry names: the
 same key signs `claude-code@local` before and `claude-code@mbp` after, as
 it already signs `codex@sam` on a workspace's shared docket. No key is
-made, renamed or retired when a hub takes its node id; pairing (phase 3)
+made, renamed or retired when a hub takes its node id; pairing
 binds each key to its node on the fleet log.
 
-## A hub's identity is for life
+### A hub's identity is for life
 
 The ids go inside what entries sign, so a hub won't start, and Settings
 won't save a change, when they disagree with what its store already holds:
@@ -93,7 +851,9 @@ won't save a change, when they disagree with what its store already holds:
 - A node id or prefix that isn't one, or a node id that's a handle on this
   hub's Teams workspace roster when it takes it (its agents would read as
   that teammate's). A teammate who joins later with that handle doesn't
-  stop the hub (see below).
+  stop the hub: dockets are told apart by their shape everywhere it
+  matters (the fold, the apps, who kept an image), so their agents are
+  never taken for this Mac's, nor this Mac's for theirs.
 - Another node id than the one the store was first run under (it's kept
   in the store's `meta` as `fleet_node`), or none at all once it had one:
   a hub that signed as `hub@mbp` never goes back to `@local`.
@@ -115,7 +875,7 @@ doesn't parse is read as no fleet settings on a hub from before the fleet
 (no node id, `D-` dockets), and stops any other: one with a node id, or a
 new one that can't tell its prefix.
 
-## Docket ids
+### Docket ids
 
 A docket id is `PREFIX-n` in one spelling: no leading zero, at most nine
 digits.
@@ -231,7 +991,21 @@ folds each docket as before. To go back to the store exactly as
 it was, stop the hub and put `wheelhouse.db.pre-strands` in place of
 `wheelhouse.db`: anything written since is lost on this Mac.
 
-## Pairing
+## Paired hubs
+
+Two hubs, each with its node id and prefix, pair into a fleet. Each keeps
+its own dockets and its own control plane, copies what the other serves it,
+read only, and answers the other's agents where that Mac allows it. The
+pen moves which Mac writes a docket. Pairing doesn't depend on workers, and
+the two go together: with both, the pen and the copying go on for `D-` and
+`S-` dockets as below, and runs go through the Studio as above.
+
+The guide's pages are [Pair two
+hubs](https://getwheelhouse.dev/fleet/pair/), [Answer from either
+Mac](https://getwheelhouse.dev/fleet/answer/) and [Hand off work with the
+pen](https://getwheelhouse.dev/fleet/pen/).
+
+### Pairing
 
 Two hubs, each with its node id and prefix, become a fleet in three
 steps. Nothing is shared between them before the last, and you check
@@ -280,7 +1054,7 @@ every 10 seconds, each ask cut off after 10, so it answers within about 20
 seconds of Tailscale coming up, without a restart. Once known, it's read
 again every 2 minutes.
 
-## What each Mac serves
+### What each Mac serves
 
 `fleet.serve` (Settings → Hub) says which of this Mac's dockets its peers
 copy. Unset, it's `memory:*`: every repo's memory, and nothing else.
@@ -321,7 +1095,7 @@ holds of a peer's, and only the files a served entry names. A change to
 `fleet.serve` takes effect at once; a peer asks for what it hasn't got
 from its inventory.
 
-## Following
+### Following
 
 Each hub runs one loop per peer:
 
@@ -371,10 +1145,9 @@ the strands stopped. `wh fleet sync` asks every peer now.
 On a re-signed copy of the MacBook Pro's record (31,895 entries, 42 MB),
 two hubs on one Mac seeded it cold in 3.8 s from `wh fleet add` to every
 head matching: 1.3 s checking signatures and hashes, 0.7 s writing,
-fsync and folding included; `wh verify` on the copy took 2.1 s. The target
-is 3 minutes.
+fsync and folding included; `wh verify` on the copy took 2.1 s.
 
-## Read only
+### Read only
 
 A hub never writes to a docket whose pen another Mac holds: another Mac's
 docket, unless its pen was passed here, or one of its own whose pen is
@@ -444,7 +1217,7 @@ When that Mac's hub isn't reached, you're told it's asleep and nothing is
 written; that's counted too. `wh verify` on each Mac checks the other's
 dockets against `F-0`'s keys, and `F-0` itself against the root key.
 
-## Whose panes
+### Whose panes
 
 A Mac in the fleet runs its own hub, so its panes are its own. Each hub
 keeps where its Rex is reached and its own host names (its tailnet name,
@@ -455,7 +1228,7 @@ host), which is what the other Mac's `rex hosts` reaches it by. A
 peer then:
 
 - lets go at once of a Rex host reached at one of them, even one still in
-  `rex hosts` from phase 1, and doesn't list it to start agents on;
+  `rex hosts` from before pairing, and doesn't list it to start agents on;
 - leaves Herdr machines reached at those names out of what it follows, so
   it never hooks, approves or pastes into their terminals.
 
@@ -475,7 +1248,7 @@ it hears from its peer. A name a hub has as its own is never taken from it
 by a peer's word. A peer can only make this hub keep off a server, never
 act on one.
 
-## Answering from the other Mac
+### Answering from the other Mac
 
 Each hub tells its peers what the agents on the dockets it serves them are
 doing (`/fleet/v1/agents`): the prompt one waits on, a failure, a turn
@@ -613,7 +1386,7 @@ with what became of it. A read (a question's options, the screen) isn't.
 Only those go across. Starting an agent on the other Mac, focusing its
 pane, or taking back a message queued there is done in that Mac's app.
 
-## The pen
+### The pen
 
 One Mac writes a docket at a time: the one holding its **pen**. It's its
 home's until passed, and passing it is a person's act, from either Mac.
@@ -676,7 +1449,7 @@ passed:
 What the agents on this Mac did on a docket while its pen was away and
 couldn't be kept (leaving it, say) is written when the pen comes back.
 
-### The work goes with it
+#### The work goes with it
 
 When the docket's agents worked in a git repo on this Mac, its work goes
 with the pen: commits not pushed, and changes not committed (as a snapshot
@@ -707,14 +1480,14 @@ given or asked for: what's here is older, and bundling it would undo what
 the other Mac handed over. `wh pen give --without-work` gives it without
 any, leaving the work on the other Mac.
 
-### A Mac lost with a pen
+#### A Mac lost with a pen
 
 `wh fleet revoke NODE --reason "…"`, on the Mac holding the root key,
 revokes a lost Mac on the fleet log; each docket of this Mac's whose pen it
 held comes back here (a `pen` entry with `how: reclaim`, written by this
 Mac's hub), and nothing more the lost Mac signed is taken in.
 
-## Presence
+### Presence
 
 Each hub asks each peer `/fleet/v1/presence` every 10 seconds: whether
 it's awake (it answered), its build, and how many of its agents on the
@@ -742,7 +1515,7 @@ took the request and then didn't answer, or broke off, is never said to
 be asleep: it can't be told whether what was sent went in, and you're told
 that, so you look before sending it again.
 
-## One Inbox
+### One Inbox
 
 Presence also carries what else waits on you in the peer's Inbox: its
 agents' open messages to you, its reviews that need you, and its builds
@@ -778,7 +1551,7 @@ a peer's dockets carry the name too.
 - While the peer is asleep, its items stay, greyed, as waiting on it,
   with nothing to press.
 
-## One Recap
+### One Recap
 
 Each Mac's Recap (`/api/recap`, `wh recap`, the apps) is one recap of
 your work on both Macs. Each Mac counts only the dockets it's the home of
@@ -826,7 +1599,7 @@ time zone, and at most 93 days.
   first: each list its newest 2,000 (what's cut stays in the totals, with
   no line of its own), and halved until it's within 4 MB.
 
-## Your phone through one Mac
+### Your phone through one Mac
 
 Each Mac's hub pushes to the phones subscribed to it. With
 `fleet.phone_origin` set to one Mac (`studio`) on both, the phone needs
@@ -855,7 +1628,7 @@ only that Mac's app: the Studio is the phone's origin.
   a push service may have it (asked, with no answer), it doesn't: a push
   twice is worse than one late. A docket it doesn't serve
   the Studio (a work repo's) is pushed only from the MacBook Pro.
-  Once both run phase 8 (below), neither falls back: the phone has only
+  Once the phone keeps one app (below), neither falls back: the phone has only
   the Studio's app, and a docket the Studio isn't served goes sealed.
 - **Each push from one Mac.** A Mac doesn't push about another Mac's
   dockets: that Mac pushes them itself, through the origin.
@@ -878,9 +1651,9 @@ environment, never from settings) writes each push there as a line of
 JSON and contacts no push service; with it set, pushes go on under
 `WH_NOTIFY=off`, while Mac notifications stay off.
 
-## One app on the phone
+### One app on the phone
 
-Phase 8: the phone keeps one Wheelhouse app, the phone origin's (the
+The phone can keep one Wheelhouse app, the phone origin's (the
 Studio's). That one app shows and answers every Mac's dockets, and
 every push comes through it. When the Studio is off, the app doesn't
 load: there's no copy kept offline and no other Mac to fall back to.
@@ -903,7 +1676,8 @@ load: there's no copy kept offline and no other Mac to fall back to.
   tailnet's owner check runs on every call, preflight included. The
   Studio, as the origin, answers no other Mac's app.
 - **That app answers as this Mac's own does.** `fleet.answer` is about
-  another *hub* answering this Mac's agents for you (phase 5); the
+  another *hub* answering this Mac's agents for you ("Answering from the other
+  Mac"); the
   phone's app at the origin's address calls this Mac's hub itself, as
   you, so `fleet.answer` doesn't gate it. Setting `fleet.phone_origin`
   to a Mac is trusting that Mac's app with this one's dockets.
@@ -941,7 +1715,7 @@ load: there's no copy kept offline and no other Mac to fall back to.
   app": a new build that hasn't its tailnet name yet, too) is named the
   same way.
 
-### Sealed pushes
+#### Sealed pushes
 
 For a docket the MacBook Pro doesn't serve the Studio, the Studio must
 not see its words, and the MacBook Pro has no push key of the Studio's.
@@ -980,10 +1754,10 @@ The MacBook Pro never pushes to its own subscriptions while the Studio
 relays. Settings → Notifications on the MacBook Pro says they're unused;
 nothing removes them for you.
 
-### Moving the phone to one app
+#### Moving the phone to one app
 
-1. Set `fleet.phone_origin` to `studio` on both Macs (above), and run
-   this build on both.
+1. Set `fleet.phone_origin` to `studio` on both Macs (above), each on
+   the same build.
 2. On the phone, open the Studio's app and turn on notifications there.
 3. Remove the MacBook Pro's app from the phone.
 4. On the MacBook Pro, Settings → Notifications: unsubscribe the
@@ -993,7 +1767,7 @@ For tests only, `WH_FLEET_WEB` (read from the environment) stands in for
 a hub's `web`: a loopback address (`http://127.0.0.1:7600`), which a hub
 then also takes from another member. Never set it on a real Mac.
 
-## Leaving
+### Leaving
 
 `wh fleet leave` stops following every peer. What this Mac holds of
 theirs stays, read only, and their panes stay theirs. `wh fleet leave
@@ -1009,170 +1783,58 @@ back (`wh pen ask`, `wh pen give`); a Mac gone for good is revoked first,
 on the Mac holding the root, which brings its pens home. Stop the other
 Mac's hub before this one follows its panes again as a Rex host.
 
-## Pairing the MacBook Pro and the Studio
+### Pairing the MacBook Pro and the Studio
 
-The run on the two real Macs, once both have a build with forwarded
-answers. Until you pair them, the Studio stays a Rex host of the MacBook
-Pro's hub, as it is today.
+[Pair two hubs](https://getwheelhouse.dev/fleet/pair/) walks through it.
+The order, and what to check:
 
-1. **Both Macs on the same Tailscale user**: `tailscale status` on each
-   shows the same login. On each, `wh web --publish` and note its address
-   (`https://<mac>.<tailnet>.ts.net`).
-2. **The MacBook Pro**: `wh settings get fleet.node` says `mbp`. Then
-   `wh fleet init --name "My Macs" --node mbp --prefix D`.
-3. **Back up the root**: `wh fleet backup-root /Volumes/<USB>/wh-root.sealed`
-   with a passphrase you'll keep in your password manager. Keep the file
-   off both Macs.
-4. **The drill, on the Studio**: copy the file over, then
-   `wh fleet restore-root /path/to/wh-root.sealed --check`. It must say it
-   opens, with the same key id as `wh fleet` shows on the MacBook Pro.
-   Delete the copy from the Studio.
-5. **The Studio's hub**, fresh, as in "Who a hub is" above: `fleet.node`
-   `studio` and `fleet.prefix` `S` in its `settings.json` before its first
-   start. The MacBook Pro may still follow the Studio as a Rex host
-   meanwhile: pairing ends that.
-6. **Join**: on the Studio, `wh fleet join --url https://<studio>.<tailnet>.ts.net`.
-   Leave its screen up.
-7. **Add**: on the MacBook Pro, `wh fleet add studio --prefix S --url
-   https://<mbp>.<tailnet>.ts.net`, paste the code, and type the six words
-   from the Studio's screen.
-8. **What to serve**: unset, each Mac serves `memory:*`, every repo's
-   memory and nothing else. Add `owner/name` for a repo whose review
-   dockets and agents' dockets should go, only where that's allowed, or
-   `*` for all of this Mac's dockets. With the default, none of the
-   Studio's agent dockets are served, so the MacBook Pro sees none of its
-   agents and has nothing to answer. For the Studio's agents to show and be
-   answered from the MacBook Pro, the Studio serves their repos: `wh fleet
-   repos --mine OWNER` lists them, and `wh settings set fleet.serve
-   '["OWNER/*","memory:*"]'` on the Studio serves every agent's docket
-   worked in a folder of one of your repos (by the folder's remote, as
-   "What each Mac serves" says). A folder that isn't a git repo with an
-   `owner/name` remote is served only by `*`.
-   **What `*` gives the MacBook Pro**: a copy of every docket the Studio
-   numbers (`S-`): agents' prompts and turns, notes, decisions, intents,
-   attached files, review dockets and what reviewers wrote, all of every
-   repo the Studio works in, kept on the MacBook Pro's disk, and the live
-   state of its agents. Not its workspaces' (`ACME-`) dockets, its
-   settings, or its keys. Set it only where every repo the Studio works on
-   may be kept on the MacBook Pro.
-9. **Answers from the MacBook Pro**: on the Studio, `wh settings set
-   fleet.answer '["mbp"]'`. Its log says "fleet: mbp may answer this
-   Mac's prompts". From then on, the MacBook Pro's hub may approve, deny
-   and answer the Studio's agents' prompts, read their screens, and type
-   into them, on the dockets the Studio serves it: give it to a Mac you'd
-   let sit at the Studio. `fleet.answer '[]'` takes it back at once, and
-   so do settings that can't be read, till they can.
-10. **Check** on both: `wh fleet` shows the other reached, no skew, no
-    strands stopped; the same docket shows the same head on both
-    (`wh verify` prints them); a note on an `S-` docket from the MacBook Pro
-    lands on the Studio; the MacBook Pro's log says it stopped following
-    Rex on the Studio, and the Studio is gone from where it starts agents.
-11. **Check an answer**: start an agent on the Studio, on a served
-    docket, and have it ask for a permission. It shows in the MacBook
-    Pro's Inbox, and a notification comes with Approve. Approve it there:
-    the Studio's log says "fleet: mbp answered a prompt on S-…", and the
-    docket's record has the approval, written by the Studio's hub with
-    `node: mbp`.
-12. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
-    "Rolling back" for an older build.
+1. **Both Macs on the same Tailscale user** (`tailscale status` shows the
+   same login), each with `wh web --publish`.
+2. **The MacBook Pro** has `fleet.node` `mbp`. Then, there, `wh fleet init
+   --name "My Macs"`.
+3. **The root key's backup**: `wh fleet backup-root FILE` on the MacBook
+   Pro, with a passphrase kept apart from the file, and the file off both
+   Macs. As a drill, `wh fleet restore-root FILE --check` on the Studio
+   must open it, with the key id `wh fleet` shows on the MacBook Pro; then
+   delete the copy.
+4. **The Studio's hub**, fresh, with `fleet.node` `studio` and
+   `fleet.prefix` `S` in its `settings.json` before its first start ("Who a
+   hub is").
+5. **Join and add**: `wh fleet join --url https://<studio>.<tailnet>.ts.net`
+   on the Studio, then `wh fleet add studio --prefix S --url
+   https://<mbp>.<tailnet>.ts.net` on the MacBook Pro, with the code and the
+   six words read off the Studio's screen.
+6. **What each serves.** By default, memory only: the MacBook Pro sees none
+   of the Studio's agents. `wh fleet repos --mine OWNER` lists the repos,
+   and `wh settings set fleet.serve '["OWNER/*","memory:*"]'` on the Studio
+   serves yours. `*` gives the other Mac a copy of every docket this one
+   numbers: prompts, turns, notes, files, reviews, for every repo it works
+   in. Set it only where every one of them may be kept on the other Mac.
+7. **Answers**: `wh settings set fleet.answer '["mbp"]'` on the Studio. Its
+   log says "fleet: mbp may answer this Mac's prompts". Give it to a Mac
+   you'd let sit at the Studio.
+8. **Check** on both: `wh fleet` shows the other reached, no skew, no
+   strands stopped; `wh verify` prints the same head for the same docket;
+   a note on an `S-` docket from the MacBook Pro lands on the Studio; the
+   MacBook Pro's log says it stopped following Rex on the Studio. An
+   agent's permission prompt on the Studio, on a served docket, shows in
+   the MacBook Pro's Inbox. Approved there, the Studio's log says "fleet:
+   mbp answered a prompt on S-…", and the approval on the record, written
+   by the Studio's hub, has `node: mbp`.
+9. **To undo**: `wh fleet leave --drop` on each, then `wh verify`. See
+   "Rolling back" for an older build.
 
 **Prompts change with pairing.** Before it, the MacBook Pro follows the
 Studio's Rex, so you approve the Studio's agents from the MacBook Pro's app
 as if they were its own. Once paired, the MacBook Pro lets go of the
-Studio's Rex, and the Studio's hub answers for its agents. With steps 8
-and 9, they show on the MacBook Pro (and your phone) as before, and an
+Studio's Rex, and the Studio's hub answers for its agents. With steps 6
+and 7, they show on the MacBook Pro (and your phone) as before, and an
 answer from there goes to the Studio's hub, which presses the keys. While
 the Studio is asleep they don't show, and an answer is refused as asleep.
-Without step 9, the MacBook Pro shows them but refuses to answer, and you
-answer in the Studio's own app, at its address from step 1.
+Without step 7, the MacBook Pro shows them but refuses to answer, and you
+answer in the Studio's own app.
 
-## Every table, classed
-
-Replicating the record doesn't replicate what a hub keeps beside it. Every
-table a hub's store has is one of three (Spec: Agents, controllers and
-moving work, "Working state off the record"):
-
-- **On the record**: signed entries and the files they name. The only
-  thing that crosses to a peer.
-- **Derived**: worked out from the record, or from this Mac's own files,
-  and made again from them on each node. Never sent.
-- **Node-local**: this node's own by design. Never sent, never taken from a
-  peer.
-
-| Table | Class | Fleet rule |
-| --- | --- | --- |
-| `entries` | On the record | Each docket's one chain, written by the node holding its pen. Served to a peer under `fleet.serve` (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's |
-| `blobs` | On the record | Files an entry names, served only when a served entry names them. A staged image no entry names yet stays here |
-| `dockets` | Derived | Each docket's state, folded from its entries on each node |
-| `memory` | Derived | The memory projection, folded from memory entries on each node |
-| `memory_fts` | Derived | The projection's search index |
-| `memory_alt` | Derived | Other words a model wrote for a memory, on this Mac: made again here for a copied one |
-| `memory_entry` | Derived | Every memory entry held, from every node: what the memory fold reads |
-| `memory_vecs` | Derived | Embeddings made on this Mac, by the text embedded: made here for a copied memory |
-| `memory_log` | Node-local | What this hub handed its agents |
-| `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches and when each was turned on |
-| `keys` | Node-local | This node's own keys by name. The fleet's keys are on F-0's roster |
-| `messages` | Node-local | Message numbers and delivery. The content is on the record; the entry id is the shared name |
-| `prompt_queue` | Node-local | Prompts queued for this node's panes: they stay with the pane's node |
-| `push_subs` | Node-local | Web Push subscriptions: only the phone origin's matter (phase 5) |
-| `review_prs` | Node-local | Review's working state per PR: with the controller's node. When Review moves, the open PRs' rows go to the other Mac in a signed hand-over (never their history), not on the record |
-| `build_tasks` | Node-local | Build's working state per task: with its docket's node, never moved. When Build's intake moves, only the keys it handled go |
-| `team_outbox` | Node-local | Entries signed for a Teams workspace, waiting to be ordered |
-| `staged_images` | Node-local | Images put up and not sent yet |
-| `usage` | Node-local | Token use per transcript on this Mac: its own part of the recap across Macs ("One Recap") |
-| `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
-| `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
-| `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
-| `fleet_work` | Node-local | Each docket's worktree handed over with its pen, given or taken here: kept, never deleted by the hub |
-| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: the count phase 6 is decided on |
-| `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
-| `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
-| `fleet_seen` | Node-local | Peers' and workers' requests that wrote here lately: none is taken twice, even across a restart |
-| `fleet_nodes` | Derived | The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from `F-0` |
-| `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
-| `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
-| `exec_workers` | Node-local | Workers this control plane enrolled, and their grants: the control plane's own |
-| `exec_runtimes` | Node-local | Which worker drives each runtime installation: one driver each |
-| `exec_providers` | Node-local | Providers enrolled here, and their pools |
-| `exec_invites` | Node-local | One-use enrollment codes, by hash only |
-| `exec_runs` | Node-local | Runs and their state: the record keeps their milestones |
-| `exec_requests` | Node-local | Each request ID's run and first response, for replay |
-| `exec_owner_commands` | Node-local | Each owner command ID's result, for replay |
-| `exec_attempts` | Node-local | Each run's attempts, placement and phase |
-| `exec_bindings` | Node-local | Each attempt's runtime target and generation |
-| `exec_activations` | Node-local | One-time activations issued, and their fate |
-| `exec_allocations` | Node-local | Slots and permits held per attempt |
-| `exec_outbox` | Node-local | Commands to each worker or provider, until acknowledged |
-| `exec_events` | Node-local | Every worker event taken or refused, by stream and sequence |
-| `exec_cursors` | Node-local | The committed cursor per worker stream |
-| `exec_receipts` | Node-local | Terminal receipts per attempt; their bytes are blobs the record names |
-| `exec_deliveries` | Node-local | Input sent to bindings, and how it went |
-| `exec_tokens` | Node-local | Run-scoped `wh` credentials, by hash only |
-| `exec_audit` | Node-local | Owner actions on workers, providers and invites |
-| `exec_canceled_lost` | Node-local | Attempts marked lost while their run was canceled: their panes still close (R5-1) |
-| `exec_record_outbox` | Node-local | Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet |
-| `exec_worker_keys` | Node-local | Every key a worker held, by enrollment: the control plane's own |
-| `exec_pools` | Node-local | Host pools the owner defined |
-| `exec_changes` | Node-local | Change rows for clients' cursors; rebuilt as a new epoch if lost |
-| `exec_effects` | Node-local | Outward effects ledger (propose, authorize, send, confirm or unknown). Essential for disaster recovery: the signed log can't rebuild what was sent |
-| `exec_lineages` | Node-local | Each Build's writable workspace lineage, its home worker, generation and verified checkpoint. Essential for recovery |
-| `exec_checkpoints` | Node-local | Verified and pending workspace checkpoints per lineage, by manifest digest. Essential for recovery |
-| `exec_results` | Node-local | Role results handed back by workers (drafts, verdicts, plans, bundles). Essential for recovery |
-
-The `exec_*` tables are the fleet's control plane ([its contract](fleet-v2.md)
-§5.2, §5.6): every one is this node's own, never sent to a peer and never
-taken from one, and each is still essential to recovery, since the signed
-record can't rebuild runs in flight, cursors, pending commands or
-activations not yet used. The worker's journal is a database of its own
-(`worker/journal.db`) and isn't classed here.
-
-The code holds the same list (`src/fleet/tables.rs`): a test fails on a
-table nobody classed, or one this page classes otherwise, and a hub logs
-any it finds at start. Only `entries` and `blobs` are ever served, and what
-a peer sends goes only into `entries` (and the files those entries name);
-the rest is folded here from them.
-
-## The fleet log forked
+### The fleet log forked
 
 `F-0` is ordered on one Mac (the first node, the orderer), and every other
 Mac takes it from there. If the orderer's `F-0` and the one a Mac holds
@@ -1185,7 +1847,7 @@ put back the orderer's store with its whole `F-0` (the other Mac holds a
 copy: `wh verify` shows its head), or, if the two must part, `wh fleet
 leave --drop` on both and pair again.
 
-## Losing the Mac that holds the root
+### Losing the Mac that holds the root
 
 The root key's backup puts the key back on the Mac that orders `F-0`, the
 MacBook Pro, when only its key file was lost. It can't make another Mac
@@ -1203,9 +1865,9 @@ only the root writes one. One of the MacBook Pro's whose pen is on the
 Studio stays written there. Either way `wh fleet leave` is refused, so the
 Studio stays in the fleet, alone. A new MacBook Pro starts a fleet of its
 own. Moving the orderer to another Mac, so the backup carries the fleet
-on, is for a later phase.
+on, isn't built.
 
-## Memory on either Mac
+### Memory on either Mac
 
 Each Mac writes its own memory dockets and recalls every Mac's: a memory
 written on the Studio (on `S-`) is handed out on the MacBook Pro as soon as
@@ -1227,7 +1889,11 @@ background, and leaves this version's tables (`memory_entry`,
 `memory_vecs`) alone, saying they aren't classed. Coming forward again
 builds this table again and keeps the embeddings it had.
 
-## Controllers on either Mac
+### Controllers on either Mac
+
+This is for two paired hubs with no worker enrolled. Once a Mac enrolls as
+a worker, Review and Build take new work only on the control plane (see
+"Review and Build as runs").
 
 Two of a hub's loops act outward for you, and must run on one Mac only:
 
@@ -1322,11 +1988,13 @@ here, each other Mac awake or not, and whether moving it here is safe now
 or why not: what's in flight there, and what this Mac wouldn't cover,
 named even while it's still on there.
 
-### Moving them, by hand
+#### Moving them, by hand
 
-Between rounds, with both Macs awake and on the same build. Here from the
-MacBook Pro to the Studio; back is the same the other way. The MacBook
-Pro's `fleet.serve` doesn't change.
+[Review and Build in a
+fleet](https://getwheelhouse.dev/fleet/controllers/#moving-intake-between-paired-hubs)
+has the user's version. Move them between rounds, with both Macs awake
+and on the same build. Here from the MacBook Pro to the Studio; back is the
+same the other way. The MacBook Pro's `fleet.serve` doesn't change.
 
 1. On the Studio: give it what it needs to run them from its own clones
    and its own GitHub sign-in: `gh auth login`, a clone of each repo,
@@ -1359,7 +2027,7 @@ controllers, so the other takes it as off, and a move from it is refused
 then. The `controller.*.since` keys stay in `meta`, unread; coming
 forward again reads them.
 
-## Limits
+### Limits of paired hubs
 
 - **Controllers move by hand, and their state isn't on the record.** The
   hand-over is a node-to-node copy at the moment of the move, and nothing
@@ -1384,8 +2052,8 @@ forward again reads them.
   another's: there's no relaying. A third Mac would have to pair with each
   of the others and follow each directly, and isn't built for.
 - **Revoking.** A node is revoked with `wh fleet revoke NODE --reason
-  "…"`, on the Mac holding the root key (phase 6, for a lost Mac's pens:
-  see "The pen"). There's no command to revoke one key yet. The rule is
+  "…"`, on the Mac holding the root key (for a lost Mac's pens, see "The
+  pen"). There's no command to revoke one key yet. The rule is
   strict: once a key or a node is revoked, nothing more it signed is taken
   in, even entries it signed before and a peer hadn't followed yet (an
   entry's time is its signer's word). Rotating a key without losing those
@@ -1438,14 +2106,91 @@ forward again reads them.
   one worked in a folder that isn't a git repo with an `owner/name`
   remote, or on another machine, goes only with `*` (see "What each Mac
   serves").
+- **Not built.** Controllers moving by themselves (they move by hand), a
+  third Mac, relaying (a Mac serves only what it wrote), and taking a node
+  or key out with `purge` (refused; `revoke` works).
 
-## What isn't built yet
+## Every table, classed
 
-Controllers moving by themselves (they move by hand: see "Controllers on
-either Mac"); a third Mac; relaying (a Mac serves only what it wrote);
-taking a node or key out with `purge` (refused for now; `revoke` works); and the `after` field.
+Replicating the record doesn't replicate what a hub keeps beside it. Every
+table a hub's store has is one of three:
 
-A teammate who joins a Teams workspace later with a handle equal to a
-node id is read by docket shape everywhere it matters (the fold, the apps,
-who kept an image), so their agents are never taken for this Mac's, nor
-this Mac's for theirs.
+- **On the record**: signed entries and the files they name. The only
+  thing that crosses to a peer.
+- **Derived**: worked out from the record, or from this Mac's own files,
+  and made again from them on each node. Never sent.
+- **Node-local**: this node's own by design. Never sent, never taken from a
+  peer.
+
+| Table | Class | Fleet rule |
+| --- | --- | --- |
+| `entries` | On the record | Each docket's one chain, written by the node holding its pen. Served to a peer under `fleet.serve` (and what this hub wrote under another's pen, back to its home); a peer's taken in only after admission, and only while the pen is the peer's |
+| `blobs` | On the record | Files an entry names, served only when a served entry names them. A staged image no entry names yet stays here |
+| `dockets` | Derived | Each docket's state, folded from its entries on each node |
+| `memory` | Derived | The memory projection, folded from memory entries on each node |
+| `memory_fts` | Derived | The projection's search index |
+| `memory_alt` | Derived | Other words a model wrote for a memory, on this Mac: made again here for a copied one |
+| `memory_entry` | Derived | Every memory entry held, from every node: what the memory fold reads |
+| `memory_vecs` | Derived | Embeddings made on this Mac, by the text embedded: made here for a copied memory |
+| `memory_log` | Node-local | What this hub handed its agents |
+| `meta` | Node-local | This node's settings in the store: node id and prefix, docket count, journal id, memory dockets by repo, controllers' switches and when each was turned on |
+| `keys` | Node-local | This node's own keys by name. The fleet's keys are on F-0's roster |
+| `messages` | Node-local | Message numbers and delivery. The content is on the record; the entry id is the shared name |
+| `prompt_queue` | Node-local | Prompts queued for this node's panes: they stay with the pane's node |
+| `push_subs` | Node-local | Web Push subscriptions: only the phone origin's matter |
+| `review_prs` | Node-local | Review's working state per PR: with the controller's node. When Review moves, the open PRs' rows go to the other Mac in a signed hand-over (never their history), not on the record |
+| `build_tasks` | Node-local | Build's working state per task: with its docket's node, never moved. When Build's intake moves, only the keys it handled go |
+| `team_outbox` | Node-local | Entries signed for a Teams workspace, waiting to be ordered |
+| `staged_images` | Node-local | Images put up and not sent yet |
+| `usage` | Node-local | Token use per transcript on this Mac: its own part of the recap across Macs ("One Recap") |
+| `entries_journal` | Node-local | This store's last journal number: its own count, never a peer's |
+| `fleet_peers` | Node-local | Each peer and the cursor into its journal: disposable, made again from its inventory |
+| `fleet_halted` | Node-local | A peer's strand this hub stopped following (a fork), and why |
+| `fleet_work` | Node-local | Each docket's worktree handed over with its pen, given or taken here: kept, never deleted by the hub |
+| `fleet_writes` | Node-local | Each time this hub would have written to a peer's docket, or sent an answer to one's agent: counted, never kept |
+| `fleet_servers` | Node-local | Runtime servers and the node each belongs to: a hub touches only its own |
+| `fleet_files` | Node-local | Which docket's entries name each file: made again from the entries, so a file goes only with a served docket |
+| `fleet_seen` | Node-local | Peers' and workers' requests that wrote here lately: none is taken twice, even across a restart |
+| `fleet_nodes` | Derived | The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from `F-0` |
+| `fleet_sent` | Node-local | Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one |
+| `fleet_typed` | Node-local | Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours |
+| `exec_workers` | Node-local | Workers this control plane enrolled, and their grants: the control plane's own |
+| `exec_runtimes` | Node-local | Which worker drives each runtime installation: one driver each |
+| `exec_providers` | Node-local | Providers enrolled here, and their pools |
+| `exec_invites` | Node-local | One-use enrollment codes, by hash only |
+| `exec_runs` | Node-local | Runs and their state: the record keeps their milestones |
+| `exec_requests` | Node-local | Each request ID's run and first response, for replay |
+| `exec_owner_commands` | Node-local | Each owner command ID's result, for replay |
+| `exec_attempts` | Node-local | Each run's attempts, placement and phase |
+| `exec_bindings` | Node-local | Each attempt's runtime target and generation |
+| `exec_activations` | Node-local | One-time activations issued, and their fate |
+| `exec_allocations` | Node-local | Slots and permits held per attempt |
+| `exec_outbox` | Node-local | Commands to each worker or provider, until acknowledged |
+| `exec_events` | Node-local | Every worker event taken or refused, by stream and sequence |
+| `exec_cursors` | Node-local | The committed cursor per worker stream |
+| `exec_receipts` | Node-local | Terminal receipts per attempt; their bytes are blobs the record names |
+| `exec_deliveries` | Node-local | Input sent to bindings, and how it went |
+| `exec_tokens` | Node-local | Run-scoped `wh` credentials, by hash only |
+| `exec_audit` | Node-local | Owner actions on workers, providers and invites |
+| `exec_canceled_lost` | Node-local | Attempts marked lost while their run was canceled: their panes still close |
+| `exec_record_outbox` | Node-local | Run entries waiting for their docket's pen to come back. Essential for disaster recovery: they're on no record yet |
+| `exec_worker_keys` | Node-local | Every key a worker held, by enrollment: the control plane's own |
+| `exec_pools` | Node-local | Host pools the owner defined |
+| `exec_changes` | Node-local | Change rows for clients' cursors; rebuilt as a new epoch if lost |
+| `exec_effects` | Node-local | Outward effects ledger (propose, authorize, send, confirm or unknown). Essential for disaster recovery: the signed log can't rebuild what was sent |
+| `exec_lineages` | Node-local | Each Build's writable workspace lineage, its home worker, generation and verified checkpoint. Essential for recovery |
+| `exec_checkpoints` | Node-local | Verified and pending workspace checkpoints per lineage, by manifest digest. Essential for recovery |
+| `exec_results` | Node-local | Role results handed back by workers (drafts, verdicts, plans, bundles). Essential for recovery |
+
+The `exec_*` tables are the control plane's ([Storage](#storage) groups
+them by what they do): every one is this node's own, never sent to a peer
+and never taken from one, and each is still essential to recovery, since
+the signed record can't rebuild runs in flight, cursors, pending commands
+or activations not yet used. The worker's journal is a database of its own
+(`worker/journal.db`) and isn't classed here.
+
+The code holds the same list (`src/fleet/tables.rs`): a test fails on a
+table nobody classed, or one this page classes otherwise, and a hub logs
+any it finds at start. Only `entries` and `blobs` are ever served, and what
+a peer sends goes only into `entries` (and the files those entries name);
+the rest is folded here from them.

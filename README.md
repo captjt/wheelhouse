@@ -270,8 +270,9 @@ other's over Tailscale, read only, checking every entry's signature.
 </table>
 
 [getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
-is the guide, and [docs/fleet.md](docs/fleet.md) is the design and the
-protocol for paired hubs.
+is the guide, and [docs/fleet.md](docs/fleet.md) is how fleets work, for
+whoever runs one or works on the code: the control plane and its workers,
+and paired hubs.
 
 ## Teams
 
