@@ -4640,11 +4640,10 @@ async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row()
     assert_eq!(w.writes_of("comment"), 0, "re-proposed row must not duplicate on lagging read");
     assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Authorized);
 
-    // A row created strictly after `exec.authority_at` is NOT marked `restored` by E13 on boot.
+    // A row created after rotation (`rowid > exec.authority_effects_hwm`) is NOT marked `restored` by E13 on boot.
     let w2 = TestWorld::new("r5-n1", "2026-12-13T12:00:00.000Z");
-    w2.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
-    w2.shared.lock().store.meta_set(cs::META_AUTHORITY_AT, "2026-12-13T12:00:00.000Z").unwrap();
-    w2.clock.advance(5_000); // created_at = 12:00:05.000Z > authority_at
+    cs::rotate_meta(w2.shared.lock().store.conn()).unwrap();
+    w2.clock.advance(5_000);
     let op_fresh = "build:D-40:a1:fresh:v1";
     let fresh_id = {
         let mut core = w2.shared.lock();
@@ -5192,4 +5191,124 @@ async fn unknown_parent_ref_child_is_invalidated_when_parent_resolves_failed() {
     let swept = get(rev_parent_id);
     assert_eq!(swept.state, EffectState::Invalidated, "cascade_orphaned_children must invalidate orphaned Unknown PrRef::Parent child");
     assert_eq!(swept.reason, Some(ReasonCode::ParentFailed));
+}
+
+// ---- Regression test: E13's boot sweep uses the
+// exec_effects rowid high-water mark recorded at rotation, never wall-clock
+// comparison against exec.authority_at.
+#[tokio::test]
+async fn e13_restore_sweeps_pre_backup_rows_whose_created_at_exceeds_restore_clock() {
+    let w = TestWorld::new("e13-hwm", "2099-06-01T12:00:00.000Z");
+    let (pre_auth_id, pre_prop_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall(); // 2099-06-01, far ahead of host wall clock
+        core.commit(&[Who::Hub], |tx, s| {
+            let a = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-50:a1:pre-auth:v1".into(),
+                    controller: "build",
+                    docket: "D-50".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#50".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 50, body: format!("Pre-auth.\n\n{}", effect_marker("build:D-50:a1:pre-auth:v1")) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, a, policy_basis("auto"), None, &at)?;
+            let p = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-50:a1:pre-prop:v1".into(),
+                    controller: "build",
+                    docket: "D-50".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#50".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 50, body: format!("Pre-prop.\n\n{}", effect_marker("build:D-50:a1:pre-prop:v1")) },
+                    parent: None,
+                },
+                &at,
+            )?;
+            tx.conn().execute("UPDATE exec_effects SET absent_at = ?2 WHERE effect_id = ?1", params![p.hex(), at])?;
+            Ok((a, p))
+        })
+        .unwrap()
+        .0
+    };
+
+    // Rotate authority via the real rotation path (`cs::rotate_meta`), which
+    // stamps `exec.authority_at` using host wall time (earlier than 2099-06-01).
+    {
+        let core = w.shared.lock();
+        cs::rotate_meta(core.store.conn()).unwrap();
+    }
+
+    // Propose a fresh Authorized row AND a fresh Proposed row AFTER rotation
+    // (both with an earlier timestamp) to verify that rows proposed after the
+    // rotation stay out of E13's sweep by rowid, without comparing timestamps for both the Authorized move and Proposed reset paths.
+    let (post_id, post_prop_id) = {
+        let mut core = w.shared.lock();
+        let earlier = "2020-01-01T00:00:00.000Z";
+        core.commit(&[Who::Hub], |tx, s| {
+            let id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-50:a1:post-auth:v1".into(),
+                    controller: "build",
+                    docket: "D-50".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#50".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 50, body: format!("Post-auth.\n\n{}", effect_marker("build:D-50:a1:post-auth:v1")) },
+                    parent: None,
+                },
+                earlier,
+            )?;
+            authorize_checked(tx, s, id, policy_basis("auto"), None, earlier)?;
+            let pp = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-50:a1:post-prop:v1".into(),
+                    controller: "build",
+                    docket: "D-50".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#50".into(),
+                    payload: Payload::IssueComment { repo: "acme/api".into(), number: 50, body: format!("Post-prop.\n\n{}", effect_marker("build:D-50:a1:post-prop:v1")) },
+                    parent: None,
+                },
+                earlier,
+            )?;
+            tx.conn().execute("UPDATE exec_effects SET absent_at = ?2 WHERE effect_id = ?1", params![pp.hex(), earlier])?;
+            Ok((id, pp))
+        })
+        .unwrap()
+        .0
+    };
+
+    let _p = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
+    let get = |id| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+
+    let pre_auth = get(pre_auth_id);
+    assert_eq!(pre_auth.state, EffectState::Unknown, "pre-restore Authorized row with created_at > host clock must move to Unknown");
+    assert_eq!(pre_auth.reason, Some(ReasonCode::Restored));
+
+    let pre_prop = get(pre_prop_id);
+    assert_eq!(pre_prop.state, EffectState::Proposed);
+    assert!(pre_prop.absent_at.is_none(), "pre-restore Proposed row must clear old absent_at");
+
+    let post = get(post_id);
+    assert_eq!(post.state, EffectState::Authorized, "post-restore row (rowid > hwm) must stay Authorized regardless of created_at");
+    assert_ne!(post.reason, Some(ReasonCode::Restored));
+
+    let post_prop = get(post_prop_id);
+    assert_eq!(post_prop.state, EffectState::Proposed);
+    assert_eq!(post_prop.absent_at.as_deref(), Some("2020-01-01T00:00:00.000Z"), "post-restore Proposed row (rowid > hwm) must keep its absent_at");
 }

@@ -223,7 +223,7 @@ fn a_pool_row_per_change_and_per_members_state_or_grant() {
     assert!(!delete_pool(c, "mac", AT).unwrap(), "no such pool");
 }
 
-/// A provider's column trigger, as a worker's (its routes are M5's).
+/// A provider's column trigger, as a worker's.
 #[test]
 fn a_provider_row_per_watched_column() {
     let s = store();

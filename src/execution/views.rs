@@ -71,7 +71,7 @@ pub struct AttemptBrief {
 }
 
 /// A provider: `WorkerView`'s shape, with its pools in full and no
-/// runtimes. A type only in M3; served from M5.
+/// runtimes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderView {
     pub provider: ProviderId,

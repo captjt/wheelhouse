@@ -1,0 +1,1165 @@
+#!/usr/bin/env python3
+"""Stand-in Yard sandbox provider for the fleet e2e tests.
+
+Enrolls as a `provider` principal, registers a pool offer with `x-wh-provider`
+signing, and drives simulated sandboxes over real HTTP using `whsbx1.` bearer
+credentials. Runs a local control HTTP server on `--control-port` so e2e
+scripts can inspect state and inject faults (suspend, complete, deleted volume,
+go quiet, stale credential, immediate probe).
+
+Zero third-party dependencies: implements RFC 8032 Ed25519 in pure Python 3.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+# ---- Pure-Python RFC 8032 Ed25519 -------------------------------------------
+
+_P = (1 << 255) - 19
+_L = (1 << 252) + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if x % 2 != 0:
+        x = _P - x
+    return x
+
+
+_BY = (4 * pow(5, _P - 2, _P)) % _P
+_BX = _xrecover(_BY)
+if _BX % 2 != 0:
+    _BX = _P - _BX
+_B = (_BX, _BY, 1, (_BX * _BY) % _P)
+
+
+def _ed_add(p: tuple[int, int, int, int], q: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _P
+    b = ((y1 + x1) * (y2 + x2)) % _P
+    c = (2 * t1 * t2 * _D) % _P
+    d = (2 * z1 * z2) % _P
+    e = (b - a) % _P
+    f = (d - c) % _P
+    g = (d + c) % _P
+    h = (b + a) % _P
+    return ((e * f) % _P, (g * h) % _P, (f * g) % _P, (e * h) % _P)
+
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            q = _ed_add(q, p)
+        p = _ed_add(p, p)
+        e >>= 1
+    return q
+
+
+def _ed_encode_point(p: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = p
+    zi = pow(z, _P - 2, _P)
+    x = (x * zi) % _P
+    y = (y * zi) % _P
+    b = bytearray(y.to_bytes(32, "little"))
+    if x & 1:
+        b[31] |= 0x80
+    return bytes(b)
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encode_point(_ed_scalarmult(_B, a))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub = _ed_encode_point(_ed_scalarmult(_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _L
+    r_enc = _ed_encode_point(_ed_scalarmult(_B, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _L
+    s = (r + k * a) % _L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def _self_test_ed25519() -> None:
+    # RFC 8032, section 7.1, Test 1 (empty message).
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    exp_pub = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    exp_sig = (
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    assert ed25519_public(seed).hex() == exp_pub, "ed25519 public key mismatch"
+    assert ed25519_sign(seed, b"").hex() == exp_sig, "ed25519 signature mismatch"
+
+
+# ---- Helpers ----------------------------------------------------------------
+
+RECEIPT_PAYLOAD_TYPE = "application/vnd.wheelhouse.receipt+json"
+CRED_TTL_S = 480  # 8 minutes, inside the 600 s a control plane accepts
+
+
+def id128() -> str:
+    return os.urandom(16).hex()
+
+
+def sha256_hex(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def digest_str(b: bytes) -> str:
+    return f"sha256:{sha256_hex(b)}"
+
+
+def b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def b64std(b: bytes) -> str:
+    return base64.b64encode(b).decode("ascii")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def sandbox_worker_id(provider_hex: str, sandbox: str) -> str:
+    d = hashlib.sha256(f"wh-sandbox-worker/v1\n{provider_hex}\n{sandbox}".encode("utf-8")).digest()
+    return d[:16].hex()
+
+
+def receipt_key_fingerprint(receipt_key: str) -> str:
+    return hashlib.sha256(receipt_key.encode("utf-8")).digest()[:16].hex()
+
+
+def mint_whsbx1(seed: bytes, control: str, provider: str, sandbox: str, boot: str, receipt_key: str, ttl_s: int) -> str:
+    worker = sandbox_worker_id(provider, sandbox)
+    claim = {
+        "v": 1,
+        "control": control,
+        "provider": provider,
+        "sandbox": sandbox,
+        "worker": worker,
+        "boot": boot,
+        "rk": receipt_key_fingerprint(receipt_key),
+        "exp": int(time.time()) + ttl_s,
+    }
+    payload = json.dumps(claim, separators=(",", ":")).encode("utf-8")
+    sig = ed25519_sign(seed, b"wh-sandbox-cred/v1\n" + payload)
+    return f"whsbx1.{b64url(payload)}.{b64url(sig)}"
+
+
+def mint_run_token(seed: bytes, control: str, binding: str, generation: int) -> str:
+    sig = ed25519_sign(seed, f"wh-run-token/v1\n{control}\n{binding}\n{generation}".encode("utf-8"))
+    return "whrun1_" + b64url(hashlib.sha256(sig).digest())
+
+
+def sign_dsse_receipt(seed: bytes, pub_hex: str, receipt: dict[str, Any]) -> str:
+    payload = json.dumps(receipt, separators=(",", ":")).encode("utf-8")
+    pae = f"DSSEv1 {len(RECEIPT_PAYLOAD_TYPE)} {RECEIPT_PAYLOAD_TYPE} {len(payload)} ".encode("utf-8") + payload
+    sig = ed25519_sign(seed, pae)
+    env = {
+        "payloadType": RECEIPT_PAYLOAD_TYPE,
+        "payload": b64std(payload),
+        "signatures": [{"keyid": f"ed25519:{pub_hex}", "sig": b64std(sig)}],
+    }
+    return json.dumps(env, separators=(",", ":"))
+
+
+def sandbox_capabilities(instance: str, boot: str) -> dict[str, Any]:
+    return {
+        "protocol": {"major": 1, "minor_min": 0, "minor_max": 1},
+        "features": [
+            "activation.delivery_gate",
+            "inputs.v1",
+            "results.v1",
+            "checkpoints.v1",
+            "refresh.v1",
+            "checks.v1",
+            "lineages.v1",
+            "finish.v1",
+        ],
+        "os": "linux",
+        "arch": "aarch64",
+        "runtimes": [
+            {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": instance,
+                "boot": boot,
+                "create_idempotency": "server_lifetime",
+                "coverage": True,
+                "input": {"readiness": True, "paste": True, "keys": True, "answers": ["claude-code", "codex"]},
+            }
+        ],
+        "agents": [
+            {"app": "claude-code", "version": "2.0.0", "models": [], "hooks": True},
+            {"app": "codex", "version": "0.1.0", "models": [], "hooks": True},
+        ],
+        "tools": ["git", "rust"],
+        "workspace": {
+            "folder": False,
+            "modes": ["isolated", "writable", "blind"],
+            "local_clone": False,
+            "bundles": True,
+            "repos": [],
+        },
+        "limits": {"slots": 1, "disk_free_mb": 32768, "max_bundle_mb": 256},
+        "ephemeral": True,
+    }
+
+
+def http_req(url: str, method: str, headers: dict[str, str], body: bytes | None = None, timeout: float = 15.0) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+# ---- Sandbox & Provider State -----------------------------------------------
+
+class FakeSandbox:
+    def __init__(self, provider: FakeYard, name: str) -> None:
+        self.provider = provider
+        self.name = name
+        self.worker_id = sandbox_worker_id(provider.provider_id, name)
+        self.boot = id128()
+        self.receipt_seed = os.urandom(32)
+        self.receipt_pub = ed25519_public(self.receipt_seed).hex()
+        self.receipt_key = f"ed25519:{self.receipt_pub}"
+        self.enrollment = 0
+        self.header: dict[str, Any] | None = None
+        self.cmd_acked = 0
+        self.seen_cmd_seqs: set[int] = set()
+        self.seen_cmds: set[str] = set()
+        self.principal_seq = 0
+        self.attempt_seqs: dict[tuple[str, int], int] = {}
+        self.pending_events: list[dict[str, Any]] = []
+        self.inv_rev = 0
+        self.next_block = 1
+        self.suspended = False
+        self.gone = False
+        self.volume_wiped = False
+        self.last_status: int | None = None
+        self.fetched_bundles: list[str] = []
+        self.delivered_texts: list[str] = []
+        self.run_tokens: dict[str, str] = {}
+        self.attempts: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def instance_name(self) -> str:
+        return f"sbx-{self.provider.label}-{self.name}"
+
+    def queue_attempt_event(self, attempt: dict[str, Any], lane: str, body: dict[str, Any]) -> None:
+        key = (attempt["run"], int(attempt["n"]))
+        seq = self.attempt_seqs.get(key, 0) + 1
+        self.attempt_seqs[key] = seq
+        raw = json.dumps(body, separators=(",", ":"))
+        self.pending_events.append(
+            {
+                "stream": {"kind": "attempt", "attempt": {"run": key[0], "n": key[1]}},
+                "seq": seq,
+                "event": id128(),
+                "lane": lane,
+                "digest": digest_str(raw.encode("utf-8")),
+                "bytes": raw,
+            }
+        )
+
+    def queue_principal_event(self, lane: str, body: dict[str, Any]) -> None:
+        self.principal_seq += 1
+        raw = json.dumps(body, separators=(",", ":"))
+        self.pending_events.append(
+            {
+                "stream": {"kind": "principal"},
+                "seq": self.principal_seq,
+                "event": id128(),
+                "lane": lane,
+                "digest": digest_str(raw.encode("utf-8")),
+                "bytes": raw,
+            }
+        )
+
+    def inventory(self) -> dict[str, Any]:
+        self.inv_rev += 1
+        panes = []
+        reservations = []
+        launches = []
+        if not self.volume_wiped:
+            for (run, n), a in self.attempts.items():
+                if a.get("binding") and a.get("block"):
+                    panes.append(
+                        {
+                            "block": a["block"],
+                            "session": "wheelhouse",
+                            "label": a.get("label", "D-1"),
+                            "binding": [a["binding"], a.get("generation", 1)],
+                            "correlation": a.get("correlation"),
+                            "state": "idle",
+                            "input": {"input": "ready"},
+                        }
+                    )
+                    launches.append(
+                        {
+                            "attempt": {"run": run, "n": n},
+                            "binding": a["binding"],
+                            "generation": a.get("generation", 1),
+                            "correlation": a.get("correlation"),
+                            "spawn": 1,
+                            "intent_at": utc_now(),
+                            "create": {"create": "created", "session": "wheelhouse", "block": a["block"]},
+                            "registered": {"block": a["block"], "pid": 100, "at": utc_now()},
+                        }
+                    )
+                if a.get("offer"):
+                    reservations.append(
+                        {
+                            "offer": a["offer"],
+                            "attempt": {"run": run, "n": n},
+                            "slots": 1,
+                            "boot": self.boot,
+                            "lease_until_mono_ms": int(time.monotonic() * 1000) + 120000,
+                            "state": "launched" if a.get("started") else "held",
+                        }
+                    )
+        return {
+            "revision": self.inv_rev,
+            "runtimes": [
+                {
+                    "instance": self.instance_name(),
+                    "boot": self.boot,
+                    "coverage": {"coverage": "complete"},
+                    "panes": panes,
+                    "unmanaged": 0,
+                }
+            ],
+            "reservations": reservations,
+            "launches": launches,
+            "capacity": {
+                "slots_free": 0 if self.attempts else 1,
+                "slots_total": 1,
+                "unmanaged_agents": 0,
+                "disk_free_mb": 32768,
+                "draining": False,
+            },
+        }
+
+
+class FakeYard:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.server = args.server.rstrip("/")
+        self.label = args.label
+        self.template = args.template
+        self.pool = f"{args.label}:{args.template}"
+        self.max_cap = None if args.max == 0 else args.max
+        self.state_dir = Path(args.state_dir) if args.state_dir else None
+        self.queue_s = float(args.queue_s)
+        self.idle_suspend_s = float(args.idle_suspend_s) if args.idle_suspend_s is not None else None
+        self.go_quiet = bool(args.go_quiet)
+        self.stale_cred = bool(args.stale_cred)
+        self.delete_volume_flag = bool(args.delete_volume)
+
+        self.lock = threading.RLock()
+        self.poll_cond = threading.Condition(self.lock)
+        self.poll_in_flight = False
+        self.stop_event = threading.Event()
+        self.seed = os.urandom(32)
+        self.pub_hex = ed25519_public(self.seed).hex()
+        self.keyid = f"ed25519:{self.pub_hex}"
+        self.control = ""
+        self.provider_id = ""
+        self.enrollment = 1
+        self.boot = id128()
+        self.header: dict[str, Any] | None = None
+        self.cmd_acked = 0
+        self.seen_cmd_seqs: set[int] = set()
+        self.seen_cmds: set[str] = set()
+        self.principal_seq = 0
+        self.pending_events: list[dict[str, Any]] = []
+        self.queued_offers: list[dict[str, Any]] = []
+        self.sandboxes: dict[str, FakeSandbox] = {}
+        self.refused_names: set[str] = set()
+        self.releases: list[dict[str, Any]] = []
+        self.released_offers: list[str] = []
+        self.draining = False
+        self.revoked = False
+        self.released_via_final_401 = False
+        self.drop_next_replies = 0
+        self.dropped_replies = 0
+        self.last_provider_status: int | None = None
+        self._last_time_ms = 0
+
+    def _next_time_ms(self) -> int:
+        now = int(time.time() * 1000)
+        if now <= self._last_time_ms:
+            now = self._last_time_ms + 1
+        self._last_time_ms = now
+        return now
+
+    def _sign_provider(self, method: str, path: str, body: bytes) -> dict[str, str]:
+        now_ms = self._next_time_ms()
+        body_sha = sha256_hex(body)
+        lines = f"wh-worker-req/v1\n{self.control}\n{self.provider_id}\n{self.enrollment}\n{method.upper()}\n{path}\n{now_ms}\n{body_sha}".encode("utf-8")
+        sig = b64std(ed25519_sign(self.seed, lines))
+        return {
+            "content-type": "application/json",
+            "x-wh-provider": self.provider_id,
+            "x-wh-time": str(now_ms),
+            "x-wh-content-sha256": body_sha,
+            "x-wh-sig": sig,
+        }
+
+    def enroll(self, code: str) -> None:
+        if self.state_dir:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            sf = self.state_dir / "provider.json"
+            if sf.exists():
+                saved = json.loads(sf.read_text("utf-8"))
+                self.seed = bytes.fromhex(saved["seed"])
+                self.pub_hex = ed25519_public(self.seed).hex()
+                self.keyid = f"ed25519:{self.pub_hex}"
+                self.control = saved["control"]
+                self.provider_id = saved["provider_id"]
+                self.enrollment = int(saved["enrollment"])
+                return
+        body = json.dumps(
+            {
+                "v": 1,
+                "code": code.strip(),
+                "kind": "provider",
+                "key": self.keyid,
+                "label": self.label,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        st, resp = http_req(f"{self.server}/worker/v1/enroll", "POST", {"content-type": "application/json"}, body)
+        if st != 200:
+            raise RuntimeError(f"provider enroll failed ({st}): {resp.decode('utf-8', 'replace')}")
+        data = json.loads(resp)
+        self.control = data["control"]
+        self.provider_id = data["worker"]
+        self.enrollment = int(data["enrollment"])
+        if self.state_dir:
+            sf = self.state_dir / "provider.json"
+            sf.write_text(
+                json.dumps(
+                    {
+                        "seed": self.seed.hex(),
+                        "control": self.control,
+                        "provider_id": self.provider_id,
+                        "enrollment": self.enrollment,
+                    }
+                ),
+                "utf-8",
+            )
+
+    def _queue_provider_event(self, lane: str, body: dict[str, Any]) -> None:
+        self.principal_seq += 1
+        raw = json.dumps(body, separators=(",", ":"))
+        self.pending_events.append(
+            {
+                "stream": {"kind": "principal"},
+                "seq": self.principal_seq,
+                "event": id128(),
+                "lane": lane,
+                "digest": digest_str(raw.encode("utf-8")),
+                "bytes": raw,
+            }
+        )
+
+    def register_provider(self) -> int:
+        pool_offer: dict[str, Any] = {
+            "pool": self.pool,
+            "template": self.template,
+            "capabilities": sandbox_capabilities(f"sbx-{self.label}", self.boot),
+            "affinity": "docket",
+        }
+        if self.max_cap is not None:
+            pool_offer["max"] = self.max_cap
+        reg = {
+            "v": 1,
+            "minor_min": 0,
+            "minor_max": 1,
+            "control": self.control,
+            "principal": {"kind": "provider", "provider": self.provider_id, "enrollment": self.enrollment},
+            "boot": self.boot,
+            "pools": [pool_offer],
+            "inventory": {
+                "revision": 1,
+                "runtimes": [],
+                "reservations": [
+                    {
+                        "offer": q["offer"],
+                        "attempt": q["attempt"],
+                        "slots": 1,
+                        "boot": self.boot,
+                        "lease_until_mono_ms": int(time.monotonic() * 1000) + 30000,
+                        "state": "held",
+                    }
+                    for q in self.queued_offers
+                ],
+                "capacity": {
+                    "slots_free": 0,
+                    "slots_total": 0,
+                    "unmanaged_agents": 0,
+                    "disk_free_mb": 32768,
+                    "draining": self.draining,
+                },
+            },
+            "cursors": {"commands_acked": self.cmd_acked, "written": []},
+        }
+        body = json.dumps(reg, separators=(",", ":")).encode("utf-8")
+        hdrs = self._sign_provider("POST", "/worker/v1/register", body)
+        st, resp = http_req(f"{self.server}/worker/v1/register", "POST", hdrs, body)
+        with self.lock:
+            self.last_provider_status = st
+            if st == 200:
+                welcome = json.loads(resp)
+                self.header = welcome["header"]
+            else:
+                print(f"fake-yard register_provider {st}: {resp.decode('utf-8', 'replace')}", file=sys.stderr, flush=True)
+                if st == 401:
+                    self.header = None
+                    if self._is_final_revoked(resp):
+                        self._release_all_on_revoke_locked()
+        return st
+
+    def _is_final_revoked(self, resp: bytes) -> bool:
+        try:
+            return json.loads(resp).get("refusal") == "revoked"
+        except Exception:
+            return False
+
+    def _release_all_on_revoke_locked(self) -> None:
+        self.revoked = True
+        self.released_via_final_401 = True
+        self.header = None
+        for sname, sbx in self.sandboxes.items():
+            if not sbx.gone:
+                self.releases.append({"sandbox": sname, "keep_volume": False, "released_by": "final_401"})
+            sbx.suspended = True
+            sbx.gone = True
+            sbx.header = None
+            sbx.attempts.clear()
+            sbx.volume_wiped = True
+
+    def _sandbox_name_for(self, affinity_key: str) -> str:
+        base = f"sb-{affinity_key.lower()}"
+        if base not in self.refused_names:
+            return base
+        n = 2
+        while f"{base}-{n}" in self.refused_names:
+            n += 1
+        return f"{base}-{n}"
+
+    def _emit_capacity_reserved(self, offer_id: str, attempt: dict[str, Any], affinity_key: str) -> None:
+        sbx_name = self._sandbox_name_for(affinity_key)
+        sbx = self.sandboxes.get(sbx_name)
+        if sbx is None or sbx.gone:
+            sbx = FakeSandbox(self, sbx_name)
+            self.sandboxes[sbx_name] = sbx
+        elif sbx.suspended:
+            sbx.suspended = False
+            sbx.volume_wiped = False
+            sbx.boot = id128()
+            sbx.header = None
+        key = (attempt["run"], int(attempt["n"]))
+        sbx.attempts[key] = {
+            "offer": offer_id,
+            "started": False,
+            "last_activity": time.monotonic(),
+            "binding": None,
+            "generation": 1,
+            "correlation": None,
+            "block": None,
+            "label": "D-1",
+        }
+        self._queue_provider_event(
+            "run",
+            {
+                "type": "capacity_reserved",
+                "offer": offer_id,
+                "sandbox": sbx_name,
+                "worker": sbx.worker_id,
+                "receipt_key": sbx.receipt_key,
+            },
+        )
+
+    def _poll_provider(self) -> None:
+        with self.lock:
+            if self.go_quiet or self.revoked:
+                return
+            # Flush ready queued offers and renew CapacityQueued every 10 s.
+            now = time.monotonic()
+            still = []
+            for q in self.queued_offers:
+                if now >= q["ready_at"]:
+                    self._emit_capacity_reserved(q["offer"], q["attempt"], q["affinity_key"])
+                else:
+                    if now - q.get("last_queued", 0.0) >= 10.0:
+                        q["last_queued"] = now
+                        self._queue_provider_event("run", {"type": "capacity_queued", "offer": q["offer"], "position": 1})
+                    still.append(q)
+            self.queued_offers = still
+            # Idle suspend check.
+            if self.idle_suspend_s is not None:
+                for sbx in self.sandboxes.values():
+                    if not sbx.suspended and not sbx.gone and sbx.attempts:
+                        if all(a["started"] and (now - a["last_activity"]) >= self.idle_suspend_s for a in sbx.attempts.values()):
+                            self._suspend_locked(sbx.name)
+            need_reg = self.header is None
+            self.poll_in_flight = True
+        try:
+            if need_reg:
+                st = self.register_provider()
+                if st != 200:
+                    return
+            with self.lock:
+                if self.go_quiet or self.revoked or self.header is None:
+                    return
+                req_obj = {
+                    "header": self.header,
+                    "ack_commands": self.cmd_acked,
+                    "events": list(self.pending_events),
+                    "wait_ms": 200,
+                }
+            body = json.dumps(req_obj, separators=(",", ":")).encode("utf-8")
+            hdrs = self._sign_provider("POST", "/worker/v1/exchange", body)
+            st, resp = http_req(f"{self.server}/worker/v1/exchange", "POST", hdrs, body)
+            with self.lock:
+                self.last_provider_status = st
+                if st == 200 and self.drop_next_replies > 0:
+                    self.drop_next_replies -= 1
+                    self.dropped_replies += 1
+                    return
+                if st == 401:
+                    self.header = None
+                    if self._is_final_revoked(resp):
+                        self._release_all_on_revoke_locked()
+                    return
+                if st != 200:
+                    return
+                data = json.loads(resp)
+                for ack in data.get("acks", []):
+                    if ack["stream"]["kind"] == "principal":
+                        aseq = int(ack["seq"])
+                        self.pending_events = [e for e in self.pending_events if int(e["seq"]) > aseq]
+                for cmd in data.get("commands", []):
+                    seq = int(cmd["cmd_seq"])
+                    self.seen_cmd_seqs.add(seq)
+                    while self.cmd_acked + 1 in self.seen_cmd_seqs:
+                        self.cmd_acked += 1
+                    cid = cmd["command"]
+                    if cid in self.seen_cmds:
+                        continue
+                    self.seen_cmds.add(cid)
+                    cb = cmd["body"]
+                    ctype = cb["type"]
+                    cbody = cb.get("body", {})
+                    if ctype == "reserve_capacity":
+                        if self.queue_s > 0:
+                            now_q = time.monotonic()
+                            self._queue_provider_event("run", {"type": "capacity_queued", "offer": cbody["offer"], "position": 1})
+                            self.queued_offers.append(
+                                {
+                                    "offer": cbody["offer"],
+                                    "attempt": cbody["attempt"],
+                                    "affinity_key": cbody["affinity_key"],
+                                    "ready_at": now_q + self.queue_s,
+                                    "last_queued": now_q,
+                                }
+                            )
+                        else:
+                            self._emit_capacity_reserved(cbody["offer"], cbody["attempt"], cbody["affinity_key"])
+                    elif ctype == "wake":
+                        sname = cbody["sandbox"]
+                        sbx = self.sandboxes.get(sname)
+                        if sbx is not None and not sbx.gone:
+                            sbx.suspended = False
+                            sbx.boot = id128()
+                            sbx.header = None
+                            if self.delete_volume_flag:
+                                sbx.volume_wiped = True
+                            if not sbx.volume_wiped:
+                                self._queue_provider_event("run", {"type": "sandbox_resumed", "sandbox": sname})
+                    elif ctype == "release_offer":
+                        self.released_offers.append(cbody["offer"])
+                        self.queued_offers = [q for q in self.queued_offers if q["offer"] != cbody["offer"]]
+                    elif ctype == "release_sandbox":
+                        sname = cbody["sandbox"]
+                        keep = bool(cbody["keep_volume"])
+                        reason = cbody.get("reason")
+                        self.releases.append({"sandbox": sname, "keep_volume": keep, "reason": reason, "released_by": "command"})
+                        if reason == "sandbox_refused":
+                            self.refused_names.add(sname)
+                        sbx = self.sandboxes.get(sname)
+                        if sbx is not None:
+                            sbx.suspended = True
+                            sbx.header = None
+                            if not keep:
+                                sbx.attempts.clear()
+                                sbx.volume_wiped = True
+                                if reason == "sandbox_refused":
+                                    sbx.gone = True
+                    elif ctype == "drain":
+                        self.draining = True
+                        self._queue_provider_event("control", {"type": "drained", "active": []})
+                    elif ctype == "undrain":
+                        self.draining = False
+                    elif ctype == "revoke":
+                        self.revoked = True
+                        self.header = None
+                        break
+        finally:
+            with self.lock:
+                self.poll_in_flight = False
+                self.poll_cond.notify_all()
+
+    def _sbx_auth_headers(self, sbx: FakeSandbox) -> dict[str, str]:
+        ttl = -600 if self.stale_cred else CRED_TTL_S
+        cred = mint_whsbx1(self.seed, self.control, self.provider_id, sbx.name, sbx.boot, sbx.receipt_key, ttl)
+        return {"content-type": "application/json", "authorization": f"Bearer {cred}"}
+
+    def _drive_sandbox(self, sbx: FakeSandbox) -> int | None:
+        with self.lock:
+            if sbx.suspended or sbx.gone or self.go_quiet:
+                return None
+            need_reg = sbx.header is None
+            auth = self._sbx_auth_headers(sbx)
+        if need_reg:
+            with self.lock:
+                reg = {
+                    "v": 1,
+                    "minor_min": 0,
+                    "minor_max": 1,
+                    "control": self.control,
+                    "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": sbx.enrollment},
+                    "boot": sbx.boot,
+                    "capabilities": sandbox_capabilities(sbx.instance_name(), sbx.boot),
+                    "inventory": sbx.inventory(),
+                    "cursors": {"commands_acked": sbx.cmd_acked, "written": []},
+                }
+            st, resp = http_req(f"{self.server}/worker/v1/register", "POST", auth, json.dumps(reg, separators=(",", ":")).encode("utf-8"))
+            with self.lock:
+                sbx.last_status = st
+                if st != 200:
+                    print(f"fake-yard sandbox {sbx.name} register {st}: {resp.decode('utf-8', 'replace')}", file=sys.stderr, flush=True)
+                    sbx.header = None
+                    return st
+                welcome_hdr = json.loads(resp)["header"]
+                sbx.header = welcome_hdr
+                sbx.enrollment = int(welcome_hdr["principal"]["enrollment"])
+        with self.lock:
+            if sbx.header is None:
+                return sbx.last_status
+            req_obj: dict[str, Any] = {
+                "header": sbx.header,
+                "ack_commands": sbx.cmd_acked,
+                "events": list(sbx.pending_events),
+                "wait_ms": 0,
+            }
+            if sbx.attempts:
+                req_obj["inventory"] = sbx.inventory()
+            auth = self._sbx_auth_headers(sbx)
+        st, resp = http_req(f"{self.server}/worker/v1/exchange", "POST", auth, json.dumps(req_obj, separators=(",", ":")).encode("utf-8"))
+        with self.lock:
+            sbx.last_status = st
+            if st == 401:
+                sbx.header = None
+                return st
+            if st != 200:
+                return st
+            data = json.loads(resp)
+            for ack in data.get("acks", []):
+                astr = ack["stream"]
+                aseq = int(ack["seq"])
+                sbx.pending_events = [e for e in sbx.pending_events if e["stream"] != astr or int(e["seq"]) > aseq]
+            cmds = data.get("commands", [])
+        for cmd in cmds:
+            with self.lock:
+                seq = int(cmd["cmd_seq"])
+                sbx.seen_cmd_seqs.add(seq)
+                while sbx.cmd_acked + 1 in sbx.seen_cmd_seqs:
+                    sbx.cmd_acked += 1
+                cid = cmd["command"]
+                if cid in sbx.seen_cmds:
+                    continue
+                sbx.seen_cmds.add(cid)
+            cb = cmd["body"]
+            ctype = cb["type"]
+            cbody = cb.get("body", {})
+            if ctype == "prepare":
+                att = cbody["attempt"]
+                src = cbody.get("source")
+                if isinstance(src, dict) and src.get("kind") == "bundle":
+                    dig = src["digest"]
+                    url = f"{self.server}/worker/v1/blobs/{dig}?attempt={att['run']}.{att['n']}"
+                    gst, gbytes = http_req(url, "GET", {"authorization": auth["authorization"]})
+                    if gst == 200 and digest_str(gbytes) == dig:
+                        with self.lock:
+                            sbx.fetched_bundles.append(dig)
+                with self.lock:
+                    key = (att["run"], int(att["n"]))
+                    if key in sbx.attempts:
+                        sbx.attempts[key]["last_activity"] = time.monotonic()
+                    sbx.queue_attempt_event(att, "run", {"type": "preparing", "lease_ms": 120000})
+                    sbx.queue_attempt_event(att, "run", {"type": "prepared", "cwd": f"/workspace/{att['run'][:8]}"})
+            elif ctype == "bind":
+                att = cbody["attempt"]
+                with self.lock:
+                    blk = f"sbx-blk-{sbx.next_block}"
+                    sbx.next_block += 1
+                    key = (att["run"], int(att["n"]))
+                    a = sbx.attempts.setdefault(key, {"offer": None, "started": False, "last_activity": time.monotonic()})
+                    a["binding"] = cbody["binding"]
+                    a["generation"] = int(cbody["generation"])
+                    a["correlation"] = cbody["correlation"]
+                    a["block"] = blk
+                    a["label"] = cbody["label"]
+                    a["last_activity"] = time.monotonic()
+                    binding_obj = {
+                        "binding": cbody["binding"],
+                        "attempt": att,
+                        "generation": int(cbody["generation"]),
+                        "worker": sbx.worker_id,
+                        "runtime": "rex",
+                        "instance": sbx.instance_name(),
+                        "session": "wheelhouse",
+                        "window": "1",
+                        "block": blk,
+                        "label": cbody["label"],
+                        "correlation": cbody["correlation"],
+                        "state": "pending",
+                    }
+                    sbx.queue_attempt_event(att, "run", {"type": "bound", "binding": binding_obj})
+                    sbx.queue_attempt_event(att, "run", {"type": "registered", "binding": cbody["binding"], "block": blk})
+            elif ctype == "activate":
+                att = cbody["attempt"]
+                # Claim the sandbox run token over /worker/v1/tokens/claim.
+                secret = mint_run_token(sbx.receipt_seed, self.control, cbody["binding"], int(cbody["generation"]))
+                claim_body = json.dumps(
+                    {
+                        "activation": cbody["activation"],
+                        "generation": int(cbody["generation"]),
+                        "hash": sha256_hex(secret.encode("utf-8")),
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                cst, _ = http_req(f"{self.server}/worker/v1/tokens/claim", "POST", auth, claim_body)
+                with self.lock:
+                    if cst == 200:
+                        sbx.run_tokens[att["run"]] = secret
+                    key = (att["run"], int(att["n"]))
+                    if key in sbx.attempts:
+                        sbx.attempts[key]["started"] = True
+                        sbx.attempts[key]["last_activity"] = time.monotonic()
+                    sbx.queue_attempt_event(
+                        att,
+                        "control",
+                        {
+                            "type": "started",
+                            "activation": cbody["activation"],
+                            "binding": cbody["binding"],
+                            "generation": int(cbody["generation"]),
+                        },
+                    )
+            elif ctype == "deliver":
+                with self.lock:
+                    sbx.delivered_texts.append(cbody["text"])
+                    for a in sbx.attempts.values():
+                        if a.get("binding") == cbody["binding"]:
+                            a["last_activity"] = time.monotonic()
+                    sbx.queue_principal_event(
+                        "input",
+                        {
+                            "type": "delivered",
+                            "delivery": cbody["delivery"],
+                            "disposition": {"disposition": "delivered", "started": True},
+                        },
+                    )
+            elif ctype == "cancel":
+                att = cbody["attempt"]
+                with self.lock:
+                    key = (att["run"], int(att["n"]))
+                    was_started = bool(sbx.attempts.pop(key, {}).get("started", False))
+                    sbx.queue_attempt_event(
+                        att,
+                        "control",
+                        {"type": "stopped", "never_started": not was_started, "process_gone": True, "workspace": "kept"},
+                    )
+        return st
+
+    def _suspend_locked(self, name: str) -> None:
+        sbx = self.sandboxes.get(name)
+        if sbx is not None:
+            sbx.suspended = True
+            sbx.header = None
+            self._queue_provider_event("run", {"type": "sandbox_suspended", "sandbox": name})
+
+    def suspend(self, name: str | None = None) -> list[str]:
+        with self.lock:
+            targets = [name] if name else [n for n, s in self.sandboxes.items() if not s.suspended and not s.gone]
+            for n in targets:
+                self._suspend_locked(n)
+            return targets
+
+    def complete(self, sandbox: str | None, run: str | None, outcome: str, exit_code: int) -> list[str]:
+        done: list[str] = []
+        with self.lock:
+            for sname, sbx in self.sandboxes.items():
+                if sandbox and sname != sandbox:
+                    continue
+                for key in list(sbx.attempts.keys()):
+                    r, n = key
+                    if run and r != run:
+                        continue
+                    a = sbx.attempts.pop(key)
+                    receipt = {
+                        "v": 1,
+                        "class": "worker",
+                        "control": self.control,
+                        "worker": sbx.worker_id,
+                        "enrollment": sbx.enrollment,
+                        "boot": sbx.boot,
+                        "attempt": {"run": r, "n": n},
+                        "outcome": outcome,
+                        "reason": "exec_failed" if outcome == "failed" else "agent_exited",
+                        "exit": exit_code,
+                        "events_through": sbx.attempt_seqs.get(key, 0),
+                        "workspace": "kept",
+                        "at": utc_now(),
+                    }
+                    if a.get("binding"):
+                        receipt["binding"] = [a["binding"], a.get("generation", 1)]
+                    raw = sign_dsse_receipt(sbx.receipt_seed, sbx.receipt_pub, receipt)
+                    sbx.queue_attempt_event({"run": r, "n": n}, "run", {"type": "ended", "receipt": raw})
+                    done.append(f"{sname}:{r}.{n}")
+        return done
+
+    def delete_volume(self, name: str, emit_gone: bool) -> None:
+        with self.lock:
+            sbx = self.sandboxes.get(name)
+            if sbx is not None:
+                sbx.volume_wiped = True
+                if emit_gone:
+                    sbx.gone = True
+                    sbx.suspended = True
+                    sbx.header = None
+            if emit_gone:
+                self._queue_provider_event("run", {"type": "sandbox_gone", "sandbox": name, "volume_kept": False})
+
+    def probe_sandbox(self, name: str | None) -> dict[str, Any]:
+        with self.lock:
+            if name:
+                sbx = self.sandboxes.get(name)
+            else:
+                sbx = next(iter(self.sandboxes.values()), None)
+            if sbx is None:
+                return {"error": "no sandbox"}
+            auth = self._sbx_auth_headers(sbx)
+            reg = {
+                "v": 1,
+                "minor_min": 0,
+                "minor_max": 1,
+                "control": self.control,
+                "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": sbx.enrollment},
+                "boot": sbx.boot,
+                "capabilities": sandbox_capabilities(sbx.instance_name(), sbx.boot),
+                "inventory": sbx.inventory(),
+                "cursors": {"commands_acked": sbx.cmd_acked, "written": []},
+            }
+        st, resp = http_req(f"{self.server}/worker/v1/register", "POST", auth, json.dumps(reg, separators=(",", ":")).encode("utf-8"))
+        return {"sandbox": sbx.name, "status": st, "body": resp.decode("utf-8", "replace")}
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "label": self.label,
+                "pool": self.pool,
+                "provider_id": self.provider_id,
+                "control": self.control,
+                "draining": self.draining,
+                "revoked": self.revoked,
+                "released_via_final_401": self.released_via_final_401,
+                "dropped_replies": self.dropped_replies,
+                "go_quiet": self.go_quiet,
+                "stale_cred": self.stale_cred,
+                "last_provider_status": self.last_provider_status,
+                "releases": list(self.releases),
+                "released_offers": list(self.released_offers),
+                "sandboxes": {
+                    name: {
+                        "worker_id": s.worker_id,
+                        "enrollment": s.enrollment,
+                        "receipt_key": s.receipt_key,
+                        "boot": s.boot,
+                        "suspended": s.suspended,
+                        "gone": s.gone,
+                        "last_status": s.last_status,
+                        "fetched_bundles": list(s.fetched_bundles),
+                        "delivered_texts": list(s.delivered_texts),
+                        "run_tokens": dict(s.run_tokens),
+                        "attempts": [f"{r}.{n}" for (r, n) in s.attempts.keys()],
+                    }
+                    for name, s in self.sandboxes.items()
+                },
+            }
+
+    def loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self._poll_provider()
+                with self.lock:
+                    sbxs = [s for s in self.sandboxes.values() if not s.suspended and not s.gone]
+                for s in sbxs:
+                    if self.stop_event.is_set():
+                        break
+                    self._drive_sandbox(s)
+            except Exception as e:
+                print(f"fake-yard loop error: {e}", file=sys.stderr, flush=True)
+            self.stop_event.wait(0.15)
+
+
+def start_control_server(yard: FakeYard, port: int) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("content-length", "0") or "0")
+            if n == 0:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_GET(self) -> None:
+            if self.path == "/status":
+                self._send(200, yard.status())
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            body = self._read_json()
+            if self.path == "/suspend":
+                self._send(200, {"suspended": yard.suspend(body.get("sandbox"))})
+            elif self.path == "/complete":
+                done = yard.complete(
+                    body.get("sandbox"),
+                    body.get("run"),
+                    body.get("outcome", "exited"),
+                    int(body.get("exit", 0)),
+                )
+                self._send(200, {"completed": done})
+            elif self.path == "/delete-volume":
+                yard.delete_volume(body["sandbox"], bool(body.get("emit_gone", True)))
+                self._send(200, {"ok": True})
+            elif self.path == "/go-quiet":
+                quiet = bool(body.get("quiet", True))
+                with yard.lock:
+                    yard.go_quiet = quiet
+                    if quiet:
+                        while yard.poll_in_flight:
+                            yard.poll_cond.wait(timeout=0.5)
+                self._send(200, {"go_quiet": yard.go_quiet})
+            elif self.path == "/stale-cred":
+                with yard.lock:
+                    yard.stale_cred = bool(body.get("stale", True))
+                self._send(200, {"stale_cred": yard.stale_cred})
+            elif self.path == "/drop-next-reply":
+                with yard.lock:
+                    yard.drop_next_replies = int(body.get("count", 1))
+                self._send(200, {"drop_next_replies": yard.drop_next_replies})
+            elif self.path == "/probe":
+                self._send(200, yard.probe_sandbox(body.get("sandbox")))
+            else:
+                self._send(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv
+
+
+def main() -> int:
+    _self_test_ed25519()
+    p = argparse.ArgumentParser(description="Stand-in Yard provider for the fleet e2e tests")
+    p.add_argument("--server", required=True, help="Control plane base URL (e.g. http://127.0.0.1:7820)")
+    p.add_argument("--code-file", help="Path to file holding the invite code, or '-' for stdin")
+    p.add_argument("--label", default="yard", help="Provider label (default: yard)")
+    p.add_argument("--template", default="rex-claude", help="Pool template (default: rex-claude)")
+    p.add_argument("--max", type=int, default=4, help="Pool max capacity (0 for unlimited)")
+    p.add_argument("--state-dir", help="Optional directory to persist key and enrollment across restarts")
+    p.add_argument("--control-port", type=int, help="Optional loopback HTTP port for test control commands")
+    p.add_argument("--queue-s", type=float, default=0.0, help="Seconds to report CapacityQueued before CapacityReserved")
+    p.add_argument("--idle-suspend-s", type=float, default=None, help="Auto-suspend sandboxes after N idle seconds")
+    p.add_argument("--delete-volume", action="store_true", help="Fault: wipe volume on next wake")
+    p.add_argument("--go-quiet", action="store_true", help="Fault: stop polling the control plane")
+    p.add_argument("--stale-cred", action="store_true", help="Fault: mint expired whsbx1 credentials")
+    args = p.parse_args()
+
+    code = ""
+    if args.code_file == "-":
+        code = sys.stdin.read().strip()
+    elif args.code_file:
+        code = Path(args.code_file).read_text("utf-8").strip()
+
+    yard = FakeYard(args)
+    yard.enroll(code)
+    st = yard.register_provider()
+    if st != 200:
+        print(f"fake-yard initial register returned {st}", file=sys.stderr, flush=True)
+
+    srv = start_control_server(yard, args.control_port) if args.control_port else None
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        yard.stop_event.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        yard.loop()
+    finally:
+        if srv is not None:
+            srv.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

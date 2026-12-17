@@ -1,4 +1,4 @@
-//! In-process Fleet v2 simulator on an injectable `FakeClock`.
+//! In-process fleet simulator on an injectable `FakeClock`.
 //!
 //! Runs one control plane on a scratch SQLite store with a shared `FakeClock`
 //! and N in-process `ControlLink::Remote` workers over an in-memory axum
@@ -13,6 +13,11 @@
 //! stand-ins", labeled **simulated**, with its seed.
 
 #![allow(dead_code)]
+
+#[cfg(test)]
+pub mod p04;
+#[cfg(test)]
+pub mod p05;
 
 use anyhow::{Context, Result, anyhow};
 use axum::http::StatusCode;
@@ -30,7 +35,10 @@ use crate::control::worker_api::{self, Links, sign_request};
 use crate::control::{accept, dispatch};
 use crate::execution::binding::{Binding, BindingState};
 use crate::execution::codes::{Outcome, ReasonCode};
-use crate::execution::ids::{ActivationId, AttemptRef, BindingGen, BindingId, BootId, ControlId, CorrelationId, EnrollmentGen, GitOid, OfferId, RequestId, RunId, WorkerId};
+use crate::execution::ids::{
+    ActivationId, AttemptRef, BindingGen, BindingId, BootId, CommandId, ControlId, CorrelationId, DeliveryId, EnrollmentGen, GitOid, OfferId, RequestId, RunId, WorkerId,
+};
+use crate::execution::input::{Answer, DeliveryDisposition};
 use crate::execution::journal::{CreateOutcome, JournalLaunch, JournalReservation, ReservationState, WrapperRegistration};
 use crate::execution::receipt::{Receipt, ReceiptClass};
 use crate::execution::spec::{AgentApp, AgentProfile, IsolationMode, Placement, Priority, PromptSpec, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
@@ -46,6 +54,9 @@ use crate::store::Store;
 use crate::worker::journal::{Journal, Reservation, random_id};
 use crate::worker::link::{BoxFut, ControlLink};
 use crate::worker::signer::ReceiptSigner;
+
+#[allow(unused_imports)]
+pub use super::sim_provider::{SIM_CRED_TTL_S, SimProvider, SimProviderBuilder, SimSandbox, sandbox_capabilities};
 
 /// Deterministic SplitMix64 generator: every run records its seed.
 #[derive(Clone, Debug)]
@@ -120,11 +131,16 @@ impl std::fmt::Display for SimHttpError {
 
 impl std::error::Error for SimHttpError {}
 
-/// In-memory `ControlLink` (with `remote() == true`) targeting a control
-/// plane's axum router through `tower::ServiceExt::oneshot`, without HTTP
-/// sockets.
+enum SimTransport {
+    InMemory(Mutex<Shared>),
+    Http { base_url: String, client: reqwest::Client },
+}
+
+/// `ControlLink` (with `remote() == true`) targeting a control plane either
+/// through `server::router` in memory (`SimLink::new`) or over real loopback
+/// HTTP (`SimLink::new_http`, for P04).
 pub struct SimLink {
-    shared: Mutex<Shared>,
+    transport: SimTransport,
     control: ControlId,
     worker: WorkerId,
     enrollment: AtomicU32,
@@ -141,7 +157,29 @@ pub struct SimLink {
 impl SimLink {
     pub fn new(shared: Shared, control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, signer: ReceiptSigner, clock: Arc<FakeClock>) -> Self {
         SimLink {
-            shared: Mutex::new(shared),
+            transport: SimTransport::InMemory(Mutex::new(shared)),
+            control,
+            worker,
+            enrollment: AtomicU32::new(enrollment),
+            signer,
+            clock,
+            offset_ms: AtomicI64::new(0),
+            unreachable: AtomicBool::new(false),
+            register_429s: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn new_http(
+        base_url: String,
+        client: reqwest::Client,
+        control: ControlId,
+        worker: WorkerId,
+        enrollment: EnrollmentGen,
+        signer: ReceiptSigner,
+        clock: Arc<FakeClock>,
+    ) -> Self {
+        SimLink {
+            transport: SimTransport::Http { base_url, client },
             control,
             worker,
             enrollment: AtomicU32::new(enrollment),
@@ -154,7 +192,9 @@ impl SimLink {
     }
 
     pub fn rebind(&self, shared: Shared) {
-        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = shared;
+        if let SimTransport::InMemory(m) = &self.transport {
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = shared;
+        }
     }
 
     pub fn set_unreachable(&self, down: bool) {
@@ -188,19 +228,35 @@ impl SimLink {
         if self.is_unreachable() {
             return Err(anyhow!("worker {} is unreachable", self.worker.short()));
         }
-        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let enrollment = self.enrollment.load(Ordering::SeqCst);
         let key = self.signer.key();
         let now = self.sign_time_ms();
-        let mut builder = axum::http::Request::builder().method("POST").uri(path).header("host", "127.0.0.1:7500").header("content-type", "application/json");
-        for (k, v) in sign_request(&key, self.control, self.worker, enrollment, "POST", path, &body, now) {
-            builder = builder.header(k, v);
+        let headers = sign_request(&key, self.control, self.worker, enrollment, "POST", path, &body, now);
+        match &self.transport {
+            SimTransport::InMemory(m) => {
+                let shared = m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut builder = axum::http::Request::builder().method("POST").uri(path).header("host", "127.0.0.1:7500").header("content-type", "application/json");
+                for (k, v) in headers {
+                    builder = builder.header(k, v);
+                }
+                let req = builder.body(axum::body::Body::from(body))?;
+                let res = crate::server::router(shared).oneshot(req).await.map_err(|e| anyhow!("in-memory router error: {e}"))?;
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 16 << 20).await.context("reading in-memory reply")?;
+                Ok((status, bytes.to_vec()))
+            }
+            SimTransport::Http { base_url, client } => {
+                let url = format!("{base_url}{path}");
+                let mut req = client.post(url).header("content-type", "application/json");
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                let res = req.body(body).send().await.context("sending HTTP worker request")?;
+                let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let bytes = res.bytes().await.context("reading HTTP worker reply")?;
+                Ok((status, bytes.to_vec()))
+            }
         }
-        let req = builder.body(axum::body::Body::from(body))?;
-        let res = crate::server::router(shared).oneshot(req).await.map_err(|e| anyhow!("in-memory router error: {e}"))?;
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), 16 << 20).await.context("reading in-memory reply")?;
-        Ok((status, bytes.to_vec()))
     }
 }
 
@@ -356,6 +412,23 @@ pub struct SimWorker {
     pub slow_inventory_ms: u64,
     /// When true, report Partial coverage with empty panes/reservations and all slots free (T22 clause 7).
     pub partial_free_report: bool,
+    /// Scripted fault: simulate journal `ENOSPC`, declining new offers with `disk_low` while Cancel works.
+    pub journal_enospc: bool,
+    /// Count of offers declined due to `disk_low` (`ENOSPC`).
+    pub disk_low_declines: usize,
+    /// Count of offers declined due to local grant refusal.
+    pub grant_declines: usize,
+    /// Actuation counter per binding for `Command::Answer` (must never repeat for one prompt/nonce).
+    pub actuations: BTreeMap<BindingId, u32>,
+    /// Pre-dedupe set of distinct `CommandId`s received over the wire for each
+    /// `(binding, nonce)` (recorded before `wj_commands` and `wj_deliveries`
+    /// deduplication so at-least-once resend of the same command ID is allowed
+    /// while a hub-issued second command ID for the same nonce is caught).
+    pub answer_commands_received: BTreeMap<(BindingId, DeliveryId), BTreeSet<CommandId>>,
+    /// Count of `DeliveryDisposition::Duplicate` replies emitted by this worker.
+    pub duplicate_answer_dispositions: usize,
+    /// Active bindings by attempt (`(binding, generation, block)`).
+    pub active_bindings: BTreeMap<AttemptRef, (BindingId, BindingGen, String)>,
     pub registered_at_ms: Option<u64>,
     pub first_outputs: BTreeMap<AttemptRef, u64>,
     pub traces: BTreeMap<AttemptRef, AttemptTrace>,
@@ -535,6 +608,99 @@ impl SimWorker {
         Ok(resp)
     }
 
+    /// Send an immediate exchange carrying a full `Inventory` snapshot (used
+    /// to publish live permission prompts on managed panes to `control::live`).
+    pub async fn exchange_with_inventory(&mut self) -> Result<ExchangeResponse> {
+        let mut req = self.build_exchange(0)?;
+        req.inventory = Some(self.inventory()?);
+        let resp = self.link.exchange(req).await?;
+        self.apply_exchange_response(&resp)?;
+        Ok(resp)
+    }
+
+    /// Update a simulated pane's live state and optional permission prompt.
+    pub fn set_pane_prompt(&mut self, block: &str, state: &str, prompt: Option<wire::PromptSeen>) {
+        if let Some(p) = self.panes.get_mut(block) {
+            p.state = Some(state.to_string());
+            p.prompt = prompt;
+        }
+    }
+
+    /// Journal an attempt event on this worker's SQLite outbox.
+    pub fn emit_attempt_event(&mut self, attempt: AttemptRef, body: &EventBody) -> Result<wire::WireEvent> {
+        let stream = Stream::Attempt { attempt };
+        self.journal.tx(|t| t.event(self.control, &stream, Lane::Run, body))
+    }
+
+    /// Simulate a worker restart on the same SQLite journal: advance `boot_id`,
+    /// clear the link session header, and keep durable journal + live panes.
+    pub fn restart_boot(&mut self) -> Result<BootId> {
+        let boot = self.journal.begin_boot()?;
+        self.boot = boot;
+        self.header = None;
+        Ok(boot)
+    }
+
+    /// Construct a `SimWorker` backed by a real HTTP `SimLink` against a
+    /// scratch `wh serve` instance (used by P04).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_http(
+        label: String,
+        worker_id: WorkerId,
+        enrollment: EnrollmentGen,
+        control: ControlId,
+        slots: u32,
+        repos: BTreeSet<String>,
+        grant: Grant,
+        signer: ReceiptSigner,
+        link: Arc<SimLink>,
+        journal: Journal,
+        boot: BootId,
+        clock: Arc<FakeClock>,
+        timing: SimTiming,
+        seed: u64,
+    ) -> Self {
+        SimWorker {
+            instance: format!("rex-sim-{label}"),
+            label,
+            worker_id,
+            enrollment,
+            control,
+            boot,
+            slots,
+            repos,
+            extra_modes: BTreeSet::new(),
+            grant,
+            signer,
+            link,
+            journal,
+            header: None,
+            clock,
+            timing,
+            rng: Rng::new(seed),
+            inv_rev: 0,
+            next_pane: AtomicU64::new(0),
+            panes: BTreeMap::new(),
+            spaces: BTreeMap::new(),
+            pending: Vec::new(),
+            expire_next_offer: false,
+            create_uncertain_next: false,
+            auto_end_after_output: false,
+            slow_inventory_ms: 0,
+            partial_free_report: false,
+            journal_enospc: false,
+            disk_low_declines: 0,
+            grant_declines: 0,
+            actuations: BTreeMap::new(),
+            answer_commands_received: BTreeMap::new(),
+            duplicate_answer_dispositions: 0,
+            active_bindings: BTreeMap::new(),
+            registered_at_ms: None,
+            first_outputs: BTreeMap::new(),
+            traces: BTreeMap::new(),
+        }
+    }
+
     /// Execute any scripted events whose due time on `FakeClock` has arrived.
     pub fn tick(&mut self) -> Result<usize> {
         let now = self.clock.mono_ms();
@@ -610,6 +776,7 @@ impl SimWorker {
                             prompt: None,
                         },
                     );
+                    self.active_bindings.insert(attempt, (binding, generation, block.clone()));
                     self.journal.tx(|t| {
                         t.set_create(binding, spawn, &CreateOutcome::Created { session, window: Some(window), block: block.clone() })?;
                         t.set_registered(binding, spawn, &WrapperRegistration { pid: 42_000 + spawn, block: block.clone(), at: self.clock.wall() })?;
@@ -646,6 +813,13 @@ impl SimWorker {
     }
 
     fn apply_command(&mut self, cmd: &WireCommand) -> Result<()> {
+        // Record every distinct `CommandId` arriving for `(binding, nonce)`
+        // BEFORE any stand-in command/delivery dedupe so a hub-issued repeat
+        // command cannot hide while allowing at-least-once redelivery of the
+        // exact same command ID.
+        if let Command::Answer(ans) = &cmd.body {
+            self.answer_commands_received.entry((ans.binding, ans.nonce)).or_default().insert(cmd.command);
+        }
         let already = self.journal.read(|t| Ok(t.command(self.control, cmd)?.is_some() || t.retired_command(self.control, cmd)?.is_some()))?;
         if already {
             return Ok(());
@@ -704,11 +878,62 @@ impl SimWorker {
                 })?;
                 Ok(())
             }
+            Command::Answer(ans) => self.apply_answer(cmd, ans),
             _ => {
                 self.journal.tx(|t| t.put_command(self.control, cmd, "accepted"))?;
                 Ok(())
             }
         }
+    }
+
+    fn apply_answer(&mut self, cmd: &WireCommand, ans: &Answer) -> Result<()> {
+        let pane_entry = self.panes.iter().find(|(_, p)| p.binding == Some((ans.binding, ans.generation))).map(|(blk, p)| (blk.clone(), p.prompt.clone()));
+        let attempt = self.active_bindings.iter().find(|(_, (b, g, _))| *b == ans.binding && *g == ans.generation).map(|(a, _)| *a);
+        let stream = match attempt {
+            Some(a) => Stream::Attempt { attempt: a },
+            None => Stream::Principal,
+        };
+        let existing = self.journal.read(|t| t.delivery(self.control, ans.nonce))?;
+        if let Some(Some(prev)) = existing {
+            self.duplicate_answer_dispositions += 1;
+            let dup = DeliveryDisposition::Duplicate { first: Box::new(prev) };
+            self.journal.tx(|t| {
+                t.put_command(self.control, cmd, "accepted")?;
+                t.event(self.control, &stream, Lane::Input, &EventBody::Delivered { delivery: ans.nonce, disposition: dup })?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        let disp = match pane_entry {
+            Some((blk, Some(prompt))) if prompt.digest == ans.prompt => {
+                *self.actuations.entry(ans.binding).or_insert(0) += 1;
+                if let Some(p) = self.panes.get_mut(&blk) {
+                    p.prompt = None;
+                    p.state = Some("working".into());
+                }
+                DeliveryDisposition::Delivered { started: true }
+            }
+            _ => DeliveryDisposition::Stale,
+        };
+        self.journal.tx(|t| {
+            t.put_command(self.control, cmd, "accepted")?;
+            t.put_delivery(self.control, ans.nonce, ans.binding, ans.generation)?;
+            t.set_delivery(self.control, ans.nonce, &disp)?;
+            t.event(self.control, &stream, Lane::Input, &EventBody::Delivered { delivery: ans.nonce, disposition: disp })?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn grant_refuses(&self, o: &Offer) -> Option<ReasonCode> {
+        if !self.grant.roles.contains(&o.role.kind) {
+            return Some(ReasonCode::GrantRole);
+        }
+        let allowed = match &o.workspace {
+            WorkspaceSpec::Git { repo, .. } => crate::control::pools::repo_allowed(&self.grant.projects, repo),
+            WorkspaceSpec::Folder { .. } => self.grant.trust == TrustClass::Owner,
+        };
+        (!allowed).then_some(ReasonCode::GrantProject)
     }
 
     fn apply_offer(&mut self, cmd: &WireCommand, o: &Offer, now: u64) -> Result<()> {
@@ -719,11 +944,29 @@ impl SimWorker {
             self.pending.push(Scripted::OfferExpired { at_ms: now + u64::from(o.ttl_ms), offer: o.offer, attempt: o.attempt });
             return Ok(());
         }
+        let stream = Stream::Attempt { attempt: o.attempt };
+        if self.journal_enospc {
+            self.disk_low_declines += 1;
+            self.journal.tx(|t| {
+                t.put_command(self.control, cmd, "accepted")?;
+                t.event(self.control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason: ReasonCode::DiskLow, permanent: false })?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        if let Some(reason) = self.grant_refuses(o) {
+            self.grant_declines += 1;
+            self.journal.tx(|t| {
+                t.put_command(self.control, cmd, "accepted")?;
+                t.event(self.control, &stream, Lane::Run, &EventBody::Declined { offer: o.offer, reason, permanent: false })?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
         let cwd = match &o.workspace {
             WorkspaceSpec::Folder { path } => (path.clone(), None),
             WorkspaceSpec::Git { repo, head, .. } => (format!("/sim/{}/ws/{}", self.label, o.attempt), (!repo.is_empty()).then_some(head.clone())),
         };
-        let stream = Stream::Attempt { attempt: o.attempt };
         let res = Reservation {
             offer: o.offer,
             control: self.control,
@@ -925,7 +1168,7 @@ impl Drop for SimDir {
     }
 }
 
-/// Complete simulated Fleet v2 cluster: one control plane on a scratch SQLite
+/// Complete simulated fleet: one control plane on a scratch SQLite
 /// store, a shared `FakeClock`, and N in-process `SimWorker` peers.
 pub struct SimWorld {
     pub dir: SimDir,
@@ -935,6 +1178,7 @@ pub struct SimWorld {
     pub shared: Shared,
     pub control: ControlId,
     pub workers: Vec<SimWorker>,
+    pub providers: Vec<SimProvider>,
     pub rng: Rng,
     pub timing: SimTiming,
     seed: u64,
@@ -954,7 +1198,7 @@ impl SimWorld {
             let c = shared.lock();
             cs::control_id(c.store.conn()).unwrap()
         };
-        SimWorld { dir, db_path, keys_dir, clock, shared, control, workers: Vec::new(), rng, timing: SimTiming::default(), seed }
+        SimWorld { dir, db_path, keys_dir, clock, shared, control, workers: Vec::new(), providers: Vec::new(), rng, timing: SimTiming::default(), seed }
     }
 
     fn open_control(db_path: &std::path::Path, keys_dir: &std::path::Path, clock: Arc<FakeClock>) -> Shared {
@@ -979,6 +1223,9 @@ impl SimWorld {
         for w in &mut self.workers {
             w.link.rebind(fresh.clone());
             w.header = None;
+        }
+        for p in &mut self.providers {
+            p.rebind(fresh.clone());
         }
     }
 
@@ -1048,6 +1295,13 @@ impl SimWorld {
             auto_end_after_output: false,
             slow_inventory_ms: 0,
             partial_free_report: false,
+            journal_enospc: false,
+            disk_low_declines: 0,
+            grant_declines: 0,
+            actuations: BTreeMap::new(),
+            answer_commands_received: BTreeMap::new(),
+            duplicate_answer_dispositions: 0,
+            active_bindings: BTreeMap::new(),
             registered_at_ms: None,
             first_outputs: BTreeMap::new(),
             traces: BTreeMap::new(),
@@ -1132,6 +1386,9 @@ impl SimWorld {
             if w.header.is_some() {
                 let _ = w.exchange().await;
             }
+        }
+        for p in &mut self.providers {
+            let _ = p.tick_and_drive().await;
         }
         // Drive any newly received events (Reserved -> Prepare, Prepared -> Bind, Bound -> Activate).
         {

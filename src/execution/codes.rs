@@ -146,6 +146,8 @@ pub enum ReasonCode {
     Resolved,
     Finished,
     Retried,
+    // A provider's sandbox that never registered within `execution.sandbox_start_after`.
+    SandboxStartTimeout,
     #[serde(other)]
     Other,
 }

@@ -17,9 +17,9 @@ use crate::execution::codes::{Outcome, ReasonCode};
 use crate::execution::effect::{Basis, EffectKind, EffectState, EffectView, MAX_SENDS, ProviderReceipt};
 use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, ProviderId, RunId, WorkerId};
 use crate::execution::state::{AttemptPhase, Desired, Observation, RunState, RunStatus};
-use crate::execution::views::{AttemptBrief, LineageCheckpoint, LineageState, LineageView, LinkView, PoolKind, PoolMember, PoolView, RuntimeView, WorkerView};
+use crate::execution::views::{AttemptBrief, LineageCheckpoint, LineageState, LineageView, LinkView, PoolKind, PoolMember, PoolView, ProviderView, RuntimeView, WorkerView};
 use crate::execution::wire::{CapacityNow, Coverage, PoolOffer};
-use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, WorkerKind, WorkerState};
+use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, ProviderKind, WorkerKind, WorkerState};
 use crate::execution::workspace::Checkpoint;
 
 /// A worker's link facts, which the store doesn't hold. `worker_api::Links`
@@ -28,6 +28,10 @@ pub trait LinkSource {
     fn capacity(&self, w: WorkerId) -> Option<CapacityNow>; // none before its first report since boot
     fn link(&self, w: WorkerId) -> Option<LinkView>; // none for the embedded worker, or with no session
     fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // its last inventory's; none before its first since boot
+    /// Link facts for a provider (`ProviderView.link`).
+    fn provider_link(&self, _p: ProviderId) -> Option<LinkView> {
+        None
+    }
 }
 
 /// One runtime as a worker's link last saw it: its `RuntimeCap`
@@ -284,7 +288,7 @@ fn members(c: &Connection, pool: &str) -> Result<Vec<PoolMember>> {
 /// Every pool a provider not revoked offered (its last `PoolOffer`s), each
 /// with its provider's grant as its allowance. A provider's pool has no
 /// generation of its own: its provider's enrollment stands for it.
-fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
+pub(crate) fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
     type Row = (String, i64, String, Option<String>, i64);
     let mut st = c.prepare("SELECT provider_id, enrollment, grant_json, pools, revision FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
     let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -309,6 +313,73 @@ fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
         }
     }
     Ok(out)
+}
+
+// ---- providers -----------------------------------------------------------------------------
+
+/// The `provider:<id>` subject's object, and `GET /api/v1/providers/{p}`.
+/// None for a provider there isn't.
+pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now: &str) -> Result<Option<ProviderView>> {
+    let Some(row) = cs::provider(c, p)? else { return Ok(None) };
+    let kind: ProviderKind = cs::parse(&row.kind).unwrap_or(ProviderKind::Yard);
+    let state: WorkerState = cs::parse(&row.state)?;
+    let grant: Grant = serde_json::from_str(&row.grant_json).with_context(|| format!("provider {p}'s grant"))?;
+    let age = row.last_seen_at.as_deref().and_then(|at| age_ms(at, now));
+    let observation = match (row.obs_quality.as_str(), age) {
+        ("current", Some(age_ms)) => Observation::Current { age_ms },
+        ("stale", Some(age_ms)) => Observation::Stale { age_ms, reason: ReasonCode::WorkerUnreachable },
+        ("unreachable", _) => Observation::Unreachable { since: row.last_seen_at.clone().unwrap_or_default() },
+        _ => Observation::Unknown { reason: ReasonCode::Unreconciled },
+    };
+    let offers: Vec<PoolOffer> = row.pools.as_deref().and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
+    let pools = offers
+        .into_iter()
+        .map(|offer| PoolView {
+            name: offer.pool.clone(),
+            kind: PoolKind::Provider,
+            generation: u64::from(row.enrollment),
+            provider: Some(p),
+            description: None,
+            projects: grant.projects.clone(),
+            roles: grant.roles.clone(),
+            members: Vec::new(),
+            offer: Some(offer),
+            revision: row.revision,
+        })
+        .collect();
+    let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE provider_id = ?1 AND (phase <> 'ended' OR held = 1) ORDER BY created_at, run_id, n")?;
+    let refs = st.query_map([p.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut attempts = Vec::new();
+    for (run, n) in refs {
+        let run = RunId::parse(&run).map_err(|e| anyhow!("{run:?}: {e}"))?;
+        let (Some(r), Some(a)) = (cs::run(c, run)?, cs::attempt(c, AttemptRef { run, n })?) else { continue };
+        let shown = cs::attempt_state(c, &r, &a)?;
+        attempts.push(AttemptBrief { attempt: shown.attempt, alias: shown.alias, phase: a.phase, observation: shown.observation, held: a.held });
+    }
+    let quarantine_reason = if state == WorkerState::Quarantined {
+        c.query_row("SELECT reason FROM exec_audit WHERE action = 'quarantine' AND subject = ?1 ORDER BY rowid DESC LIMIT 1", [cs::provider_principal(p)], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten()
+    } else {
+        None
+    };
+    Ok(Some(ProviderView {
+        provider: p,
+        label: row.label,
+        kind,
+        state,
+        enrollment: row.enrollment,
+        revision: row.revision,
+        observation,
+        grant,
+        pools,
+        link: links.provider_link(p),
+        attempts,
+        quarantine_reason,
+        last_seen_at: row.last_seen_at,
+    }))
 }
 
 // ---- dockets ------------------------------------------------------------------------------

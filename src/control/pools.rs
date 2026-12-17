@@ -14,7 +14,7 @@
 //! Every command takes a `command_id` and replays through
 //! `exec_owner_commands` (subject `pool:<name>`), and goes on `exec_audit`.
 //! The change-feed triggers raise a pool's revision and write its change rows.
-//! Provider pools are their provider's (M5): nothing here changes them.
+//! Provider pools are their provider's: nothing here changes them.
 
 // The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]

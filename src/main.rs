@@ -348,6 +348,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: runs_cli::PoolsCmd,
     },
+    /// Sandbox providers: ls, show, grant, drain, undrain, revoke.
+    Providers {
+        #[command(subcommand)]
+        cmd: runs_cli::ProvidersCmd,
+    },
     /// This Mac's worker, as another control plane's: enroll, status, rotate, leave.
     Worker {
         #[command(subcommand)]
@@ -815,6 +820,7 @@ fn main() {
         Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
         Some(Cmd::Workers { cmd }) => runs_cli::workers(cmd),
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
+        Some(Cmd::Providers { cmd }) => runs_cli::providers(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
         Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),

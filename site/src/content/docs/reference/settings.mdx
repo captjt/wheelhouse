@@ -102,6 +102,7 @@ the Studio's settings place runs; a worker's own `execution.rex` and
 | `execution.unknown_stall` | Uncertain run quarantined after | `1800` | How long a run may stay uncertain before it's quarantined for you. Takes effect when the hub starts again |
 | `execution.withdraw_after` | Take back an offer after | `120` | How long past its 30 seconds unheard a worker may stay quiet before a run it was offered, and never started, goes to another |
 | `execution.offer_unacked_after`, `execution.declined_for` | Take back an unanswered offer after, Skip a worker that turned a run down for | `10`, `600` | When an offer no worker took goes back, and how long a worker that turned one down isn't asked again |
+| `execution.sandbox_start_after` | Sandbox start allowance | `600` | How long a run in a provider's new sandbox is judged by the provider's link, until the sandbox registers itself |
 | `execution.control` | Studio control plane | unset | The Studio this Mac's worker is enrolled with. `wh worker enroll` sets it and `wh worker leave` clears it |
 | `execution.publisher` | Outward publisher | `on` | `hold` stops every GitHub write the Studio would send, while lookups go on. See [Only the Studio writes to GitHub](/fleet/controllers/#only-the-studio-writes-to-github) |
 | `execution.lineage_auto_move` | Move a Build lineage automatically after | `1800` | How long a Build's Mac may be unreachable, with a run waiting for it, before its work moves to another worker on its own |

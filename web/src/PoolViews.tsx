@@ -23,7 +23,7 @@ const EVERY = 30_000;
 
 export function PoolsSection() {
   const { pools: feedPools, resyncing, error: feedError, reload: reloadFeed } = usePools();
-  // Provider pools come from `/api/v1/pools` until M5 adds them to the feed:
+  // `/api/v1/pools` is read beside the feed, which carries both kinds of pool:
   // refresh on the 30 s timer or when a pool feed subject changes, never on unrelated events.
   const { data: apiData, error: apiError, reload: reloadApi } = useData<{ pools: PoolView[] }>("/api/v1/pools", "none", { every: EVERY });
   const poolsSeq = runBook.poolsSeq();

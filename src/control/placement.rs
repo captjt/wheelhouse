@@ -141,17 +141,23 @@ pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<
             }
         }
         (_, Some(a)) => {
-            let label = match a.worker_id {
-                Some(w) => cs::worker(c, w)?.map(|x| x.label).unwrap_or_else(|| w.short()),
-                None => String::new(),
+            let label = match (a.worker_id, a.provider_id) {
+                (Some(w), _) => cs::worker(c, w)?.map(|x| x.label).unwrap_or_else(|| w.short()),
+                (None, Some(p)) => cs::provider(c, p)?.map(|x| x.label).unwrap_or_else(|| p.short()),
+                (None, None) => String::new(),
             };
-            let (stage, text) = match a.phase {
+            let (stage, code, text) = match a.phase {
                 AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing => {
-                    let state = match a.worker_id {
-                        Some(w) => cs::worker(c, w)?.map(|x| x.state).unwrap_or_default(),
-                        None => String::new(),
+                    let state = match (a.worker_id, a.provider_id) {
+                        (Some(w), _) => cs::worker(c, w)?.map(|x| x.state).unwrap_or_default(),
+                        (None, Some(p)) => cs::provider(c, p)?.map(|x| x.state).unwrap_or_default(),
+                        (None, None) => String::new(),
                     };
-                    let since = a.worker_id.and_then(|w| f.links.get(&w)).map(|l| l.since_last_exchange_ms);
+                    let since = match (a.worker_id, a.provider_id) {
+                        (Some(w), _) => f.links.get(&w).map(|l| l.since_last_exchange_ms),
+                        (None, Some(p)) => f.provider_links.get(&p).map(|l| l.since_last_exchange_ms),
+                        (None, None) => None,
+                    };
                     let pinned = matches!(r.spec()?.placement, Placement::Pin { worker, .. } if Some(worker) == a.worker_id);
                     // A worker that's draining, quarantined or revoked
                     // loses its unbound offers at the next pass; a quiet one at
@@ -164,23 +170,34 @@ pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<
                         }
                         _ => (None, 0),
                     };
-                    let text = match why {
-                        Some(why) if pinned => format!("Offered to {label}, {why}: it starts when {label} is back"),
-                        Some(why) => {
-                            let when =
-                                crate::time::parse(&f.now).and_then(|t| crate::time::from_unix_ms((t.unix_timestamp_nanos() / 1_000_000) as i64 + left as i64)).unwrap_or_default();
-                            format!("Offered to {label}, {why}: A3w takes it back at {when}")
-                        }
-                        None => format!("Offered to {label}"),
-                    };
-                    (Stage::Preparation, text)
+                    let obs_reason: Option<String> =
+                        c.query_row("SELECT obs_reason FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![id.hex(), a.n], |x| x.get(0)).optional()?.flatten();
+                    if a.phase == AttemptPhase::Offered
+                        && a.worker_id.is_none()
+                        && (obs_reason.as_deref() == Some("provider_queued") || r.queue.as_ref().is_some_and(|q| q.stage == Some(Stage::Provider)))
+                    {
+                        let text = r.queue.as_ref().map(|q| q.text.clone()).unwrap_or_else(|| format!("Waiting · provider {label} queued capacity"));
+                        (Stage::Provider, Some(ReasonCode::ProviderQueued), text)
+                    } else {
+                        let text = match why {
+                            Some(why) if pinned => format!("Offered to {label}, {why}: it starts when {label} is back"),
+                            Some(why) => {
+                                let when = crate::time::parse(&f.now)
+                                    .and_then(|t| crate::time::from_unix_ms((t.unix_timestamp_nanos() / 1_000_000) as i64 + left as i64))
+                                    .unwrap_or_default();
+                                format!("Offered to {label}, {why}: A3w takes it back at {when}")
+                            }
+                            None => format!("Offered to {label}"),
+                        };
+                        (Stage::Preparation, None, text)
+                    }
                 }
-                AttemptPhase::Starting => (Stage::Startup, format!("Starting on {label}")),
+                AttemptPhase::Starting => (Stage::Startup, None, format!("Starting on {label}")),
                 _ => {
                     let note: Option<String> =
                         c.query_row("SELECT placement FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![id.hex(), a.n], |x| x.get(0)).optional()?.flatten();
                     let text = note.and_then(|n| serde_json::from_str::<PlacementNote>(&n).ok()).map(|n| n.text).unwrap_or(label);
-                    (Stage::Placed, text)
+                    (Stage::Placed, None, text)
                 }
             };
             Explanation {
@@ -188,7 +205,7 @@ pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<
                 revision: Some(r.revision),
                 status: Some(r.status),
                 stage,
-                code: None,
+                code,
                 text,
                 queue: None,
                 candidates: Vec::new(),
@@ -328,7 +345,7 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
         members: Vec::new(),
         note: "the best worker for each run".into(),
     }];
-    for c in &snap.workers {
+    for c in snap.workers.iter().filter(|c| c.kind != WorkerKind::Sandbox) {
         let open = scheduler::unlimited(c.slots);
         let used = c.charged.saturating_add(c.unmanaged);
         let note = match c.state {
@@ -351,7 +368,7 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
         });
     }
     for name in snap.host_pools.keys() {
-        let members: Vec<&scheduler::Candidate> = snap.workers.iter().filter(|c| c.grant.pools.contains(name)).collect();
+        let members: Vec<&scheduler::Candidate> = snap.workers.iter().filter(|c| c.kind != WorkerKind::Sandbox && c.grant.pools.contains(name)).collect();
         out.push(PlacementTarget {
             kind: TargetKind::Pool,
             worker: None,
@@ -361,6 +378,28 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             slots: None,
             note: if members.len() == 1 { "1 worker".into() } else { format!("{} workers", members.len()) },
             members: members.iter().map(|c| c.label.clone()).collect(),
+        });
+    }
+    for p in &snap.pools {
+        let note = match p.state {
+            _ if !p.reachable => "isn't reporting".to_string(),
+            WorkerState::Draining => "draining".into(),
+            WorkerState::Quarantined | WorkerState::Revoked => "quarantined".into(),
+            WorkerState::Active => match p.offer.max {
+                Some(m) if p.charged >= m => "full".into(),
+                Some(m) => format!("{} of {m} free", m - p.charged),
+                None => "elastic".into(),
+            },
+        };
+        out.push(PlacementTarget {
+            kind: TargetKind::Pool,
+            worker: None,
+            pool: Some(p.pool.clone()),
+            label: p.pool.clone(),
+            reachable: p.reachable && p.state == WorkerState::Active,
+            slots: p.offer.max.map(|m| (p.charged, m)),
+            members: vec![p.label.clone()],
+            note,
         });
     }
     let default = match last {

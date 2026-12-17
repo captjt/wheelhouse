@@ -232,6 +232,22 @@ pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Opti
     Ok((bytes, refs, eff_base))
 }
 
+/// Seed a cached full bundle blob in `blobs` and `meta` for simulated clusters
+/// (`control::sim`, and P05's soak) so `prepare_choice` hands out a real
+/// `CodeSource::Bundle` without a host git checkout.
+#[cfg(any(test, feature = "faults"))]
+pub fn seed_bundle(core: &mut Core, repo: &str, head: &GitOid, bytes: &[u8]) -> Result<CodeSource> {
+    let digest = Digest::of(bytes);
+    let mut refs = BTreeMap::new();
+    refs.insert("refs/wh/head".to_string(), head.clone());
+    let src = CodeSource::Bundle { digest: digest.clone(), bytes: bytes.len() as u64, refs, base: None };
+    let key = cache_key(repo, None, head, true);
+    let at = core.clock.wall();
+    core.store.put_blob(digest.hex(), bytes, &at)?;
+    core.store.meta_set(&key, &serde_json::to_string(&src)?)?;
+    Ok(src)
+}
+
 /// Look up a cached bundle in SQLite, returning `Some(CodeSource::Bundle)`
 /// when the cache entry and its blob are both present.
 pub fn cached(c: &rusqlite::Connection, repo: &str, base: Option<&GitOid>, head: &GitOid, full: bool) -> Result<Option<CodeSource>> {
