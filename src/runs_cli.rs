@@ -207,7 +207,7 @@ pub enum WorkersCmd {
         /// one: on it, wh worker rotate takes the code (§19.4).
         #[arg(long, conflicts_with = "provider")]
         rotate: bool,
-        /// Invite a provider instead of a host (after M5).
+        /// Invite a provider instead of a host.
         #[arg(long)]
         provider: bool,
         /// How long the code lasts: `15m`, `90s`, `1h`.
@@ -308,6 +308,68 @@ pub enum PoolsCmd {
     Rm {
         #[arg(add = complete::pools())]
         name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `wh providers` (§19.6, §28.4): enrolled sandbox providers.
+#[derive(Subcommand)]
+pub enum ProvidersCmd {
+    /// Enrolled providers, with their state and pools.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One provider, by label or ID, with its pools, grant and link.
+    Show {
+        provider: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change what a provider takes (§19.2): each option given replaces the
+    /// provider's own, and the rest is kept.
+    Grant {
+        provider: String,
+        /// Its allowed pools (`<provider>:<template>`), comma-separated.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        pools: Option<Vec<String>>,
+        /// Its labels, which --requires matches, comma-separated.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        labels: Option<Vec<String>>,
+        /// Repos it takes runs for (`acme/*`), comma-separated.
+        #[arg(long, value_delimiter = ',', num_args = 0..)]
+        projects: Option<Vec<String>>,
+        /// The roles it takes (`agent,reviewer`), comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        roles: Option<Vec<String>>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a provider no new runs; what it runs goes on.
+    Drain {
+        provider: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a drained provider runs again.
+    Undrain {
+        provider: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a provider: its credentials and its sandboxes' run tokens stop
+    /// at once, and its sandboxes are released.
+    Revoke {
+        provider: String,
+        #[arg(long)]
+        reason: String,
         #[arg(long)]
         json: bool,
     },
@@ -1716,6 +1778,130 @@ pub fn pools(cmd: PoolsCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `wh providers ls|show|grant|drain|undrain|revoke` (§19.6, §28.4).
+pub fn providers(cmd: ProvidersCmd) -> Result<()> {
+    match cmd {
+        ProvidersCmd::Ls { json: json_out } => {
+            let a = ask("GET", "/api/v1/providers", &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+                return Ok(());
+            }
+            let ps = a.body["providers"].as_array().cloned().unwrap_or_default();
+            if ps.is_empty() {
+                println!("No providers enrolled (wh workers invite NAME --provider).");
+                return Ok(());
+            }
+            println!("{}", provider_header());
+            for p in &ps {
+                println!("{}", provider_line(p));
+            }
+            Ok(())
+        }
+        ProvidersCmd::Show { provider, json: json_out } => {
+            let a = ask("GET", &format!("/api/v1/providers/{}", seg(&provider)), &[], None, json_out, "")?;
+            if !a.ok() {
+                return Err(refused(&a, json_out));
+            }
+            if json_out {
+                println!("{}", a.body);
+            } else {
+                print!("{}", provider_text(&a.body));
+            }
+            Ok(())
+        }
+        ProvidersCmd::Grant { provider, pools, labels, projects, roles, reason, json: json_out } => {
+            let mut grant = json!({});
+            for (k, v) in [("pools", pools), ("labels", labels), ("projects", projects), ("roles", roles)] {
+                if let Some(v) = v {
+                    grant[k] = json!(v.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+                }
+            }
+            if grant.as_object().is_some_and(|g| g.is_empty()) {
+                return Err(exit(2, Some("Say what to change: --pools, --labels, --projects or --roles.".into())));
+            }
+            provider_command(&provider, "grant", reason, Some(grant), json_out)
+        }
+        ProvidersCmd::Drain { provider, reason, json: json_out } => provider_command(&provider, "drain", reason, None, json_out),
+        ProvidersCmd::Undrain { provider, reason, json: json_out } => provider_command(&provider, "undrain", reason, None, json_out),
+        ProvidersCmd::Revoke { provider, reason, json: json_out } => provider_command(&provider, "revoke", Some(reason), None, json_out),
+    }
+}
+
+fn provider_command(provider: &str, action: &str, reason: Option<String>, grant: Option<Value>, json_out: bool) -> Result<()> {
+    let a = ask("GET", &format!("/api/v1/providers/{}", seg(provider)), &[], None, json_out, "")?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    let id = a.body["provider"].as_str().unwrap_or(provider).to_string();
+    let revision = a.body["revision"].as_u64().unwrap_or(1);
+    let mut body = json!({ "command_id": new_id(), "action": action, "expected_revision": revision, "reason": reason });
+    if let Some(g) = grant {
+        body["grant"] = g;
+    }
+    let a = ask("POST", &format!("/api/v1/providers/{}/commands", seg(&id)), &[], Some(&body), json_out, &format!("wh providers show {provider} shows it"))?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    if json_out {
+        println!("{}", a.body);
+    } else {
+        let done = match action {
+            "drain" => "is draining: it gets no new runs".to_string(),
+            "undrain" => "takes runs again".to_string(),
+            "grant" => format!("takes, from now: {}", grant_words(&a.body["grant"])),
+            _ => "is revoked: its credentials and its sandboxes' run tokens stopped".to_string(),
+        };
+        println!("{} {done}.", a.body["label"].as_str().unwrap_or(provider));
+    }
+    Ok(())
+}
+
+pub fn provider_header() -> String {
+    format!("{:<12} {:<8} {:<11} {:<14} POOLS", "PROVIDER", "KIND", "STATE", "SEEN")
+}
+
+pub fn provider_line(p: &Value) -> String {
+    let pools: Vec<&str> = p["pools"].as_array().into_iter().flatten().filter_map(|x| x["pool"].as_str()).collect();
+    let pools = if pools.is_empty() { "-".to_string() } else { pools.join(",") };
+    format!("{:<12} {:<8} {:<11} {:<14} {pools}", p["label"].as_str().unwrap_or("?"), p["kind"].as_str().unwrap_or("?"), p["state"].as_str().unwrap_or("?"), seen_words(p),)
+}
+
+pub fn provider_text(p: &Value) -> String {
+    let id = p["provider"].as_str().unwrap_or("?");
+    let short = &id[..id.len().min(8)];
+    let mut out = format!(
+        "{} ({short}) · {} · {} · rev {} · {}\n",
+        p["label"].as_str().unwrap_or("?"),
+        p["kind"].as_str().unwrap_or("?"),
+        p["state"].as_str().unwrap_or("?"),
+        p["revision"].as_u64().unwrap_or(0),
+        seen_words(p),
+    );
+    out.push_str(&format!("  grant: {}\n", grant_words(&p["grant"])));
+    let pools = p["pools"].as_array().cloned().unwrap_or_default();
+    if pools.is_empty() {
+        out.push_str("  pools: none registered\n");
+    } else {
+        for po in &pools {
+            let max = po["max"].as_u64().map(|m| format!("max {m}")).unwrap_or_else(|| "elastic".into());
+            out.push_str(&format!("  pool {} (template {}, {max})\n", po["pool"].as_str().unwrap_or("?"), po["template"].as_str().unwrap_or("?")));
+        }
+    }
+    if let Some(l) = p["link"].as_object() {
+        out.push_str(&format!(
+            "  link: connection {} · minor {} · {} pending\n",
+            l.get("connection").and_then(Value::as_u64).unwrap_or(0),
+            l.get("minor").and_then(Value::as_u64).unwrap_or(0),
+            l.get("commands_pending").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+    out
 }
 
 /// One pool in `wh pools ls`: name, kind, members, what it allows.
