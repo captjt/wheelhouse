@@ -906,15 +906,21 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 let a3 = tr::step(&a.attempt(), &Event::Revoked, Actor::Observer).map_err(|e| anyhow!("{e}"))?;
                 let prov_principal = cs::provider_principal(provider);
                 cs::outbox_push(c, &prov_principal, Lane::Run, Some(a.attempt_ref()), None, Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() }), at)?;
-                cs::outbox_push(
-                    c,
-                    &prov_principal,
-                    Lane::Run,
-                    None,
-                    None,
-                    Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox: sandbox.clone(), keep_volume: false, reason: Some("sandbox_refused".into()) }),
-                    at,
-                )?;
+                // R5-2: send `ReleaseSandbox { keep_volume: false, reason: "sandbox_refused" }`
+                // only when the sandbox is idle (no live non-ended attempts). A quarantined
+                // sandbox with a live attempt stays intact for the owner to inspect.
+                let live: i64 = c.query_row("SELECT COUNT(*) FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'", [worker.hex()], |r| r.get(0))?;
+                if live == 0 {
+                    cs::outbox_push(
+                        c,
+                        &prov_principal,
+                        Lane::Run,
+                        None,
+                        None,
+                        Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox: sandbox.clone(), keep_volume: false, reason: Some("sandbox_refused".into()) }),
+                        at,
+                    )?;
+                }
                 let end = End { retryable: true, counted: true, ..End::new(Outcome::NotStarted, reason) };
                 apply(tx, s, &run, &a, a3, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
                 return Ok((Disposition::Refused, Some(reason), None));

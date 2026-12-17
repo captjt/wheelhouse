@@ -2882,4 +2882,40 @@ mod tests {
         assert_eq!(world.phase(run2), Some(AttemptPhase::Running));
         assert_eq!(world.providers[pidx].sandboxes[&name].last_status, Some(StatusCode::OK));
     }
+
+    /// R5 Item 2 (`m5a4_probe_refused_a2_releases_busy_quarantined_sandbox`): a
+    /// refused A2 onto a quarantined sandbox that still has a live attempt MUST
+    /// NOT send `ReleaseSandbox { keep_volume: false }` (leaving the quarantined
+    /// pod intact for inspection), while still counting the refusal against
+    /// `MAX_REQUEUES`.
+    #[tokio::test]
+    async fn r5_2_refused_a2_on_busy_quarantined_sandbox_does_not_release_volume() {
+        let mut world = SimWorld::new("m5-r5-2", 502);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R5-2 quarantined busy", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        for _ in 0..16 {
+            world.step(1_000).await.unwrap();
+            if world.run_row(run2).status == RunStatus::Ended {
+                break;
+            }
+        }
+        let a1 = world.attempts(run1).last().cloned().unwrap();
+        let rel: Vec<_> = world.providers[pidx].releases.iter().filter(|(n, _)| n == &name).cloned().collect();
+        assert_eq!(a1.phase, AttemptPhase::Running, "run1 attempt on quarantined sandbox must stay live for inspection");
+        assert!(!rel.iter().any(|(_, keep)| !keep), "busy quarantined sandbox must NOT receive ReleaseSandbox{{keep_volume:false}}, got {rel:?}");
+        assert!(!world.providers[pidx].sandboxes[&name].gone, "busy quarantined sandbox must not be torn down");
+        assert_eq!(world.run_row(run2).status, RunStatus::Ended, "counted refusal must still end run2 at MAX_REQUEUES");
+        assert_eq!(world.run_row(run2).requeues, crate::execution::transition::MAX_REQUEUES);
+    }
 }
