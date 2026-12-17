@@ -118,6 +118,37 @@ pub fn prompt_keys(app: &str) -> Option<Keys> {
     }
 }
 
+/// The keys for Claude Code's prompt on `screen`. Its permission prompts
+/// take [`prompt_keys`]'s ("1", Esc). Its trust dialog ("Accessing
+/// workspace:", 2.1.x) has no numbers and opens on "No, exit", where "1"
+/// does nothing: approving moves to "Yes, I trust this folder" first, read
+/// off where the cursor is now; Esc is its "No, exit". None when the screen
+/// shows the trust dialog but not two options this code knows, with the
+/// cursor on one: no key is guessed there.
+pub fn claude_keys(screen: &str) -> Option<Keys> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let Some(foot) = lines.iter().rposition(|l| l.trim() == "enter to confirm · esc to cancel") else {
+        return prompt_keys("claude-code");
+    };
+    let above = &lines[foot.saturating_sub(20)..foot];
+    if !above.iter().any(|l| l.trim() == "Accessing workspace:") {
+        return prompt_keys("claude-code");
+    }
+    let option = |l: &str| {
+        let t = l.trim_start();
+        match t.strip_prefix("❯ ") {
+            Some(rest) => (true, rest.trim().to_string()),
+            None => (false, t.trim().to_string()),
+        }
+    };
+    let [.., first, second] = above else { return None };
+    match (option(first), option(second)) {
+        ((true, no), (false, yes)) if no == "No, exit" && yes == "Yes, I trust this folder" => Some((&["down", "enter"], &["escape"])),
+        ((false, no), (true, yes)) if no == "No, exit" && yes == "Yes, I trust this folder" => Some((&["enter"], &["escape"])),
+        _ => None,
+    }
+}
+
 /// The keys for the Antigravity prompt at the bottom of `screen`, if it's
 /// one Wheelhouse knows. Esc denies either one, as in the pane.
 ///
@@ -325,6 +356,11 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
 
     // Keys that depend on the prompt come from the screen, read now too.
     let (yes, no) = match prompt_keys(&app) {
+        Some(_) if app == "claude-code" => {
+            let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
+            claude_keys(&screen)
+                .ok_or_else(|| anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}."))?
+        }
         Some(k) => k,
         None => {
             let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
@@ -500,6 +536,29 @@ mod tests {
         assert!(prompt_keys("codex").is_none());
         assert!(answers("claude-code") && answers("agy"));
         assert!(!answers("codex") && !answers("pi"));
+    }
+
+    fn claude(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/claude/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Claude Code's trust dialog (2.1.x, seen on the two-Mac session): no
+    /// numbers, the cursor on "No, exit". "1" does nothing there, so
+    /// approving moves to "Yes, I trust this folder" first.
+    #[test]
+    fn claude_trust_dialog_keys_come_from_its_screen() {
+        let trust = claude("trust");
+        assert_eq!(claude_keys(&trust), Some((&["down", "enter"][..], &["escape"][..])), "cursor on No, exit");
+        let on_yes = trust.replace(" ❯ No, exit", "   No, exit").replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+        assert_eq!(claude_keys(&on_yes), Some((&["enter"][..], &["escape"][..])), "cursor already on Yes");
+        // The dialog, but no cursor to read: no keys, not a guess.
+        assert_eq!(claude_keys(&trust.replace(" ❯ No, exit", "   No, exit")), None);
+        // Options this code doesn't know under the trust title: no keys.
+        assert_eq!(claude_keys(&trust.replace("Yes, I trust this folder", "Yes, and trust every folder")), None);
+        // Its permission prompts, and anything else: "1" and Esc, as before.
+        let ask = " Bash command\n\n   touch x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)\n";
+        assert_eq!(claude_keys(ask), Some((&["1"][..], &["escape"][..])));
+        assert_eq!(claude_keys(""), Some((&["1"][..], &["escape"][..])));
     }
 
     fn agy(name: &str) -> String {
