@@ -75,12 +75,15 @@ pub mod normalize;
 pub mod outbox;
 pub mod placement;
 pub mod pools;
+pub mod providers;
 pub mod publisher;
 pub mod record_outbox;
 pub mod results;
 pub mod role;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;
+#[cfg(any(test, feature = "faults"))]
+pub mod sim_provider;
 pub mod store;
 pub mod views;
 pub mod worker_api;

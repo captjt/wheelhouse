@@ -400,7 +400,19 @@ async fn r2_n1_n2_blind_reviewers_may_call_hook_and_share() {
     assert_eq!(st, StatusCode::OK, "blind reviewer share to owner must be allowed: {v}");
 
     // 2. Direct sandbox POST /agent/v1/hook matches worker hook admission (allowed).
-    shared.lock().store.conn().execute("UPDATE exec_workers SET kind = 'sandbox' WHERE worker_id = ?1", rusqlite::params![worker.hex()]).unwrap();
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let pid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let at = crate::time::now_ms();
+        c.execute(
+            "INSERT INTO exec_providers (provider_id, label, kind, key, enrollment, state, grant_json, revision, created_at, updated_at)
+             VALUES (?1, 'yard', 'yard', ?2, 1, 'active', '{}', 1, ?3, ?3)",
+            rusqlite::params![pid, key.keyid(), at],
+        )
+        .unwrap();
+        c.execute("UPDATE exec_workers SET kind = 'sandbox', provider_id = ?2, sandbox = 'sb-blind' WHERE worker_id = ?1", rusqlite::params![worker.hex(), pid]).unwrap();
+    }
     let hook_body = serde_json::to_vec(&json!({ "event": "Stop", "payload": { "session_id": "sess-1" } })).unwrap();
     let req = axum::http::Request::builder()
         .method("POST")

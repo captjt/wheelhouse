@@ -146,6 +146,8 @@ pub enum ReasonCode {
     Resolved,
     Finished,
     Retried,
+    // M5: provider sandboxes (§10.9, §18.8)
+    SandboxStartTimeout,
     #[serde(other)]
     Other,
 }

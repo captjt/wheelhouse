@@ -44,7 +44,7 @@ use super::store::{self as cs, BindingRow};
 use crate::execution::binding::BindingState;
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::DeliveryId;
-use crate::execution::ids::{BindingGen, BindingId, Digest, WorkerId};
+use crate::execution::ids::{BindingGen, BindingId, Digest, ProviderId, WorkerId};
 use crate::execution::input::{Answer, AnswerChoice, Delivery, DeliveryDisposition, DeliveryKind};
 use crate::execution::state::AttemptPhase;
 use crate::execution::transition::AttemptKind;
@@ -188,6 +188,9 @@ pub struct Target {
     pub alias: String,
     pub app: String,
     pub principal: String,
+    /// When the attempt is `Suspended` on a sandbox worker, the provider to
+    /// send `Wake {sandbox}` to before delivering (§10.9).
+    pub wake_provider: Option<ProviderId>,
 }
 
 /// Why input can't go to a binding now.
@@ -222,15 +225,30 @@ pub fn target(core: &Core, b: BindingId, generation: Option<BindingGen>) -> Resu
     if binding.state == BindingState::Released || run.current_n != Some(binding.n) || matches!(at.phase, AttemptPhase::Ended | AttemptPhase::Stopping) {
         return Ok(Err(NotLive::Gone(format!("{alias}'s agent isn't in that pane now."))));
     }
+    let app = run.spec().map(|s| cs::word(&s.agent.app)).unwrap_or_default();
+    if binding.state == BindingState::Live && at.phase == AttemptPhase::Suspended {
+        // §10.9 Wake step: a suspended sandbox wakes when a person or command
+        // needs it, as long as its provider is active and reachable.
+        if let Some((provider, _)) = cs::sandbox_worker_info(c, binding.worker_id)? {
+            let prov = cs::provider(c, provider)?;
+            let active = prov.as_ref().is_some_and(|p| p.state == "active");
+            let linked = core.workers.provider_registered(provider) && core.workers.provider_since(provider) < STALE_AFTER;
+            if active && linked {
+                let principal = cs::worker_principal(binding.worker_id);
+                return Ok(Ok(Target { binding, docket: run.docket, alias, app, principal, wake_provider: Some(provider) }));
+            }
+            let label = prov.map(|p| p.label).unwrap_or_else(|| provider.short());
+            return Ok(Err(NotLive::Away(format!("{label} can't wake {alias}'s sandbox right now, so nothing was sent."))));
+        }
+    }
     if binding.state != BindingState::Live || !matches!(at.phase, AttemptPhase::Running | AttemptPhase::Waiting) {
         return Ok(Err(NotLive::Away(format!("Wheelhouse can't see {alias}'s pane fully now, so nothing was sent."))));
     }
-    let app = run.spec().map(|s| cs::word(&s.agent.app)).unwrap_or_default();
     if let Some(why) = away(core, binding.worker_id)? {
         return Ok(Err(NotLive::Away(why)));
     }
     let principal = cs::worker_principal(binding.worker_id);
-    Ok(Ok(Target { binding, docket: run.docket, alias, app, principal }))
+    Ok(Ok(Target { binding, docket: run.docket, alias, app, principal, wake_provider: None }))
 }
 
 /// Why `w` can't take input now, if it can't: revoked or quarantined, or a
@@ -424,11 +442,17 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
     core.store
         .write(|tx| {
             insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "queued", None, stored_text)?;
+            if t.wake_provider.is_some() {
+                let _ = super::providers::wake_sandbox(tx.conn(), t.binding.worker_id, &at)?;
+            }
             cs::outbox_push(tx.conn(), &t.principal, Lane::Input, Some(t.binding.attempt_ref()), None, Command::Deliver(delivery), &at)?;
             Ok(())
         })
         .map_err(store_err)?;
     poke(core, &t.principal);
+    if let Some(p) = t.wake_provider {
+        poke(core, &cs::provider_principal(p));
+    }
     // An initial prompt with no wait waits for Ready as long as §10.8 gives it.
     let waits = if wait_ms == 0 && req.kind == DeliveryKind::InitialPrompt { crate::worker::deliver::INITIAL_WAIT } else { Duration::from_millis(wait_ms) };
     Ok(Queued { delivery: req.delivery_id, state: "queued".into(), disposition: None, replayed: false, expire_after: Some(waits + DELIVERY_GRACE) })
@@ -818,15 +842,19 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     ttl_ms: ANSWER_TTL_MS,
                 };
                 let at = crate::time::now_ms();
-                core.store
+                let wake_provider = core
+                    .store
                     .write(|tx| {
                         insert(tx.conn(), req.nonce, b, req.generation, answer_kind(req.choice), digest.as_str(), "queued", None, Some(req.prompt.as_str()))?;
                         cs::outbox_push(tx.conn(), &t.principal, Lane::Input, Some(t.binding.attempt_ref()), None, Command::Answer(a), &at)?;
-                        Ok(())
+                        if t.wake_provider.is_some() { super::providers::wake_sandbox(tx.conn(), t.binding.worker_id, &at) } else { Ok(None) }
                     })
                     .map_err(store_err)?;
                 shown_put(req.nonce, shown);
                 poke(&core, &t.principal);
+                if let Some(p) = wake_provider {
+                    poke(&core, &cs::provider_principal(p));
+                }
                 // Expired on time even when this caller goes away first (a
                 // phone's request timed out): never pressed late (M2-D r1).
                 let (sh, id, wait) = (shared.clone(), req.nonce, answer_wait());

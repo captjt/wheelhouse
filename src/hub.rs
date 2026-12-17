@@ -529,13 +529,33 @@ impl Core {
         let mut signer = Signer { keys, fleet, fleet_held, owner, team: team.as_ref(), link, refused: Vec::new(), prepared, staged: Vec::new() };
         let out = store.write(|tx| {
             let r = f(tx, &mut signer)?;
-            Ok((r, tx.take_staged()))
+            let staged_entries = tx.take_staged();
+            // P3 (§10.9): every staged `set` closing (`done`) or dropping (`dropped`)
+            // a docket — whether from `append_entry`, A19's `status_on_release`,
+            // `start.rs`, or anywhere else — releases idle sandboxes for that docket.
+            let mut release_providers = Vec::new();
+            for (st, e) in &staged_entries {
+                if e.kind == "set" && matches!(e.data.get("status").and_then(|v| v.as_str()), Some("done" | "dropped")) {
+                    for p in crate::control::providers::release_docket_sandboxes(tx.conn(), &st.docket, &crate::time::now_ms())? {
+                        if !release_providers.contains(&p) {
+                            release_providers.push(p);
+                        }
+                    }
+                }
+            }
+            Ok((r, staged_entries, release_providers))
         });
         let Signer { refused, staged, .. } = signer;
         for r in &refused {
             self.count_refused(r);
         }
-        let (r, stored) = out?;
+        let (r, stored, release_providers) = out?;
+        if !release_providers.is_empty() {
+            self.runs.outbox.notify_waiters();
+            for p in release_providers {
+                self.workers.poke(&crate::control::store::provider_principal(p));
+            }
+        }
         let mut staged = staged;
         for (st, e) in stored {
             if let Some(slot) = staged.iter_mut().find(|x| x.stored.is_none() && x.envelope == st.envelope) {

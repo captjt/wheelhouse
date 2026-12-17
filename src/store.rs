@@ -670,6 +670,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     crate::control::compact::migrate(conn)?;
     // M4's columns, tables, engine backfill and triggers (docs/fleet-v2.md §25.7, §26.10, §21.7).
     crate::control::store::migrate_m4(conn, &crate::time::now_ms())?;
+    // M5's provider columns and provider-pool feed triggers (docs/fleet-v2.md §10.9, §21.7).
+    crate::control::store::migrate_m5(conn, &crate::time::now_ms())?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;

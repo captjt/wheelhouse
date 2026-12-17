@@ -25,10 +25,11 @@ pub const PROTOCOL_MINOR: u16 = 1;
 /// Features added by protocol minor 1 (§28.1, M4).
 pub const MINOR_1_FEATURES: [&str; 7] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
 
-/// The protocol minor that introduces a feature (§28.1): minor 0's is
-/// `activation.exec_gate`; minor 1's are M4's seven features.
+/// The protocol minor that introduces a feature (§28.1, §8.3, §30.1): minor 0's
+/// are `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
+/// seven features.
 pub fn feature_minor(feature: &str) -> u16 {
-    if feature == "activation.exec_gate" { 0 } else { 1 }
+    if matches!(feature, "activation.exec_gate" | "activation.delivery_gate") { 0 } else { 1 }
 }
 
 /// Who sends a message to the control plane.
@@ -818,6 +819,10 @@ pub struct Wake {
 pub struct ReleaseSandbox {
     pub sandbox: String,
     pub keep_volume: bool,
+    /// Optional reason for releasing the sandbox (e.g. `"sandbox_refused"` when
+    /// A2 named a revoked or quarantined sandbox row, §10.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// B1: the control plane ended this attempt itself (the tracker's release of

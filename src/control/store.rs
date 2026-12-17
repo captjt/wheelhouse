@@ -874,6 +874,98 @@ pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
     Ok(())
 }
 
+/// The columns M5 adds to `exec_providers` and `exec_workers` (§10.2, §10.4, §23.2).
+pub const M5_COLUMNS: &[(&str, &str)] = &[
+    ("exec_providers", "last_seen_at TEXT"),
+    ("exec_providers", "obs_quality TEXT NOT NULL DEFAULT 'unknown'"),
+    ("exec_providers", "boot_id TEXT"),
+    ("exec_providers", "minor INTEGER NOT NULL DEFAULT 0"),
+    ("exec_providers", "features TEXT"),
+    ("exec_workers", "owner_revoked INTEGER NOT NULL DEFAULT 0"),
+    ("exec_workers", "volume_released_at TEXT"),
+];
+
+/// M5's indexes for the closed-docket sandbox sweep (R6-3, §10.9).
+pub const M5_INDEXES: &str = r"
+CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
+  ON exec_workers(worker_id)
+  WHERE kind = 'sandbox' AND state <> 'revoked' AND volume_released_at IS NULL;
+CREATE INDEX IF NOT EXISTS exec_attempts_worker_latest
+  ON exec_attempts(worker_id, created_at DESC);
+";
+
+/// M5's change-feed triggers: provider pool upserts and removals, plus
+/// provider observation quality transitions (§21.1, §21.7).
+pub const M5_TRIGGERS: &str = r"
+CREATE TRIGGER IF NOT EXISTS exec_changes_provider_pools_new AFTER INSERT ON exec_providers
+  WHEN NEW.state <> 'revoked' AND json_valid(NEW.pools) BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'pool:' || json_extract(value, '$.pool'), NEW.revision, 'upsert', NULL, NEW.updated_at
+  FROM json_each(NEW.pools) WHERE json_extract(value, '$.pool') IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_provider_pools AFTER UPDATE OF state, grant_json, label, enrollment, pools ON exec_providers
+  WHEN OLD.state IS NOT NEW.state OR OLD.grant_json IS NOT NEW.grant_json OR OLD.label IS NOT NEW.label OR OLD.enrollment IS NOT NEW.enrollment
+    OR OLD.pools IS NOT NEW.pools BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'pool:' || json_extract(value, '$.pool'), NEW.revision + 1, 'upsert', NULL, NEW.updated_at
+  FROM json_each(CASE WHEN NEW.state <> 'revoked' AND json_valid(NEW.pools) THEN NEW.pools ELSE '[]' END)
+  WHERE json_extract(value, '$.pool') IS NOT NULL;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  SELECT 'pool:' || json_extract(value, '$.pool'), NEW.revision + 1, 'remove', NULL, NEW.updated_at
+  FROM json_each(CASE WHEN json_valid(OLD.pools) THEN OLD.pools ELSE '[]' END)
+  WHERE json_extract(value, '$.pool') IS NOT NULL
+    AND (NEW.state = 'revoked'
+         OR json_extract(value, '$.pool') NOT IN (
+           SELECT json_extract(value, '$.pool') FROM json_each(CASE WHEN json_valid(NEW.pools) THEN NEW.pools ELSE '[]' END)
+           WHERE json_extract(value, '$.pool') IS NOT NULL
+         ));
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_provider_obs AFTER UPDATE OF obs_quality ON exec_providers
+  WHEN OLD.obs_quality IS NOT NEW.obs_quality
+   AND OLD.state IS NEW.state AND OLD.grant_json IS NEW.grant_json AND OLD.label IS NEW.label
+   AND OLD.enrollment IS NEW.enrollment AND OLD.pools IS NEW.pools BEGIN
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  VALUES ('provider:' || NEW.provider_id, NEW.revision, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+END;
+";
+
+/// `M5_TRIGGERS`, one `(name, statement)` each, in order.
+pub fn m5_triggers() -> Vec<(&'static str, &'static str)> {
+    const HEAD: &str = "CREATE TRIGGER IF NOT EXISTS ";
+    let mut out = Vec::new();
+    let mut rest = M5_TRIGGERS;
+    while let Some(at) = rest.find(HEAD) {
+        let from = &rest[at..];
+        let len = from.find("\nEND;").map_or(from.len(), |i| i + "\nEND".len());
+        let name = from[HEAD.len()..].split_whitespace().next().unwrap_or_default();
+        out.push((name, &from[..len]));
+        rest = &from[len..];
+    }
+    out
+}
+
+/// Meta key recorded the first time a store runs `migrate_m5`.
+pub const META_M5_AT: &str = "exec.m5_at";
+
+/// M5's storage: provider runtime columns and provider-pool feed triggers.
+pub fn migrate_m5(c: &Connection, now: &str) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    for (table, column) in M5_COLUMNS {
+        let name = column.split_whitespace().next().unwrap_or_default();
+        let has: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, name], |r| r.get(0))?;
+        if !has {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
+        }
+    }
+    tx.execute_batch(M5_INDEXES)?;
+    tx.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)", params![META_M5_AT, now])?;
+    for (name, statement) in m5_triggers() {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};\n{statement};"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// SQLite can't change a CHECK in place: `exec_attempts` is made again
 /// with §5.2's statement (the widened CHECK) and the columns migrations add
 /// to it (`M3_COLUMNS`), its rows copied across with their rowids, and
@@ -1094,6 +1186,69 @@ pub struct WorkerRow {
 pub fn worker(c: &Connection, w: WorkerId) -> Result<Option<WorkerRow>> {
     let row: Option<(String, String, String, Option<String>, u32, String)> = c
         .query_row("SELECT worker_id, kind, label, key, enrollment, state FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .optional()?;
+    row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+}
+
+/// A provider, as `exec_providers` keeps it: the columns the control plane reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderRow {
+    pub provider_id: crate::execution::ids::ProviderId,
+    pub kind: String,
+    pub label: String,
+    pub key: String,
+    pub enrollment: u32,
+    pub state: String,
+    pub revision: u64,
+    pub grant_json: String,
+    pub pools: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub obs_quality: String,
+}
+
+pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<Option<ProviderRow>> {
+    type Raw = (String, String, String, String, u32, String, i64, String, Option<String>, Option<String>, String);
+    let row: Option<Raw> = c
+        .query_row(
+            "SELECT provider_id, kind, label, key, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality FROM exec_providers WHERE provider_id = ?1",
+            [p.hex()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        )
+        .optional()?;
+    row.map(|(pid, kind, label, key, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality)| {
+        Ok(ProviderRow {
+            provider_id: id(&pid, crate::execution::ids::ProviderId)?,
+            kind,
+            label,
+            key,
+            enrollment,
+            state,
+            revision: revision.max(0) as u64,
+            grant_json,
+            pools,
+            last_seen_at,
+            obs_quality,
+        })
+    })
+    .transpose()
+}
+
+/// The `(provider_id, sandbox)` for a sandbox worker, or `None` for any other worker.
+pub fn sandbox_worker_info(c: &Connection, w: WorkerId) -> Result<Option<(crate::execution::ids::ProviderId, String)>> {
+    let row: Option<(Option<String>, Option<String>)> =
+        c.query_row("SELECT provider_id, sandbox FROM exec_workers WHERE worker_id = ?1 AND kind = 'sandbox'", [w.hex()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    match row {
+        Some((Some(p), Some(s))) => Ok(Some((id(&p, crate::execution::ids::ProviderId)?, s))),
+        _ => Ok(None),
+    }
+}
+
+/// The sandbox worker row for `(provider, sandbox)`, if one exists.
+pub fn sandbox_worker_by(c: &Connection, p: crate::execution::ids::ProviderId, sandbox: &str) -> Result<Option<WorkerRow>> {
+    let row: Option<(String, String, String, Option<String>, u32, String)> = c
+        .query_row("SELECT worker_id, kind, label, key, enrollment, state FROM exec_workers WHERE provider_id = ?1 AND sandbox = ?2", params![p.hex(), sandbox], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })
         .optional()?;
@@ -1556,6 +1711,7 @@ pub struct AttemptRow {
     pub run_id: RunId,
     pub n: u32,
     pub worker_id: Option<WorkerId>,
+    pub provider_id: Option<crate::execution::ids::ProviderId>,
     pub phase: AttemptPhase,
     pub prior_phase: Option<AttemptPhase>,
     pub reason: Option<ReasonCode>,
@@ -1606,7 +1762,7 @@ impl AttemptRow {
     }
 }
 
-const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment, lineage_seq";
+const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment, lineage_seq, provider_id";
 
 #[allow(clippy::type_complexity)]
 fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
@@ -1633,6 +1789,7 @@ fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
         enrollment: r.get(19)?,
         first_enrollment: r.get(20)?,
         lineage_seq: r.get(21)?,
+        provider_id: r.get(22)?,
     })
 }
 
@@ -1640,6 +1797,7 @@ struct RawAttempt {
     run_id: String,
     n: u32,
     worker_id: Option<String>,
+    provider_id: Option<String>,
     phase: String,
     prior_phase: Option<String>,
     reason: Option<String>,
@@ -1667,6 +1825,7 @@ impl RawAttempt {
             run_id: id(&self.run_id, RunId)?,
             n: self.n,
             worker_id: self.worker_id.map(|w| id(&w, WorkerId)).transpose()?,
+            provider_id: self.provider_id.map(|p| id(&p, crate::execution::ids::ProviderId)).transpose()?,
             phase: parse(&self.phase)?,
             prior_phase: parse_opt(self.prior_phase)?,
             reason: parse_opt(self.reason)?,
@@ -1692,6 +1851,12 @@ impl RawAttempt {
 
 pub fn attempt(c: &Connection, a: AttemptRef) -> Result<Option<AttemptRow>> {
     let raw = c.query_row(&format!("SELECT {ATTEMPT_COLS} FROM exec_attempts WHERE run_id = ?1 AND n = ?2"), params![a.run.hex(), a.n], attempt_row).optional()?;
+    raw.map(RawAttempt::read).transpose()
+}
+
+/// Find an attempt by its offer ID (`ReserveCapacity` / `Offer`).
+pub fn attempt_by_offer(c: &Connection, offer: OfferId) -> Result<Option<AttemptRow>> {
+    let raw = c.query_row(&format!("SELECT {ATTEMPT_COLS} FROM exec_attempts WHERE offer_id = ?1"), [offer.hex()], attempt_row).optional()?;
     raw.map(RawAttempt::read).transpose()
 }
 
@@ -2078,9 +2243,36 @@ pub fn held_on_worker(c: &Connection, w: WorkerId) -> Result<Vec<AttemptRef>> {
 
 // ---- the outbox ---------------------------------------------------------------------------
 
+/// A new attempt offered to a provider pool (`begin`: A1 with `ReserveCapacity`).
+pub struct NewProviderAttempt<'a> {
+    pub run_id: RunId,
+    pub n: u32,
+    pub provider_id: crate::execution::ids::ProviderId,
+    pub offer_id: OfferId,
+    pub workspace_key: &'a str,
+    pub placement: Option<&'a str>,
+    pub at: &'a str,
+}
+
+/// Insert an Offered attempt held by a provider (`worker_id = NULL`).
+pub fn insert_provider_attempt(c: &Connection, a: &NewProviderAttempt<'_>) -> Result<()> {
+    c.execute(
+        "INSERT INTO exec_attempts (run_id, n, worker_id, provider_id, enrollment, first_enrollment, phase, revision, activation, kind, offer_id, workspace_key, placement, created_at, updated_at)
+         VALUES (?1, ?2, NULL, ?3, COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1), COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1),
+           'offered', 1, 'required', 'remote', ?4, ?5, ?6, ?7, ?7)",
+        params![a.run_id.hex(), a.n, a.provider_id.hex(), a.offer_id.hex(), a.workspace_key, a.placement, a.at],
+    )?;
+    Ok(())
+}
+
 /// `worker:<id>`: the principal a worker's commands go to.
 pub fn worker_principal(w: WorkerId) -> String {
     format!("worker:{w}")
+}
+
+/// `provider:<id>`: the principal a provider's commands go to.
+pub fn provider_principal(p: crate::execution::ids::ProviderId) -> String {
+    format!("provider:{p}")
 }
 
 /// Reason written into `exec_outbox.superseded` when Register rewrites a pending
@@ -2355,9 +2547,10 @@ fn on_docket(c: &Connection, docket: &str, keep: impl Fn(&AttemptRow) -> bool) -
 
 /// An attempt as the API shows it (§3.4).
 pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<AttemptState> {
-    let label = match a.worker_id {
-        Some(w) => worker(c, w)?.map(|x| x.label).unwrap_or_default(),
-        None => String::new(),
+    let label = match (a.worker_id, a.provider_id) {
+        (Some(w), _) => worker(c, w)?.map(|x| x.label).unwrap_or_default(),
+        (None, Some(p)) => provider(c, p)?.map(|x| x.label).unwrap_or_default(),
+        (None, None) => String::new(),
     };
     let obs: (String, Option<String>, Option<String>) =
         c.query_row("SELECT obs_quality, obs_reason, obs_at FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run_id.hex(), a.n], |r| {
@@ -2368,6 +2561,12 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     let age = obs.2.as_deref().and_then(crate::time::parse).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64);
     let stale = u64::from(crate::execution::wire::Tuning::default().stale_after_ms);
     let observation = match (obs.0.as_str(), age) {
+        ("suspended", _) => {
+            crate::execution::state::Observation::Suspended { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()), wake: crate::execution::state::WakePolicy::OnDemand }
+        }
+        _ if a.phase == AttemptPhase::Suspended => {
+            crate::execution::state::Observation::Suspended { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()), wake: crate::execution::state::WakePolicy::OnDemand }
+        }
         ("current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
         ("current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
         // Its remote worker missed `stale_after` (§10.8, M2-A).
@@ -2382,7 +2581,7 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
         attempt: a.attempt_ref(),
         alias: format!("{}.{}", run.alias(), a.n),
         worker: a.worker_id,
-        provider: None,
+        provider: a.provider_id,
         worker_label: label,
         activation: a.activation,
         phase: a.phase,

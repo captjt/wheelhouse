@@ -471,7 +471,7 @@ fn rotate_and_register(shared: &Shared) -> (Authed, Welcome) {
     };
     let e = enroll::enroll(shared, &req).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(e.enrollment, 2);
-    let who = Authed { worker, enrollment: 2, key: new_key().keyid(), control, authority: 1, label: "mbp".into() };
+    let who = Authed { kind: AuthedKind::Host, worker, enrollment: 2, key: new_key().keyid(), control, authority: 1, label: "mbp".into() };
     let reg = Register {
         v: 1,
         minor_min: 0,
@@ -616,4 +616,12 @@ async fn the_stopped_streams_are_read_at_most_every_ten_seconds() {
     clock.advance(STOPPED_EVERY.as_millis() as u64);
     exchange_now().await;
     assert_eq!(links.link(c.worker).unwrap().streams_stopped, 1, "read again after ten seconds");
+}
+
+/// §8.3 / §30.1: `activation.delivery_gate` is a minor-0 feature advertised by
+/// the control plane so minor-0 sandbox workers can negotiate it.
+#[test]
+fn delivery_gate_is_minor_0_and_advertised() {
+    assert!(FEATURES.contains(&"activation.delivery_gate"), "worker_api::FEATURES must include activation.delivery_gate");
+    assert_eq!(wire::feature_minor("activation.delivery_gate"), 0, "activation.delivery_gate is minor 0");
 }

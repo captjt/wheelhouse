@@ -88,12 +88,21 @@ pub(super) fn studio() -> Shared {
     }
     // Its session, registered with this boot of the control plane.
     let links = shared.lock().workers.clone();
-    links.new_session(WorkerId::parse(WORKER).unwrap(), SessionId(id(SESSION)));
+    let w = WorkerId::parse(WORKER).unwrap();
+    links.new_session_peer(PeerKey::Worker(w), &cs::worker_principal(w), SessionId(id(SESSION)));
     shared
 }
 
 pub(super) fn who() -> Authed {
-    Authed { worker: WorkerId::parse(WORKER).unwrap(), enrollment: 1, key: laptop_key().keyid(), control: ControlId::parse(CONTROL).unwrap(), authority: 1, label: "mbp".into() }
+    Authed {
+        kind: AuthedKind::Host,
+        worker: WorkerId::parse(WORKER).unwrap(),
+        enrollment: 1,
+        key: laptop_key().keyid(),
+        control: ControlId::parse(CONTROL).unwrap(),
+        authority: 1,
+        label: "mbp".into(),
+    }
 }
 
 /// S-61/r1, as exchange.json's run: vector A pinned to mbp, its Launch the

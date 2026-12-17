@@ -949,6 +949,7 @@ fn placement_json_facts_derive_its_snapshot() {
         now: gf["now"].as_str().unwrap().into(),
         embedded_linked: gf["embedded_linked"].as_bool().unwrap(),
         links,
+        provider_links: BTreeMap::new(),
         held: held_map,
         fair: Default::default(),
         pass: 0,

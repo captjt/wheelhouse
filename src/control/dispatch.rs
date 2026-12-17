@@ -29,7 +29,7 @@ use super::store::{self as cs, Queue, RunRow};
 use crate::clock::Clock;
 use crate::execution::binding::Binding;
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
-use crate::execution::ids::{AttemptRef, OfferId, RequestId, Revision, RunId, WorkerId};
+use crate::execution::ids::{AttemptRef, OfferId, ProviderId, RequestId, Revision, RunId, WorkerId};
 use crate::execution::spec::{IsolationMode, Placement, RunRequest, RunSpec, Target, WorkspaceSpec};
 use crate::execution::state::{AttemptEnd, AttemptPhase, Desired, QueueReason, RunState, RunStatus};
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
@@ -202,6 +202,9 @@ pub struct Runs {
     /// at withdrawal: treated as unreachable by the scheduler until they exchange
     /// again so withdrawn offers never bounce to another silent worker (V18).
     silent_until_exchange: HashMap<WorkerId, u64>,
+    /// Providers that lost an unacked ReserveCapacity to V18, keyed by their
+    /// `provider_exchange_seq` at withdrawal.
+    provider_silent_until_exchange: HashMap<ProviderId, u64>,
     /// For a test: how long since each worker's last exchange, in place of
     /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
     #[cfg(test)]
@@ -261,8 +264,17 @@ impl Runs {
         }
     }
 
-    fn watch(&mut self, run: RunId) -> watch::Receiver<u64> {
+    pub(crate) fn watch(&mut self, run: RunId) -> watch::Receiver<u64> {
         self.watches.entry(run).or_insert_with(|| watch::Sender::new(0)).subscribe()
+    }
+
+    pub(crate) fn clear_offer_queued(&mut self, me: AttemptRef) {
+        self.offer_queued.remove(&me);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_offer_queued(&self, me: AttemptRef) -> bool {
+        self.offer_queued.contains_key(&me)
     }
 
     /// Wake the loop: something may be placed, or driven.
@@ -576,6 +588,8 @@ pub struct Facts {
     /// Per worker, from `worker_api::Links` through `LinkSource` (the
     /// embedded worker's for its report only).
     pub links: BTreeMap<WorkerId, LinkFacts>,
+    /// Per provider, from `worker_api::Links` through `LinkSource`.
+    pub provider_links: BTreeMap<ProviderId, LinkFacts>,
     /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held` (M3r1-B3).
     pub held: BTreeMap<String, ReasonCode>,
     pub fair: scheduler::Fair, // Runs::fair
@@ -609,15 +623,40 @@ pub fn facts(core: &Core) -> Facts {
         Vec::new()
     });
     let links = hosts.into_iter().map(|w| (w, link_facts(core, w))).collect();
+    let providers = linked_providers(core.store.conn()).unwrap_or_else(|e| {
+        say!("runs: reading the providers: {e:#}");
+        Vec::new()
+    });
+    let provider_links = providers.into_iter().map(|p| (p, provider_link_facts(core, p))).collect();
     Facts {
         now_mono_ms: clock.mono_ms(),
         now: clock.wall(),
         clock,
         embedded_linked: core.runs.linked,
         links,
+        provider_links,
         held: core.runs.held(),
         fair: core.runs.fair.clone(),
         pass: core.runs.pass,
+    }
+}
+
+fn linked_providers(c: &rusqlite::Connection) -> Result<Vec<ProviderId>> {
+    let mut st = c.prepare("SELECT provider_id FROM exec_providers WHERE state <> 'revoked'")?;
+    let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids.iter().filter_map(|p| ProviderId::parse(p).ok()).collect())
+}
+
+fn provider_link_facts(core: &Core, p: ProviderId) -> LinkFacts {
+    use crate::control::views::LinkSource;
+    let link = LinkSource::provider_link(&core.workers, p);
+    let offer_silent = core.runs.provider_silent_until_exchange.get(&p).is_some_and(|&seq| seq == core.workers.provider_exchange_seq(p));
+    LinkFacts {
+        since_last_exchange_ms: u64::try_from(core.workers.provider_since(p).as_millis()).unwrap_or(u64::MAX),
+        minor: link.as_ref().map_or(0, |l| l.minor),
+        features: link.map(|l| l.features).unwrap_or_default(),
+        capacity: None,
+        offer_silent,
     }
 }
 
@@ -735,6 +774,7 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
         now: crate::time::now_ms(),
         embedded_linked: true,
         links: BTreeMap::new(),
+        provider_links: BTreeMap::new(),
         held: BTreeMap::new(),
         fair: Default::default(),
         pass: 0,
@@ -756,6 +796,7 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
     let charges = cs::charges(c)?;
     let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
     let workers = workers_of(c, f, s.stale_after_ms, &charges)?;
+    let pools = pools_of(c, f, s.stale_after_ms, &charges)?;
     let host_pools = host_pools_of(c)?;
     let accounts = s
         .exec
@@ -797,7 +838,7 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
         min_disk_mb: e.min_disk_mb,
         declined_for_ms: e.declined_for_ms,
     };
-    Ok(Snapshot { embedded, workers, pools: Vec::new(), host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, tuning })
+    Ok(Snapshot { embedded, workers, pools, host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, tuning })
 }
 
 /// Every worker not revoked, as a candidate: its grant, capabilities and
@@ -811,7 +852,7 @@ fn workers_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges:
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut st = c.prepare(
-        "SELECT worker_id, kind, label, state, enrollment, revision, grant_json, capabilities, minor FROM exec_workers WHERE state <> 'revoked' ORDER BY created_at, worker_id",
+        "SELECT worker_id, kind, label, state, enrollment, revision, grant_json, capabilities, minor FROM exec_workers WHERE state <> 'revoked' AND kind <> 'sandbox' ORDER BY created_at, worker_id",
     )?;
     type Row = (String, String, String, String, u32, i64, String, Option<String>, i64);
     let rows: Vec<Row> =
@@ -899,6 +940,55 @@ fn nothing_capable() -> crate::execution::worker::Capabilities {
     }
 }
 
+/// Every provider pool from non-revoked providers, as scheduler `PoolCandidate`s (§10.9, §18.3).
+fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &BTreeMap<String, u64>) -> Result<Vec<scheduler::PoolCandidate>> {
+    use crate::execution::worker::{Grant, TrustClass};
+    let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
+    // Count offered/reserved/preparing attempts per provider pool (via run spec placement).
+    let mut preparing: BTreeMap<(String, String), u32> = BTreeMap::new();
+    {
+        let mut st = c.prepare(
+            "SELECT a.provider_id, r.spec FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+             WHERE a.provider_id IS NOT NULL AND a.phase IN ('offered', 'reserved', 'preparing')",
+        )?;
+        let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (pid, spec_str) in rows {
+            if let Ok(spec) = serde_json::from_str::<RunSpec>(&spec_str)
+                && let Placement::Pool { pool, .. } = spec.placement
+            {
+                *preparing.entry((pid, pool)).or_default() += 1;
+            }
+        }
+    }
+    let mut st = c.prepare("SELECT provider_id, label, state, grant_json, pools FROM exec_providers WHERE state <> 'revoked' ORDER BY created_at, provider_id")?;
+    let rows: Vec<(String, String, String, String, Option<String>)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (id, label, state, grant_str, pools_str) in rows {
+        let provider = ProviderId::parse(&id).map_err(|e| anyhow!("{id}: {e}"))?;
+        let state: WorkerState = cs::parse(&state).unwrap_or(WorkerState::Quarantined);
+        let grant: Grant = serde_json::from_str(&grant_str).unwrap_or(Grant {
+            revision: 0,
+            projects: Default::default(),
+            roles: Default::default(),
+            pools: Default::default(),
+            max_slots: 0,
+            trust: TrustClass::Sandbox,
+            labels: Default::default(),
+        });
+        let offers: Vec<wire::PoolOffer> = pools_str.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let link = f.provider_links.get(&provider);
+        let reachable = link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms && !l.offer_silent);
+        for offer in offers {
+            let pool = offer.pool.clone();
+            let charged = charge(&cs::pool_class(provider, &pool));
+            let prep = preparing.get(&(id.clone(), pool.clone())).copied().unwrap_or(0);
+            out.push(scheduler::PoolCandidate { provider, label: label.clone(), pool, state, reachable, grant: grant.clone(), offer, charged, preparing: prep });
+        }
+    }
+    Ok(out)
+}
+
 /// The host pools (§19.1), by name.
 fn host_pools_of(c: &rusqlite::Connection) -> Result<BTreeMap<String, scheduler::HostPool>> {
     let mut st = c.prepare("SELECT name, generation, revision, projects, roles FROM exec_pools ORDER BY name")?;
@@ -930,6 +1020,7 @@ pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<
         now: String::new(),
         embedded_linked: true,
         links: BTreeMap::new(),
+        provider_links: BTreeMap::new(),
         held: BTreeMap::new(),
         fair: Default::default(),
         pass: 0,
@@ -1048,29 +1139,75 @@ pub fn withdraw(core: &mut Core, clock: &dyn Clock) -> Result<Vec<RunId>> {
 pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) -> Result<Vec<RunId>> {
     let limit = settings.stale_after_ms.saturating_add(settings.exec.withdraw_after_ms);
     let unacked_limit = settings.exec.offer_unacked_after_ms;
+    let start_allowance = settings.exec.sandbox_start_after_ms;
     let now_mono = clock.mono_ms();
     let boot_mono = core.workers.boot_ms();
-    let rows: Vec<(String, u32, String, String, String, String, String)> = core
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, u32, String, String, String, String, String, Option<String>)> = core
         .store
         .conn()
         .prepare(
-            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label, a.phase FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
+            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label, a.phase, a.provider_id FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
              WHERE a.phase IN ('offered', 'reserved', 'preparing', 'stopping') AND a.kind IN ('remote', 'embedded')
                AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n)",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut due = Vec::new();
     let mut v18_workers = Vec::new();
-    for (run, n, worker, kind, state, label, phase) in rows {
+    for (run, n, worker, kind, state, label, phase, provider_id) in rows {
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if kind == "sandbox" {
+            // P1 + S2: a revoked or quarantined sandbox row is gone at once.
+            // Otherwise, until the sandbox registers or exchanges after A2 —
+            // capped at `execution.sandbox_start_after` (default 600 s) — judge
+            // by the provider's link. Once it checks in or the allowance elapses,
+            // judge by the sandbox's own link with quiet time counted from the
+            // later of its last exchange and the A2 time.
+            let sgone = matches!(state.as_str(), "quarantined" | "revoked");
+            let reserved_at = core.workers.sandbox_reserved_at(me).unwrap_or(boot_mono);
+            let registered = core.workers.sandbox_registered_since(w, reserved_at);
+            let in_grace = !registered && now_mono.saturating_sub(reserved_at) < start_allowance;
+            let (gone, quiet, gone_state, counted) = if sgone {
+                (true, false, state.clone(), false)
+            } else if in_grace {
+                let p = provider_id.as_deref().and_then(|s| ProviderId::parse(s).ok());
+                match p {
+                    Some(pid) => {
+                        let pstate = cs::provider(core.store.conn(), pid)?.map(|r| r.state).unwrap_or_else(|| "revoked".into());
+                        let pgone = matches!(pstate.as_str(), "quarantined" | "revoked");
+                        let plf = provider_link_facts(core, pid);
+                        (pgone, plf.since_last_exchange_ms >= limit, pstate, false)
+                    }
+                    None => (false, false, state.clone(), false),
+                }
+            } else {
+                // R4-3: when the start allowance ran out without the sandbox ever
+                // registering/exchanging after A2, count the requeue against
+                // `MAX_REQUEUES` so a pool whose pods never start ends the run.
+                let squiet = core.workers.sandbox_quiet_ms(w, reserved_at) >= limit;
+                let allowance_expired = !registered && squiet;
+                (false, squiet, state.clone(), allowance_expired)
+            };
+            if gone || quiet {
+                let (why, reason) = if gone {
+                    (format!("which is {gone_state}"), ReasonCode::Withdrawn)
+                } else if counted {
+                    ("whose sandbox never started".to_string(), ReasonCode::SandboxStartTimeout)
+                } else {
+                    ("which stopped reporting".to_string(), ReasonCode::Withdrawn)
+                };
+                due.push((me, w, label, why, counted, reason));
+            }
+            continue;
+        }
         let gone = matches!(state.as_str(), "draining" | "quarantined" | "revoked");
         let lf = link_facts(core, w);
         let quiet = kind != "embedded" && lf.since_last_exchange_ms >= limit;
         if gone || quiet {
             let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
-            due.push((me, w, label, why));
+            due.push((me, w, label, why, false, ReasonCode::Withdrawn));
             continue;
         }
         // V18: an attempt still Offered whose Offer row in exec_outbox is still
@@ -1087,43 +1224,127 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 let age_ms = now_mono.saturating_sub(queued_mono);
                 let exchanged_since = core.workers.exchange_seq(w) > queued_seq;
                 if !exchanged_since && age_ms >= unacked_limit {
-                    due.push((me, w, label, "which didn't answer the offer".to_string()));
+                    due.push((me, w, label, "which didn't answer the offer".to_string(), false, ReasonCode::Withdrawn));
                     v18_workers.push((me, w, queued_seq));
                 }
             }
         }
     }
-    if due.is_empty() {
+    // Also inspect unbound provider-held offers (`worker_id IS NULL, phase = 'offered'`).
+    let prov_rows: Vec<(String, u32, String, String, String)> = core
+        .store
+        .conn()
+        .prepare(
+            "SELECT a.run_id, a.n, a.provider_id, p.state, p.label FROM exec_attempts a JOIN exec_providers p ON p.provider_id = a.provider_id
+             WHERE a.worker_id IS NULL AND a.phase = 'offered' AND a.provider_id IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut prov_due: Vec<(AttemptRef, ProviderId, String, String, ReasonCode)> = Vec::new();
+    let mut v18_providers = Vec::new();
+    let default_ttl = u64::from(wire::Tuning::default().offer_ttl_ms);
+    for (run, n, provider, state, label) in prov_rows {
+        let p = ProviderId::parse(&provider).map_err(|e| anyhow!("{e}"))?;
+        let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        let gone = matches!(state.as_str(), "draining" | "quarantined" | "revoked");
+        let lf = provider_link_facts(core, p);
+        let quiet = lf.since_last_exchange_ms >= limit;
+        if gone || quiet {
+            let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
+            prov_due.push((me, p, label, why, ReasonCode::Withdrawn));
+            continue;
+        }
+        // V18 for providers: an unacked ReserveCapacity row on a provider that has not exchanged since.
+        let pending_rc: bool = core.store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending' AND body LIKE '%\"type\":\"reserve_capacity\"%')",
+            params![run, n],
+            |r| r.get(0),
+        )?;
+        if pending_rc {
+            let (queued_mono, queued_seq) = core.runs.offer_queued.get(&me).copied().unwrap_or((boot_mono, 0));
+            let age_ms = now_mono.saturating_sub(queued_mono);
+            let exchanged_since = core.workers.provider_exchange_seq(p) > queued_seq;
+            if !exchanged_since && age_ms >= unacked_limit {
+                prov_due.push((me, p, label, "which didn't answer the offer".to_string(), ReasonCode::Withdrawn));
+                v18_providers.push((me, p, queued_seq));
+                continue;
+            }
+        }
+        // P2: per-offer TTL deadline (A1 time + ttl_ms, renewed on each CapacityQueued; boot as floor).
+        let deadline = core.workers.offer_deadline(me).unwrap_or_else(|| boot_mono.saturating_add(default_ttl));
+        if now_mono >= deadline {
+            prov_due.push((me, p, label, "whose offer expired".to_string(), ReasonCode::OfferExpired));
+        }
+    }
+    let sweep_closed = super::providers::has_closed_docket_sandboxes(core.store.conn())?;
+    if due.is_empty() && prov_due.is_empty() && !sweep_closed {
         return Ok(Vec::new());
     }
     let at = clock.wall();
-    let (moved, _) = core.commit(&[Who::Hub], |tx, s| {
+    let ((moved, release_providers), _) = core.commit(&[Who::Hub], |tx, s| {
         let mut moved = Vec::new();
-        for (me, w, label, why) in &due {
-            if withdraw_one(tx, s, *me, *w, label, why, &at)? {
+        for (me, w, label, why, counted, reason) in &due {
+            if withdraw_one(tx, s, *me, *w, label, why, *counted, *reason, &at)? {
                 moved.push(*me);
             }
         }
-        Ok(moved)
+        for (me, p, label, why, reason) in &prov_due {
+            if withdraw_provider_one(tx, s, *me, *p, label, why, *reason, &at)? {
+                moved.push(*me);
+            }
+        }
+        let release_providers = if sweep_closed { super::providers::sweep_closed_docket_sandboxes(tx.conn(), &at)? } else { Vec::new() };
+        Ok((moved, release_providers))
     })?;
     for me in &moved {
         core.runs.offer_queued.remove(me);
+        core.workers.clear_offer_tracking(*me);
         core.runs.changed(me.run);
         for &(vme, w, seq) in &v18_workers {
             if vme == *me {
                 core.runs.silent_until_exchange.insert(w, seq);
             }
         }
+        for &(vme, p, seq) in &v18_providers {
+            if vme == *me {
+                core.runs.provider_silent_until_exchange.insert(p, seq);
+            }
+        }
     }
-    if !moved.is_empty() {
+    if !moved.is_empty() || !release_providers.is_empty() {
         core.runs.outbox.notify_waiters();
+        for p in &release_providers {
+            core.workers.poke(&cs::provider_principal(*p));
+        }
     }
     Ok(moved.into_iter().map(|me| me.run).collect())
 }
 
+/// A3w for one provider-held unbound attempt (`worker_id IS NULL, phase = 'offered'`).
+#[allow(clippy::too_many_arguments)]
+fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, p: ProviderId, label: &str, why: &str, reason: ReasonCode, at: &str) -> Result<bool> {
+    let c = tx.conn();
+    let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
+    if a.worker_id.is_some() || a.provider_id != Some(p) || a.phase != AttemptPhase::Offered {
+        return Ok(false);
+    }
+    let Ok(step) = tr::step(&a.attempt(), &Event::Withdraw, Actor::Scheduler) else { return Ok(false) };
+    if let Some(offer) = a.offer_id {
+        let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
+        if rewrite_pending(c, me, &release)? == 0 {
+            cs::outbox_push(c, &cs::provider_principal(p), Lane::Run, Some(me), None, release, at)?;
+        }
+    }
+    let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, reason) };
+    let fx = Effects { end: Some(end), queue: Some((reason, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() };
+    admit::apply(tx, s, &r, &a, step, fx)?;
+    say!("runs: {}.{} was taken back from provider {label}, {why}", r.alias(), a.n);
+    Ok(true)
+}
+
 /// A3w for one attempt, its guards checked again in the transaction.
 #[allow(clippy::too_many_arguments)]
-fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, at: &str) -> Result<bool> {
+fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, counted: bool, reason: ReasonCode, at: &str) -> Result<bool> {
     let c = tx.conn();
     let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
     if a.worker_id != Some(w) || cs::binding_of(c, me)?.is_some() || !cs::binds_of(c, me)?.is_empty() {
@@ -1143,7 +1364,11 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
     // none pending (the Offer was acked), one ReleaseOffer is queued.
     if let Some(offer) = a.offer_id {
         let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
-        if rewrite_pending(c, me, &release)? == 0 {
+        let rewritten = rewrite_pending(c, me, &release)?;
+        if let Some(p) = a.provider_id {
+            // P1 (§18.8): a provider-held sandbox attempt sends its ReleaseOffer to `provider:<id>`.
+            cs::outbox_push(c, &cs::provider_principal(p), Lane::Run, Some(me), None, release, at)?;
+        } else if rewritten == 0 {
             cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, release, at)?;
         }
     }
@@ -1151,10 +1376,14 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
         Effects { end: Some(admit::End::new(Outcome::Canceled, why)), at: Some(at.to_string()), ..Default::default() }
     } else {
-        let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
-        Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
+        let end = admit::End { retryable: true, counted, ..admit::End::new(Outcome::NotStarted, reason) };
+        Effects { end: Some(end), queue: Some((reason, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
     };
     admit::apply(tx, s, &r, &a, step, fx)?;
+    if a.provider_id.is_some() {
+        let keep_volume = tx.state(&r.docket)?.is_some_and(|st| st.is_open());
+        let _ = super::providers::release_sandbox_if_idle(tx.conn(), w, keep_volume, at)?;
+    }
     say!("runs: {}.{} was taken back from {label}, {why}{}", r.alias(), a.n, if stopping { ", and ended canceled" } else { "" });
     Ok(true)
 }
@@ -1169,7 +1398,7 @@ fn rewrite_pending(c: &rusqlite::Connection, me: AttemptRef, cmd: &Command) -> R
     let rows: Vec<(String, i64, String)> = c
         .prepare(
             "SELECT principal, cmd_seq, body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending'
-               AND (body LIKE '%\"type\":\"offer\"%' OR body LIKE '%\"type\":\"prepare\"%') ORDER BY cmd_seq",
+               AND (body LIKE '%\"type\":\"offer\"%' OR body LIKE '%\"type\":\"prepare\"%' OR body LIKE '%\"type\":\"reserve_capacity\"%') ORDER BY cmd_seq",
         )?
         .query_map(params![me.run.hex(), me.n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -1212,6 +1441,8 @@ pub struct Committed {
     served: Vec<(scheduler::FlowKey, u64)>,
     /// Offered attempts and their target worker, for V18 monotonic tracking.
     offered_workers: Vec<(AttemptRef, WorkerId)>,
+    /// Offered attempts and their target provider, for V18 monotonic tracking.
+    offered_providers: Vec<(AttemptRef, ProviderId)>,
 }
 
 /// Why a planned offer isn't committed.
@@ -1266,8 +1497,10 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
                     if !matches!(p, Placed::Nothing) {
                         out.served.push((o.flow.clone(), base + j as u64 + 1));
                     }
-                    if let (Placed::Offered(me), Destination::Worker { worker, .. }) = (&p, &o.to) {
-                        out.offered_workers.push((*me, *worker));
+                    match (&p, &o.to) {
+                        (Placed::Offered(me), Destination::Worker { worker, .. }) => out.offered_workers.push((*me, *worker)),
+                        (Placed::Offered(me), Destination::Pool { provider, .. }) => out.offered_providers.push((*me, *provider)),
+                        _ => {}
                     }
                     out.placed.push((o.run, p));
                 }
@@ -1303,6 +1536,11 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
     for &(me, w) in &done.offered_workers {
         let seq = core.workers.exchange_seq(w);
         core.runs.offer_queued.insert(me, (offer_now, seq));
+    }
+    for &(me, p) in &done.offered_providers {
+        let seq = core.workers.provider_exchange_seq(p);
+        core.runs.offer_queued.insert(me, (offer_now, seq));
+        core.workers.set_offer_deadline(me, wire::Tuning::default().offer_ttl_ms);
     }
     if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
         crate::fault::point("dispatch.commit");
@@ -1472,8 +1710,59 @@ fn offer_in(
             )?;
             (Placed::Basic(me), begin.to)
         }
-        // A provider's pool is placed from M5 (M3r1-S19).
-        Destination::Pool { .. } => return Err(skip("provider pools come with M5")),
+        Destination::Pool { provider, pool } => {
+            let Some(prov) = cs::provider(c, *provider)? else { return Err(skip("the provider is gone")) };
+            if prov.state != "active" {
+                return Err(skip("the provider is no longer active"));
+            }
+            let grant: crate::execution::worker::Grant = serde_json::from_str(&prov.grant_json).map_err(|_| skip("the provider's grant doesn't read"))?;
+            if !grant.pools.contains(pool) {
+                return Err(skip("the provider's grant dropped this pool"));
+            }
+            let offers: Vec<wire::PoolOffer> = prov.pools.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let Some(po) = offers.iter().find(|x| x.pool == *pool) else { return Err(skip("the provider no longer offers this pool")) };
+            let pclass = cs::pool_class(*provider, pool);
+            if let Some(max) = po.max {
+                let charged = u32::try_from(cs::charged(c, &pclass)?).unwrap_or(u32::MAX);
+                if charged.saturating_add(o.slots) > max {
+                    return Err(skip("the pool reached its limit"));
+                }
+            }
+            let applying: Vec<&crate::settings::registry::AccountSetting> =
+                accounts.iter().filter(|a| a.apps.contains(&spec.agent.app) && (a.workers.contains("*") || a.workers.contains(&prov.label))).collect();
+            for a in &applying {
+                if cs::charged(c, &cs::permit_class(&a.name))? >= u64::from(a.max) {
+                    return Err(skip("an account is at its limit"));
+                }
+            }
+            let wkey = writer_key(&spec.workspace, o.run);
+            if let Some(k) = &wkey
+                && key_held(c, k)?
+            {
+                return Err(skip("its workspace is held by an earlier attempt"));
+            }
+            let offer = OfferId(cs::new_id());
+            let key = workspace_key(&spec.workspace, WorkerId(provider.0), me);
+            let begin = tr::begin(AttemptKind::Remote);
+            cs::insert_provider_attempt(
+                c,
+                &cs::NewProviderAttempt { run_id: o.run, n, provider_id: *provider, offer_id: offer, workspace_key: &key, placement: Some(&placement), at },
+            )?;
+            cs::allocate(c, me, &pclass, spec.resources.slots, "provisional", at)?;
+            for a in &applying {
+                cs::allocate(c, me, &cs::permit_class(&a.name), 1, "provisional", at)?;
+            }
+            let body = Command::ReserveCapacity(wire::ReserveCapacity {
+                offer,
+                attempt: me,
+                pool: pool.clone(),
+                affinity_key: r.docket.clone(),
+                resources: spec.resources.clone(),
+                ttl_ms: wire::Tuning::default().offer_ttl_ms,
+            });
+            cs::outbox_push(c, &cs::provider_principal(*provider), Lane::Run, Some(me), Some(1), body, at)?;
+            (Placed::Offered(me), begin.to)
+        }
     };
     let mut next = r.clone();
     next.status = tr::status_of(phase).unwrap_or(RunStatus::Placing);
@@ -2294,6 +2583,8 @@ struct After {
     interrupt: Vec<(String, String)>,
     /// Panes the tracker let go of in the commit.
     forget: Vec<String>,
+    /// Attempts ended in this commit whose in-memory offer tracking must be cleared (P5).
+    ended_attempts: Vec<AttemptRef>,
     outbox: bool,
 }
 
@@ -2414,6 +2705,16 @@ fn cancel_tx(
         return Err(Refused(api).into());
     }
     if r.status == RunStatus::Ended {
+        // P4 (V11): a provider-queued offer ended immediately in cancel_tx (collapsed
+        // A20 + A3w) answers a repeated cancel with 200 and the run, matching a host
+        // run canceled while Offered.
+        if r.desired == Desired::Cancel
+            && r.outcome == Some(Outcome::Canceled)
+            && let Some(n) = r.current_n
+            && cs::attempt(c, AttemptRef { run: r.run_id, n })?.is_some_and(|a| a.provider_id.is_some() && a.worker_id.is_none())
+        {
+            return Ok(());
+        }
         let mut api =
             api_error(ErrorCode::AlreadyEnded, format!("{} ended already ({}).", r.alias(), r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| "ended".into())));
         api.run = Some(r.run_id);
@@ -2510,6 +2811,50 @@ fn cancel_tx(
         after.outbox = a.kind.dispatched();
         return Ok(());
     }
+    // P3: an attempt still Offered at a provider (no worker yet): validate A20
+    // (Owner/Controller cancel), release the offer (V16 in-place rewrite or fresh
+    // ReleaseOffer), and end via A3w (`canceled`), matching a host run canceled
+    // while Offered without using `void` or violating exec_attempts' CHECK.
+    if a.worker_id.is_none()
+        && let Some(p) = a.provider_id
+    {
+        let a20 = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
+            let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
+            api.revision = Some(r.revision);
+            Refused(api)
+        })?;
+        let mut stopping_att = a.attempt();
+        stopping_att.phase = a20.to;
+        let a3w = tr::step(&stopping_att, &Event::Withdraw, Actor::Scheduler).map_err(|e| anyhow!("A3w after A20 failed: {:?}", e.reason))?;
+        let reason_code = if matches!(by, Submitter::Controller(_)) { ReasonCode::CanceledByController } else { ReasonCode::CanceledByOwner };
+        let mut want = r.clone();
+        want.desired = Desired::Cancel;
+        want = cs::put_run(c, r, &want, &at)?;
+        record_outbox::write(
+            tx,
+            s,
+            RunEntry {
+                docket: &r.docket,
+                kind: "observed",
+                body: None,
+                data: json!({ "what": "run", "v": 1, "event": "cancel-requested", "run": r.run_id.hex(), "by": who, "reason": cs::word(&reason_code) }),
+                blobs: Vec::new(),
+                run: r.run_id,
+                n: None,
+            },
+        )?;
+        if let Some(offer) = a.offer_id {
+            let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() });
+            if rewrite_pending(tx.conn(), a.attempt_ref(), &release)? == 0 {
+                cs::outbox_push(tx.conn(), &cs::provider_principal(p), Lane::Run, Some(a.attempt_ref()), None, release, &at)?;
+            }
+            after.outbox = true;
+        }
+        let end = admit::End { retryable: false, ..admit::End::new(Outcome::Canceled, reason_code) };
+        admit::apply(tx, s, &want, &a, a3w, Effects { end: Some(end), at: Some(at.clone()), ..Default::default() })?;
+        after.ended_attempts.push(a.attempt_ref());
+        return Ok(());
+    }
     // A20: Stopping. The cancel commits first (§4.4).
     let step = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
         let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
@@ -2532,6 +2877,10 @@ fn cancel_tx(
         let close = req.pane == Pane::Close || !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Unknown);
         let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation: binding.as_ref().map(|b| b.generation), reason: reason_code, close_pane: close });
         cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(applied.attempt.revision), body, &at)?;
+        // If canceling a Suspended sandbox, wake it so it receives the Cancel (§10.9).
+        if a.phase == AttemptPhase::Suspended {
+            let _ = super::providers::wake_sandbox(tx.conn(), w, &at)?;
+        }
         after.outbox = true;
     } else if let Some((session, block)) = pane {
         // A basic or attached run: the control plane closes the pane after
@@ -2549,6 +2898,10 @@ fn cancel_tx(
 /// panes it let go of, the link and the loop wake, and the runtime calls
 /// (close, interrupt) run off the lock.
 fn finish_cancel(core: &mut Core, run: RunId, after: After) {
+    for me in &after.ended_attempts {
+        core.runs.offer_queued.remove(me);
+        core.workers.clear_offer_tracking(*me);
+    }
     for b in &after.forget {
         core.agents.by_block.remove(b);
     }

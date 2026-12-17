@@ -966,3 +966,80 @@ fn a_preview_says_where_it_would_start_and_the_room_there() {
     let open = snap_of(vec![worker(1, u32::MAX)]);
     assert_eq!(preview(&open, &demand(1, "acme/api", Priority::Interactive), &Fair::default()).text, "Would start on w1 · the only worker · checkout here · no slot limit");
 }
+
+/// X6: `Placement::Auto` and host pools never place onto a sandbox worker
+/// (or a provider pool); only explicit `Placement::Pool { pool: "<p>:<t>" }`
+/// places onto a provider pool.
+#[test]
+fn auto_and_host_pool_never_place_onto_sandbox_worker() {
+    let mut sbx = worker(1, 1);
+    sbx.kind = WorkerKind::Sandbox;
+    sbx.grant.trust = TrustClass::Sandbox;
+    sbx.grant.pools.insert("mac".into());
+    let mut s = snap_of(vec![sbx]);
+    s.host_pools.insert("mac".into(), HostPool { name: "mac".into(), generation: 1, revision: 1, projects: BTreeSet::new(), roles: BTreeSet::new() });
+    let d_auto = demand(1, "acme/api", Priority::Interactive);
+    let p_auto = plan(&s, std::slice::from_ref(&d_auto), &Fair::default());
+    assert!(p_auto.offers.is_empty(), "Auto must never place onto a sandbox worker: {:?}", p_auto.offers);
+    let mut d_pool = demand(2, "acme/api", Priority::Interactive);
+    d_pool.spec.placement = Placement::Pool { pool: "mac".into(), requires: BTreeSet::new() };
+    let p_pool = plan(&s, std::slice::from_ref(&d_pool), &Fair::default());
+    assert!(p_pool.offers.is_empty(), "Host pool must never place onto a sandbox worker: {:?}", p_pool.offers);
+    assert!(!any_other(&s.workers, &s.host_pools, &d_auto.spec, &BTreeSet::new()), "sandbox worker is not another Auto candidate");
+}
+
+/// §18.3 / §10.9: `plan` places an explicit `Placement::Pool { pool: "yard:rex-claude" }`
+/// run onto `Destination::Pool`, charges `pool_charged` and `pool_preparing` across
+/// offers in a pass, and never matches a provider pool on `Placement::Auto`.
+#[test]
+fn plan_places_onto_provider_pool_never_auto() {
+    let provider = ProviderId(wid(9).0);
+    let mut caps = worker(1, 1).caps.unwrap();
+    caps.workspace.bundles = true;
+    caps.workspace.local_clone = false;
+    caps.workspace.folder = false;
+    caps.workspace.repos.clear();
+    let pool = PoolCandidate {
+        provider,
+        label: "yard".into(),
+        pool: "yard:rex-claude".into(),
+        state: WorkerState::Active,
+        reachable: true,
+        grant: Grant {
+            revision: 1,
+            projects: ["acme/*".into()].into(),
+            roles: [RoleKind::Agent].into(),
+            pools: ["yard:rex-claude".into()].into(),
+            max_slots: 0,
+            trust: TrustClass::Sandbox,
+            labels: BTreeSet::new(),
+        },
+        offer: PoolOffer { pool: "yard:rex-claude".into(), template: "rex-claude".into(), capabilities: caps, affinity: crate::execution::worker::Affinity::Docket, max: Some(2) },
+        charged: 0,
+        preparing: 0,
+    };
+    let mut s = snap_of(vec![]);
+    s.pools.push(pool);
+    // Auto never places onto a provider pool.
+    let d_auto = demand(1, "acme/api", Priority::Interactive);
+    let p_auto = plan(&s, std::slice::from_ref(&d_auto), &Fair::default());
+    assert!(p_auto.offers.is_empty(), "Auto must never place onto a provider pool");
+    // Explicit pool placement places up to `max = 2`, 3rd waits NoCapacity.
+    let mk = |n: u32| {
+        let mut d = demand(n, "acme/api", Priority::Interactive);
+        d.spec.placement = Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() };
+        d
+    };
+    let ds = vec![mk(10), mk(11), mk(12)];
+    let p = plan(&s, &ds, &Fair::default());
+    assert_eq!(p.offers.len(), 2, "two offers fit max=2: {:?}", p.offers);
+    assert!(p.offers.iter().all(|o| o.to == Destination::Pool { provider, pool: "yard:rex-claude".into() }));
+    assert!(!p.offers[0].note.codes.contains(&ReasonCode::Pinned), "provider pool placement note must not carry Pinned code (P14): {:?}", p.offers[0].note);
+    assert_eq!(p.waits.len(), 1);
+    assert_eq!(p.waits[0].code, ReasonCode::FairShare, "3rd run lost the 2 slots to earlier runs this pass");
+    // Next pass (against the snapshot after pass 1): 3rd run waits NoCapacity.
+    let s2 = after(&s, &p);
+    let p2 = plan(&s2, &ds[2..], &p.fair);
+    assert!(p2.offers.is_empty());
+    assert_eq!(p2.waits[0].code, ReasonCode::NoCapacity);
+}

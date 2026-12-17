@@ -795,26 +795,32 @@ async fn a_feed_never_hands_out_a_cursor_below_its_floor() {
     assert_eq!(v["changes"][0]["subject"]["worker"], w.hex());
 }
 
-/// N2 (review r1): a provider's pool stays out of a snapshot until M5
-/// serves its change rows; a host pool is in it.
+/// §21 (M5): a provider and its pools appear in snapshot and changes, and
+/// vanish when the provider is revoked.
 #[tokio::test]
-async fn a_providers_pool_waits_for_m5() {
+async fn a_providers_pool_and_provider_appear_in_snapshot_and_changes() {
     let shared = Shared::new(at::core());
     let caps = fixture()["snapshot"][0]["response"]["body"]["items"][2]["object"]["capabilities"].clone();
     let offer = json!([{ "pool": "yard:rex-claude", "template": "rex-claude", "capabilities": caps, "affinity": "docket", "max": 8 }]);
     let at = crate::time::now_ms();
+    let pid = "9a".repeat(16);
     commit(&shared, "INSERT INTO exec_pools (name, projects, roles, generation, created_at, updated_at) VALUES ('mac', '[]', '[]', 1, ?1, ?1)", [&at]);
     commit(
         &shared,
         "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, pools, created_at, updated_at)
          VALUES (?1, 'yard', 'yard', 'ed25519:00', 1, 'active', ?2, ?3, ?4, ?4)",
-        params!["9a".repeat(16), r#"{"revision":1,"roles":["reviewer"],"pools":["yard:rex-claude"],"max_slots":0,"trust":"sandbox"}"#, offer.to_string(), at],
+        params![pid, r#"{"revision":1,"roles":["reviewer"],"pools":["yard:rex-claude"],"max_slots":0,"trust":"sandbox"}"#, offer.to_string(), at],
     );
-    assert_eq!(views::pools(shared.lock().store.conn()).unwrap().len(), 2, "the provider's pool is there to leave out");
+    assert_eq!(views::pools(shared.lock().store.conn()).unwrap().len(), 2);
     let app = app(&shared, hub_links());
-    let (_, v) = get(&app, "/api/v1/snapshot?kinds=pool").await;
-    let pools: Vec<String> = v["items"].as_array().unwrap().iter().map(|c| key_of(&c["subject"])).collect();
-    assert_eq!(pools, ["pool:mac"]);
+    let (_, v) = get(&app, "/api/v1/snapshot?kinds=pool,provider").await;
+    let subjects: Vec<String> = v["items"].as_array().unwrap().iter().map(|c| key_of(&c["subject"])).collect();
+    assert_eq!(subjects, [format!("provider:{pid}"), "pool:mac".to_string(), "pool:yard:rex-claude".to_string()]);
+    let cursor = v["cursor"].as_str().unwrap().to_string();
+    commit(&shared, "UPDATE exec_providers SET state = 'revoked', updated_at = ?2 WHERE provider_id = ?1", params![pid, at]);
+    let (_, ch) = get(&app, &format!("/api/v1/changes?cursor={cursor}&kinds=provider")).await;
+    let ops: Vec<(String, String)> = ch["changes"].as_array().unwrap().iter().map(|c| (key_of(&c["subject"]), c["op"].as_str().unwrap().to_string())).collect();
+    assert!(ops.contains(&(format!("provider:{pid}"), "remove".into())), "revoked provider emits remove: {ops:?}");
 }
 
 // ---- the hint -------------------------------------------------------------------------------

@@ -242,6 +242,17 @@ pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std:
         revoke(c, token, &now)?;
         return Ok(Err(refused("This run token's worker was revoked or enrolled again: its runs' tokens died with it.")));
     }
+    // V25: a sandbox run token also dies immediately when its provider is revoked.
+    if w.kind == "sandbox" {
+        let provider_revoked = match cs::sandbox_worker_info(c, agent.worker)? {
+            Some((pid, _)) => cs::provider(c, pid)?.is_none_or(|p| p.state == "revoked"),
+            None => true,
+        };
+        if provider_revoked {
+            revoke(c, token, &now)?;
+            return Ok(Err(refused("This run token's provider was revoked: its runs' tokens died with it.")));
+        }
+    }
     match via {
         Some(v) if v != agent.worker => return Ok(Err(api_error(ErrorCode::Forbidden, "This run token is for a run on another worker."))),
         Some(_) => {}
@@ -278,27 +289,31 @@ pub fn revoke_worker(c: &Connection, worker: WorkerId, at: &str) -> Result<usize
 /// renews one (B2). Returns how many it revoked.
 pub fn sweep(c: &Connection) -> Result<usize> {
     let mut st = c.prepare(
-        "SELECT t.token_id, t.generation, t.claimed_at, b.generation, b.state, b.worker_id, a.phase, w.state FROM exec_tokens t
+        "SELECT t.token_id, t.generation, t.claimed_at, b.generation, b.state, b.worker_id, a.phase, w.state, w.kind, p.state FROM exec_tokens t
          LEFT JOIN exec_bindings b ON b.binding_id = t.binding_id
          LEFT JOIN exec_attempts a ON a.run_id = t.run_id AND a.n = t.n
          LEFT JOIN exec_workers w ON w.worker_id = b.worker_id
+         LEFT JOIN exec_providers p ON p.provider_id = w.provider_id
          WHERE t.revoked_at IS NULL",
     )?;
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(String, u32, Option<String>, Option<u32>, Option<String>, Option<String>, Option<String>, Option<String>)> =
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(String, u32, Option<String>, Option<u32>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     let now = crate::time::now_ms();
     let mut revoked = 0;
-    for (token, generation, claimed_at, bgen, bstate, worker, phase, wstate) in rows {
+    for (token, generation, claimed_at, bgen, bstate, worker, phase, wstate, wkind, pstate) in rows {
         let token = TokenId::parse(&token)?;
         let again = match worker.as_deref().and_then(|w| WorkerId::parse(w).ok()) {
             Some(w) => enrolled_at(c, w)?.is_some_and(|at| claimed_at.as_deref().is_none_or(|cl| at.as_str() > cl)),
             None => true,
         };
+        let provider_dead = wkind.as_deref() == Some("sandbox") && pstate.as_deref().is_none_or(|s| s == "revoked");
         let dead = phase.as_deref().is_none_or(|p| p == "ended")
             || bstate.as_deref().is_none_or(|s| s == "released")
             || bgen != Some(generation)
             || wstate.as_deref().is_none_or(|s| s == "revoked")
+            || provider_dead
             || again;
         if dead {
             revoke(c, token, &now)?;
