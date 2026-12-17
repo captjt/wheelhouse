@@ -532,7 +532,8 @@ export const attemptShort = (a: Pick<AttemptState, "alias">) => a.alias.slice(a.
 
 /** Why an attempt is where it is, as `wh run show` says it: `create unknown (was starting)`. */
 export function whyWords(a: AttemptState): string | null {
-  if (!a.reason || a.reason === "other") return a.prior_phase ? `(was ${said(a.prior_phase)})` : null;
+  if (!a.reason) return null;
+  if (a.reason === "other") return a.prior_phase ? `(was ${said(a.prior_phase)})` : null;
   return `${said(a.reason)}${a.prior_phase ? ` (was ${said(a.prior_phase)})` : ""}`;
 }
 

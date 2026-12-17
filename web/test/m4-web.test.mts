@@ -39,6 +39,7 @@ import {
   groupRunsForDocket,
   RunBook,
   runRoleLabel,
+  whyWords,
   type AttemptState,
   type EffectDetailResponse,
   type EffectView,
@@ -570,6 +571,26 @@ test("m4-q polish: endWords drops 'other' reason and keeps real reasons", () => 
   assert.equal(endWords(mk("completed", "other")), "completed");
   assert.equal(endWords(mk("completed", "other", 0)), "completed, exit 0");
   assert.equal(endWords(mk("exited", "result_missing")), "exited: result missing");
+
+  // whyWords: drops "other" only; missing/empty reason keeps returning null even with prior_phase.
+  const mkWhy = (reason?: string | null, prior_phase?: AttemptState["prior_phase"]): AttemptState => ({
+    attempt: { run: "r1", n: 1 },
+    alias: "D-2/r1.1",
+    worker: "w1",
+    worker_label: "this-mac",
+    activation: "required",
+    phase: "unknown",
+    prior_phase,
+    reason,
+    observation: { quality: "current", age_ms: 0 },
+    revision: 2,
+    created_at: "2026-12-16T11:55:00Z",
+  });
+  assert.equal(whyWords(mkWhy(null, "starting")), null);
+  assert.equal(whyWords(mkWhy("", "starting")), null);
+  assert.equal(whyWords(mkWhy("other", "starting")), "(was starting)");
+  assert.equal(whyWords(mkWhy("other", null)), null);
+  assert.equal(whyWords(mkWhy("create_unknown", "starting")), "create unknown (was starting)");
 });
 
 test("m4-q polish: phone Effects header hides desktop Refresh button so it never floats over LargeTitle", () => {

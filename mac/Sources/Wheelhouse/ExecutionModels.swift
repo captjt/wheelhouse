@@ -502,7 +502,8 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
 
     /// Why an attempt is where it is, as `wh run show` says it: `create unknown (was starting)`.
     var whyWords: String? {
-        guard let reason, !reason.isEmpty, reason != "other" else {
+        guard let reason, !reason.isEmpty else { return nil }
+        if reason == "other" {
             return priorPhase.map { "(was \(words($0.rawValue)))" }
         }
         let base = words(reason)

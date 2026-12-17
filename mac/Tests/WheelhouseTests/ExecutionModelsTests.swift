@@ -429,3 +429,30 @@ private func decode<T: Decodable>(_ type: T.Type, from any: Any?) throws -> T {
     #expect(base("repo:acme/api").shortProject == "acme/api")
     #expect(base(nil).shortProject == nil)
 }
+
+@Test func whyWordsDropsOtherOnlyAndKeepsEmptyReasonNil() {
+    let mk = { (reason: String?, prior: AttemptPhase?) in
+        AttemptState(
+            attempt: AttemptRef(run: "r1", n: 1),
+            alias: "D-2/r1.1",
+            worker: "w1",
+            provider: nil,
+            workerLabel: "this-mac",
+            activation: .required,
+            phase: .unknown,
+            priorPhase: prior,
+            observation: .current(ageMs: 0),
+            revision: 2,
+            reason: reason,
+            placement: nil,
+            binding: nil,
+            end: nil,
+            createdAt: "2026-12-16T11:55:00Z"
+        )
+    }
+    #expect(mk(nil, .starting).whyWords == nil)
+    #expect(mk("", .starting).whyWords == nil)
+    #expect(mk("other", .starting).whyWords == "(was starting)")
+    #expect(mk("other", nil).whyWords == nil)
+    #expect(mk("create_unknown", .starting).whyWords == "create unknown (was starting)")
+}

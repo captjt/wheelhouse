@@ -447,8 +447,21 @@ pub fn register_owner_command(controller: &'static str, hook: Arc<dyn OwnerComma
     owner_command_hooks().write().expect("owner command hooks lock poisoned").insert(controller.to_string(), hook);
 }
 
+#[cfg(test)]
+type OwnerHookOverrideMap = HashMap<String, Option<Arc<dyn OwnerCommandHook>>>;
+
+#[cfg(test)]
+fn scoped_owner_command_overrides() -> &'static RwLock<OwnerHookOverrideMap> {
+    static O: OnceLock<RwLock<OwnerHookOverrideMap>> = OnceLock::new();
+    O.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// Look up a controller's registered owner-command hook.
 pub fn owner_command_hook(controller: &str) -> Option<Arc<dyn OwnerCommandHook>> {
+    #[cfg(test)]
+    if let Some(over) = scoped_owner_command_overrides().read().expect("owner command overrides lock poisoned").get(controller) {
+        return over.clone();
+    }
     owner_command_hooks().read().expect("owner command hooks lock poisoned").get(controller).cloned()
 }
 
@@ -481,6 +494,18 @@ pub(crate) struct RetryHandlerGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
     controller: String,
     prev: Option<Option<Arc<dyn RetryHandler>>>,
+    owner_prev: Option<Option<Option<Arc<dyn OwnerCommandHook>>>>,
+}
+
+#[cfg(test)]
+impl RetryHandlerGuard {
+    /// Also install a test-scoped owner-command hook for this guard's controller
+    /// (taking precedence over the process-global map) and restore it on drop.
+    pub(crate) fn with_owner_command(mut self, hook: Arc<dyn OwnerCommandHook>) -> Self {
+        let prev = scoped_owner_command_overrides().write().expect("owner command overrides lock poisoned").insert(self.controller.clone(), Some(hook));
+        self.owner_prev = Some(prev);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -495,6 +520,17 @@ impl Drop for RetryHandlerGuard {
                 map.remove(&self.controller);
             }
         }
+        if let Some(oprev) = self.owner_prev.take() {
+            let mut omap = scoped_owner_command_overrides().write().expect("owner command overrides lock poisoned");
+            match oprev {
+                Some(v) => {
+                    omap.insert(self.controller.clone(), v);
+                }
+                None => {
+                    omap.remove(&self.controller);
+                }
+            }
+        }
     }
 }
 
@@ -505,7 +541,7 @@ impl Drop for RetryHandlerGuard {
 pub(crate) async fn scoped_retry_handler(controller: &str, handler: Arc<dyn RetryHandler>) -> RetryHandlerGuard {
     let lock = retry_test_lock().lock().await;
     let prev = scoped_retry_overrides().write().expect("retry overrides lock poisoned").insert(controller.to_string(), Some(handler));
-    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev }
+    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev, owner_prev: None }
 }
 
 /// Serialize a test that calls boot-time registration (`register_effect_hooks`,
