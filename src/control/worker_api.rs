@@ -663,6 +663,11 @@ pub struct Inner {
     inventories: Mutex<HashMap<WorkerId, (u64, Inventory)>>,
     /// What the views show of each peer's link (§23.2, `LinkSource`).
     facts: Mutex<HashMap<PeerKey, Facts>>,
+    /// Hub mono_ms when a sandbox attempt reached Reserved via A2 (P1).
+    sandbox_reserved_at: Mutex<HashMap<AttemptRef, u64>>,
+    /// Per-offer deadline (`mono_ms`) for provider-held `ReserveCapacity` offers,
+    /// renewed on every `CapacityQueued` (P2).
+    offer_deadlines: Mutex<HashMap<AttemptRef, u64>>,
     /// This control plane's boot, `mono_ms`.
     boot: u64,
     ticket: AtomicU64,
@@ -830,6 +835,8 @@ impl Links {
             healthy: Mutex::new(HashMap::new()),
             inventories: Mutex::new(HashMap::new()),
             facts: Mutex::new(HashMap::new()),
+            sandbox_reserved_at: Mutex::new(HashMap::new()),
+            offer_deadlines: Mutex::new(HashMap::new()),
             boot,
             ticket: AtomicU64::new(0),
             #[cfg(test)]
@@ -1098,6 +1105,48 @@ impl Links {
     /// This control plane's boot timestamp (`mono_ms` on the hub's clock, M3r1-S9 / V18).
     pub fn boot_ms(&self) -> u64 {
         self.0.boot
+    }
+
+    /// Record when a sandbox attempt reached Reserved (A2) so A3w judges it by
+    /// its provider's link until the sandbox registers after A2 (P1).
+    pub fn record_sandbox_reserved(&self, me: AttemptRef) {
+        let now = self.now();
+        lock(&self.0.sandbox_reserved_at).insert(me, now);
+        lock(&self.0.offer_deadlines).remove(&me);
+    }
+
+    /// Hub `mono_ms` when `me` reached Reserved via A2 (P1).
+    pub fn sandbox_reserved_at(&self, me: AttemptRef) -> Option<u64> {
+        lock(&self.0.sandbox_reserved_at).get(&me).copied()
+    }
+
+    /// Whether sandbox worker `w` has completed a `Register` at or after `since_mono` (P1).
+    pub fn sandbox_registered_since(&self, w: WorkerId, since_mono: u64) -> bool {
+        lock(&self.0.facts).get(&PeerKey::Worker(w)).and_then(|f| f.link.as_ref()).is_some_and(|l| l.session_at >= since_mono)
+    }
+
+    /// Quiet time for a sandbox that registered after A2: measured from the later of
+    /// its last exchange and `reserved_at` (P1).
+    pub fn sandbox_quiet_ms(&self, w: WorkerId, reserved_at: u64) -> u64 {
+        let last = lock(&self.0.last).get(&PeerKey::Worker(w)).copied().unwrap_or(0);
+        self.now().saturating_sub(last.max(reserved_at))
+    }
+
+    /// Set or renew a provider offer's TTL deadline on the hub clock (P2).
+    pub fn set_offer_deadline(&self, me: AttemptRef, ttl_ms: u32) {
+        let deadline = self.now().saturating_add(u64::from(ttl_ms));
+        lock(&self.0.offer_deadlines).insert(me, deadline);
+    }
+
+    /// Current per-offer TTL deadline (`mono_ms`) for provider offer `me` (P2).
+    pub fn offer_deadline(&self, me: AttemptRef) -> Option<u64> {
+        lock(&self.0.offer_deadlines).get(&me).copied()
+    }
+
+    /// Drop in-memory P1/P2 tracking for an attempt that ended or moved on.
+    pub fn clear_offer_tracking(&self, me: AttemptRef) {
+        lock(&self.0.sandbox_reserved_at).remove(&me);
+        lock(&self.0.offer_deadlines).remove(&me);
     }
 
     /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
@@ -1884,10 +1933,12 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         links.poke(&provider_principal);
         return Err(api_error(ErrorCode::DuplicateWorker, format!("Two processes register as provider {}: it's quarantined until revoked.", who.label)).into());
     }
-    let res = core.commit(&[Who::Hub, Who::Owner], |tx, _s| {
+    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
-        let (state, enrollment, grant): (String, i64, String) =
-            c.query_row("SELECT state, enrollment, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?;
+        let (state, enrollment, old_boot, grant): (String, i64, Option<String>, String) =
+            c.query_row("SELECT state, enrollment, boot_id, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| {
+                Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+            })?;
         if state == "revoked" {
             return Ok(Err(final_401("This provider was revoked here.", REVOKED)));
         }
@@ -1904,6 +1955,18 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| x.get(0))?;
         cs::ack_commands(c, &provider_principal, r.cursors.commands_acked)?;
+        // P2 (§10.4): a provider's new-boot Register reconciles its inventory;
+        // acknowledged Offered attempts it no longer holds take A3 (`new_boot`).
+        let new_boot = old_boot.as_deref().is_some_and(|b| b != r.boot.hex());
+        if new_boot {
+            void_unused_provider(tx, s, p, &r)?;
+        }
+        let c = tx.conn();
+        let mut resume = Vec::new();
+        for resv in &r.inventory.reservations {
+            let live = cs::attempt(c, resv.attempt)?.is_some_and(|a| a.provider_id == Some(p) && a.worker_id.is_none() && a.phase == AttemptPhase::Offered);
+            resume.push(ResumeVerdict { attempt: resv.attempt, verdict: if live { Verdict::Continue } else { Verdict::Void } });
+        }
         let mut acks = Vec::new();
         for sc in &r.cursors.written {
             let committed: Option<i64> =
@@ -1914,9 +1977,9 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts_principal(c, &provider_principal)?;
-        Ok(Ok((connection as u64, acks, grant, counts, features)))
+        Ok(Ok((connection as u64, acks, resume, grant, counts, features)))
     });
-    let (connection, acks, grant, (pending, stopped), features) = match res {
+    let (connection, acks, resume, grant, (pending, stopped), features) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a provider register", &e).into()),
@@ -1952,12 +2015,38 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         grant,
         tuning: Tuning::default(),
         acks,
-        resume: Vec::new(),
+        resume,
         signature: None,
     };
     w.signature = Some(enroll::sign_lines(&key, &w.signed_lines()));
-    say!("providers: {} ({}) registered: connection {connection}, {} pool(s), boot {}", who.label, p.short(), r.pools.len(), r.boot.short());
+    say!("providers: {} ({}) registered: connection {connection}, {} pool(s), boot {}", who.label, p.short(), valid_pools.len(), r.boot.short());
     Ok(w)
+}
+
+/// P2 (§10.4): a provider's new boot voids acknowledged Offered attempts it no
+/// longer holds in its Register inventory (A3, `new_boot`, retryable).
+fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, p: ProviderId, r: &Register) -> Result<()> {
+    let held: BTreeSet<AttemptRef> = r.inventory.reservations.iter().map(|x| x.attempt).collect();
+    let rows: Vec<(String, u32)> = {
+        let c = tx.conn();
+        let mut st = c.prepare(
+            "SELECT a.run_id, a.n FROM exec_attempts a
+             WHERE a.provider_id = ?1 AND a.worker_id IS NULL AND a.phase = 'offered'
+               AND EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.principal = ?2 AND o.state = 'acked' AND o.body LIKE '%\"type\":\"reserve_capacity\"%')",
+        )?;
+        st.query_map(params![p.hex(), cs::provider_principal(p)], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (run, n) in rows {
+        let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if held.contains(&me) {
+            continue;
+        }
+        let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+        if let Ok(step) = tr::step(&a.attempt(), &Event::NewBoot, Actor::Observer) {
+            admit::apply(tx, s, &run, &a, step, Effects { end: Some(End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::NewBoot) }), ..Default::default() })?;
+        }
+    }
+    Ok(())
 }
 
 /// Queue `Inspect {attempt}` for `worker` unless one is pending for it
@@ -2564,6 +2653,31 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
+    // P1 & P2: update in-memory offer TTL deadlines on CapacityQueued and record
+    // A2 reserved timestamps on CapacityReserved for newly admitted events.
+    let ttl_ms = Tuning::default().offer_ttl_ms;
+    for t in &b.taken {
+        if t.disposition != admit::Disposition::Admitted || t.stream != Stream::Principal {
+            continue;
+        }
+        if let Some(ev) = sorted.iter().find(|e| e.stream == t.stream && e.seq == t.seq)
+            && let Ok(body) = serde_json::from_str::<wire::EventBody>(&ev.bytes)
+        {
+            match body {
+                wire::EventBody::CapacityQueued { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.set_offer_deadline(a.attempt_ref(), ttl_ms);
+                    }
+                }
+                wire::EventBody::CapacityReserved { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.record_sandbox_reserved(a.attempt_ref());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if !b.dropped.is_empty() {
         say!("workers: {} sent {} event(s) on attempts it doesn't hold: dropped", who.label, b.dropped.len());
     }
@@ -2661,6 +2775,31 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
+    // P1 & P2: update in-memory offer TTL deadlines on CapacityQueued and record
+    // A2 reserved timestamps on CapacityReserved for newly admitted events.
+    let ttl_ms = Tuning::default().offer_ttl_ms;
+    for t in &b.taken {
+        if t.disposition != admit::Disposition::Admitted || t.stream != Stream::Principal {
+            continue;
+        }
+        if let Some(ev) = sorted.iter().find(|e| e.stream == t.stream && e.seq == t.seq)
+            && let Ok(body) = serde_json::from_str::<wire::EventBody>(&ev.bytes)
+        {
+            match body {
+                wire::EventBody::CapacityQueued { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.set_offer_deadline(a.attempt_ref(), ttl_ms);
+                    }
+                }
+                wire::EventBody::CapacityReserved { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.record_sandbox_reserved(a.attempt_ref());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if !b.dropped.is_empty() {
         say!("providers: {} sent {} dropped event(s)", who.label, b.dropped.len());
     }

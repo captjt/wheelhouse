@@ -503,6 +503,17 @@ class FakeYard:
             "inventory": {
                 "revision": 1,
                 "runtimes": [],
+                "reservations": [
+                    {
+                        "offer": q["offer"],
+                        "attempt": q["attempt"],
+                        "slots": 1,
+                        "boot": self.boot,
+                        "lease_until_mono_ms": int(time.monotonic() * 1000) + 30000,
+                        "state": "held",
+                    }
+                    for q in self.queued_offers
+                ],
                 "capacity": {
                     "slots_free": 0,
                     "slots_total": 0,
@@ -565,13 +576,16 @@ class FakeYard:
         with self.lock:
             if self.go_quiet:
                 return
-            # Flush ready queued offers.
+            # Flush ready queued offers and renew CapacityQueued every 10 s (P2).
             now = time.monotonic()
             still = []
             for q in self.queued_offers:
                 if now >= q["ready_at"]:
                     self._emit_capacity_reserved(q["offer"], q["attempt"], q["affinity_key"])
                 else:
+                    if now - q.get("last_queued", 0.0) >= 10.0:
+                        q["last_queued"] = now
+                        self._queue_provider_event("run", {"type": "capacity_queued", "offer": q["offer"], "position": 1})
                     still.append(q)
             self.queued_offers = still
             # Idle suspend check.
@@ -622,13 +636,15 @@ class FakeYard:
                 cbody = cb.get("body", {})
                 if ctype == "reserve_capacity":
                     if self.queue_s > 0:
+                        now_q = time.monotonic()
                         self._queue_provider_event("run", {"type": "capacity_queued", "offer": cbody["offer"], "position": 1})
                         self.queued_offers.append(
                             {
                                 "offer": cbody["offer"],
                                 "attempt": cbody["attempt"],
                                 "affinity_key": cbody["affinity_key"],
-                                "ready_at": time.monotonic() + self.queue_s,
+                                "ready_at": now_q + self.queue_s,
+                                "last_queued": now_q,
                             }
                         )
                     else:
@@ -665,6 +681,7 @@ class FakeYard:
                     self.draining = False
                 elif ctype == "revoke":
                     self.revoked = True
+                    break
 
     def _sbx_auth_headers(self, sbx: FakeSandbox) -> dict[str, str]:
         ttl = -600 if self.stale_cred else CRED_TTL_S

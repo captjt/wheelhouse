@@ -1132,21 +1132,50 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
     let unacked_limit = settings.exec.offer_unacked_after_ms;
     let now_mono = clock.mono_ms();
     let boot_mono = core.workers.boot_ms();
-    let rows: Vec<(String, u32, String, String, String, String, String)> = core
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, u32, String, String, String, String, String, Option<String>)> = core
         .store
         .conn()
         .prepare(
-            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label, a.phase FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
+            "SELECT a.run_id, a.n, a.worker_id, w.kind, w.state, w.label, a.phase, a.provider_id FROM exec_attempts a JOIN exec_workers w ON w.worker_id = a.worker_id
              WHERE a.phase IN ('offered', 'reserved', 'preparing', 'stopping') AND a.kind IN ('remote', 'embedded')
                AND NOT EXISTS (SELECT 1 FROM exec_bindings b WHERE b.run_id = a.run_id AND b.n = a.n)",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut due = Vec::new();
     let mut v18_workers = Vec::new();
-    for (run, n, worker, kind, state, label, phase) in rows {
+    for (run, n, worker, kind, state, label, phase, provider_id) in rows {
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
+        if kind == "sandbox" {
+            // P1: until the sandbox registers after A2, judge Reserved/Preparing by
+            // its provider's link. After it registers, measure quiet time from the
+            // later of its last exchange and the A2 time.
+            let reserved_at = core.workers.sandbox_reserved_at(me).unwrap_or(boot_mono);
+            let registered = core.workers.sandbox_registered_since(w, reserved_at);
+            let (gone, quiet, gone_state) = if !registered {
+                let p = provider_id.as_deref().and_then(|s| ProviderId::parse(s).ok());
+                match p {
+                    Some(pid) => {
+                        let pstate = cs::provider(core.store.conn(), pid)?.map(|r| r.state).unwrap_or_else(|| "revoked".into());
+                        let pgone = matches!(pstate.as_str(), "quarantined" | "revoked");
+                        let plf = provider_link_facts(core, pid);
+                        (pgone, plf.since_last_exchange_ms >= limit, pstate)
+                    }
+                    None => (matches!(state.as_str(), "quarantined" | "revoked"), false, state.clone()),
+                }
+            } else {
+                let sgone = matches!(state.as_str(), "quarantined" | "revoked");
+                let squiet = core.workers.sandbox_quiet_ms(w, reserved_at) >= limit;
+                (sgone, squiet, state.clone())
+            };
+            if gone || quiet {
+                let why = if gone { format!("which is {gone_state}") } else { "which stopped reporting".to_string() };
+                due.push((me, w, label, why));
+            }
+            continue;
+        }
         let gone = matches!(state.as_str(), "draining" | "quarantined" | "revoked");
         let lf = link_facts(core, w);
         let quiet = kind != "embedded" && lf.since_last_exchange_ms >= limit;
@@ -1185,8 +1214,9 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut prov_due = Vec::new();
+    let mut prov_due: Vec<(AttemptRef, ProviderId, String, String, ReasonCode)> = Vec::new();
     let mut v18_providers = Vec::new();
+    let default_ttl = u64::from(wire::Tuning::default().offer_ttl_ms);
     for (run, n, provider, state, label) in prov_rows {
         let p = ProviderId::parse(&provider).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
@@ -1195,7 +1225,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let quiet = lf.since_last_exchange_ms >= limit;
         if gone || quiet {
             let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
-            prov_due.push((me, p, label, why));
+            prov_due.push((me, p, label, why, ReasonCode::Withdrawn));
             continue;
         }
         // V18 for providers: an unacked ReserveCapacity row on a provider that has not exchanged since.
@@ -1209,9 +1239,15 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             let age_ms = now_mono.saturating_sub(queued_mono);
             let exchanged_since = core.workers.provider_exchange_seq(p) > queued_seq;
             if !exchanged_since && age_ms >= unacked_limit {
-                prov_due.push((me, p, label, "which didn't answer the offer".to_string()));
+                prov_due.push((me, p, label, "which didn't answer the offer".to_string(), ReasonCode::Withdrawn));
                 v18_providers.push((me, p, queued_seq));
+                continue;
             }
+        }
+        // P2: per-offer TTL deadline (A1 time + ttl_ms, renewed on each CapacityQueued; boot as floor).
+        let deadline = core.workers.offer_deadline(me).unwrap_or_else(|| boot_mono.saturating_add(default_ttl));
+        if now_mono >= deadline {
+            prov_due.push((me, p, label, "whose offer expired".to_string(), ReasonCode::OfferExpired));
         }
     }
     if due.is_empty() && prov_due.is_empty() {
@@ -1225,8 +1261,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 moved.push(*me);
             }
         }
-        for (me, p, label, why) in &prov_due {
-            if withdraw_provider_one(tx, s, *me, *p, label, why, &at)? {
+        for (me, p, label, why, reason) in &prov_due {
+            if withdraw_provider_one(tx, s, *me, *p, label, why, *reason, &at)? {
                 moved.push(*me);
             }
         }
@@ -1234,6 +1270,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
     })?;
     for me in &moved {
         core.runs.offer_queued.remove(me);
+        core.workers.clear_offer_tracking(*me);
         core.runs.changed(me.run);
         for &(vme, w, seq) in &v18_workers {
             if vme == *me {
@@ -1253,7 +1290,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
 }
 
 /// A3w for one provider-held unbound attempt (`worker_id IS NULL, phase = 'offered'`).
-fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, p: ProviderId, label: &str, why: &str, at: &str) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, p: ProviderId, label: &str, why: &str, reason: ReasonCode, at: &str) -> Result<bool> {
     let c = tx.conn();
     let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
     if a.worker_id.is_some() || a.provider_id != Some(p) || a.phase != AttemptPhase::Offered {
@@ -1266,8 +1304,8 @@ fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: At
             cs::outbox_push(c, &cs::provider_principal(p), Lane::Run, Some(me), None, release, at)?;
         }
     }
-    let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
-    let fx = Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() };
+    let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, reason) };
+    let fx = Effects { end: Some(end), queue: Some((reason, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() };
     admit::apply(tx, s, &r, &a, step, fx)?;
     say!("runs: {}.{} was taken back from provider {label}, {why}", r.alias(), a.n);
     Ok(true)
@@ -1295,7 +1333,11 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
     // none pending (the Offer was acked), one ReleaseOffer is queued.
     if let Some(offer) = a.offer_id {
         let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
-        if rewrite_pending(c, me, &release)? == 0 {
+        let rewritten = rewrite_pending(c, me, &release)?;
+        if let Some(p) = a.provider_id {
+            // P1 (§18.8): a provider-held sandbox attempt sends its ReleaseOffer to `provider:<id>`.
+            cs::outbox_push(c, &cs::provider_principal(p), Lane::Run, Some(me), None, release, at)?;
+        } else if rewritten == 0 {
             cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, release, at)?;
         }
     }
@@ -1307,6 +1349,10 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
     };
     admit::apply(tx, s, &r, &a, step, fx)?;
+    if a.provider_id.is_some() {
+        let keep_volume = tx.state(&r.docket)?.is_some_and(|st| st.is_open());
+        let _ = super::providers::release_sandbox_if_idle(tx.conn(), w, keep_volume, at)?;
+    }
     say!("runs: {}.{} was taken back from {label}, {why}{}", r.alias(), a.n, if stopping { ", and ended canceled" } else { "" });
     Ok(true)
 }
@@ -1463,6 +1509,7 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
     for &(me, p) in &done.offered_providers {
         let seq = core.workers.provider_exchange_seq(p);
         core.runs.offer_queued.insert(me, (offer_now, seq));
+        core.workers.set_offer_deadline(me, wire::Tuning::default().offer_ttl_ms);
     }
     if done.placed.iter().any(|(_, p)| matches!(p, Placed::Offered(_))) {
         crate::fault::point("dispatch.commit");

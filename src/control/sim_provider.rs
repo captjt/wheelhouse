@@ -63,6 +63,7 @@ pub struct SimProviderBuilder {
     roles: BTreeSet<RoleKind>,
     labels: BTreeSet<String>,
     queue_delay_ms: u64,
+    sandbox_register_delay_ms: u64,
     idle_suspend_ms: Option<u64>,
     activation_feature: String,
 }
@@ -78,6 +79,7 @@ impl SimProviderBuilder {
             roles: [RoleKind::Agent, RoleKind::Reviewer, RoleKind::Checker, RoleKind::Builder, RoleKind::Helper].into(),
             labels: BTreeSet::new(),
             queue_delay_ms: 0,
+            sandbox_register_delay_ms: 0,
             idle_suspend_ms: None,
             activation_feature: "activation.delivery_gate".into(),
         }
@@ -112,6 +114,13 @@ impl SimProviderBuilder {
     /// emits `CapacityReserved` after `ms` on the world's `FakeClock`.
     pub fn queue_delay_ms(mut self, ms: u64) -> Self {
         self.queue_delay_ms = ms;
+        self
+    }
+
+    /// Simulated delay between `CapacityReserved` and the sandbox's first `Register`
+    /// (so tests exercise the window between A2 and sandbox register, P1).
+    pub fn sandbox_register_delay_ms(mut self, ms: u64) -> Self {
+        self.sandbox_register_delay_ms = ms;
         self
     }
 
@@ -166,9 +175,12 @@ impl SimProviderBuilder {
             rng: Rng::new(seed),
             pools: vec![offer],
             cmd_acked: 0,
+            seen_cmd_seqs: BTreeSet::new(),
             principal_seq: 0,
             pending_events: Vec::new(),
             queue_delay_ms: self.queue_delay_ms,
+            sandbox_register_delay_ms: self.sandbox_register_delay_ms,
+            stop_renewing_queued: false,
             idle_suspend_ms: self.idle_suspend_ms,
             unreachable: false,
             queued_offers: Vec::new(),
@@ -236,7 +248,7 @@ struct QueuedOffer {
     pool: String,
     affinity_key: String,
     ready_at_ms: u64,
-    queued_sent: bool,
+    last_queued_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -265,7 +277,10 @@ pub struct SimSandbox {
     pub volume_wiped: bool,
     pub gone: bool,
     pub header: Option<Header>,
+    pub enrollment: EnrollmentGen,
     pub cmd_acked: u64,
+    seen_cmd_seqs: BTreeSet<u64>,
+    register_after_ms: u64,
     pub inv_rev: u64,
     pub seen_commands: BTreeSet<crate::execution::ids::CommandId>,
     pub delivered_texts: Vec<String>,
@@ -292,7 +307,10 @@ impl SimSandbox {
             volume_wiped: false,
             gone: false,
             header: None,
+            enrollment: 1,
             cmd_acked: 0,
+            seen_cmd_seqs: BTreeSet::new(),
+            register_after_ms: 0,
             inv_rev: 0,
             seen_commands: BTreeSet::new(),
             delivered_texts: Vec::new(),
@@ -401,9 +419,12 @@ pub struct SimProvider {
     rng: Rng,
     pub pools: Vec<PoolOffer>,
     pub cmd_acked: u64,
+    seen_cmd_seqs: BTreeSet<u64>,
     principal_seq: u64,
     pending_events: Vec<WireEvent>,
     pub queue_delay_ms: u64,
+    pub sandbox_register_delay_ms: u64,
+    pub stop_renewing_queued: bool,
     pub idle_suspend_ms: Option<u64>,
     pub unreachable: bool,
     queued_offers: Vec<QueuedOffer>,
@@ -428,6 +449,23 @@ impl SimProvider {
 
     pub fn set_unreachable(&mut self, down: bool) {
         self.unreachable = down;
+    }
+
+    /// Delay before newly reserved or woken sandboxes send their first `Register` (P1).
+    pub fn set_sandbox_register_delay_ms(&mut self, ms: u64) {
+        self.sandbox_register_delay_ms = ms;
+    }
+
+    /// Fault: stop re-sending `CapacityQueued` renewals after the initial one (P2).
+    pub fn set_stop_renewing_queued(&mut self, stop: bool) {
+        self.stop_renewing_queued = stop;
+    }
+
+    /// Fault: restart the provider with a fresh boot ID and an empty queue (P2).
+    pub fn restart_new_boot(&mut self) {
+        self.boot = BootId(random_id());
+        self.header = None;
+        self.queued_offers.clear();
     }
 
     /// Mint a `whsbx1.` bearer credential signed by this provider's key.
@@ -500,7 +538,7 @@ impl SimProvider {
             class: ReceiptClass::Worker,
             control: self.control,
             worker: sbx.worker_id,
-            enrollment: 1,
+            enrollment: sbx.enrollment,
             boot: sbx.boot,
             attempt,
             binding: a.binding.map(|b| (b, a.generation)),
@@ -539,6 +577,19 @@ impl SimProvider {
 
     /// Register this provider and its `PoolOffer`s with the control plane.
     pub async fn register(&mut self) -> Result<Welcome> {
+        let reservations: Vec<JournalReservation> = self
+            .queued_offers
+            .iter()
+            .map(|q| JournalReservation {
+                offer: q.offer,
+                attempt: q.attempt,
+                slots: 1,
+                workspace: None,
+                boot: self.boot,
+                lease_until_mono_ms: q.ready_at_ms,
+                state: ReservationState::Held,
+            })
+            .collect();
         let reg = Register {
             v: wire::PROTOCOL_MAJOR,
             minor_min: 0,
@@ -552,7 +603,7 @@ impl SimProvider {
                 revision: 0,
                 base: None,
                 runtimes: vec![],
-                reservations: vec![],
+                reservations,
                 launches: vec![],
                 capacity: CapacityNow { slots_total: 0, slots_free: 0, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
             },
@@ -596,7 +647,11 @@ impl SimProvider {
         }
         let cmds = resp.commands.clone();
         for cmd in cmds {
+            let is_revoke = matches!(cmd.body, Command::Revoke(_));
             self.apply_command(cmd)?;
+            if is_revoke {
+                break;
+            }
         }
         Ok(Some(resp))
     }
@@ -605,7 +660,11 @@ impl SimProvider {
         if cmd.cmd_seq <= self.cmd_acked {
             return Ok(());
         }
-        self.cmd_acked = cmd.cmd_seq;
+        // Strict contiguous cmd_acked (S4/P8).
+        self.seen_cmd_seqs.insert(cmd.cmd_seq);
+        while self.seen_cmd_seqs.remove(&(self.cmd_acked + 1)) {
+            self.cmd_acked += 1;
+        }
         let now_mono = self.clock.mono_ms();
         match cmd.body {
             Command::ReserveCapacity(rc) => {
@@ -615,7 +674,7 @@ impl SimProvider {
                     pool: rc.pool,
                     affinity_key: rc.affinity_key,
                     ready_at_ms: now_mono.saturating_add(self.queue_delay_ms),
-                    queued_sent: false,
+                    last_queued_ms: None,
                 });
             }
             Command::ReleaseOffer(ro) => {
@@ -671,9 +730,15 @@ impl SimProvider {
         for q in &mut self.queued_offers {
             if now_mono >= q.ready_at_ms {
                 ready.push(q.clone());
-            } else if !q.queued_sent {
-                q.queued_sent = true;
-                newly_queued.push(q.offer);
+            } else {
+                let due = match q.last_queued_ms {
+                    None => true,
+                    Some(prev) => !self.stop_renewing_queued && now_mono.saturating_sub(prev) >= 10_000,
+                };
+                if due {
+                    q.last_queued_ms = Some(now_mono);
+                    newly_queued.push(q.offer);
+                }
             }
         }
         self.queued_offers.retain(|q| now_mono < q.ready_at_ms);
@@ -684,7 +749,9 @@ impl SimProvider {
             let sbx_name = format!("sb-{}", q.affinity_key.to_ascii_lowercase());
             let mut created_or_woken = false;
             if !self.sandboxes.contains_key(&sbx_name) || self.sandboxes.get(&sbx_name).is_some_and(|s| s.gone) {
-                let sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
+                let prev_enr = self.sandboxes.get(&sbx_name).map(|s| s.enrollment).unwrap_or(0);
+                let mut sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
+                sbx.enrollment = if prev_enr > 0 { prev_enr + 1 } else { 1 };
                 self.sandboxes.insert(sbx_name.clone(), sbx);
                 created_or_woken = true;
             }
@@ -695,7 +762,9 @@ impl SimProvider {
                 sbx.header = None;
                 created_or_woken = true;
             }
-            let _ = created_or_woken;
+            if created_or_woken {
+                sbx.register_after_ms = now_mono.saturating_add(self.sandbox_register_delay_ms);
+            }
             let worker = sbx.worker_id;
             let receipt_key = sbx.receipt_key();
             sbx.attempts.insert(
@@ -733,9 +802,10 @@ impl SimProvider {
         }
         // 3. Exchange as the provider itself.
         let _ = self.exchange().await;
-        // 4. Drive every awake, non-gone sandbox over real `whsbx1` HTTP auth.
+        // 4. Drive every awake, non-gone sandbox whose register delay has elapsed.
         if !self.unreachable {
-            let names: Vec<String> = self.sandboxes.iter().filter(|(_, s)| !s.suspended && !s.gone).map(|(n, _)| n.clone()).collect();
+            let names: Vec<String> =
+                self.sandboxes.iter().filter(|(_, s)| !s.suspended && !s.gone && (s.header.is_some() || now_mono >= s.register_after_ms)).map(|(n, _)| n.clone()).collect();
             for name in names {
                 self.drive_sandbox(&name).await?;
             }
@@ -768,7 +838,7 @@ impl SimProvider {
                     minor_min: 0,
                     minor_max: wire::PROTOCOL_MINOR,
                     control: self.control,
-                    principal: Principal::Worker { worker: sbx.worker_id, enrollment: 1 },
+                    principal: Principal::Worker { worker: sbx.worker_id, enrollment: sbx.enrollment },
                     boot: sbx.boot,
                     capabilities: Some(caps),
                     pools: vec![],
@@ -813,8 +883,12 @@ impl SimProvider {
         for cmd in resp.commands {
             let already = {
                 let sbx = self.sandboxes.get_mut(name).unwrap();
+                // Strict contiguous cmd_acked (S4/P8).
                 if cmd.cmd_seq > sbx.cmd_acked {
-                    sbx.cmd_acked = cmd.cmd_seq;
+                    sbx.seen_cmd_seqs.insert(cmd.cmd_seq);
+                    while sbx.seen_cmd_seqs.remove(&(sbx.cmd_acked + 1)) {
+                        sbx.cmd_acked += 1;
+                    }
                 }
                 !sbx.seen_commands.insert(cmd.command)
             };
@@ -1323,5 +1397,141 @@ mod tests {
             "ReleaseSandbox(keep_volume=false) queued: {pending:?}"
         );
         assert!(pending.iter().any(|c| matches!(&c.body, Command::Revoke(_))), "Revoke queued: {pending:?}");
+    }
+
+    /// P1: on a hub up > 200 s, a freshly reserved sandbox attempt (before the sandbox
+    /// registers) and a reused sandbox paused > 150 s are never withdrawn by A3w;
+    /// when A3w DOES withdraw a provider-held sandbox attempt, it sends ReleaseOffer
+    /// to `provider:<id>` (§18.8) and runs `release_sandbox_if_idle`.
+    #[tokio::test]
+    async fn r2_p1_reserved_sandbox_not_withdrawn_on_old_hub_or_paused_reuse() {
+        let mut world = SimWorld::new("m5-r2-p1", 201);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(5_000).build(&mut world).await.unwrap();
+        // Hub has been up 200 s (provider keeps exchanging so it is fresh).
+        for _ in 0..20 {
+            world.step(10_000).await.unwrap();
+        }
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "P1 review", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        // Advance 1 s so CapacityReserved commits while sandbox has NOT registered yet (delay = 5 s).
+        world.run_until(2_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Reserved)).await.unwrap();
+        // Explicit pass right after A2 must NOT withdraw the Reserved attempt!
+        let _ = crate::control::dispatch::pass(&world.shared);
+        assert_eq!(world.attempts(run1).len(), 1, "must not withdraw freshly reserved attempt on old hub");
+        assert_eq!(world.phase(run1), Some(AttemptPhase::Reserved));
+
+        // Now let the sandbox register after its 5 s delay and reach Running.
+        world.run_until(10_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let a1 = world.current_attempt(run1).unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        // Complete run1 (open review docket -> sandbox suspended/kept), then pause > 150 s (200 s)!
+        world.providers[pidx].complete_attempt(&sbx_name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| !w.providers[pidx].releases.is_empty()).await.unwrap();
+        for _ in 0..20 {
+            world.step(10_000).await.unwrap();
+        }
+        // Reuse the SAME paused sandbox on run2 with 5 s register delay -> must NOT be withdrawn!
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec.clone(), &req2).unwrap();
+        world.run_until(2_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Reserved)).await.unwrap();
+        let _ = crate::control::dispatch::pass(&world.shared);
+        assert_eq!(world.attempts(run2).len(), 1, "reused sandbox paused > 150 s must not be withdrawn before registering");
+        assert_eq!(world.phase(run2), Some(AttemptPhase::Reserved));
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap();
+        world.providers[pidx].complete_attempt(&sbx_name, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run2).status == RunStatus::Ended).await.unwrap();
+
+        // Part C: if the provider goes quiet > 150 s while attempt is Reserved (before sandbox registers),
+        // A3w withdraws it, sends ReleaseOffer to provider:<id>, and queues ReleaseSandbox.
+        let docket3 = world.open_docket("P1c");
+        let req3 = world.rng.req_id();
+        let run3 = world.submit(&docket3, spec, &req3).unwrap();
+        world.run_until(2_000, 250, |w| w.phase(run3) == Some(AttemptPhase::Reserved)).await.unwrap();
+        world.providers[pidx].set_unreachable(true);
+        world.step(160_000).await.unwrap();
+        let a3 = &world.attempts(run3)[0];
+        assert_eq!((a3.phase, a3.outcome, a3.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
+        let prov_pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(world.providers[pidx].provider_id)).unwrap();
+        assert!(
+            prov_pending.iter().any(|c| matches!(&c.body, Command::ReleaseOffer(ro) if ro.attempt == a3.attempt_ref())),
+            "A3w on sandbox attempt must send ReleaseOffer to provider:<id>: {prov_pending:?}"
+        );
+        let sbx3 = format!("sb-{}", docket3.to_ascii_lowercase());
+        assert!(
+            prov_pending.iter().any(|c| matches!(&c.body, Command::ReleaseSandbox(rs) if rs.sandbox == sbx3)),
+            "A3w on sandbox attempt must run release_sandbox_if_idle: {prov_pending:?}"
+        );
+    }
+
+    /// P2: offer TTL renews on repeated CapacityQueued (surviving > 30 s queue),
+    /// lapses via A3w (OfferExpired + V16 ReleaseOffer) when renewals stop even while
+    /// the provider stays reachable, and reconciles lost acknowledged offers via A3
+    /// on a provider's new-boot Register.
+    #[tokio::test]
+    async fn r2_p2_offer_ttl_renewal_lapse_and_new_boot_reconciliation() {
+        let mut world = SimWorld::new("m5-r2-p2", 202);
+        seed_default_bundle(&world);
+        // 1. Renewal: queue for 45 s (> 30 s offer_ttl_ms). Provider re-sends CapacityQueued every 10 s -> succeeds!
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(45_000).build(&mut world).await.unwrap();
+        let d1 = world.open_docket("P2 renewal");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&d1, spec.clone(), &req1).unwrap();
+        for _ in 0..8 {
+            world.step(5_000).await.unwrap(); // 40 s total, still queueing with renewals
+        }
+        assert_eq!(world.attempts(run1).len(), 1, "renewed CapacityQueued keeps offer alive past 30 s TTL");
+        assert_eq!(world.phase(run1), Some(AttemptPhase::Offered));
+        world.run_until(15_000, 1_000, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let a1 = world.current_attempt(run1).unwrap();
+        let s1 = format!("sb-{}", d1.to_ascii_lowercase());
+        world.providers[pidx].complete_attempt(&s1, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+
+        // 2. Lapse: provider stops renewing CapacityQueued while still exchanging -> expires past 30 s TTL!
+        world.providers[pidx].queue_delay_ms = 120_000;
+        world.providers[pidx].set_stop_renewing_queued(true);
+        let d2 = world.open_docket("P2 lapse");
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&d2, spec.clone(), &req2).unwrap();
+        world.run_until(2_000, 250, |w| w.run_row(run2).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+        // Step 35 s with provider exchanging (so it is NOT quiet), without CapacityQueued renewals.
+        for _ in 0..7 {
+            world.step(5_000).await.unwrap();
+        }
+        let a2_first = &world.attempts(run2)[0];
+        assert_eq!(
+            (a2_first.phase, a2_first.outcome, a2_first.end_reason),
+            (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::OfferExpired)),
+            "unrenewed offer must lapse via A3w with OfferExpired"
+        );
+        assert!(!world.providers[pidx].released_offers.is_empty(), "provider must receive ReleaseOffer on TTL lapse");
+        // Cancel run2 so it doesn't interfere with Part 3.
+        let _ = crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run2,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        );
+
+        // 3. New-boot reconciliation: provider acks ReserveCapacity, then restarts with a new boot (queue lost).
+        world.providers[pidx].set_stop_renewing_queued(false);
+        let d3 = world.open_docket("P2 new boot");
+        let req3 = world.rng.req_id();
+        let run3 = world.submit(&d3, spec, &req3).unwrap();
+        world.run_until(2_000, 250, |w| w.run_row(run3).queue.as_ref().is_some_and(|q| q.code == ReasonCode::ProviderQueued)).await.unwrap();
+        world.providers[pidx].restart_new_boot();
+        // Next step re-registers with new boot and empty reservations -> attempt 1 immediately takes A3 (NewBoot)!
+        world.step(500).await.unwrap();
+        let a3_first = &world.attempts(run3)[0];
+        assert_eq!(
+            (a3_first.phase, a3_first.outcome, a3_first.end_reason),
+            (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::NewBoot)),
+            "provider new-boot Register must void lost acked offers via A3 (NewBoot)"
+        );
     }
 }
