@@ -401,6 +401,7 @@ class FakeYard:
         self.pending_events: list[dict[str, Any]] = []
         self.queued_offers: list[dict[str, Any]] = []
         self.sandboxes: dict[str, FakeSandbox] = {}
+        self.refused_names: set[str] = set()
         self.releases: list[dict[str, Any]] = []
         self.released_offers: list[str] = []
         self.draining = False
@@ -561,8 +562,17 @@ class FakeYard:
             sbx.attempts.clear()
             sbx.volume_wiped = True
 
+    def _sandbox_name_for(self, affinity_key: str) -> str:
+        base = f"sb-{affinity_key.lower()}"
+        if base not in self.refused_names:
+            return base
+        n = 2
+        while f"{base}-{n}" in self.refused_names:
+            n += 1
+        return f"{base}-{n}"
+
     def _emit_capacity_reserved(self, offer_id: str, attempt: dict[str, Any], affinity_key: str) -> None:
-        sbx_name = f"sb-{affinity_key.lower()}"
+        sbx_name = self._sandbox_name_for(affinity_key)
         sbx = self.sandboxes.get(sbx_name)
         if sbx is None or sbx.gone:
             sbx = FakeSandbox(self, sbx_name)
@@ -691,7 +701,10 @@ class FakeYard:
                 elif ctype == "release_sandbox":
                     sname = cbody["sandbox"]
                     keep = bool(cbody["keep_volume"])
-                    self.releases.append({"sandbox": sname, "keep_volume": keep})
+                    reason = cbody.get("reason")
+                    self.releases.append({"sandbox": sname, "keep_volume": keep, "reason": reason})
+                    if reason == "sandbox_refused":
+                        self.refused_names.add(sname)
                     sbx = self.sandboxes.get(sname)
                     if sbx is not None:
                         sbx.suspended = True
@@ -699,6 +712,8 @@ class FakeYard:
                         if not keep:
                             sbx.attempts.clear()
                             sbx.volume_wiped = True
+                            if reason == "sandbox_refused":
+                                sbx.gone = True
                 elif ctype == "drain":
                     self.draining = True
                     self._queue_provider_event("control", {"type": "drained", "active": []})

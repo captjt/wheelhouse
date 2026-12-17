@@ -186,6 +186,7 @@ impl SimProviderBuilder {
             unreachable: false,
             queued_offers: Vec::new(),
             sandboxes: BTreeMap::new(),
+            refused_names: BTreeSet::new(),
             releases: Vec::new(),
             released_offers: Vec::new(),
             revoked: false,
@@ -431,6 +432,8 @@ pub struct SimProvider {
     pub unreachable: bool,
     queued_offers: Vec<QueuedOffer>,
     pub sandboxes: BTreeMap<String, SimSandbox>,
+    /// Sandbox names refused by the control plane (`ReleaseSandbox.reason == "sandbox_refused"`, R4-4).
+    pub refused_names: BTreeSet<String>,
     /// History of `ReleaseSandbox { sandbox, keep_volume }` commands received.
     pub releases: Vec<(String, bool)>,
     /// History of `ReleaseOffer` offer IDs received.
@@ -712,6 +715,9 @@ impl SimProvider {
             }
             Command::ReleaseSandbox(rs) => {
                 self.releases.push((rs.sandbox.clone(), rs.keep_volume));
+                if rs.reason.as_deref() == Some("sandbox_refused") {
+                    self.refused_names.insert(rs.sandbox.clone());
+                }
                 if let Some(sbx) = self.sandboxes.get_mut(&rs.sandbox) {
                     sbx.suspended = true;
                     sbx.header = None;
@@ -732,6 +738,21 @@ impl SimProvider {
             _ => {}
         }
         Ok(())
+    }
+
+    fn sandbox_name_for(&self, affinity_key: &str) -> String {
+        let base = format!("sb-{}", affinity_key.to_ascii_lowercase());
+        if !self.refused_names.contains(&base) {
+            return base;
+        }
+        let mut n = 2u32;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !self.refused_names.contains(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
     }
 
     fn is_final_revoked(bytes: &[u8]) -> bool {
@@ -781,7 +802,7 @@ impl SimProvider {
             self.queue_principal_event(Lane::Run, &EventBody::CapacityQueued { offer, position: Some(1) })?;
         }
         for q in ready {
-            let sbx_name = format!("sb-{}", q.affinity_key.to_ascii_lowercase());
+            let sbx_name = self.sandbox_name_for(&q.affinity_key);
             let mut created_or_woken = false;
             if !self.sandboxes.contains_key(&sbx_name) || self.sandboxes.get(&sbx_name).is_some_and(|s| s.gone) {
                 let sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
@@ -2549,5 +2570,146 @@ mod tests {
         assert_eq!(row_after.state, "active", "new pod must not be quarantined after stale register attempt");
         assert_eq!(world.phase(run2), Some(AttemptPhase::Running));
         assert_eq!(world.providers[pidx].sandboxes[&name].last_status, Some(StatusCode::OK));
+    }
+
+    /// R4 Item 3 (`m5a3_probe_p1_never_starting_pod_cycles_forever`): when a pool's
+    /// pods never start while the provider stays linked, expiring `sandbox_start_after`
+    /// is counted against `MAX_REQUEUES` so the run ends instead of cycling forever.
+    #[tokio::test]
+    async fn r4_3_pool_whose_pods_never_start_ends_run_at_attempt_limit() {
+        let mut world = SimWorld::new("m5-r4-3", 403);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R4-3 never starts");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        let pclass = cs::pool_class(world.providers[pidx].provider_id, "yard:rex-claude");
+        // 45 simulated minutes covers 4 attempts * 600 s (MAX_REQUEUES = 3) plus margin.
+        for _ in 0..(6 * 45) {
+            world.step(10_000).await.unwrap();
+            if world.run_row(run).status == RunStatus::Ended {
+                break;
+            }
+        }
+        let row = world.run_row(run);
+        let atts = world.attempts(run);
+        assert_eq!(row.status, RunStatus::Ended, "run on never-starting pool must end at attempt limit, got {:?} with {} attempts", row.status, atts.len());
+        assert_eq!(row.outcome, Some(Outcome::NotStarted));
+        assert_eq!(row.requeues, crate::execution::transition::MAX_REQUEUES);
+        assert_eq!(atts.len(), crate::execution::transition::MAX_REQUEUES as usize + 1);
+        assert_eq!(cs::charged(world.shared.lock().store.conn(), &pclass).unwrap(), 0, "pool charge released once run ends");
+    }
+
+    /// R4 Item 4 (`m5a3_probe_s6_owner_revoked_name_churns_attempts`): A2 onto a
+    /// revoked or quarantined sandbox name is counted and sends
+    /// `ReleaseSandbox { keep_volume: false, reason: Some("sandbox_refused") }`.
+    /// A compliant provider switches to a new sandbox name and succeeds without
+    /// churning; a stubborn provider that keeps reusing the refused name ends
+    /// the run at `MAX_REQUEUES`.
+    #[tokio::test]
+    async fn r4_4_refused_sandbox_name_stops_churning_and_switches_name() {
+        let mut world = SimWorld::new("m5-r4-4a", 404);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R4-4 review", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+
+        // Owner revokes the sandbox row (S6).
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let enr = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().enrollment;
+        enroll::command(
+            &world.shared,
+            &wid.hex(),
+            &enroll::WorkerCommand {
+                command_id: CommandId(random_id()),
+                action: enroll::WorkerAction::Revoke,
+                expected_enrollment: enr,
+                reason: Some("owner".into()),
+                grant: None,
+            },
+        )
+        .unwrap();
+        world.step(1_000).await.unwrap();
+
+        // Part A: compliant SimProvider gets ReleaseSandbox(reason="sandbox_refused"), picks a new name, and reaches Running.
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec.clone(), &req2).unwrap();
+        world.run_until(15_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let atts2 = world.attempts(run2);
+        assert!(atts2.len() <= 2, "compliant provider must switch sandbox name without churning, took {} attempts", atts2.len());
+        assert_ne!(atts2.last().unwrap().worker_id, Some(wid), "run2 must run on a new sandbox name/worker");
+
+        // Part B: stubborn provider keeps sending CapacityReserved for the revoked name -> counted refusal ends run at MAX_REQUEUES.
+        let mut world_b = SimWorld::new("m5-r4-4b", 405);
+        seed_default_bundle(&world_b);
+        let pidx_b = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(1_000_000_000).build(&mut world_b).await.unwrap();
+        let provider_b = world_b.providers[pidx_b].provider_id;
+        let bad = "sb-stubborn";
+        let bad_w = enroll::sandbox_worker(provider_b, bad);
+        let bad_k = Key::from_seed("bk", &[11u8; 32]).unwrap();
+        let at = crate::time::now_ms();
+        providers::upsert_sandbox_worker(world_b.shared.lock().store.conn(), provider_b, bad, bad_w, Some(&bad_k.keyid()), None, &at).unwrap();
+        world_b.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'revoked', owner_revoked = 1 WHERE worker_id = ?1", [bad_w.hex()]).unwrap();
+        let d_b = world_b.open_docket("R4-4 stubborn");
+        let req_b = world_b.rng.req_id();
+        let run_b = world_b.submit(&d_b, spec, &req_b).unwrap();
+        for _ in 0..8 {
+            world_b.step(250).await.unwrap();
+            if world_b.run_row(run_b).status == RunStatus::Ended {
+                break;
+            }
+            if let Some(q) = world_b.providers[pidx_b].queued_offers.pop() {
+                world_b.providers[pidx_b]
+                    .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: bad.into(), worker: bad_w, receipt_key: bad_k.keyid() })
+                    .unwrap();
+                world_b.providers[pidx_b].exchange().await.unwrap();
+            }
+        }
+        let rb = world_b.run_row(run_b);
+        assert_eq!(rb.status, RunStatus::Ended, "stubborn reuse of refused sandbox name must end run at MAX_REQUEUES, got {:?}", rb.status);
+        assert_eq!(rb.outcome, Some(Outcome::NotStarted));
+        assert_eq!(rb.requeues, crate::execution::transition::MAX_REQUEUES);
+    }
+
+    /// R4 Item 6 (`m5a3_probe_p5_refused_a2_clears_tracking`): a refused A2 onto a
+    /// revoked/quarantined row clears `offer_deadline` and `offer_queued` and fires
+    /// `runs.changed`.
+    #[tokio::test]
+    async fn r4_6_refused_a2_clears_tracking_and_notifies_runs_changed() {
+        let mut world = SimWorld::new("m5-r4-6", 406);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+        let provider = world.providers[pidx].provider_id;
+        let sbx = "sb-bad-r46";
+        let w = enroll::sandbox_worker(provider, sbx);
+        let k1 = Key::from_seed("k1", &[12u8; 32]).unwrap();
+        let at = crate::time::now_ms();
+        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), None, &at).unwrap();
+        world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [w.hex()]).unwrap();
+        let docket = world.open_docket("R4-6 refused A2");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(3_000, 250, |w| !w.providers[pidx].queued_offers.is_empty()).await.unwrap();
+        let q = world.providers[pidx].queued_offers.remove(0);
+        let a = world.current_attempt(run).unwrap().attempt_ref();
+        let links = world.shared.lock().workers.clone();
+        let mut rx = world.shared.lock().runs.watch(run);
+        let before = *rx.borrow_and_update();
+        world.providers[pidx].queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid() }).unwrap();
+        world.providers[pidx].exchange().await.unwrap();
+        let after = *rx.borrow();
+        assert_eq!(world.attempts(run)[0].phase, AttemptPhase::Ended);
+        assert_eq!(links.offer_deadline(a), None, "refused A2 must clear offer_deadline");
+        assert!(!world.shared.lock().runs.has_offer_queued(a), "refused A2 must clear offer_queued");
+        assert!(after > before, "refused A2 must notify runs.changed");
     }
 }

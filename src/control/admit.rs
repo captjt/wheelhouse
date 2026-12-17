@@ -895,23 +895,27 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
             let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
-            // S2 / P1-d: if the derived sandbox row is revoked or quarantined after the
-            // upsert, refuse A2: end the attempt via A3, queue ReleaseOffer for the
-            // provider, and requeue the run uncounted.
+            // S2 / P1-d / R4-4: if the derived sandbox row is revoked or quarantined
+            // after the upsert, refuse A2: end the attempt via A3 (counted so a
+            // stubborn provider cannot churn forever), queue ReleaseOffer and
+            // ReleaseSandbox { keep_volume: false, reason: "sandbox_refused" } so
+            // a compliant provider picks a new sandbox name, and requeue the run.
             let wstate = cs::worker(c, worker)?.map(|w| w.state).unwrap_or_else(|| "revoked".into());
             if matches!(wstate.as_str(), "revoked" | "quarantined") {
                 let reason = if wstate == "quarantined" { ReasonCode::WorkerQuarantined } else { ReasonCode::WorkerRevoked };
                 let a3 = tr::step(&a.attempt(), &Event::Revoked, Actor::Observer).map_err(|e| anyhow!("{e}"))?;
+                let prov_principal = cs::provider_principal(provider);
+                cs::outbox_push(c, &prov_principal, Lane::Run, Some(a.attempt_ref()), None, Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() }), at)?;
                 cs::outbox_push(
                     c,
-                    &cs::provider_principal(provider),
+                    &prov_principal,
                     Lane::Run,
-                    Some(a.attempt_ref()),
                     None,
-                    Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() }),
+                    None,
+                    Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox: sandbox.clone(), keep_volume: false, reason: Some("sandbox_refused".into()) }),
                     at,
                 )?;
-                let end = End { retryable: true, counted: false, ..End::new(Outcome::NotStarted, reason) };
+                let end = End { retryable: true, counted: true, ..End::new(Outcome::NotStarted, reason) };
                 apply(tx, s, &run, &a, a3, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
                 return Ok((Disposition::Refused, Some(reason), None));
             }

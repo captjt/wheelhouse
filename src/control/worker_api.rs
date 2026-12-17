@@ -1878,18 +1878,21 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let new_boot = old_boot.is_some_and(|b| b != r.boot.hex());
         let resume = verdicts(tx, s, w, &r, quarantined, is_sandbox, new_boot, &at)?;
-        if new_boot {
-            void_unused(tx, s, w, is_sandbox, &r)?;
-        }
+        let voided = if new_boot { void_unused(tx, s, w, is_sandbox, &r)? } else { Vec::new() };
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts_principal(tx.conn(), &worker_principal)?;
-        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, counts, features)))
+        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, counts, features, voided)))
     });
-    let (connection, row_enrollment, acks, resume, grant, (pending, stopped), features) = match res {
+    let (connection, row_enrollment, acks, resume, grant, (pending, stopped), features, voided) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
     };
+    for me in &voided {
+        core.runs.clear_offer_queued(*me);
+        links.clear_offer_tracking(*me);
+        core.runs.changed(me.run);
+    }
     core.runs.outbox.notify_waiters();
     core.runs.wake();
     apply_inventory_live(&mut core, who.worker, &r.inventory);
@@ -2349,7 +2352,7 @@ fn attempt_was_activated(c: &rusqlite::Connection, attempt: AttemptRef) -> Resul
 /// acknowledged (or any Reserved/Preparing attempt on a sandbox worker),
 /// that its inventory doesn't hold now. One whose Offer hasn't reached it
 /// yet goes on to this boot.
-fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w: WorkerId, is_sandbox: bool, r: &Register) -> Result<()> {
+fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w: WorkerId, is_sandbox: bool, r: &Register) -> Result<Vec<AttemptRef>> {
     let held: BTreeSet<AttemptRef> = r.inventory.reservations.iter().map(|x| x.attempt).chain(r.inventory.launches.iter().map(|x| x.attempt)).collect();
     let rows: Vec<(String, u32)> = {
         let c = tx.conn();
@@ -2364,6 +2367,7 @@ fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w:
             st.query_map(params![w.hex(), cs::worker_principal(w)], |x| Ok((x.get(0)?, x.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         }
     };
+    let mut ended = Vec::new();
     for (run, n) in rows {
         let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         if held.contains(&me) {
@@ -2372,9 +2376,10 @@ fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w:
         let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
         if let Ok(step) = tr::step(&a.attempt(), &Event::NewBoot, Actor::Observer) {
             admit::apply(tx, s, &run, &a, step, Effects { end: Some(End { retryable: true, ..End::new(Outcome::NotStarted, ReasonCode::NewBoot) }), ..Default::default() })?;
+            ended.push(me);
         }
     }
-    Ok(())
+    Ok(ended)
 }
 
 // ---- exchange (§10.5, §10.8) ------------------------------------------------------------
@@ -2813,39 +2818,66 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
-    // P1 & P2: update in-memory offer TTL deadlines on CapacityQueued and record
-    // A2 reserved timestamps on CapacityReserved for newly admitted events.
+    // P1, P2, P5, R4-6: update in-memory offer TTL deadlines, record A2 reserved
+    // timestamps, clear tracking on ended/refused offers, and notify `runs.changed`.
     let ttl_ms = Tuning::default().offer_ttl_ms;
     for t in &b.taken {
-        if t.disposition != admit::Disposition::Admitted || t.stream != Stream::Principal {
+        if t.stream != Stream::Principal {
+            continue;
+        }
+        let admitted = t.disposition == admit::Disposition::Admitted;
+        let refused = t.disposition == admit::Disposition::Refused;
+        if !admitted && !refused {
             continue;
         }
         if let Some(ev) = sorted.iter().find(|e| e.stream == t.stream && e.seq == t.seq)
             && let Ok(body) = serde_json::from_str::<wire::EventBody>(&ev.bytes)
         {
             match body {
-                wire::EventBody::CapacityQueued { offer, .. } => {
+                wire::EventBody::CapacityQueued { offer, .. } if admitted => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
                         links.set_offer_deadline(a.attempt_ref(), ttl_ms);
+                        core.runs.changed(a.run_id);
                     }
                 }
                 wire::EventBody::CapacityReserved { offer, .. } => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        core.runs.clear_offer_queued(a.attempt_ref());
-                        if a.phase == AttemptPhase::Reserved {
+                        if admitted && a.phase == AttemptPhase::Reserved {
+                            core.runs.clear_offer_queued(a.attempt_ref());
                             links.record_sandbox_reserved(a.attempt_ref());
-                        } else {
+                            core.runs.changed(a.run_id);
+                        } else if a.phase == AttemptPhase::Ended {
+                            core.runs.clear_offer_queued(a.attempt_ref());
                             links.clear_offer_tracking(a.attempt_ref());
+                            core.runs.changed(a.run_id);
                         }
                     }
                 }
-                wire::EventBody::CapacityDeclined { offer, .. } => {
+                wire::EventBody::CapacityDeclined { offer, .. } if admitted => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
                         core.runs.clear_offer_queued(a.attempt_ref());
                         links.clear_offer_tracking(a.attempt_ref());
+                        core.runs.changed(a.run_id);
                     }
                 }
-                wire::EventBody::SandboxGone { sandbox, volume_kept: false } => {
+                wire::EventBody::SandboxSuspended { sandbox } | wire::EventBody::SandboxResumed { sandbox } if admitted => {
+                    let w = enroll::sandbox_worker(p, &sandbox);
+                    let runs: Vec<crate::execution::ids::RunId> = core
+                        .store
+                        .conn()
+                        .prepare("SELECT DISTINCT run_id FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'")
+                        .ok()
+                        .and_then(|mut st| {
+                            st.query_map([w.hex()], |r| r.get::<_, String>(0))
+                                .ok()
+                                .map(|rows| rows.flatten().filter_map(|h| crate::execution::ids::RunId::parse(&h).ok()).collect())
+                        })
+                        .unwrap_or_default();
+                    for run_id in runs {
+                        core.runs.changed(run_id);
+                    }
+                }
+                wire::EventBody::SandboxGone { sandbox, volume_kept: false } if admitted => {
                     let w = enroll::sandbox_worker(p, &sandbox);
                     let ended: Vec<AttemptRef> = core
                         .store
@@ -2861,6 +2893,7 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
                     for me in ended {
                         core.runs.clear_offer_queued(me);
                         links.clear_offer_tracking(me);
+                        core.runs.changed(me.run);
                     }
                 }
                 _ => {}

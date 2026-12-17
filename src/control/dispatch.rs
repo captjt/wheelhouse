@@ -1169,8 +1169,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             let reserved_at = core.workers.sandbox_reserved_at(me).unwrap_or(boot_mono);
             let registered = core.workers.sandbox_registered_since(w, reserved_at);
             let in_grace = !registered && now_mono.saturating_sub(reserved_at) < start_allowance;
-            let (gone, quiet, gone_state) = if sgone {
-                (true, false, state.clone())
+            let (gone, quiet, gone_state, counted) = if sgone {
+                (true, false, state.clone(), false)
             } else if in_grace {
                 let p = provider_id.as_deref().and_then(|s| ProviderId::parse(s).ok());
                 match p {
@@ -1178,17 +1178,27 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                         let pstate = cs::provider(core.store.conn(), pid)?.map(|r| r.state).unwrap_or_else(|| "revoked".into());
                         let pgone = matches!(pstate.as_str(), "quarantined" | "revoked");
                         let plf = provider_link_facts(core, pid);
-                        (pgone, plf.since_last_exchange_ms >= limit, pstate)
+                        (pgone, plf.since_last_exchange_ms >= limit, pstate, false)
                     }
-                    None => (false, false, state.clone()),
+                    None => (false, false, state.clone(), false),
                 }
             } else {
+                // R4-3: when the start allowance ran out without the sandbox ever
+                // registering/exchanging after A2, count the requeue against
+                // `MAX_REQUEUES` so a pool whose pods never start ends the run.
                 let squiet = core.workers.sandbox_quiet_ms(w, reserved_at) >= limit;
-                (false, squiet, state.clone())
+                let allowance_expired = !registered && squiet;
+                (false, squiet, state.clone(), allowance_expired)
             };
             if gone || quiet {
-                let why = if gone { format!("which is {gone_state}") } else { "which stopped reporting".to_string() };
-                due.push((me, w, label, why));
+                let why = if gone {
+                    format!("which is {gone_state}")
+                } else if counted {
+                    "whose sandbox never started".to_string()
+                } else {
+                    "which stopped reporting".to_string()
+                };
+                due.push((me, w, label, why, counted));
             }
             continue;
         }
@@ -1197,7 +1207,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let quiet = kind != "embedded" && lf.since_last_exchange_ms >= limit;
         if gone || quiet {
             let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
-            due.push((me, w, label, why));
+            due.push((me, w, label, why, false));
             continue;
         }
         // V18: an attempt still Offered whose Offer row in exec_outbox is still
@@ -1214,7 +1224,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 let age_ms = now_mono.saturating_sub(queued_mono);
                 let exchanged_since = core.workers.exchange_seq(w) > queued_seq;
                 if !exchanged_since && age_ms >= unacked_limit {
-                    due.push((me, w, label, "which didn't answer the offer".to_string()));
+                    due.push((me, w, label, "which didn't answer the offer".to_string(), false));
                     v18_workers.push((me, w, queued_seq));
                 }
             }
@@ -1272,8 +1282,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
     let at = clock.wall();
     let (moved, _) = core.commit(&[Who::Hub], |tx, s| {
         let mut moved = Vec::new();
-        for (me, w, label, why) in &due {
-            if withdraw_one(tx, s, *me, *w, label, why, &at)? {
+        for (me, w, label, why, counted) in &due {
+            if withdraw_one(tx, s, *me, *w, label, why, *counted, &at)? {
                 moved.push(*me);
             }
         }
@@ -1329,7 +1339,7 @@ fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: At
 
 /// A3w for one attempt, its guards checked again in the transaction.
 #[allow(clippy::too_many_arguments)]
-fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, at: &str) -> Result<bool> {
+fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, counted: bool, at: &str) -> Result<bool> {
     let c = tx.conn();
     let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
     if a.worker_id != Some(w) || cs::binding_of(c, me)?.is_some() || !cs::binds_of(c, me)?.is_empty() {
@@ -1361,7 +1371,7 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
         Effects { end: Some(admit::End::new(Outcome::Canceled, why)), at: Some(at.to_string()), ..Default::default() }
     } else {
-        let end = admit::End { retryable: true, counted: false, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
+        let end = admit::End { retryable: true, counted, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
         Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
     };
     admit::apply(tx, s, &r, &a, step, fx)?;

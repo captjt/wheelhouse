@@ -296,7 +296,15 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                         cs::release_held(tx.conn(), a, &at)?;
                     }
                     if let Some(sandbox) = sbx {
-                        cs::outbox_push(tx.conn(), &subject, Lane::Control, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume: false }), &at)?;
+                        cs::outbox_push(
+                            tx.conn(),
+                            &subject,
+                            Lane::Control,
+                            None,
+                            None,
+                            Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume: false, reason: None }),
+                            &at,
+                        )?;
                     }
                     revoked_sandboxes.push(w);
                 }
@@ -507,7 +515,7 @@ pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bo
         return Ok(None);
     }
     let principal = cs::provider_principal(provider);
-    cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume }), at)?;
+    cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume, reason: None }), at)?;
     Ok(Some(provider))
 }
 

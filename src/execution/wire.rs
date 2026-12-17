@@ -819,6 +819,10 @@ pub struct Wake {
 pub struct ReleaseSandbox {
     pub sandbox: String,
     pub keep_volume: bool,
+    /// Optional reason for releasing the sandbox (e.g. `"sandbox_refused"` when
+    /// A2 named a revoked or quarantined sandbox row, §10.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// B1: the control plane ended this attempt itself (the tracker's release of
