@@ -815,10 +815,10 @@ async fn a_providers_pool_and_provider_appear_in_snapshot_and_changes() {
     let app = app(&shared, hub_links());
     let (_, v) = get(&app, "/api/v1/snapshot?kinds=pool,provider").await;
     let subjects: Vec<String> = v["items"].as_array().unwrap().iter().map(|c| key_of(&c["subject"])).collect();
-    assert_eq!(subjects, [format!("provider:{pid}"), format!("pool:mac"), format!("pool:yard:rex-claude")]);
-    let seq = v["seq"].as_u64().unwrap();
+    assert_eq!(subjects, [format!("provider:{pid}"), "pool:mac".to_string(), "pool:yard:rex-claude".to_string()]);
+    let cursor = v["cursor"].as_str().unwrap().to_string();
     commit(&shared, "UPDATE exec_providers SET state = 'revoked', updated_at = ?2 WHERE provider_id = ?1", params![pid, at]);
-    let (_, ch) = get(&app, &format!("/api/v1/changes?after={seq}&kinds=provider")).await;
+    let (_, ch) = get(&app, &format!("/api/v1/changes?cursor={cursor}&kinds=provider")).await;
     let ops: Vec<(String, String)> = ch["changes"].as_array().unwrap().iter().map(|c| (key_of(&c["subject"]), c["op"].as_str().unwrap().to_string())).collect();
     assert!(ops.contains(&(format!("provider:{pid}"), "remove".into())), "revoked provider emits remove: {ops:?}");
 }

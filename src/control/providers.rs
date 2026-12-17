@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -85,7 +85,18 @@ pub fn provider_named(c: &Connection, name: &str) -> Result<Option<ProviderId>> 
     id.map(|i| ProviderId::parse(&i).map_err(|e| anyhow!("{e}"))).transpose()
 }
 
-async fn list_route(State(shared): State<Shared>) -> Response {
+#[allow(clippy::result_large_err)]
+fn owner(h: &HeaderMap) -> std::result::Result<(), ApiError> {
+    match h.get(header::AUTHORIZATION) {
+        None => Ok(()),
+        Some(_) => Err(api_error(ErrorCode::Forbidden, "Provider routes are the owner's: an agent token can't use them.")),
+    }
+}
+
+async fn list_route(State(shared): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&headers) {
+        return error(e);
+    }
     let sh = shared.clone();
     match tokio::task::spawn_blocking(move || list(&sh)).await {
         Ok(Ok(v)) => axum::Json(v).into_response(),
@@ -119,7 +130,10 @@ pub fn list(shared: &Shared) -> Result<Value> {
     Ok(json!({ "providers": providers }))
 }
 
-async fn one_route(State(shared): State<Shared>, Path(name): Path<String>) -> Response {
+async fn one_route(State(shared): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&headers) {
+        return error(e);
+    }
     let sh = shared.clone();
     match tokio::task::spawn_blocking(move || get_one(&sh, &name)).await {
         Ok(Ok(v)) => axum::Json(v).into_response(),
@@ -159,7 +173,10 @@ pub struct ProviderCommand {
     pub grant: Option<GrantChange>,
 }
 
-async fn command_route(State(shared): State<Shared>, Path(name): Path<String>, body: Bytes) -> Response {
+async fn command_route(State(shared): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = owner(&headers) {
+        return error(e);
+    }
     let cmd: ProviderCommand = match serde_json::from_slice(&body) {
         Ok(c) => c,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a provider command: {e}."))),

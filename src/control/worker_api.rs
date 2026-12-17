@@ -1994,6 +1994,7 @@ fn live_in(inv: &Inventory) -> Vec<AttemptRef> {
 ///
 /// Each one seen is current. A live attempt of this worker's that a
 /// complete inventory doesn't hold gets an Inspect too.
+#[allow(clippy::too_many_arguments)]
 fn verdicts(
     tx: &mut crate::store::Tx<'_>,
     s: &mut crate::hub::Signer<'_>,

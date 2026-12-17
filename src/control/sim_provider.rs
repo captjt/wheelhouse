@@ -24,7 +24,6 @@
 
 use anyhow::{Context, Result, anyhow};
 use axum::http::StatusCode;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -32,8 +31,7 @@ use tower::ServiceExt;
 use crate::clock::{Clock, FakeClock};
 use crate::control::enroll::{self, Enroll, EnrollKind, GrantInput, InviteRequest, SandboxClaim};
 use crate::control::sim::{Rng, SimWorld};
-use crate::control::store as cs;
-use crate::control::worker_api::{self, sign_provider_request};
+use crate::control::worker_api::sign_provider_request;
 use crate::execution::binding::{Binding, BindingState};
 use crate::execution::codes::{Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, BindingId, BootId, ControlId, CorrelationId, Digest, EnrollmentGen, EventId, OfferId, ProviderId, WorkerId};
@@ -938,12 +936,13 @@ async fn get_raw(shared: Shared, path: &str, headers: Vec<(String, String)>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{bindings, bundles, providers};
+    use crate::control::{bindings, bundles, providers, store as cs, worker_api};
     use crate::execution::ids::{CommandId, DeliveryId, GitOid};
     use crate::execution::input::DeliveryKind;
     use crate::execution::placement::Stage;
     use crate::execution::spec::{Placement, Priority};
     use crate::execution::state::{AttemptPhase, Observation, RunStatus};
+    use serde_json::Value;
 
     fn seed_default_bundle(world: &SimWorld) {
         let head = GitOid::parse(&"3".repeat(40)).unwrap();
@@ -1177,8 +1176,16 @@ mod tests {
         let (st_cross, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", cross_hdrs, body.clone()).await.unwrap();
         assert_eq!(st_cross, StatusCode::UNAUTHORIZED, "provider cannot authenticate as host worker");
 
-        // 6. Owner-only gate: provider commands route is classified as OwnerGate by peer::acts_on_owner_gate.
+        // 6. Owner-only gate: provider commands route is classified as OwnerGate by peer::acts_on_owner_gate,
+        //    and bearer tokens (agent/sandbox) receive 403 Forbidden on all provider routes.
         assert!(crate::peer::acts_on_owner_gate(&axum::http::Method::POST, "/api/v1/providers/yard/commands"), "provider commands must be owner-gated");
+        let agent_hdr = vec![("authorization".to_string(), "Bearer whrun1_fake_agent_token_000000000000000000000000".to_string())];
+        let (st_agent_ls, _) = get_raw(world.shared.clone(), "/api/v1/providers", agent_hdr.clone()).await.unwrap();
+        assert_eq!(st_agent_ls, StatusCode::FORBIDDEN, "agent bearer refused 403 on GET /api/v1/providers");
+        let (st_agent_one, _) = get_raw(world.shared.clone(), "/api/v1/providers/yard", agent_hdr.clone()).await.unwrap();
+        assert_eq!(st_agent_one, StatusCode::FORBIDDEN, "agent bearer refused 403 on GET /api/v1/providers/{{p}}");
+        let (st_agent_cmd, _) = post_raw(world.shared.clone(), "/api/v1/providers/yard/commands", agent_hdr, b"{}".to_vec()).await.unwrap();
+        assert_eq!(st_agent_cmd, StatusCode::FORBIDDEN, "agent bearer refused 403 on POST /api/v1/providers/{{p}}/commands");
 
         // 7. Provider drain / undrain / grant with expected_revision check.
         let (st_get, pv, _) = world.api("GET", "/api/v1/providers/yard", None).await;

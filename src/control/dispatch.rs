@@ -952,7 +952,7 @@ fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &
         }
     }
     let mut st = c.prepare("SELECT provider_id, label, state, grant_json, pools FROM exec_providers WHERE state <> 'revoked' ORDER BY created_at, provider_id")?;
-    let rows: Vec<(String, String, String, String, String)> =
+    let rows: Vec<(String, String, String, String, Option<String>)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
     for (id, label, state, grant_str, pools_str) in rows {
@@ -967,7 +967,7 @@ fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &
             trust: TrustClass::Sandbox,
             labels: Default::default(),
         });
-        let offers: Vec<wire::PoolOffer> = serde_json::from_str(&pools_str).unwrap_or_default();
+        let offers: Vec<wire::PoolOffer> = pools_str.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
         let link = f.provider_links.get(&provider);
         let reachable = link.is_some_and(|l| l.since_last_exchange_ms < stale_after_ms && !l.offer_silent);
         for offer in offers {
