@@ -132,7 +132,7 @@ pub fn sign_provider_request(
 pub enum AuthedKind {
     Host,
     Provider(ProviderId),
-    Sandbox { provider: ProviderId, sandbox: String, boot: BootId },
+    Sandbox { provider: ProviderId, sandbox: String, boot: BootId, row_exists: bool },
 }
 
 /// A request that checked: whose, at which enrollment, with which key.
@@ -400,7 +400,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
     // Signature verified off the hub lock.
     let claim = enroll::verify_sandbox(bearer, &check).map_err(|e| Deny::from(unauthenticated(format!("Sandbox credential refused: {e}."))))?;
     // Recheck under the hub lock and enforce both provider and sandbox rate limits (S1, S6, Drain).
-    {
+    let wrow_exists = {
         let core = shared.lock();
         let c = core.store.conn();
         match provider_row(c, claim.provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))? {
@@ -427,7 +427,8 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         if wrow_exists {
             links.rate_limit_peer(PeerKey::Worker(claim.worker))?;
         }
-    }
+        wrow_exists
+    };
     Ok(Authed {
         worker: claim.worker,
         enrollment,
@@ -435,7 +436,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         control,
         authority,
         label,
-        kind: AuthedKind::Sandbox { provider: claim.provider, sandbox: claim.sandbox, boot: claim.boot },
+        kind: AuthedKind::Sandbox { provider: claim.provider, sandbox: claim.sandbox, boot: claim.boot, row_exists: wrow_exists },
     })
 }
 
@@ -1699,18 +1700,28 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     if let AuthedKind::Provider(p) = who.kind {
         return register_provider(shared, who, p, r, minor, session, at);
     }
-    if let AuthedKind::Sandbox { boot: cred_boot, .. } = who.kind
-        && r.boot != cred_boot
-    {
-        return Err(unauthenticated("The Register names another boot than its sandbox credential.").into());
+    if let AuthedKind::Sandbox { boot: cred_boot, row_exists, .. } = who.kind {
+        if r.boot != cred_boot {
+            return Err(unauthenticated("The Register names another boot than its sandbox credential.").into());
+        }
+        // R4-2 (§10.4): a sandbox Register accepts only the row's current enrollment
+        // or 0 ("a fresh pod, tell me"); any other non-zero enrollment (such as a
+        // stale incarnation naming an older enrollment) is refused before clone
+        // detection so it can never supersede the new session or poison boots.
+        let claimed = principal.enrollment();
+        if row_exists && claimed != 0 && claimed != who.enrollment {
+            return Err(final_401("This sandbox enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED));
+        }
     }
+    let claimed_enrollment = principal.enrollment();
     let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
     let mut core = shared.lock();
     let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
     let links = core.workers.clone();
+    let check_boot_before_commit = !matches!(who.kind, AuthedKind::Sandbox { row_exists: false, .. });
     // Proto-S8: two boots taking turns as this worker are a clone: it's
     // quarantined, its attempts inspected, and both are refused.
-    if links.note_boot_peer(PeerKey::Worker(who.worker), who.enrollment, r.boot) {
+    if check_boot_before_commit && links.note_boot_peer(PeerKey::Worker(who.worker), who.enrollment, r.boot) {
         let w = who.worker;
         let res = core.store.write(|tx| {
             let c = tx.conn();
@@ -1780,7 +1791,11 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if state == "revoked" {
             return Ok(Err(final_401("This worker was revoked here.", REVOKED)));
         }
-        if !is_sandbox && enrollment != i64::from(who.enrollment) {
+        if is_sandbox {
+            if claimed_enrollment != 0 && i64::from(claimed_enrollment) != enrollment {
+                return Ok(Err(final_401("This sandbox enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
+            }
+        } else if enrollment != i64::from(who.enrollment) {
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
         // Its observation is current from its Register on, and its minor and
@@ -1884,6 +1899,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.link.foreign_changed.notify_one();
     drop(core);
     let peer = PeerKey::Worker(who.worker);
+    if !check_boot_before_commit {
+        let _ = links.note_boot_peer(peer, row_enrollment, r.boot);
+    }
     links.new_session_peer(peer, &cs::worker_principal(who.worker), session);
     links.seen_now(who.worker);
     lock(&links.0.unreachable).remove(&peer);

@@ -308,7 +308,7 @@ impl SimSandbox {
             volume_wiped: false,
             gone: false,
             header: None,
-            enrollment: 1,
+            enrollment: 0,
             cmd_acked: 0,
             seen_cmd_seqs: BTreeSet::new(),
             register_after_ms: 0,
@@ -2080,14 +2080,14 @@ mod tests {
         assert_eq!(row_gone.state, "revoked");
         assert_eq!(row_gone.enrollment, 1);
 
-        // Next run recreates the sandbox with a new key; force its starting
-        // enrollment to 1 (what a fresh pod knows before Welcome).
+        // Next run recreates the sandbox with a new key; a fresh pod names
+        // enrollment 0 ("tell me") before Welcome.
         let req2 = world.rng.req_id();
         let run2 = world.submit(&docket, spec, &req2).unwrap();
         world.run_until(3_000, 100, |w| matches!(w.phase(run2), Some(AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running))).await.unwrap();
         {
             let sbx = world.providers[pidx].sandboxes.get_mut(&name).unwrap();
-            sbx.enrollment = 1;
+            sbx.enrollment = 0;
             sbx.header = None;
         }
         world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
@@ -2478,5 +2478,76 @@ mod tests {
         assert!(after_ver > before_ver, "void_unused_provider must notify runs.changed(run)");
         assert_eq!(links.offer_deadline(a3), None, "void_unused_provider must clear offer_deadline");
         assert!(!world.shared.lock().runs.has_offer_queued(a3), "void_unused_provider must clear offer_queued");
+    }
+
+    /// R4 Item 2 (`m5a3_probe_p2_stale_incarnation_registers_onto_recreated_enrollment`):
+    /// after a recreate raises a sandbox row to enrollment 2, a stale incarnation
+    /// naming enrollment 1 is refused with final `401 not_enrolled`, the new pod
+    /// keeps its session, and nothing is quarantined. A fresh pod naming enrollment 0
+    /// (or current enrollment 2) gets 200 with Welcome carrying enrollment 2.
+    #[tokio::test]
+    async fn r4_2_stale_incarnation_refused_final_not_enrolled_and_fresh_pod_uses_zero() {
+        let mut world = SimWorld::new("m5-r4-2", 402);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R4-2 review", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let old_boot = world.providers[pidx].sandboxes[&name].boot;
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+
+        world.providers[pidx].delete_volume(&name, true).unwrap();
+        world.step(1_000).await.unwrap();
+
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let session_before = world.shared.lock().workers.session_of(wid);
+        assert_eq!(cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().enrollment, 2);
+
+        // Stale incarnation (old boot, still valid whsbx1, names enrollment 1) -> final 401 not_enrolled.
+        let cred_old = world.providers[pidx].mint_credential(&name, old_boot, SIM_CRED_TTL_S);
+        let stale_reg = Register {
+            v: wire::PROTOCOL_MAJOR,
+            minor_min: 0,
+            minor_max: wire::PROTOCOL_MINOR,
+            control: world.providers[pidx].control,
+            principal: Principal::Worker { worker: wid, enrollment: 1 },
+            boot: old_boot,
+            capabilities: None,
+            pools: vec![],
+            inventory: Inventory {
+                revision: 1,
+                base: None,
+                runtimes: vec![],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+            },
+            cursors: Cursors { commands_acked: 99, written: vec![] },
+        };
+        let (st, body) =
+            post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_old}"))], serde_json::to_vec(&stale_reg).unwrap())
+                .await
+                .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "stale incarnation naming enrollment 1 must be refused 401, got {st}: {v}");
+        assert_eq!(v["refusal"].as_str(), Some(crate::control::worker_api::NOT_ENROLLED), "refusal must be final not_enrolled, got {v}");
+        assert_eq!(world.shared.lock().workers.session_of(wid), session_before, "stale incarnation must not supersede the new pod's session");
+
+        // Stepping 30 s: new pod keeps running, row stays active (not quarantined).
+        for _ in 0..6 {
+            world.step(5_000).await.unwrap();
+        }
+        let row_after = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(row_after.state, "active", "new pod must not be quarantined after stale register attempt");
+        assert_eq!(world.phase(run2), Some(AttemptPhase::Running));
+        assert_eq!(world.providers[pidx].sandboxes[&name].last_status, Some(StatusCode::OK));
     }
 }

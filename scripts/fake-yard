@@ -253,7 +253,7 @@ class FakeSandbox:
         self.receipt_seed = os.urandom(32)
         self.receipt_pub = ed25519_public(self.receipt_seed).hex()
         self.receipt_key = f"ed25519:{self.receipt_pub}"
-        self.enrollment = 1
+        self.enrollment = 0
         self.header: dict[str, Any] | None = None
         self.cmd_acked = 0
         self.seen_cmd_seqs: set[int] = set()
