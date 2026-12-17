@@ -988,7 +988,7 @@ fn auto_and_host_pool_never_place_onto_sandbox_worker() {
     assert!(!any_other(&s.workers, &s.host_pools, &d_auto.spec, &BTreeSet::new()), "sandbox worker is not another Auto candidate");
 }
 
-/// §18.3 / §10.9: `plan` places an explicit `Placement::Pool { pool: "yard:rex-claude" }`
+/// `plan` places an explicit `Placement::Pool { pool: "yard:rex-claude" }`
 /// run onto `Destination::Pool`, charges `pool_charged` and `pool_preparing` across
 /// offers in a pass, and never matches a provider pool on `Placement::Auto`.
 #[test]
@@ -1034,7 +1034,7 @@ fn plan_places_onto_provider_pool_never_auto() {
     let p = plan(&s, &ds, &Fair::default());
     assert_eq!(p.offers.len(), 2, "two offers fit max=2: {:?}", p.offers);
     assert!(p.offers.iter().all(|o| o.to == Destination::Pool { provider, pool: "yard:rex-claude".into() }));
-    assert!(!p.offers[0].note.codes.contains(&ReasonCode::Pinned), "provider pool placement note must not carry Pinned code (P14): {:?}", p.offers[0].note);
+    assert!(!p.offers[0].note.codes.contains(&ReasonCode::Pinned), "provider pool placement note must not carry Pinned code: {:?}", p.offers[0].note);
     assert_eq!(p.waits.len(), 1);
     assert_eq!(p.waits[0].code, ReasonCode::FairShare, "3rd run lost the 2 slots to earlier runs this pass");
     // Next pass (against the snapshot after pass 1): 3rd run waits NoCapacity.

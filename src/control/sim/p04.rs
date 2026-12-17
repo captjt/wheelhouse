@@ -1,4 +1,4 @@
-//! P04 simulated qualification (docs/fleet-v2.md §30.3, WH-FLEET §15, M5-P).
+//! P04 simulated qualification, on stand-ins.
 //!
 //! Runs against a real scratch `wh serve` process over loopback HTTP (never in
 //! process), linking:
@@ -46,7 +46,7 @@ use crate::worker::journal::{Journal, random_id};
 use crate::worker::link::ControlLink;
 use crate::worker::signer::ReceiptSigner;
 
-/// Configuration for a P04 run (full §30.3 scale or fast smoke variant).
+/// Configuration for a P04 run (full scale or a fast smoke variant).
 #[derive(Clone, Debug)]
 pub struct P04Config {
     pub tag: &'static str,
@@ -97,7 +97,7 @@ impl P04Config {
         }
     }
 
-    /// Full §30.3 P04 scale: 300 visible agents (50 x 6), 20 real fake-rex
+    /// Full P04 scale: 300 visible agents (50 x 6), 20 real fake-rex
     /// panes, 60 simultaneous asks per kind, sustained >= 500 status changes/s
     /// across >= 60 waves and >= 30 s, 3 feed clients, seeded faults including
     /// a real HTTP 410 cursor_expired per client.
@@ -702,7 +702,7 @@ fn collect_run_change_seqs(conn: &Connection, after_seq: u64) -> Result<(u64, BT
 }
 
 /// Run the P04 workload over real loopback HTTP (in-process TCP router for
-/// smoke, freshly built `wh serve` subprocess for full) and assert every §30.3
+/// smoke, freshly built `wh serve` subprocess for full) and assert every P04
 /// measure.
 pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     let mut rng = Rng::new(cfg.seed);
@@ -1137,7 +1137,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     }
     // Count distinct CommandIds arriving at the worker per `(binding, nonce)`
     // BEFORE stand-in dedupe, plus post-dedupe actuations and Duplicate
-    // dispositions (M5-P r2 finding 3 & r2 nit 2). Each confirmed
+    // dispositions. Each confirmed
     // `(binding, nonce)` must see exactly one distinct CommandId; same-nonce
     // replays must not issue a second Command::Answer.
     for (idx, (w_idx, _, att, bid, _, _, _)) in perm_targets.iter().enumerate() {
@@ -1233,8 +1233,8 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     }
 
     // 6. Sustained burst waves at >= 500 status changes/s with ZERO artificial
-    //    inter-wave pause, matching each event to its visibility by `exec_changes.seq`
-    //    (M5-P r2 finding 1). Faults overlap live waves:
+    //    inter-wave pause, matching each event to its visibility by `exec_changes.seq`.
+    //    Faults overlap live waves:
     //    - dropped exchanges: skip the worker's exchange on wave w so its unacked
     //      events ride on wave w+1;
     //    - duplicated exchanges: send the exact same request twice concurrently;
@@ -1470,7 +1470,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     }
 
     // 7. Parse all 3 clients' visibility logs and match each emitted event to its
-    //    visibility by `exec_changes.seq` (§21.4 collapse counts as visible at
+    //    visibility by `exec_changes.seq` (a collapsed change counts as visible at
     //    the first poll or resnapshot whose `next_seq >= event_seq`).
     let mut latencies_ms: Vec<u64> = Vec::with_capacity(emitted_seqs.len() * cfg.feed_clients);
     let mut missing_visibility = 0usize;
@@ -1626,7 +1626,7 @@ mod tests {
         assert!(report.wall_ms < 60_000, "P04 smoke exceeded 60s budget: {} ms", report.wall_ms);
     }
 
-    /// Full P04 qualification (§30.3, simulated (stand-ins)): 300 visible
+    /// Full P04 qualification (simulated (stand-ins)): 300 visible
     /// agents (50 workers × 6), 20 real fake-rex panes, 60 simultaneous asks
     /// per kind, >= 500 status changes/s bursts, 3 `scripts/fake-phone.py feed`
     /// clients, and seeded faults (worker restarts, dropped/duplicated

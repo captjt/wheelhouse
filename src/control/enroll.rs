@@ -180,12 +180,12 @@ pub fn code_hash(secret: &str) -> String {
     crate::record::hex::encode(&sha2::Sha256::digest(secret.as_bytes()))
 }
 
-// ---- the sandbox credential (defined, unused) ------------------------------------------
+// ---- the sandbox credential -----------------------------------------------------------
 
 /// A sandbox credential's prefix.
 pub const SANDBOX_PREFIX: &str = "whsbx1.";
-/// V25 (§10.2, §10.3): maximum `exp` ahead of the control plane's clock
-/// (600 s). Together with §10.2's 300 s expiry allowance, no accepted
+/// The most `exp` may be ahead of the control plane's clock
+/// (600 s). Together with the 300 s expiry allowance, no accepted
 /// credential can work for more than 15 minutes after the control plane first
 /// sees it, whatever the provider's clock.
 pub const SANDBOX_MAX_S: i64 = 10 * 60;
@@ -200,7 +200,7 @@ pub struct SandboxClaim {
     pub sandbox: String,
     pub worker: WorkerId,
     pub boot: crate::execution::ids::BootId,
-    /// V26: lowercase hex SHA-256 fingerprint (first 16 bytes, 32 hex chars) of
+    /// The lowercase hex SHA-256 fingerprint (first 16 bytes, 32 hex chars) of
     /// the sandbox's `receipt_key` (`CapacityReserved.receipt_key` / `exec_workers.key`).
     pub rk: String,
     /// Unix seconds.
@@ -477,7 +477,7 @@ pub fn check_grant(c: &Connection, g: &Grant, had: &BTreeSet<String>) -> Result<
     Ok(())
 }
 
-/// What a provider's grant may name (§19.1, §19.2): project patterns, labels,
+/// What a provider's grant may name: project patterns, labels,
 /// at least one role, and provider pools formatted `<label>:<template>` where
 /// `<template>` follows the pool name rule.
 pub(crate) fn check_provider_grant(label: &str, g: &Grant) -> Result<()> {
@@ -708,7 +708,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::LabelTaken, format!("A provider is enrolled as {label} already.")))));
             }
             // Re-enroll a revoked provider under its existing ID, raising enrollment.
-            // A revoked provider must bring a new key so credentials minted before the revoke stay dead (S4).
+            // A revoked provider must bring a new key so credentials minted before the revoke stay dead.
             let again: Option<(String, i64, String)> = c
                 .query_row("SELECT provider_id, enrollment, key FROM exec_providers WHERE label = ?1 AND state = 'revoked' ORDER BY updated_at DESC LIMIT 1", [&label], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))

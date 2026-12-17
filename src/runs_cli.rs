@@ -183,8 +183,9 @@ pub enum WorkersCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Invite a Mac to enroll as a worker here: prints a one-use code,
-    /// once (it lasts 15 minutes; only its hash is kept).
+    /// Invite a Mac to enroll as a worker here, or with --provider a sandbox
+    /// provider: prints a one-use code, once (it lasts 15 minutes; only its
+    /// hash is kept).
     Invite {
         /// The worker's name (`mbp`).
         name: String,
@@ -197,7 +198,8 @@ pub enum WorkersCmd {
         /// How many runs it takes at once (4 unless set).
         #[arg(long)]
         slots: Option<u32>,
-        /// A host pool it joins (wh pools ls); repeat it for more.
+        /// A host pool it joins (wh pools ls), or for a provider a pool it
+        /// offers (`<name>:<template>`); repeat it for more.
         #[arg(long = "pool", add = complete::pools())]
         pools: Vec<String>,
         /// A label it carries, which --requires matches; repeat it for more.
@@ -1795,7 +1797,7 @@ pub fn pools(cmd: PoolsCmd) -> Result<()> {
     }
 }
 
-/// `wh providers ls|show|grant|drain|undrain|revoke` (§19.6, §28.4).
+/// `wh providers ls|show|grant|drain|undrain|revoke`.
 pub fn providers(cmd: ProvidersCmd) -> Result<()> {
     match cmd {
         ProvidersCmd::Ls { json: json_out } => {

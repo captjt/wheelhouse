@@ -821,7 +821,7 @@ fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: Option<
     Ok(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Conflict, reason: Some(ReasonCode::StreamConflict) })
 }
 
-/// Admit one event from a provider's principal stream (§10.9):
+/// Admit one event from a provider's principal stream:
 /// `CapacityQueued`, `CapacityReserved` (A2 + derived sandbox upsert),
 /// `CapacityDeclined` (A3), `SandboxSuspended` (A16), `SandboxResumed`,
 /// `SandboxGone` (positive-proof reconciliation), `Drained`, `CommandRejected`.
@@ -893,7 +893,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
             let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
-            // S2 / P1-d / R4-4: if the derived sandbox row is revoked or quarantined
+            // If the derived sandbox row is revoked or quarantined
             // after the upsert, refuse A2: end the attempt via A3 (counted so a
             // stubborn provider cannot churn forever), queue ReleaseOffer and
             // ReleaseSandbox { keep_volume: false, reason: "sandbox_refused" } so
@@ -904,7 +904,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 let a3 = tr::step(&a.attempt(), &Event::Revoked, Actor::Observer).map_err(|e| anyhow!("{e}"))?;
                 let prov_principal = cs::provider_principal(provider);
                 cs::outbox_push(c, &prov_principal, Lane::Run, Some(a.attempt_ref()), None, Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() }), at)?;
-                // R5-2: send `ReleaseSandbox { keep_volume: false, reason: "sandbox_refused" }`
+                // Send `ReleaseSandbox { keep_volume: false, reason: "sandbox_refused" }`
                 // only when the sandbox is idle (no live non-ended attempts). A quarantined
                 // sandbox with a live attempt stays intact for the owner to inspect.
                 let live: i64 = c.query_row("SELECT COUNT(*) FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'", [worker.hex()], |r| r.get(0))?;
@@ -980,7 +980,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
         EventBody::SandboxGone { sandbox, volume_kept } => {
             let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
             if volume_kept {
-                // P4 (§4.2): `SandboxGone { volume_kept: true }` updates the
+                // `SandboxGone { volume_kept: true }` updates the
                 // observation only and never takes A16.
                 c.execute(
                     "UPDATE exec_attempts SET obs_quality = 'unknown', obs_reason = 'paused', obs_at = ?2
@@ -988,7 +988,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                     params![worker.hex(), at],
                 )?;
             } else {
-                // Volume deleted: unknown sandbox names are a no-op (S1); for a known
+                // Volume deleted: unknown sandbox names are a no-op; for a known
                 // sandbox row, mark it revoked so verify_sandbox sees gone = true, revoke
                 // run tokens, end unbound via A3, and reconcile live attempts by proof.
                 let exists: bool = c.query_row(
@@ -1047,7 +1047,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         return refused(ReasonCode::Other);
     }
     let Ok(body) = serde_json::from_str::<EventBody>(&ev.bytes) else { return refused(ReasonCode::Other) };
-    // S3: provider-only events are never valid from a worker or sandbox principal.
+    // Provider-only events are never valid from a worker or sandbox principal.
     if matches!(
         body,
         EventBody::CapacityQueued { .. }
@@ -1065,7 +1065,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             // Events beside the table: a refused command is void;
             // a delivery's or answer's disposition settles its row;
             // a remote agent's hook writes what `agents::hook` would, by
-            // its binding. A provider's come later.
+            // its binding. A provider's go through `admit_provider`.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
             }
@@ -1443,7 +1443,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
         super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
     }
-    // §10.9 (R4-1): decide `keep_volume` from the docket's state AFTER A19's
+    // Decide `keep_volume` from the docket's state AFTER A19's
     // status rule runs: an ordinary docket closes `done` when its last run ends,
     // releasing its sandbox (`keep_volume: false`) at once; Review and Build
     // dockets stay open (`keep_volume: true`) until closed or dropped later.

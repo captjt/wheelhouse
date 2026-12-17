@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Full P05 48-hour simulated soak on stand-ins (docs/fleet-v2.md §30.3, V24,
-# M5-P): 24 simulated hours of mixed agents, Review, and Build rounds through
-# the real publisher against scripts/fake-gh on FakeClock, then a 24-hour
-# offline backlog with the control plane down, restart, and drain.
+# Full P05 48-hour simulated soak on stand-ins: 24 simulated hours of mixed
+# agents, Review, and Build rounds through the real publisher against
+# scripts/fake-gh on FakeClock, then a 24-hour offline backlog with the
+# control plane down, restart, and drain.
 #
 #   scripts/p05-e2e.sh
 set -euo pipefail

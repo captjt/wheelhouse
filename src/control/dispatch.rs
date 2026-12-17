@@ -202,7 +202,7 @@ pub struct Runs {
     /// at withdrawal: treated as unreachable by the scheduler until they exchange
     /// again so withdrawn offers never bounce to another silent worker.
     silent_until_exchange: HashMap<WorkerId, u64>,
-    /// Providers that lost an unacked ReserveCapacity to V18, keyed by their
+    /// Providers that lost an unacked ReserveCapacity to `execution.offer_unacked_after`, keyed by their
     /// `provider_exchange_seq` at withdrawal.
     provider_silent_until_exchange: HashMap<ProviderId, u64>,
     /// For a test: how long since each worker's last exchange, in place of
@@ -1159,7 +1159,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         if kind == "sandbox" {
-            // P1 + S2: a revoked or quarantined sandbox row is gone at once.
+            // A revoked or quarantined sandbox row is gone at once.
             // Otherwise, until the sandbox registers or exchanges after A2 —
             // capped at `execution.sandbox_start_after` (default 600 s) — judge
             // by the provider's link. Once it checks in or the allowance elapses,
@@ -1183,7 +1183,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                     None => (false, false, state.clone(), false),
                 }
             } else {
-                // R4-3: when the start allowance ran out without the sandbox ever
+                // When the start allowance ran out without the sandbox ever
                 // registering/exchanging after A2, count the requeue against
                 // `MAX_REQUEUES` so a pool whose pods never start ends the run.
                 let squiet = core.workers.sandbox_quiet_ms(w, reserved_at) >= limit;
@@ -1254,7 +1254,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             prov_due.push((me, p, label, why, ReasonCode::Withdrawn));
             continue;
         }
-        // V18 for providers: an unacked ReserveCapacity row on a provider that has not exchanged since.
+        // `execution.offer_unacked_after` for providers: an unacked ReserveCapacity row on a provider that has not exchanged since.
         let pending_rc: bool = core.store.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending' AND body LIKE '%\"type\":\"reserve_capacity\"%')",
             params![run, n],
@@ -1270,7 +1270,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 continue;
             }
         }
-        // P2: per-offer TTL deadline (A1 time + ttl_ms, renewed on each CapacityQueued; boot as floor).
+        // The per-offer TTL deadline (A1 time + ttl_ms, renewed on each CapacityQueued; boot as floor).
         let deadline = core.workers.offer_deadline(me).unwrap_or_else(|| boot_mono.saturating_add(default_ttl));
         if now_mono >= deadline {
             prov_due.push((me, p, label, "whose offer expired".to_string(), ReasonCode::OfferExpired));
@@ -1366,7 +1366,7 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
         let rewritten = rewrite_pending(c, me, &release)?;
         if let Some(p) = a.provider_id {
-            // P1 (§18.8): a provider-held sandbox attempt sends its ReleaseOffer to `provider:<id>`.
+            // A provider-held sandbox attempt sends its ReleaseOffer to `provider:<id>`.
             cs::outbox_push(c, &cs::provider_principal(p), Lane::Run, Some(me), None, release, at)?;
         } else if rewritten == 0 {
             cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), None, release, at)?;
@@ -1441,7 +1441,7 @@ pub struct Committed {
     served: Vec<(scheduler::FlowKey, u64)>,
     /// Offered attempts and their target worker, for early-withdrawal tracking on the monotonic clock.
     offered_workers: Vec<(AttemptRef, WorkerId)>,
-    /// Offered attempts and their target provider, for V18 monotonic tracking.
+    /// Offered attempts and their target provider, for the unacknowledged-offer check's exchange count.
     offered_providers: Vec<(AttemptRef, ProviderId)>,
 }
 
@@ -2582,7 +2582,7 @@ struct After {
     interrupt: Vec<(String, String)>,
     /// Panes the tracker let go of in the commit.
     forget: Vec<String>,
-    /// Attempts ended in this commit whose in-memory offer tracking must be cleared (P5).
+    /// Attempts ended in this commit whose in-memory offer tracking must be cleared.
     ended_attempts: Vec<AttemptRef>,
     outbox: bool,
 }
@@ -2703,7 +2703,7 @@ fn cancel_tx(
         return Err(Refused(api).into());
     }
     if r.status == RunStatus::Ended {
-        // P4 (V11): a provider-queued offer ended immediately in cancel_tx (collapsed
+        // A provider-queued offer ended immediately in cancel_tx (collapsed
         // A20 + A3w) answers a repeated cancel with 200 and the run, matching a host
         // run canceled while Offered.
         if r.desired == Desired::Cancel
@@ -2875,7 +2875,7 @@ fn cancel_tx(
         let close = req.pane == Pane::Close || !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Unknown);
         let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation: binding.as_ref().map(|b| b.generation), reason: reason_code, close_pane: close });
         cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(applied.attempt.revision), body, &at)?;
-        // If canceling a Suspended sandbox, wake it so it receives the Cancel (§10.9).
+        // If canceling a Suspended sandbox, wake it so it receives the Cancel.
         if a.phase == AttemptPhase::Suspended {
             let _ = super::providers::wake_sandbox(tx.conn(), w, &at)?;
         }

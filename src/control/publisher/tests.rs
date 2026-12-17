@@ -5193,7 +5193,7 @@ async fn unknown_parent_ref_child_is_invalidated_when_parent_resolves_failed() {
     assert_eq!(swept.reason, Some(ReasonCode::ParentFailed));
 }
 
-// ---- Regression test (M5-P r2, finding 8): E13 boot sweep uses the
+// ---- Regression test: E13's boot sweep uses the
 // exec_effects rowid high-water mark recorded at rotation, never wall-clock
 // comparison against exec.authority_at.
 #[tokio::test]
@@ -5249,8 +5249,8 @@ async fn e13_restore_sweeps_pre_backup_rows_whose_created_at_exceeds_restore_clo
     }
 
     // Propose a fresh Authorized row AND a fresh Proposed row AFTER rotation
-    // (both with an earlier timestamp) to verify r5-N1 holds by rowid without
-    // comparing timestamps for both the Authorized move and Proposed reset paths.
+    // (both with an earlier timestamp) to verify that rows proposed after the
+    // rotation stay out of E13's sweep by rowid, without comparing timestamps for both the Authorized move and Proposed reset paths.
     let (post_id, post_prop_id) = {
         let mut core = w.shared.lock();
         let earlier = "2020-01-01T00:00:00.000Z";

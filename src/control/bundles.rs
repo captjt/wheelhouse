@@ -233,7 +233,7 @@ pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Opti
 }
 
 /// Seed a cached full bundle blob in `blobs` and `meta` for simulated clusters
-/// (`control::sim`, M5-A/M5-P) so `prepare_choice` hands out a real
+/// (`control::sim`, and P05's soak) so `prepare_choice` hands out a real
 /// `CodeSource::Bundle` without a host git checkout.
 #[cfg(any(test, feature = "faults"))]
 pub fn seed_bundle(core: &mut Core, repo: &str, head: &GitOid, bytes: &[u8]) -> Result<CodeSource> {

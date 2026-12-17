@@ -242,7 +242,7 @@ pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std:
         revoke(c, token, &now)?;
         return Ok(Err(refused("This run token's worker was revoked or enrolled again: its runs' tokens died with it.")));
     }
-    // V25: a sandbox run token also dies immediately when its provider is revoked.
+    // A sandbox run token also dies immediately when its provider is revoked.
     if w.kind == "sandbox" {
         let provider_revoked = match cs::sandbox_worker_info(c, agent.worker)? {
             Some((pid, _)) => cs::provider(c, pid)?.is_none_or(|p| p.state == "revoked"),

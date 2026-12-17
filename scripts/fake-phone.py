@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in phone for tests: Web Push keys/decryption (RFC 8291, aes128gcm)
-and a change-feed client (docs/fleet-v2.md §21.8, §30.3).
+and a change-feed client (snapshot, long-polled changes, and a resnapshot on 410).
 
     uv run -q --with cryptography python -I scripts/fake-phone.py keys DIR
         writes DIR/phone.pem and DIR/auth, prints the subscription as JSON
@@ -268,7 +268,7 @@ def feed(argv: list[str]) -> None:
             draining = True
 
         # Optional seeded 410 trigger: send a real request with a stale epoch cursor
-        # so the hub itself answers HTTP 410 cursor_expired, exercising §21.8.
+        # so the hub itself answers HTTP 410 cursor_expired, exercising the client's resnapshot.
         use_cursor = cursor
         triggered_410 = False
         if not draining and args.force_410_file and os.path.exists(args.force_410_file):

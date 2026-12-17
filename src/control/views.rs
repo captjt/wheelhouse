@@ -315,9 +315,9 @@ pub(crate) fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
     Ok(out)
 }
 
-// ---- providers (§23.2, M5) ----------------------------------------------------------------
+// ---- providers -----------------------------------------------------------------------------
 
-/// The `provider:<id>` subject's object, and `GET /api/v1/providers/{p}` (§23.2).
+/// The `provider:<id>` subject's object, and `GET /api/v1/providers/{p}`.
 /// None for a provider there isn't.
 pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now: &str) -> Result<Option<ProviderView>> {
     let Some(row) = cs::provider(c, p)? else { return Ok(None) };

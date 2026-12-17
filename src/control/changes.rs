@@ -257,8 +257,8 @@ impl Token {
 /// with its object and the object's own revision, or a removal once it's
 /// gone (a revoked worker, a deleted pool) or its row says so, with the
 /// row's revision. `row` is the change row's op and revision; none for a
-/// snapshot item. None for a subject this build doesn't serve (a
-/// provider, or a provider's pool, until M5; a later milestone's kinds),
+/// snapshot item. None for a subject this build doesn't serve (a kind
+/// from a newer build),
 /// and for a snapshot item that's gone.
 ///
 /// A subject whose object can't be built from what the store holds (a

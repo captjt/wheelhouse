@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full P04 qualification on stand-ins (docs/fleet-v2.md §30.3, M5-P):
+# Full P04 qualification on stand-ins:
 # 300 visible agents (50 simulated workers x 6) over real loopback HTTP to a
 # scratch `wh serve` hub, 20 real panes in `scripts/fake-rex`, 60 simultaneous
 # asks per kind, >= 500 status changes/s bursts, 3 `scripts/fake-phone.py feed`

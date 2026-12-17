@@ -618,7 +618,7 @@ async fn the_stopped_streams_are_read_at_most_every_ten_seconds() {
     assert_eq!(links.link(c.worker).unwrap().streams_stopped, 1, "read again after ten seconds");
 }
 
-/// §8.3 / §30.1: `activation.delivery_gate` is a minor-0 feature advertised by
+/// `activation.delivery_gate` is a minor-0 feature advertised by
 /// the control plane so minor-0 sandbox workers can negotiate it.
 #[test]
 fn delivery_gate_is_minor_0_and_advertised() {

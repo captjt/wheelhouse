@@ -101,14 +101,14 @@ pub fn sign_request(key: &Key, control: ControlId, worker: WorkerId, enrollment:
     [("x-wh-worker", worker.hex()), ("x-wh-time", now_ms.to_string()), (wire::CONTENT_SHA256, body_hash(body)), ("x-wh-sig", base64::engine::general_purpose::STANDARD.encode(sig))]
 }
 
-/// The bytes a provider's request signature covers (§10.2: the same scheme with
-/// `x-wh-provider`).
+/// The bytes a provider's request signature covers: a host worker's scheme,
+/// with `x-wh-provider`.
 #[allow(clippy::too_many_arguments)]
 pub fn provider_request_lines_for(control: ControlId, provider: ProviderId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body_sha256: &str) -> Vec<u8> {
     format!("{REQ_DOMAIN}\n{control}\n{provider}\n{enrollment}\n{}\n{path}\n{time_ms}\n{body_sha256}", method.to_ascii_uppercase()).into_bytes()
 }
 
-/// The headers that sign a provider's request (`x-wh-provider`, §10.2).
+/// The headers that sign a provider's request (`x-wh-provider`).
 #[allow(clippy::too_many_arguments)]
 pub fn sign_provider_request(
     key: &Key,
@@ -126,7 +126,7 @@ pub fn sign_provider_request(
     [("x-wh-provider", provider.hex()), ("x-wh-time", now_ms.to_string()), (wire::CONTENT_SHA256, hash), ("x-wh-sig", base64::engine::general_purpose::STANDARD.encode(sig))]
 }
 
-/// Which kind of principal authenticated a `/worker/v1/*` request (§10.2).
+/// Which kind of principal authenticated a `/worker/v1/*` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthedKind {
     Host,
@@ -1213,7 +1213,7 @@ impl Links {
         lock(&self.0.exchange_seq).get(&PeerKey::Worker(w)).copied().unwrap_or(0)
     }
 
-    /// Monotonic count of exchange and register request arrivals from `p` this boot (V18).
+    /// Monotonic count of exchange and register request arrivals from `p` this boot.
     pub fn provider_exchange_seq(&self, p: ProviderId) -> u64 {
         lock(&self.0.exchange_seq).get(&PeerKey::Provider(p)).copied().unwrap_or(0)
     }
@@ -1705,7 +1705,7 @@ pub(crate) fn negotiated_features(c: &rusqlite::Connection, principal: &str, cap
 pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Result<Welcome, Deny> {
     let principal = r.principal;
     let principal_ok = match who.kind {
-        // P2 (§10.3, §10.4): a sandbox worker's Register matches on its derived
+        // A sandbox worker's Register matches on its derived
         // worker ID and whsbx1 credential, not on the enrollment it names; the
         // signed Welcome returns the row's current enrollment.
         AuthedKind::Sandbox { .. } => matches!(principal, Principal::Worker { worker, .. } if worker == who.worker),
@@ -1743,7 +1743,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if r.boot != cred_boot {
             return Err(unauthenticated("The Register names another boot than its sandbox credential.").into());
         }
-        // R4-2 (§10.4): a sandbox Register accepts only the row's current enrollment
+        // A sandbox Register accepts only the row's current enrollment
         // or 0 ("a fresh pod, tell me"); any other non-zero enrollment (such as a
         // stale incarnation naming an older enrollment) is refused before clone
         // detection so it can never supersede the new session or poison boots.
@@ -1792,7 +1792,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let c = tx.conn();
         let w = who.worker;
         if let AuthedKind::Sandbox { provider, ref sandbox, .. } = who.kind {
-            // S2: re-read exec_providers.state (and key) inside the commit so a register
+            // Re-read exec_providers.state (and key) inside the commit so a register
             // racing a revoke never leaves an active sandbox row behind.
             match provider_row(c, provider)? {
                 Some(now_p) if now_p.state == "revoked" => {
@@ -1806,7 +1806,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
                     return Ok(Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)));
                 }
             }
-            // §10.3 + S1: a sandbox worker may register before its provider's
+            // A sandbox worker may register before its provider's
             // CapacityReserved lands ONLY while this provider's unassigned sandbox
             // rows (ones with no attempt yet) number fewer than its unbound offers.
             let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1)", [w.hex()], |x| x.get(0))?;
@@ -1993,13 +1993,13 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     Ok(w)
 }
 
-/// §10.4 + §10.9 for a provider: stores its `PoolOffer`s, tracks its session,
+/// A provider's Register: stores its `PoolOffer`s, tracks its session,
 /// negotiates features, and returns a signed `Welcome`.
 fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, minor: u16, session: SessionId, at: String) -> std::result::Result<Welcome, Deny> {
     let principal = r.principal;
     let tag = principal.tag();
     let provider_principal = cs::provider_principal(p);
-    // S5 / P13: a provider's pool must be named `<own label>:<template>` with a valid template name.
+    // A provider's pool must be named `<own label>:<template>` with a valid template name.
     let mut valid_pools = Vec::with_capacity(r.pools.len());
     for offer in &r.pools {
         let expected = format!("{}:{}", who.label, offer.template);
@@ -2056,7 +2056,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| x.get(0))?;
         cs::ack_commands(c, &provider_principal, r.cursors.commands_acked)?;
-        // P2 (§10.4): a provider's new-boot Register reconciles its inventory;
+        // A provider's new-boot Register reconciles its inventory;
         // acknowledged Offered attempts it no longer holds take A3 (`new_boot`).
         let new_boot = old_boot.as_deref().is_some_and(|b| b != r.boot.hex());
         let voided = if new_boot { void_unused_provider(tx, s, p, &r)? } else { Vec::new() };
@@ -2127,7 +2127,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
     Ok(w)
 }
 
-/// P2 (§10.4): a provider's new boot voids acknowledged Offered attempts it no
+/// A provider's new boot voids acknowledged Offered attempts it no
 /// longer holds in its Register inventory (A3, `new_boot`, retryable). Returns
 /// the ended attempts so the caller clears in-memory tracking and notifies watchers.
 fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, p: ProviderId, r: &Register) -> Result<Vec<AttemptRef>> {
@@ -2306,7 +2306,7 @@ fn verdicts(
                     } else if a.phase == AttemptPhase::Suspended
                         && let Some(pane) = live_pane
                     {
-                        // §10.9 step 5: a woken sandbox registers with the
+                        // A woken sandbox registers with the
                         // binding live; take A17 (Running) or A17w (Waiting).
                         let waiting = pane.state.as_deref() == Some("blocked") || pane.prompt.is_some();
                         if let Ok(step) = tr::step(&a.attempt(), &Event::Woken { waiting }, Actor::Worker) {
@@ -2326,7 +2326,7 @@ fn verdicts(
     // What a complete inventory leaves out of this worker's live attempts
     // (past Reserved: it had them) is inspected. For a sandbox worker whose
     // new boot reports a complete empty/clean inventory (deleted volume),
-    // reconcile directly to Lost or NotStarted by positive proof (§10.9).
+    // reconcile directly to Lost or NotStarted by positive proof.
     if full {
         let rows: Vec<(String, u32, i64)> = {
             let c = tx.conn();
@@ -2479,7 +2479,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         return Err(unauthenticated("The exchange's header isn't this peer's, at this control plane and enrollment.").into());
     }
     if let AuthedKind::Sandbox { boot: cred_boot, row_exists, .. } = who.kind {
-        // R4-5 (S1): refuse an exchange from a row-less sandbox name before
+        // Refuse an exchange from a row-less sandbox name before
         // `links.begin` / `seen_now_peer` so ghost names leave no per-name memory.
         if !row_exists {
             return Err(unauthenticated("Register first: this sandbox has no session yet.").into());
@@ -2500,7 +2500,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let mut core = shared.lock();
         (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone())
     };
-    // S3 / P5 (V14f for providers): if this provider is already revoked and still has
+    // If this provider is already revoked and still has
     // pending ReleaseSandbox / Revoke commands (e.g. it was between polls when revoked),
     // deliver them once in a signed 200 reply without admitting events, then final 401 after.
     if let AuthedKind::Provider(p) = who.kind {
@@ -2796,7 +2796,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     }
     for t in &b.taken {
         if let Stream::Attempt { attempt } = t.stream {
-            // P5: clear offer/reserved in-memory tracking once an attempt moves
+            // Clear offer/reserved in-memory tracking once an attempt moves
             // past the pre-bind phases or ends.
             if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt)
                 && !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping)

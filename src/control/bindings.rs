@@ -188,7 +188,7 @@ pub struct Target {
     pub app: String,
     pub principal: String,
     /// When the attempt is `Suspended` on a sandbox worker, the provider to
-    /// send `Wake {sandbox}` to before delivering (§10.9).
+    /// send `Wake {sandbox}` to before delivering.
     pub wake_provider: Option<ProviderId>,
 }
 
@@ -226,7 +226,7 @@ pub fn target(core: &Core, b: BindingId, generation: Option<BindingGen>) -> Resu
     }
     let app = run.spec().map(|s| cs::word(&s.agent.app)).unwrap_or_default();
     if binding.state == BindingState::Live && at.phase == AttemptPhase::Suspended {
-        // §10.9 Wake step: a suspended sandbox wakes when a person or command
+        // A suspended sandbox wakes when a person or command
         // needs it, as long as its provider is active and reachable.
         if let Some((provider, _)) = cs::sandbox_worker_info(c, binding.worker_id)? {
             let prov = cs::provider(c, provider)?;

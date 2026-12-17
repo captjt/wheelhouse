@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet v2 provider path end to end (docs/fleet-v2.md §10.9, §30.5 M5-A, V24, V25):
+# The fleet's provider path end to end:
 # a scratch hub with a local Git checkout plus the stand-in Yard provider
 # (`scripts/fake-yard`) over real HTTP:
 #   - provider invite (code via file, never argv, never in hub log) & enroll
@@ -7,7 +7,7 @@
 #   - `/api/v1/snapshot?kinds=provider,pool`, `/api/v1/placement/targets`, `/api/v1/changes`
 #   - Reserve -> CapacityQueued (stage provider) -> CapacityReserved (derived worker)
 #   - Prepare (verified Git bundle over whsbx1) -> Bind -> Activate -> Running
-#   - V15 sandbox run token on `/agent/v1/brief`
+#   - a sandbox's run token (no worker signature) on `/agent/v1/brief`
 #   - Pause (SandboxSuspended) -> Deliver triggers Wake -> Running -> delivered text
 #   - Complete (DSSE receipt) -> ReleaseSandbox { keep_volume: true } on open docket
 #   - Second run on same docket reuses the single derived `exec_workers` row
@@ -196,10 +196,10 @@ ACTUAL_WID=$(on a "$wh" run show "$RUN1" --json | jq -r '.attempts[-1].worker')
 yard_api "/status" | jq -e --arg s "$SBX_NAME" '.sandboxes[$s].fetched_bundles | length >= 1' >/dev/null || fail "sandbox did not fetch verified Git bundle"
 
 RUN1_TOKEN=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" --arg r "$RUN1" '.sandboxes[$s].run_tokens[$r]')
-[ -n "$RUN1_TOKEN" ] && [ "$RUN1_TOKEN" != "null" ] || fail "sandbox did not claim V15 run token"
+[ -n "$RUN1_TOKEN" ] && [ "$RUN1_TOKEN" != "null" ] || fail "sandbox did not claim its run token"
 brief_code=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $RUN1_TOKEN" "$a_url/agent/v1/brief")
 [ "$brief_code" = 200 ] || fail "sandbox run token on /agent/v1/brief returned $brief_code, expected 200"
-ok "run 1 running on $SBX_NAME ($ACTUAL_WID), verified bundle fetched, V15 run token works on /agent/v1/brief"
+ok "run 1 running on $SBX_NAME ($ACTUAL_WID), verified bundle fetched, sandbox run token works on /agent/v1/brief"
 
 step "pause (SandboxSuspended) and wake on Deliver"
 yard_api "/suspend" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" >/dev/null
@@ -230,7 +230,7 @@ RUN2_TOKEN=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" --arg r "$RUN2" '.sa
 [ -n "$RUN2_TOKEN" ] && [ "$RUN2_TOKEN" != "null" ] || fail "run 2 missing run token"
 ok "run 1 ended with DSSE receipt + keep_volume=true; run 2 reused the single derived worker row"
 
-step "delete volume (SandboxGone) -> recreate sandbox with new key -> learn enrollment 2 from Welcome (P2 / probe P8)"
+step "delete volume (SandboxGone) -> recreate sandbox with new key -> learn enrollment 2 from Welcome"
 OLD_RKEY=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" '.sandboxes[$s].receipt_key')
 yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN2\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
 until_ "run 2 ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN2' --json | jq -r .status)\" = ended ]"
@@ -280,7 +280,7 @@ st403_cmd=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'x-wheelhouse: 1'
 CURSOR=$(api "/api/v1/snapshot?kinds=provider" | jq -r .cursor)
 on a "$wh" providers revoke yard --reason "test revoke" --json | jq -e '.state == "revoked"' >/dev/null || fail "revoke yard"
 
-until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke via command (S3/P5)" 15 bash -c "
+until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke via command" 15 bash -c "
   curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '
     .revoked == true and .dropped_replies == 0 and .released_via_final_401 == false
     and (.releases | any(.sandbox == \$s and .keep_volume == false and .released_by == \"command\"))
@@ -302,7 +302,7 @@ chg=$(api "/api/v1/changes?cursor=$CURSOR&kinds=provider") || fail "changes afte
 jq -e --arg p "$PROV_ID" '.changes | any(.subject.kind == "provider" and .subject.provider == $p and .op == "remove")' <<<"$chg" >/dev/null || fail "provider removal missing from changes: $chg"
 ok "revoked provider refused sandbox & run token 401 immediately, moved run 2 to unknown (A22), and emitted feed remove"
 
-step "fake-yard lost-200 revoke reply -> final 401 revoked releases every sandbox (R4-8 / S4)"
+step "fake-yard lost-200 revoke reply -> final 401 revoked releases every sandbox"
 stop pid_yard
 mkdir -p "$t/yard2"
 inv2=$(on a "$wh" workers invite yard2 --provider --pool yard2:rex-claude --projects 'acme/*' --roles agent --json) || fail "invite yard2: $inv2"

@@ -47,10 +47,10 @@ suites=(
   "placement|7800|0 1 2|scripts/placement-e2e.sh"
   # Fleet v2's M4 effects, checkpoints, blind review, Build, T20 and M4 kill points.
   "effects|7810|0 1 2 3 4 5|scripts/effects-e2e.sh"
-  # Fleet v2's provider path, sandboxes, suspend/wake, and V25 revoke (M5-A, §10.9).
+  # Fleet v2's provider path, sandboxes, suspend and wake, and revoking a provider.
   "providers|7820|0 1 2|scripts/providers-e2e.sh"
   # Port reservations outside the default e2e run:
-  # - 7830:       M5-P P04 full benchmark (scripts/p04-e2e.sh)
+  # - 7830:       P04 full benchmark (scripts/p04-e2e.sh)
 )
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }

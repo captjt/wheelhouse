@@ -873,7 +873,7 @@ pub fn migrate_m4(c: &Connection, now: &str) -> Result<()> {
     Ok(())
 }
 
-/// The columns M5 adds to `exec_providers` and `exec_workers` (§10.2, §10.4, §23.2).
+/// The columns M5 adds to `exec_providers` and `exec_workers`.
 pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "last_seen_at TEXT"),
     ("exec_providers", "obs_quality TEXT NOT NULL DEFAULT 'unknown'"),
@@ -884,7 +884,7 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "volume_released_at TEXT"),
 ];
 
-/// M5's indexes for the closed-docket sandbox sweep (R6-3, §10.9).
+/// M5's indexes for the closed-docket sandbox sweep.
 pub const M5_INDEXES: &str = r"
 CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
   ON exec_workers(worker_id)
@@ -894,7 +894,7 @@ CREATE INDEX IF NOT EXISTS exec_attempts_worker_latest
 ";
 
 /// M5's change-feed triggers: provider pool upserts and removals, plus
-/// provider observation quality transitions (§21.1, §21.7).
+/// provider observation quality transitions.
 pub const M5_TRIGGERS: &str = r"
 CREATE TRIGGER IF NOT EXISTS exec_changes_provider_pools_new AFTER INSERT ON exec_providers
   WHEN NEW.state <> 'revoked' AND json_valid(NEW.pools) BEGIN

@@ -530,7 +530,7 @@ impl Core {
         let out = store.write(|tx| {
             let r = f(tx, &mut signer)?;
             let staged_entries = tx.take_staged();
-            // P3 (§10.9): every staged `set` closing (`done`) or dropping (`dropped`)
+            // Every staged `set` closing (`done`) or dropping (`dropped`)
             // a docket — whether from `append_entry`, A19's `status_on_release`,
             // `start.rs`, or anywhere else — releases idle sandboxes for that docket.
             let mut release_providers = Vec::new();

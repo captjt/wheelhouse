@@ -2,7 +2,7 @@
 //! that can't enroll, the signed `Enrolled`, enrolling again with a new
 //! key (T07: the old key dies), drain, undrain and revoke (with their
 //! audit, replay and stale enrollment), revoke's edges, and the sandbox
-//! credential (defined, unused).
+//! credential.
 
 use super::*;
 use crate::control::worker_api::tests::{Caller, exchange_body, hub, laptop_key, pinned, register_http, send};
@@ -243,7 +243,7 @@ async fn revoke_ends_what_isnt_bound_and_makes_live_attempts_unknown() {
     assert_eq!(send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await.0, StatusCode::UNAUTHORIZED);
 }
 
-/// The sandbox credential (defined, unused): the provider's signature, its
+/// The sandbox credential: the provider's signature, its
 /// control plane and provider, the derived worker, at most 15 minutes from
 /// issue, not expired (with the 5-minute allowance), a sandbox not gone.
 #[test]
@@ -282,7 +282,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
     // Expired past the allowance; within it, taken.
     assert!(err(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 - 301)), &check).contains("expired"));
     assert!(verify_sandbox(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 - 299)), &check).is_ok());
-    // Longer than 10 minutes from now (V25: total accepted life at most 15 minutes with the 5-min allowance).
+    // Longer than 10 minutes from now (total accepted life at most 15 minutes with the 5-min allowance).
     assert!(err(&sandbox_credential(&provider_key, &claim("sb", now_ms / 1000 + 10 * 60 + 1)), &check).contains("longer than 10"));
     // Another worker than its sandbox's; another control plane or provider; a gone sandbox.
     let mut wrong = good.clone();
@@ -293,7 +293,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
     assert!(err(&cred, &SandboxCheck { gone: true, ..check_clone(&check) }).contains("gone"));
     assert!(err("Bearer something", &check).contains("not a sandbox credential"));
     assert!(err(&format!("{SANDBOX_PREFIX}abc"), &check).contains("payload and a signature"));
-    // V26: malformed `rk` fingerprint is refused.
+    // A malformed `rk` fingerprint is refused.
     let mut bad_rk = good.clone();
     bad_rk.rk = "not-hex".into();
     assert!(err(&sandbox_credential(&provider_key, &bad_rk), &check).contains("receipt key fingerprint"));
@@ -303,7 +303,7 @@ fn check_clone<'a>(c: &SandboxCheck<'a>) -> SandboxCheck<'a> {
     SandboxCheck { control: c.control, provider: c.provider, provider_key: c.provider_key, gone: c.gone, now_ms: c.now_ms }
 }
 
-/// V25 (§10.2, §10.3): a sandbox credential with `exp > now + 600 s` is
+/// A sandbox credential with `exp > now + 600 s` is
 /// refused, and an accepted credential works until `exp + 300 s`, so its
 /// total accepted life after the control plane first sees it is at most
 /// 15 minutes (900 s), whatever the provider's clock.
@@ -331,7 +331,7 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
             },
         )
     };
-    // V25 upper bound: exp <= now + 600 s (10 minutes).
+    // Upper bound: exp <= now + 600 s (10 minutes).
     let max_cred = mint(t0_s + 600);
     assert!(verify_sandbox(&max_cred, &check_at(t0_s)).is_ok(), "exp = now + 600 s accepted");
     assert!(verify_sandbox(&mint(t0_s + 601), &check_at(t0_s)).is_err(), "exp = now + 601 s must be refused");
@@ -339,7 +339,7 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
     // Total accepted life from t0: valid through exp + 300 s = t0 + 900 s, refused at t0 + 901 s.
     assert!(verify_sandbox(&max_cred, &check_at(t0_s + 900)).is_ok(), "accepted at exactly 15 minutes (exp + 300 s)");
     assert!(verify_sandbox(&max_cred, &check_at(t0_s + 901)).is_err(), "refused 1 s past 15 minutes");
-    // Lower bound: 300 s allowance past exp kept (§10.2).
+    // Lower bound: 300 s allowance past exp kept.
     assert!(verify_sandbox(&mint(t0_s - 300), &check_at(t0_s)).is_ok(), "300 s past exp accepted");
     assert!(verify_sandbox(&mint(t0_s - 301), &check_at(t0_s)).is_err(), "301 s past exp refused");
 }

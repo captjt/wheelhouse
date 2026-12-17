@@ -119,8 +119,8 @@ export async function sendDeletePool(
 }
 
 /**
- * Merge live host pools from RunBook's change feed with provider pools from
- * `GET /api/v1/pools` (snapshot omits provider pools until M5).
+ * Merge the pools from RunBook's change feed with provider pools from
+ * `GET /api/v1/pools`. The feed's copy of a pool wins.
  */
 export function mergePools(feedPools: PoolView[] | undefined, apiPools: PoolView[] | undefined): PoolView[] | undefined {
   if (feedPools === undefined) return apiPools;

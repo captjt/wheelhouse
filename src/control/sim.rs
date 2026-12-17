@@ -1,4 +1,4 @@
-//! In-process Fleet v2 simulator on an injectable `FakeClock`.
+//! In-process fleet simulator on an injectable `FakeClock`.
 //!
 //! Runs one control plane on a scratch SQLite store with a shared `FakeClock`
 //! and N in-process `ControlLink::Remote` workers over an in-memory axum
@@ -412,7 +412,7 @@ pub struct SimWorker {
     pub slow_inventory_ms: u64,
     /// When true, report Partial coverage with empty panes/reservations and all slots free (T22 clause 7).
     pub partial_free_report: bool,
-    /// Scripted fault (§5.3): simulate journal `ENOSPC`, declining new offers with `disk_low` while Cancel works.
+    /// Scripted fault: simulate journal `ENOSPC`, declining new offers with `disk_low` while Cancel works.
     pub journal_enospc: bool,
     /// Count of offers declined due to `disk_low` (`ENOSPC`).
     pub disk_low_declines: usize,
@@ -1168,7 +1168,7 @@ impl Drop for SimDir {
     }
 }
 
-/// Complete simulated Fleet v2 cluster: one control plane on a scratch SQLite
+/// Complete simulated fleet: one control plane on a scratch SQLite
 /// store, a shared `FakeClock`, and N in-process `SimWorker` peers.
 pub struct SimWorld {
     pub dir: SimDir,

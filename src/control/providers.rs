@@ -1,5 +1,4 @@
-//! Provider owner routes and sandbox lifecycle helpers (docs/fleet-v2.md
-//! §10.3, §10.9, §19.6, §23.2, §28.4; M5-A).
+//! Provider owner routes and sandbox lifecycle helpers.
 //!
 //! - `GET /api/v1/providers`: every non-revoked provider as `ProviderView`.
 //! - `GET /api/v1/providers/{provider}`: one provider by ID or label.
@@ -10,7 +9,7 @@
 //!   a suspended sandbox (`Wake`), and releasing an idle sandbox
 //!   (`ReleaseSandbox {keep_volume}`).
 
-// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+// The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]
 
 use anyhow::{Result, anyhow};
@@ -160,7 +159,7 @@ pub fn get_one(shared: &Shared, name: &str) -> std::result::Result<crate::execut
     found.ok_or_else(|| api_error(ErrorCode::NotFound, format!("There's no provider {}.", name.trim())))
 }
 
-/// `POST /api/v1/providers/{provider}/commands` (§19.6, §28.4).
+/// `POST /api/v1/providers/{provider}/commands`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCommand {
@@ -189,7 +188,7 @@ async fn command_route(State(shared): State<Shared>, Path(name): Path<String>, h
     }
 }
 
-/// §19.6 / §28.4: drain, undrain, revoke, or grant a provider, checked against
+/// Drain, undrain, revoke, or grant a provider, checked against
 /// `expected_revision`, idempotent by `command_id` through `exec_owner_commands`.
 pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::result::Result<String, ApiError> {
     let mut body = json!({ "action": cmd.action, "expected_revision": cmd.expected_revision, "reason": cmd.reason });
@@ -256,7 +255,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                 }
                 // Void pending commands; queue ReleaseSandbox for every sandbox first and
                 // Revoke last (both in Lane::Control) so the revoked principal's sequence
-                // ends with Revoke (§10.5, S3/P5).
+                // ends with Revoke.
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&subject])?;
                 c.execute("UPDATE exec_providers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE provider_id = ?1", params![provider.hex(), at])?;
                 // End unbound provider offers via A3 (requeued).
@@ -279,7 +278,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                         ended_attempts.push(me);
                     }
                 }
-                // V25: revoke all sandboxes owned by this provider, their tokens,
+                // Revoke all sandboxes owned by this provider, their tokens,
                 // and their attempts, and queue ReleaseSandbox before Revoke.
                 let sandboxes: Vec<(String, Option<String>)> = {
                     let mut st = tx.conn().prepare("SELECT worker_id, sandbox FROM exec_workers WHERE provider_id = ?1 AND state <> 'revoked' ORDER BY created_at, worker_id")?;
@@ -368,18 +367,18 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
     }
 }
 
-// ---- sandbox lifecycle helpers (§10.3, §10.9) ------------------------------------------
+// ---- sandbox lifecycle helpers ---------------------------------------------------------
 
 /// Upsert the `exec_workers` row for a sandbox worker under its derived ID
-/// (§10.3): `kind: sandbox`, `trust: sandbox`, the provider's grant, and
+/// `kind: sandbox`, `trust: sandbox`, the provider's grant, and
 /// `receipt_key` (when provided by `CapacityReserved`). Keeps one row across
 /// pod replacements (`exec_workers_sandbox`).
 ///
-/// Rules (S2, S4, P8, Drain):
+/// Rules:
 /// - The provider must be `active` or `draining`.
 /// - Never clears `quarantined`.
 /// - When `receipt_key` differs from the existing row's key, raises `enrollment`,
-///   archives the old enrollment's outbox/streams (V14c, cmd_seq restarts at 1),
+///   archives the old enrollment's outbox/streams (cmd_seq restarts at 1),
 ///   retires the old key, revokes old tokens, and reactivates a `revoked` row.
 /// - Never reactivates a `revoked` row when the key is unchanged or absent.
 /// - Returns the row's current `EnrollmentGen`.
@@ -413,12 +412,12 @@ pub fn upsert_sandbox_worker(
         Some(row) => {
             anyhow::ensure!(row.kind == "sandbox", "worker {worker} is not a sandbox row");
             if row.state == "quarantined" {
-                // Quarantine holds until an owner revokes it (M3r1-S10, S4/P8).
+                // Quarantine holds until an owner revokes it.
                 return Ok(row.enrollment);
             }
             let owner_revoked: bool = c.query_row("SELECT owner_revoked <> 0 FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
             if owner_revoked {
-                // S6: an owner's `wh workers revoke` on a sandbox row sticks permanently,
+                // An owner's `wh workers revoke` on a sandbox row sticks permanently,
                 // whatever receipt key the provider later presents; it must pick a new sandbox name.
                 return Ok(row.enrollment);
             }
@@ -428,7 +427,7 @@ pub fn upsert_sandbox_worker(
                 (None, _) => false,
             };
             if row.state == "revoked" && !key_changed {
-                // Never reactivate a revoked sandbox without a new receipt key (S4/P8).
+                // Never reactivate a revoked sandbox without a new receipt key.
                 return Ok(row.enrollment);
             }
             let enrollment = if key_changed {
@@ -501,7 +500,7 @@ pub fn wake_sandbox(c: &Connection, worker: WorkerId, at: &str) -> Result<Option
 }
 
 /// Queue `ReleaseSandbox {sandbox, keep_volume}` to `worker`'s provider once
-/// `worker` has no other live attempts (§10.9 End step). `keep_volume` follows
+/// `worker` has no other live attempts. `keep_volume` follows
 /// the docket's state (open -> true, closed -> false).
 pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bool, at: &str) -> Result<Option<ProviderId>> {
     let Some((provider, sandbox)) = cs::sandbox_worker_info(c, worker)? else {
@@ -531,7 +530,7 @@ pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bo
     Ok(Some(provider))
 }
 
-/// P3 (§10.9): when a docket is closed (`done`) or dropped (`dropped`), queue
+/// When a docket is closed (`done`) or dropped (`dropped`), queue
 /// `ReleaseSandbox { keep_volume: false }` for every idle sandbox whose latest
 /// attempt affinity is that docket. Returns the providers to poke.
 pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Result<Vec<ProviderId>> {
@@ -585,7 +584,7 @@ pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Resul
     Ok(providers)
 }
 
-/// R6-3 (§10.9): candidate-driven query for idle sandboxes whose latest attempt's
+/// A candidate-driven query for idle sandboxes whose latest attempt's
 /// docket is closed (`done`) or dropped (`dropped`). Starts from the partial index
 /// `exec_workers_unreleased_sandbox`, checks `exec_attempts_worker` for live attempts,
 /// seeks the single latest attempt via `exec_attempts_worker_latest`, and only then
@@ -617,7 +616,7 @@ pub fn has_closed_docket_sandboxes(c: &Connection) -> Result<bool> {
     Ok(c.query_row(&sql, [], |r| r.get(0))?)
 }
 
-/// R5-3 / R6-3 (§10.9): idempotent periodic sweep for idle sandboxes whose latest
+/// An idempotent periodic sweep for idle sandboxes whose latest
 /// attempt's docket is closed (`done`) or dropped (`dropped`), catching closes
 /// that arrived by replication (`store.insert_ordered_batch` / `insert_ordered`)
 /// without passing through `Core::commit`.
@@ -757,7 +756,7 @@ mod tests {
         (worker, boot, attempt, cred, secret)
     }
 
-    /// V25: `agent_api::check` refuses a sandbox run token as soon as its
+    /// `agent_api::check` refuses a sandbox run token as soon as its
     /// provider is revoked in `exec_providers`, even independently of the
     /// sandbox worker's row.
     #[test]
@@ -773,7 +772,7 @@ mod tests {
         assert!(res.is_err(), "sandbox run token must be refused once its provider is revoked");
     }
 
-    /// V25: revoking a provider refuses its sandboxes' register and exchange
+    /// Revoking a provider refuses its sandboxes' register and exchange
     /// immediately, refuses their run tokens on `/agent/v1/*`, queues
     /// `ReleaseSandbox`, and moves their live attempts via A22.
     #[tokio::test]
@@ -895,7 +894,7 @@ mod tests {
     }
 
     fn r2_mint(pkey: &Key, control: ControlId, provider: ProviderId, sandbox: &str, boot: BootId) -> String {
-        let rk = enroll::receipt_key_fingerprint(&Key::from_seed("r2-sbx-rk", &[42u8; 32]).unwrap().keyid());
+        let rk = enroll::receipt_key_fingerprint(&Key::from_seed("sbx-rk", &[42u8; 32]).unwrap().keyid());
         r2_mint_with_rk(pkey, control, provider, sandbox, boot, &rk)
     }
 
@@ -958,7 +957,7 @@ mod tests {
         crate::control::worker_api::sign_provider_request(pkey, control, provider, enrollment, "POST", path, body, t).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
 
-    /// S1: first sandbox register without an unbound Offered attempt is refused with
+    /// A first sandbox register without an unbound Offered attempt is refused with
     /// transient 401 (no row created); SandboxGone for unknown names creates no rows;
     /// sandbox requests also charge the provider's rate bucket.
     #[tokio::test]
@@ -1019,7 +1018,7 @@ mod tests {
         assert!(hit_429, "flooding distinct sandbox names must trip the provider's rate bucket (429)");
     }
 
-    /// S2: register racing a revoke re-reads `exec_providers.state` inside the commit
+    /// A register racing a revoke re-reads `exec_providers.state` inside the commit
     /// and refuses with final 401 `revoked`, leaving 0 active sandbox rows.
     #[tokio::test]
     async fn r2_s2_register_racing_revoke_refused_final_revoked() {
@@ -1075,7 +1074,7 @@ mod tests {
         assert_eq!(active, 0, "no active sandbox row may survive a revoke race");
     }
 
-    /// S3 + P5: revoking a provider queues ReleaseSandbox before Revoke and delivers them
+    /// Revoking a provider queues ReleaseSandbox before Revoke and delivers them
     /// in one signed 200 exchange reply even when the provider is between polls, before the final 401.
     #[tokio::test]
     async fn r2_s3_p5_revoked_provider_delivers_releases_before_revoke_between_polls() {
@@ -1124,7 +1123,7 @@ mod tests {
         assert_eq!(v2["refusal"], "revoked");
     }
 
-    /// S4 + P8: new receipt_key raises sandbox enrollment & archives old outbox (cmd_seq restarts at 1);
+    /// A new receipt_key raises sandbox enrollment & archives old outbox (cmd_seq restarts at 1);
     /// upsert never clears quarantined and never reactivates revoked with the same key;
     /// re-enrolling a revoked provider refuses the old key.
     #[test]
@@ -1152,9 +1151,9 @@ mod tests {
             assert_eq!(row.state, "active");
             assert_eq!(row.enrollment, 2, "new receipt_key must raise sandbox enrollment");
             let old_pending = cs::outbox_pending(c, &cs::worker_principal(wid)).unwrap();
-            assert!(old_pending.is_empty(), "old enrollment's outbox must be archived (V14c): {old_pending:?}");
+            assert!(old_pending.is_empty(), "old enrollment's outbox must be archived: {old_pending:?}");
             let next_cmd = cs::outbox_push(c, &cs::worker_principal(wid), Lane::Control, None, None, Command::Drain(wire::Drain { reason: "new".into() }), &at).unwrap();
-            assert_eq!(next_cmd.cmd_seq, 1, "cmd_seq must restart at 1 after V14c archive");
+            assert_eq!(next_cmd.cmd_seq, 1, "cmd_seq must restart at 1 after the archive");
 
             // Quarantined row must NEVER be cleared by upsert, even with a new key.
             let k3 = Key::from_seed("sbx-k3", &[13u8; 32]).unwrap();
@@ -1184,7 +1183,7 @@ mod tests {
         assert!(ok_res.is_ok(), "re-enrolling a revoked provider with a new key must succeed: {ok_res:?}");
     }
 
-    /// S5 + P13: provider pool offers whose name is not `<own label>:<template>`
+    /// Provider pool offers whose name is not `<own label>:<template>`
     /// (with valid pool template name) are dropped at register.
     #[tokio::test]
     async fn r2_s5_p13_provider_pool_names_validated_at_register() {
@@ -1212,7 +1211,7 @@ mod tests {
         assert_eq!(names, vec!["yard:rex-claude".to_string()], "only valid <label>:<template> offers kept: {names:?}");
     }
 
-    /// S6: sandbox names restricted to `[A-Za-z0-9._-]{1,128}`, `deny_unknown_fields` on `SandboxClaim`,
+    /// Sandbox names restricted to `[A-Za-z0-9._-]{1,128}`, `deny_unknown_fields` on `SandboxClaim`,
     /// and derived row checked to be `kind = 'sandbox'` with matching `provider_id`.
     #[test]
     fn r2_s6_sandbox_names_deny_unknown_fields_and_row_kind() {

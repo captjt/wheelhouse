@@ -1,5 +1,4 @@
-//! P05 simulated 48-hour soak qualification (docs/fleet-v2.md §30.3, §30.5 V24,
-//! WH-FLEET §15, M5-P).
+//! P05 simulated 48-hour soak qualification, on stand-ins.
 //!
 //! Runs in the simulator on `FakeClock` (48 simulated hours: 24 hours of mixed
 //! agents, Review rounds, and Build rounds publishing through the real
@@ -13,10 +12,9 @@
 //! the exact same simulated clock as `Publisher`'s `ABSENCE_AFTER_MS` (120 s)
 //! and `ABSENCE_GAP_MS` (60 s) without wall-clock sleeps or weakened checks.
 //!
-//! **Provider part (pending M5-A):** `ProviderSoakHook` is wired at every
-//! simulated hour and after backlog drain. `PendingM5AProviderHook` marks the
-//! slot where M5-A's simulated provider (sandboxes that suspend on idle and
-//! wake on `Wake`) plugs in once M5-A merges.
+//! **Provider part:** `SimProviderSoak` runs every simulated hour and after
+//! the backlog drains, on `SimProvider`'s sandboxes, which suspend on idle and
+//! wake on `Wake`.
 //!
 //! Every result is labeled **simulated (stand-ins)** and records its seed.
 
@@ -60,7 +58,8 @@ use crate::worker::journal::random_id;
 use tower::ServiceExt;
 
 /// Send a raw HTTP request through the control plane's real axum router for
-/// sandbox credential / run-token V25 and V26 checks inside P05.
+/// the sandbox credential and run-token checks inside P05 (a revoked
+/// provider's, and a retired receipt key's).
 async fn provider_http_raw(shared: Shared, method: &str, uri: &str, hdrs: Vec<(String, String)>, body: Vec<u8>) -> Result<(axum::http::StatusCode, Vec<u8>)> {
     let mut b = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7500");
     if !body.is_empty() {
@@ -130,7 +129,7 @@ pub struct ProviderAudit {
     pub stale_state_errors: usize,
 }
 
-/// Real `SimProvider` soak driver for P05 (docs/fleet-v2.md §30.5, V24, V25, V26).
+/// Real `SimProvider` soak driver for P05.
 ///
 /// Exercises across the 48 simulated hours:
 /// - hourly provider-backed runs on ordinary and review dockets (`yard:rex-claude`);
@@ -139,8 +138,8 @@ pub struct ProviderAudit {
 /// - start-allowance expiry (`sandbox_start_after = 600 s`, `SandboxStartTimeout`)
 ///   with zero leaked allocations and clean recovery on attempt 2 (`slowyard`);
 /// - recreated sandbox with a new receipt key, enrollment 1 -> 2 learning, and
-///   V26 retired-key 401 refusal;
-/// - one V25 provider revoke (`tempyard`) with claimed run token immediate 401,
+///   a final 401 for a credential bound to the retired receipt key;
+/// - one provider revoke (`tempyard`) with claimed run token immediate 401,
 ///   sandbox `whsbx1` immediate 401, A22 `Unknown`/`WorkerRevoked`, and full
 ///   sandbox release;
 /// - exact-once `ReleaseSandbox { keep_volume: false }` for every closed docket.
@@ -197,7 +196,7 @@ impl SimProviderSoak {
     ) -> Result<(RunId, String)> {
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
         let run = w.submit(docket, spec, &rng.req_id())?;
-        // Track at submission (M5-P r4 finding 5) so any lost run fails through
+        // Track at submission so any lost run fails through
         // `ProviderAudit::runs_lost` rather than an opaque simulator timeout.
         self.runs_expected_ended.push(run);
         let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
@@ -223,7 +222,7 @@ impl SimProviderSoak {
         Ok((run, sbx_name))
     }
 
-    /// Finding 4 (M5-P r4): run a review docket on `yard` to completion, close it
+    /// Run a review docket on `yard` to completion, close it
     /// so `ReleaseSandbox { keep_volume: false }` is pushed to `exec_outbox` and
     /// `volume_released_at` is stamped BEFORE the E13 backup, without letting
     /// `yard` exchange yet. Returns `(docket, sandbox_name)`.
@@ -380,7 +379,7 @@ impl SimProviderSoak {
             }
         }
 
-        // 3. Recreated sandbox (new receipt key, enrollment 1 -> 2, V26 retired-key final 401 not_enrolled).
+        // 3. Recreated sandbox (new receipt key, enrollment 1 -> 2, a final 401 not_enrolled for the retired key).
         if hour == self.recreate_hour {
             let d_rec = w.shared.lock().open(&Who::Hub, "P05 provider recreated sandbox", json!({ "protocol": "review" }))?;
             let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
@@ -424,16 +423,16 @@ impl SimProviderSoak {
                             legitimately_ended.insert(r2);
                         }
 
-                        // V26: credential bound to the retired incarnation's receipt key MUST get final 401 `not_enrolled`.
+                        // A credential bound to the retired incarnation's receipt key MUST get final 401 `not_enrolled`.
                         let retired_cred = w.providers[self.yard_idx].mint_credential_with_key(&sbx_name, boot1, &rk1, SIM_CRED_TTL_S);
                         let (st_old, body_old) =
                             provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {retired_cred}"))], b"{}".to_vec())
                                 .await?;
-                        assert_eq!(st_old, axum::http::StatusCode::UNAUTHORIZED, "V26 retired sandbox receipt key must be refused 401");
+                        assert_eq!(st_old, axum::http::StatusCode::UNAUTHORIZED, "a retired sandbox receipt key must be refused 401");
                         assert_eq!(
                             refusal_code(&body_old).as_deref(),
                             Some(worker_api::NOT_ENROLLED),
-                            "V26 retired sandbox receipt key must carry final refusal=not_enrolled, got {}",
+                            "a retired sandbox receipt key must carry final refusal=not_enrolled, got {}",
                             String::from_utf8_lossy(&body_old)
                         );
                         self.retired_key_info = Some((sbx_name.clone(), boot1, rk1));
@@ -448,7 +447,7 @@ impl SimProviderSoak {
             }
         }
 
-        // 4. One provider revoke (V25) on `tempyard` with two live sandboxes and a claimed run token.
+        // 4. One provider revoke on `tempyard` with two live sandboxes and a claimed run token.
         if hour == self.revoke_hour {
             let d_v1 = w.open_docket("P05 provider revoke A");
             let d_v2 = w.open_docket("P05 provider revoke B");
@@ -459,7 +458,7 @@ impl SimProviderSoak {
             let s1 = format!("sb-{}", d_v1.to_ascii_lowercase());
             let s2 = format!("sb-{}", d_v2.to_ascii_lowercase());
 
-            // Claim a sandbox run token on r_v1 and verify it works before revoke (V15 + V25).
+            // Claim a sandbox run token on r_v1 and verify it works before revoke.
             let boot_v1 = w.providers[self.temp_idx].sandboxes[&s1].boot;
             let cred_v1 = w.providers[self.temp_idx].mint_credential(&s1, boot_v1, SIM_CRED_TTL_S);
             let auth_v1 = vec![("authorization".to_string(), format!("Bearer {cred_v1}"))];
@@ -494,23 +493,27 @@ impl SimProviderSoak {
             )
             .map_err(|e| anyhow!("provider revoke failed: {e:?}"))?;
 
-            // V25 immediate checks: run token and whsbx1 refused 401 with revoked reason at once; live attempts move via A22 to Unknown.
+            // Right after the revoke: the run token and whsbx1 are refused 401 with the revoked reason; live attempts move via A22 to Unknown.
             let (st_brief_after, body_brief_after) = provider_http_raw(w.shared.clone(), "GET", "/agent/v1/brief", agent_hdrs, Vec::new()).await?;
-            assert_eq!(st_brief_after, axum::http::StatusCode::UNAUTHORIZED, "V25 revoked provider must refuse run token immediately");
-            assert!(error_message_contains_revoked(&body_brief_after), "V25 revoked run token refusal must report revoked, got {}", String::from_utf8_lossy(&body_brief_after));
+            assert_eq!(st_brief_after, axum::http::StatusCode::UNAUTHORIZED, "a revoked provider's run token must be refused immediately");
+            assert!(
+                error_message_contains_revoked(&body_brief_after),
+                "a revoked provider's run token refusal must report revoked, got {}",
+                String::from_utf8_lossy(&body_brief_after)
+            );
             let (st_ex_after, body_ex_after) = provider_http_raw(w.shared.clone(), "POST", "/worker/v1/exchange", auth_v1, b"{}".to_vec()).await?;
-            assert_eq!(st_ex_after, axum::http::StatusCode::UNAUTHORIZED, "V25 revoked provider must refuse whsbx1 exchange immediately");
+            assert_eq!(st_ex_after, axum::http::StatusCode::UNAUTHORIZED, "a revoked provider's whsbx1 exchange must be refused immediately");
             assert_eq!(
                 refusal_code(&body_ex_after).as_deref(),
                 Some(worker_api::REVOKED),
-                "V25 revoked provider whsbx1 refusal must carry final refusal=revoked, got {}",
+                "a revoked provider's whsbx1 refusal must carry final refusal=revoked, got {}",
                 String::from_utf8_lossy(&body_ex_after)
             );
             for r in [r_v1, r_v2] {
                 let a = w.current_attempt(r).unwrap();
-                assert_eq!(a.phase, AttemptPhase::Unknown, "V25 revoke must move live sandbox attempt through A22 to Unknown");
+                assert_eq!(a.phase, AttemptPhase::Unknown, "a provider revoke must move a live sandbox attempt through A22 to Unknown");
                 assert_eq!(a.reason, Some(ReasonCode::WorkerRevoked));
-                assert_ne!(w.run_row(r).status, RunStatus::Ended, "V25 revoke must not falsely end the run");
+                assert_ne!(w.run_row(r).status, RunStatus::Ended, "a provider revoke must not falsely end the run");
             }
 
             // Provider exchanges once to receive ReleaseSandbox(false) + Revoke and tear down all sandboxes.
@@ -669,7 +672,7 @@ impl SimProviderSoak {
         // 3. Zero stale state after restart and drain:
         //    - revoked provider and its sandboxes stay revoked in SQLite;
         //    - revoked provider credentials and run tokens stay 401;
-        //    - V26 retired receipt-key credential stays 401;
+        //    - a credential for the retired receipt key stays 401;
         //    - no active attempts remain on yard or slowyard sandboxes.
         {
             let core = w.shared.lock();
@@ -711,7 +714,7 @@ impl SimProviderSoak {
     }
 }
 
-/// Configuration for a P05 run (full 48h §30.3 soak or fast smoke variant).
+/// Configuration for a P05 run (the full 48h soak or a fast smoke variant).
 #[derive(Clone, Debug)]
 pub struct P05Config {
     pub tag: &'static str,
@@ -758,7 +761,7 @@ impl P05Config {
         }
     }
 
-    /// Full §30.3 P05 48-hour simulated soak: 24 simulated hours of mixed
+    /// Full P05 48-hour simulated soak: 24 simulated hours of mixed
     /// agents, Review, and Build rounds publishing through the real publisher
     /// against fake-gh (`list-lag-s` up to 90 s, `drop-after-write` on 1 write
     /// in 20, `list-5xx` and `rate-limit` bursts), mid-run E13 restore,
@@ -1228,7 +1231,7 @@ fn audit_fake_gh_writes(gh_dir: &Path, unauthorized_markers: &BTreeSet<String>) 
                 format!("pr:{repo}:{}:{}", v["head"].as_str().unwrap_or(""), v["head_sha"].as_str().unwrap_or(""))
             }
             "rerequest" => {
-                // ReviewersRequest is idempotent on GitHub (§25.5: absent by rule),
+                // ReviewersRequest is idempotent on GitHub (absent by rule),
                 // keyed per (repo, pr, reviewers) for accounting.
                 format!("rerequest:{repo}#{pr}:{}", v["reviewers"])
             }
@@ -1256,7 +1259,7 @@ fn count_lost_committed_events(c: &Connection, committed: &[(WorkerId, String, u
     Ok(lost)
 }
 
-/// Run the full P05 simulated 48-hour soak and assert every §30.3 and §30.5 measure.
+/// Run the full P05 simulated 48-hour soak and assert every measure.
 pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Result<P05Report> {
     let wall_t0 = Instant::now();
 
@@ -1312,14 +1315,14 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
         let lag = if hour % 3 == 0 { cfg.max_list_lag_s } else { rng.range(30, cfg.max_list_lag_s) };
         penv.set_fault("list-lag-s", Some(&lag.to_string()))?;
 
-        // Call M5-A provider hook each hour.
+        // Run the provider soak each hour.
         provider_soak.on_hour(hour, &mut w, &mut rng, &mut legitimately_ended_runs).await?;
 
         // --- Fault A: ENOSPC (`disk_low`) in worker 0's journal (hour 1) ---
         if hour == 1 {
             let d_disk = w.open_docket("P05 disk_low test");
             let w0_id = w.workers[0].worker_id;
-            // Start a running attempt on worker 0 BEFORE disk fills, to prove Cancel still works from memory (§5.3).
+            // Start a running attempt on worker 0 BEFORE disk fills, to prove Cancel still works from memory.
             let req_live = rng.req_id();
             let r_live = w.submit(&d_disk, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: w0_id, requires: Default::default() }), &req_live)?;
             w.run_until(10_000, 100, |world| world.phase(r_live) == Some(AttemptPhase::Running)).await?;
@@ -1337,7 +1340,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
             let atts_enospc = w.attempts(r_enospc);
             assert!(atts_enospc.iter().any(|a| a.end_reason == Some(ReasonCode::DiskLow)), "P05 control plane must record DiskLow decline reason: {atts_enospc:?}");
 
-            // Cancel r_live while worker 0 is under ENOSPC: must still stop cleanly (§5.3).
+            // Cancel r_live while worker 0 is under ENOSPC: must still stop cleanly.
             let rev_live = w.run_row(r_live).revision;
             let (st_c, v_c, _) = w
                 .api(
@@ -1536,7 +1539,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                 id
             };
 
-            // Real stale effect approval tests (M5-P r2 finding 6):
+            // Real stale effect approval tests:
             // 1. Propose v1 of an effect, then revise by proposing v2 (which invalidates
             //    v1 and bumps its revision 1 -> 2).
             // 2. Authorizing v1 via owner command with v1's pre-revision `expected_revision = 1`
@@ -1622,7 +1625,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                 unauthorized_markers.insert(effect_marker(&op_v2));
             }
 
-            // Authorize the parent (atomically authorizes child reply too, §25.4 E2).
+            // Authorize the parent (atomically authorizes the child reply too, as E2 does for a chain).
             {
                 let mut core = w.shared.lock();
                 core.commit(&[Who::Hub, Who::Owner], |tx, s| {
@@ -1751,7 +1754,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                 (pid, prid, rqid, pd)
             };
 
-            // One approval authorizes the entire Push -> PrCreate -> ReviewersRequest chain (§25.4 E2).
+            // One approval authorizes the entire Push -> PrCreate -> ReviewersRequest chain (E2).
             {
                 let mut core = w.shared.lock();
                 core.commit(&[Who::Hub, Who::Owner], |tx, s| {
@@ -1817,7 +1820,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
                 e1
             };
             // Advance clock 1 s so `id_sent` is strictly oldest eligible on `acme/api`
-            // and `id_unsent` waits behind it under one-in-flight-per-repo (§25.5).
+            // and `id_unsent` waits behind it under one-in-flight-per-repo.
             w.clock.advance(1_000);
             let at_e13_later = w.clock.wall();
             let (id_unsent, id_prop) = {
@@ -1860,8 +1863,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
             };
 
             // Prepare a closed review docket whose `ReleaseSandbox(false)` is pending in
-            // `exec_outbox` before the E13 backup, then deliver + ack it between backup and restore
-            // (M5-P r4 finding 4).
+            // `exec_outbox` before the E13 backup, then deliver + ack it between backup and restore.
             let (d_e13_sbx, sbx_e13) = provider_soak.prepare_e13_pending_release(&mut w, &mut rng, &mut legitimately_ended_runs).await?;
 
             // Sync feed cursor BEFORE restore so we verify real epoch rotation (410).
@@ -2071,7 +2073,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
     // Keep all worker links unreachable and run hub sweep + dispatch passes past
     // `stale_after (30 s) + withdraw_after (120 s) = 150 s` (5 x 40 s = 200 s).
     // No offline or delayed run may be falsely completed by the restarted hub
-    // before its worker reconnects (M5-P r2 finding 2).
+    // before its worker reconnects.
     for _ in 0..5 {
         w.step(40_000).await?;
     }
@@ -2321,7 +2323,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
         report.wall_ms,
     );
 
-    // Every P05 measure (including M5-A provider soak invariants) is a hard assertion.
+    // Every P05 measure (including the provider soak's invariants) is a hard assertion.
     assert_eq!(report.lost_committed_events, 0, "P05 lost {} committed events", report.lost_committed_events);
     assert_eq!(report.provider.runs_lost, 0, "P05 lost {} provider runs: {:?}", report.provider.runs_lost, report.provider.lost_run_ids);
     assert!(report.provider.e13_release_ack_verified, "P05 must verify ReleaseSandbox ack across E13 backup/restore");
@@ -2337,7 +2339,7 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
     assert!(report.provider.wake_cycles >= 2, "P05 must exercise >= 2 suspend+Wake cycles (mid-soak + post-outage)");
     assert!(report.provider.start_allowance_expiries >= 1, "P05 must exercise start-allowance expiry");
     assert!(report.provider.recreated_sandboxes >= 1, "P05 must exercise recreated sandbox with new receipt key");
-    assert!(report.provider.provider_revokes >= 1, "P05 must exercise V25 provider revoke");
+    assert!(report.provider.provider_revokes >= 1, "P05 must exercise a provider revoke");
     assert_eq!(report.unauthorized_writes, 0, "P05 detected {} unauthorized writes", report.unauthorized_writes);
     assert_eq!(report.effects_confirmed, all_expected_confirmed.len(), "P05 not all authorized effects confirmed: {}", non_confirmed_info.join("; "));
     assert_eq!(report.stale_approvals_accepted, 0, "P05 accepted {} stale approvals", report.stale_approvals_accepted);
@@ -2385,10 +2387,10 @@ mod tests {
         assert!(report.wall_ms < 60_000, "P05 smoke exceeded 60s budget: {} ms", report.wall_ms);
     }
 
-    /// Full P05 48-hour simulated soak (§30.3, §30.5, V24, V25, simulated (stand-ins)):
+    /// Full P05 48-hour simulated soak (simulated (stand-ins)):
     /// 24 simulated hours of mixed agents, `SimProvider` sandbox churn (provider runs,
     /// idle suspend + `Wake`, start-allowance expiry, recreated sandbox with new
-    /// receipt key, V25 provider revoke), Review, and Build rounds publishing
+    /// receipt key, provider revoke), Review, and Build rounds publishing
     /// through the real `Publisher` against `scripts/fake-gh` + bare repos,
     /// mid-run E13 restore, `ENOSPC` (`disk_low`), delayed receipts, clock
     /// offsets, grant changes, `fake-gh` faults (`list-lag-s` up to 90 s,

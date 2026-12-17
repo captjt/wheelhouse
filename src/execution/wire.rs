@@ -819,7 +819,7 @@ pub struct ReleaseSandbox {
     pub sandbox: String,
     pub keep_volume: bool,
     /// Optional reason for releasing the sandbox (e.g. `"sandbox_refused"` when
-    /// A2 named a revoked or quarantined sandbox row, §10.9).
+    /// A2 named a revoked or quarantined sandbox row).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

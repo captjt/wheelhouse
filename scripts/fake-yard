@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in Yard sandbox provider for Fleet v2 e2e tests (docs/fleet-v2.md §10.9, V24, V25).
+"""Stand-in Yard sandbox provider for the fleet e2e tests.
 
 Enrolls as a `provider` principal, registers a pool offer with `x-wh-provider`
 signing, and drives simulated sandboxes over real HTTP using `whsbx1.` bearer
@@ -111,7 +111,7 @@ def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
 
 
 def _self_test_ed25519() -> None:
-    # RFC 8032 §7.1 Test 1 (empty message).
+    # RFC 8032, section 7.1, Test 1 (empty message).
     seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     exp_pub = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     exp_sig = (
@@ -125,7 +125,7 @@ def _self_test_ed25519() -> None:
 # ---- Helpers ----------------------------------------------------------------
 
 RECEIPT_PAYLOAD_TYPE = "application/vnd.wheelhouse.receipt+json"
-CRED_TTL_S = 480  # 8 minutes, inside V25's 600 s upper bound
+CRED_TTL_S = 480  # 8 minutes, inside the 600 s a control plane accepts
 
 
 def id128() -> str:
@@ -619,7 +619,7 @@ class FakeYard:
         with self.lock:
             if self.go_quiet or self.revoked:
                 return
-            # Flush ready queued offers and renew CapacityQueued every 10 s (P2).
+            # Flush ready queued offers and renew CapacityQueued every 10 s.
             now = time.monotonic()
             still = []
             for q in self.queued_offers:
@@ -865,7 +865,7 @@ class FakeYard:
                     sbx.queue_attempt_event(att, "run", {"type": "registered", "binding": cbody["binding"], "block": blk})
             elif ctype == "activate":
                 att = cbody["attempt"]
-                # Claim the sandbox run token over /worker/v1/tokens/claim (V15).
+                # Claim the sandbox run token over /worker/v1/tokens/claim.
                 secret = mint_run_token(sbx.receipt_seed, self.control, cbody["binding"], int(cbody["generation"]))
                 claim_body = json.dumps(
                     {
@@ -1119,7 +1119,7 @@ def start_control_server(yard: FakeYard, port: int) -> ThreadingHTTPServer:
 
 def main() -> int:
     _self_test_ed25519()
-    p = argparse.ArgumentParser(description="Stand-in Yard provider for Fleet v2 e2e tests")
+    p = argparse.ArgumentParser(description="Stand-in Yard provider for the fleet e2e tests")
     p.add_argument("--server", required=True, help="Control plane base URL (e.g. http://127.0.0.1:7820)")
     p.add_argument("--code-file", help="Path to file holding the invite code, or '-' for stdin")
     p.add_argument("--label", default="yard", help="Provider label (default: yard)")
