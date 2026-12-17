@@ -18,13 +18,25 @@ mod build;
 mod checks;
 mod client;
 mod complete;
+// Fleet v2's control plane: the store's run tables and
+// their transactions. The dispatcher and the owner API call it.
+#[allow(dead_code)]
+mod control;
 mod decisions;
 mod diffs;
 mod doctor;
 mod evidence;
+mod fault;
+// Fleet v2's execution contracts. Not all of them are used yet.
+#[allow(dead_code)]
+mod execution;
 mod fleet;
 
 mod calls;
+// One injectable clock for every timer Fleet v2 reads. The dispatcher and
+// the links read it.
+#[allow(dead_code)]
+mod clock;
 mod comments;
 mod compose;
 mod hooks;
@@ -41,6 +53,7 @@ mod messages;
 mod mirror;
 mod notify;
 mod paths;
+mod peer;
 mod picker;
 mod power;
 mod preview;
@@ -49,7 +62,10 @@ mod push;
 mod recap;
 mod record;
 mod review;
+mod runs_cli;
 mod runtime;
+// Fleet v2's placement: pure, the dispatcher's.
+mod scheduler;
 mod server;
 mod service;
 mod settings;
@@ -57,6 +73,7 @@ mod settings_cli;
 mod setup;
 mod start;
 mod store;
+mod store_cli;
 mod subagents;
 mod tailnet;
 mod team;
@@ -65,6 +82,10 @@ mod traffic;
 mod usage;
 mod views;
 mod watch;
+// Fleet v2's worker. Most of it waits for the
+// embedded control link to drive it.
+#[allow(dead_code)]
+mod worker;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -311,6 +332,45 @@ enum Cmd {
         host: Option<String>,
         prompt: Option<String>,
     },
+    /// Runs: an agent's work on a docket, and each try of it.
+    /// start, ls, show, why, follow, cancel, retry, resolve, mark-lost.
+    Run {
+        #[command(subcommand)]
+        cmd: runs_cli::RunCmd,
+    },
+    /// The workers runs go to: ls, show, invite, grant, drain, undrain, revoke.
+    Workers {
+        #[command(subcommand)]
+        cmd: runs_cli::WorkersCmd,
+    },
+    /// Host pools, the groups of workers a run can name: ls, show, set, rm.
+    Pools {
+        #[command(subcommand)]
+        cmd: runs_cli::PoolsCmd,
+    },
+    /// This Mac's worker, as another control plane's: enroll, status, rotate, leave.
+    Worker {
+        #[command(subcommand)]
+        cmd: runs_cli::WorkerCmd,
+    },
+    /// The hub's store, with the hub stopped: restore a backup, or rotate
+    /// after restoring the whole state folder.
+    Store {
+        #[command(subcommand)]
+        cmd: store_cli::StoreCmd,
+    },
+    /// Outward GitHub effects: ls, show,
+    /// authorize, deny, retry, resolve, lookup.
+    Effect {
+        #[command(subcommand)]
+        cmd: runs_cli::EffectCmd,
+    },
+    /// Writable workspace lineages: show,
+    /// preview, move, restore.
+    Lineage {
+        #[command(subcommand)]
+        cmd: runs_cli::LineageCmd,
+    },
     /// Show the user an app this pane serves on PORT, on the tailnet, with a
     /// question and answers as buttons. --stop takes it (or all yours) down.
     Share {
@@ -325,7 +385,7 @@ enum Cmd {
         stop: bool,
     },
     /// Reviews: status, on, off, pause, resume, check,
-    /// post-mode ask|auto|config, pickup, preview, post, dismiss.
+    /// post-mode ask|auto|config, pickup, preview, post, dismiss, retry.
     /// A PR is OWNER/NAME N (or OWNER/NAME#N).
     Review {
         #[arg(add = complete::words(complete::REVIEW))]
@@ -683,6 +743,10 @@ enum TeamCmd {
 }
 
 fn main() {
+    // The Fleet v2 wrapper, before anything else `wh` does at startup.
+    if let Some(code) = worker::wrapper::run_if_asked() {
+        std::process::exit(code);
+    }
     complete::answer(Cli::command);
     let cli = Cli::parse();
     let result = match cli.cmd {
@@ -745,20 +809,16 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            client::json(
-                "POST",
-                "/api/agents/start",
-                Some(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host })),
-            )
-            .map(|v| {
-                let beside = match v["others"].as_u64().unwrap_or(0) {
-                    0 => String::new(),
-                    1 => ", beside 1 other agent".into(),
-                    n => format!(", beside {n} other agents"),
-                };
-                println!("{label} started in {}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
-            })
+            // A request ID for this invocation, in x-wh-request-id.
+            runs_cli::start(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host }), label)
         }
+        Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
+        Some(Cmd::Workers { cmd }) => runs_cli::workers(cmd),
+        Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
+        Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
+        Some(Cmd::Store { cmd }) => store_cli::run(cmd),
+        Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),
+        Some(Cmd::Lineage { cmd }) => runs_cli::lineage(cmd),
         Some(Cmd::Skill { action }) => skill(action.as_deref()),
         Some(Cmd::Import { from, force }) => match from.as_str() {
             "rex-reviewer" => client::json("POST", "/api/import/rex-reviewer", Some(&json!({ "force": force }))).map(|v| {
@@ -779,6 +839,21 @@ fn main() {
         Some(Cmd::Settings { cmd }) => settings_cli::run(cmd),
         Some(Cmd::Review { action, args, force, peer_away, drop_repos, json }) => {
             review_cmd(action.as_deref().unwrap_or("status"), &args, force, Move { peer_away, drop_repos }, json)
+        }
+        Some(Cmd::Share { port, title, ask, options, stop }) if client::run_token().is_some() => {
+            // A remote run's pane: the preview opens on its worker.
+            if stop {
+                client::agent_json("POST", "share/stop", Some(&json!({ "port": port }))).map(|v| println!("stopped {} preview(s)", v["stopped"]))
+            } else {
+                let port = port.ok_or_else(|| anyhow::anyhow!("which port? wh share 5173"));
+                port.and_then(|p| {
+                    client::agent_json_within("POST", "share", Some(&json!({ "port": p, "title": title, "ask": ask, "options": options })), std::time::Duration::from_secs(60))
+                })
+                .map(|v| {
+                    println!("#{} in the user's inbox: {}", v["message"], v["url"].as_str().unwrap_or("?"));
+                    println!("their answer comes back as a reply: wh wait --thread {}", v["message"]);
+                })
+            }
         }
         Some(Cmd::Share { port, title, ask, options, stop }) => {
             let block = crate::runtime::pane_from_env();
@@ -829,6 +904,10 @@ fn main() {
         Some(Cmd::Whoami) => client::json("GET", &format!("/api/whoami{}", block_q("?")), None).map(|v| {
             println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
         }),
+        Some(Cmd::Note { text, .. }) if client::run_token().is_some() => {
+            // A remote run's pane: its run's docket, whichever was named.
+            client::agent_json("POST", "note", Some(&json!({ "body": text }))).map(|v| println!("{}", placed(v["docket"].as_str().unwrap_or("?"), &v)))
+        }
         Some(Cmd::Note { docket, text }) => {
             let block = crate::runtime::pane_from_env();
             let d = normalize(&docket);
@@ -857,12 +936,22 @@ fn main() {
             }
             for a in items {
                 println!("{:<6} {:<9} {}", a["docket"].as_str().unwrap_or("-"), a["kind"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""));
+                // A quarantined run's Inspect, Retry and Mark lost.
+                for c in a["actions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    println!("{:<6} {:<9}   {c}", "", "");
+                }
             }
         }),
         Some(Cmd::Verify { docket, file }) => verify(docket.as_deref().map(normalize), file),
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
     };
     if let Err(e) = result {
+        if let Some(runs_cli::Exit(code, msg)) = e.downcast_ref::<runs_cli::Exit>() {
+            if let Some(m) = msg {
+                eprintln!("wh: {m}");
+            }
+            std::process::exit(*code);
+        }
         if let Some(ex) = e.downcast_ref::<settings_cli::CliExit>() {
             eprintln!("wh: {}", ex.1);
             std::process::exit(ex.0);
@@ -1023,6 +1112,9 @@ fn print_team(v: &Value) {
 
 /// `wh check D-12`: start its checks; with --wait, print how they went.
 fn check(d: &str, wait: bool) -> Result<()> {
+    if client::run_token().is_some() {
+        return check_here(wait);
+    }
     let v = client::json("POST", &format!("/api/dockets/{d}/check"), Some(&json!({})))?;
     let run = v["run"].as_str().unwrap_or("").to_string();
     let names: Vec<String> = v["checks"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -1058,6 +1150,48 @@ fn check(d: &str, wait: bool) -> Result<()> {
     }
     if failed {
         anyhow::bail!("a required check failed");
+    }
+    Ok(())
+}
+
+/// `wh check` from a remote run's pane: the checks run on its worker, which
+/// holds the checkout, and are reported to the run's control plane as
+/// *reported*, never witnessed.
+fn check_here(wait: bool) -> Result<()> {
+    let v = client::agent_json("POST", "checks", Some(&json!({})))?;
+    let run = v["run"].as_str().unwrap_or("").to_string();
+    let names: Vec<String> = v["checks"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    println!("running {} here (reported, not witnessed)", names.join(", "));
+    if !wait {
+        return Ok(());
+    }
+    let mut failed = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let s = client::agent_json("GET", &format!("checks/{}", enc(&run)), None)?;
+        if s["running"] == true {
+            continue;
+        }
+        if let Some(e) = s["error"].as_str() {
+            bail!("the checks stopped: {e}");
+        }
+        for c in s["results"].as_array().into_iter().flatten() {
+            let ok = c["ok"] == true;
+            failed |= !ok && c["required"] != false;
+            println!(
+                "  {} {:<10} {}  ({} ms){}{}",
+                if ok { "✓" } else { "✗" },
+                c["name"].as_str().unwrap_or(""),
+                c["command"].as_str().unwrap_or(""),
+                c["ms"],
+                if c["required"] == false { " · optional" } else { "" },
+                if c["reported"] == true { "" } else { " · not reported yet" }
+            );
+        }
+        break;
+    }
+    if failed {
+        bail!("a required check failed");
     }
     Ok(())
 }
@@ -1137,6 +1271,23 @@ fn enc(s: &str) -> String {
         }
     }
     out
+}
+
+/// Register controller effect hooks and retry handlers at boot.
+/// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
+/// finds every registered controller (Review and Build).
+fn register_effect_hooks() {
+    review::register_hooks();
+    build::register_hooks();
+}
+
+/// Start the supervised publisher without delaying `server::serve` binding the
+/// socket. Marks the control plane as requiring a publisher boot before
+/// controllers propose effects, including when
+/// `execution.control` changes at runtime.
+fn boot_and_supervise_publisher(shared: hub::Shared) {
+    control::publisher::require_boot(&shared);
+    supervise("the publisher", shared, control::publisher::run);
 }
 
 /// Run one of the hub's loops, and start it again if it panics: a bug in
@@ -1228,6 +1379,14 @@ fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
         let here: Vec<&str> = v["agents_here"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !here.is_empty() {
             println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
+        }
+        match v["starting"].as_u64().unwrap_or(0) {
+            0 => {}
+            n => println!(
+                "{} starting on {d} here: said on {d}'s record. What {} on it here is counted, not kept",
+                if n == 1 { "An agent was".to_string() } else { format!("{n} agents were") },
+                if n == 1 { "it writes" } else { "they write" }
+            ),
         }
         if let Some(kept) = v["kept"].as_str() {
             println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));
@@ -1342,9 +1501,29 @@ fn serve() -> Result<()> {
                 None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
             }
         );
+        // Fleet v2's worker, before the agents load: its journal, boot,
+        // partition and receipt signer. Without it the hub runs as before.
+        if let Err(e) = worker::boot_into(&mut core, &dir) {
+            say!("the worker didn't start: {e:#}");
+        }
+        // Run entries queued while a docket's pen was away, for dockets
+        // written here now: before the
+        // tracker loads, so it doesn't follow a pane whose release waited,
+        // and before anything is written. (After worker::boot.)
+        let drained = control::record_outbox::drain_at_boot(&mut core);
+        if drained > 0 {
+            say!("runs: {drained} entries that waited for their docket's pen are on the record");
+        }
         agents::load(&mut core)?;
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
+        // The control plane enrolls its embedded worker before its link
+        // registers; without one, starts take
+        // the legacy path.
+        control::embedded::install_booted(&shared);
+        // Before any worker registers: input kept from the last boot is
+        // expired, never typed late.
+        control::bindings::expire_left(&shared);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
         supervise("settings watch", shared.clone(), watch::run);
@@ -1352,6 +1531,22 @@ fn serve() -> Result<()> {
         supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
         supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
+        supervise("the worker", shared.clone(), worker::run_embedded);
+        supervise("the dispatcher", shared.clone(), control::dispatch::run);
+        supervise("the worker's link", shared.clone(), control::embedded::run);
+        supervise("the worker's remote links", shared.clone(), worker::remote::run_installed);
+        supervise("worker freshness", shared.clone(), control::worker_api::run);
+        supervise("run tokens", shared.clone(), control::agent_api::run);
+        // The stall sweep and its quarantine.
+        supervise("liveness", shared.clone(), control::liveness::run);
+        // Each run's new revision as a `run` event.
+        supervise("run events", shared.clone(), control::api::announce);
+        // Compacting the change feed and the event store, hourly, plus hourly blob GC keeping pinned checkpoint manifests.
+        supervise("compaction", shared.clone(), control::compact::run);
+        supervise("blob gc", shared.clone(), control::checkpoints::run_gc);
+        // The feed's hint on /api/events, `{"type": "changes", "seq": N}`:
+        // the web and Mac apps pull the feed on it.
+        supervise("change hints", shared.clone(), control::changes::hints);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
         supervise("message delivery", shared.clone(), messages::deliver_loop);
@@ -1359,8 +1554,19 @@ fn serve() -> Result<()> {
         supervise("keep awake", shared.clone(), power::run);
         supervise("push", shared.clone(), push::run);
         supervise("previews", shared.clone(), preview::sweep);
-        supervise("Review", shared.clone(), review::watch::run);
-        supervise("Build", shared.clone(), build::watch::run);
+        // Register controller effect hooks and supervise the publisher without
+        // blocking `server::serve` from binding the socket. Review and Build
+        // wait until the publisher has booted before starting.
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone());
+        supervise("Review", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            review::watch::run(s).await;
+        });
+        supervise("Build", shared.clone(), |s| async move {
+            control::publisher::wait_for_boot_if_control(&s).await;
+            build::watch::run(s).await;
+        });
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
@@ -1536,7 +1742,24 @@ fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: boo
         "pause" => settings(json!({ "paused": true }))?,
         "resume" => settings(json!({ "paused": false }))?,
         "post-mode" => settings(json!({ "post": args.first().map(String::as_str).unwrap_or("config") }))?,
-        "check" => client::json("POST", "/api/review/check", Some(&json!({})))?,
+        "check" => {
+            if args.is_empty() {
+                client::json("POST", "/api/review/check", Some(&json!({})))?
+            } else {
+                let key = pr_key(args)?;
+                client::json_within("POST", "/api/review/check", Some(&json!({ "key": key, "block": block })), std::time::Duration::from_secs(300))?
+            }
+        }
+        "retry" => {
+            let (key, reviewer) = match args {
+                [one] => (pr_key(std::slice::from_ref(one))?, None),
+                [one, two] if review::pr::parse_key(one).is_some() => (pr_key(std::slice::from_ref(one))?, Some(two.clone())),
+                [repo, n] => (pr_key(&[repo.clone(), n.clone()])?, None),
+                [repo, n, rev] => (pr_key(&[repo.clone(), n.clone()])?, Some(rev.clone())),
+                _ => bail!("give the PR as OWNER/NAME N [REVIEWER], such as: acme/api 12 codex"),
+            };
+            client::json_within("POST", "/api/review/retry", Some(&json!({ "key": key, "reviewer": reviewer, "block": block })), std::time::Duration::from_secs(300))?
+        }
         "pickup" => {
             let key = pr_key(args)?;
             let (repo, pr) = review::pr::parse_key(&key).expect("checked");
@@ -1561,7 +1784,7 @@ fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: boo
             }
             v
         }
-        other => bail!("wh review takes status, on, off, pause, resume, check, post-mode, pickup, preview, post or dismiss, not {other}"),
+        other => bail!("wh review takes status, on, off, pause, resume, check, post-mode, pickup, preview, post, dismiss or retry, not {other}"),
     };
     if as_json || !matches!(action, "status" | "on" | "off" | "pause" | "resume" | "post-mode") {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -1729,7 +1952,11 @@ fn msg_line(v: &Value) -> String {
 fn msg_send(to: &str, subject: Option<String>, options: Vec<String>, text: Option<String>) -> Result<()> {
     let body = text_or_stdin(text)?;
     let block = crate::runtime::pane_from_env();
-    let v = client::json("POST", "/api/messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body, "block": block })))?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("POST", "messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body })))?
+    } else {
+        client::json("POST", "/api/messages", Some(&json!({ "to": to, "subject": subject, "options": options, "body": body, "block": block })))?
+    };
     let state = if v["status"] == "open" { "in your inbox" } else { "queued: it goes in when that agent is between turns" };
     println!("#{} to {}: {state}", v["id"], v["to"].as_str().unwrap_or(to));
     Ok(())
@@ -1738,7 +1965,11 @@ fn msg_send(to: &str, subject: Option<String>, options: Vec<String>, text: Optio
 fn msg_reply(n: i64, choice: Option<String>, text: Option<String>) -> Result<()> {
     let body = text_or_stdin(text)?;
     let block = crate::runtime::pane_from_env();
-    let v = client::json("POST", &format!("/api/messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice, "block": block })))?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("POST", &format!("messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice })))?
+    } else {
+        client::json("POST", &format!("/api/messages/{n}/reply"), Some(&json!({ "body": body, "choice": choice, "block": block })))?
+    };
     println!("#{} to {}{}", v["id"], v["to"].as_str().unwrap_or("?"), v["choice"].as_str().map(|c| format!(" (chose {c})")).unwrap_or_default());
     Ok(())
 }
@@ -1802,18 +2033,24 @@ fn msg_read(n: i64, as_json: bool) -> Result<()> {
 }
 
 fn msg_wait(thread: Option<i64>, timeout: u64, as_json: bool) -> Result<()> {
-    let mut q = format!("/api/messages/wait?timeout={timeout}");
+    let token = client::run_token().is_some();
+    let mut q = format!("{}?timeout={timeout}", if token { "messages/wait" } else { "/api/messages/wait" });
     if let Some(t) = thread {
         q.push_str(&format!("&thread={t}"));
     }
-    q.push_str(&block_q("&"));
-    let (status, bytes) = client::call("GET", &q, None, std::time::Duration::from_secs(timeout + 15))?;
+    let (status, bytes) = if token {
+        // Through the worker and on to the run's control plane: more room.
+        client::agent("GET", &q, None, std::time::Duration::from_secs(timeout + 45))?
+    } else {
+        q.push_str(&block_q("&"));
+        client::call("GET", &q, None, std::time::Duration::from_secs(timeout + 15))?
+    };
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if status == 408 {
         bail!("nothing came within {timeout}s");
     }
     if !(200..300).contains(&status) {
-        bail!("{}", v["error"].as_str().unwrap_or("wait failed"));
+        bail!("{}", if token { client::agent_error(&bytes) } else { v["error"].as_str().unwrap_or("wait failed").to_string() });
     }
     print_msg(&v, as_json)
 }
@@ -1825,7 +2062,9 @@ fn new_docket(title: Option<String>, linear: Option<String>) -> Result<()> {
         (None, None) => bail!("give a title, or --linear ENG-142"),
     };
     let id = v["docket"].as_str().unwrap_or_default();
-    println!("{id}{}", if v["existing"].as_bool() == Some(true) { " (already open for that issue)" } else { "" });
+    // Made on the Studio, when this Mac's worker serves one.
+    let whose = v["control"].as_str().map(|c| format!(" (on {c})")).unwrap_or_default();
+    println!("{id}{whose}{}", if v["existing"].as_bool() == Some(true) { " (already open for that issue)" } else { "" });
     Ok(())
 }
 
@@ -1873,10 +2112,40 @@ fn docket_or_pane(docket: Option<String>, block: Option<&str>) -> Result<String>
     }
 }
 
+/// A remote run's pane's images: the list from its run's control plane,
+/// and each image's bytes written into the run's folder here, where its
+/// agent can open them.
+fn images_here() -> Result<(String, Value)> {
+    let mut v = client::agent_json("GET", "images", None)?;
+    let d = v["docket"].as_str().unwrap_or("?").to_string();
+    let dir = client::run_dir().ok_or_else(|| anyhow::anyhow!("this pane's run has no folder"))?.join("images");
+    for a in v["images"].as_array_mut().into_iter().flatten() {
+        let (Some(digest), Some(name)) = (a["digest"].as_str().map(str::to_string), a["name"].as_str().map(str::to_string)) else { continue };
+        let hex = digest.trim_start_matches("sha256:").chars().take(12).collect::<String>();
+        let path = dir.join(format!("{hex}-{}", artifacts::clean_name(&name)));
+        if !path.exists() {
+            let (status, bytes) = client::agent("GET", &format!("images/{}", enc(&digest)), None, std::time::Duration::from_secs(60))?;
+            if !(200..300).contains(&status) {
+                a["missing"] = json!(client::agent_error(&bytes));
+                continue;
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&path, &bytes)?;
+        }
+        a["path"] = json!(path.display().to_string());
+    }
+    Ok((d, v))
+}
+
 fn images(docket: Option<String>, as_json: bool) -> Result<()> {
-    let block = crate::runtime::pane_from_env();
-    let d = docket_or_pane(docket, block.as_deref())?;
-    let v = client::json("GET", &format!("/api/dockets/{d}/images"), None)?;
+    let (d, v) = if client::run_token().is_some() {
+        images_here()?
+    } else {
+        let block = crate::runtime::pane_from_env();
+        let d = docket_or_pane(docket, block.as_deref())?;
+        let v = client::json("GET", &format!("/api/dockets/{d}/images"), None)?;
+        (d, v)
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&v["images"])?);
         return Ok(());
@@ -1916,7 +2185,9 @@ fn images(docket: Option<String>, as_json: bool) -> Result<()> {
 fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Option<String>) -> Result<()> {
     use base64::Engine;
     let block = crate::runtime::pane_from_env();
-    let d = docket_or_pane(docket, block.as_deref())?;
+    let token = client::run_token().is_some();
+    // A remote run's pane attaches to its run's docket, whichever was named.
+    let d = if token { String::new() } else { docket_or_pane(docket, block.as_deref())? };
     let against = against.map(|a| a.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow::anyhow!("--against takes an image's number, like 12"))).transpose()?;
     let body = if what.starts_with("https://") {
         json!({ "url": what, "title": title, "block": block })
@@ -1927,9 +2198,14 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         json!({ "name": name, "content": base64::engine::general_purpose::STANDARD.encode(&bytes), "title": title, "block": block, "against": against })
     };
-    let (status, out) = client::call("POST", &format!("/api/dockets/{d}/artifacts"), Some(&body), std::time::Duration::from_secs(120))?;
+    let (status, out) = if token {
+        client::agent("POST", "artifacts", Some(&body), std::time::Duration::from_secs(150))?
+    } else {
+        client::call("POST", &format!("/api/dockets/{d}/artifacts"), Some(&body), std::time::Duration::from_secs(120))?
+    };
     let v: Value = serde_json::from_slice(&out).unwrap_or_default();
-    anyhow::ensure!((200..300).contains(&status), "{}", v["error"].as_str().unwrap_or("the hub refused it"));
+    anyhow::ensure!((200..300).contains(&status), "{}", if token { client::agent_error(&out) } else { v["error"].as_str().unwrap_or("the hub refused it").to_string() });
+    let d = if token { v["docket"].as_str().unwrap_or("?").to_string() } else { d };
     if v["new"].as_bool() == Some(true) {
         println!("{d} #{}: kept", v["seq"]);
     } else {
@@ -1939,6 +2215,13 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
 }
 
 fn brief(d: Option<String>) -> Result<()> {
+    // A remote run's pane: its run's brief, whichever was named.
+    if client::run_token().is_some() {
+        let (status, bytes) = client::agent("GET", "brief", None, std::time::Duration::from_secs(30))?;
+        anyhow::ensure!((200..300).contains(&status), "{}", client::agent_error(&bytes));
+        print!("{}", String::from_utf8_lossy(&bytes));
+        return Ok(());
+    }
     let path = match d {
         Some(d) => format!("/api/dockets/{d}/brief{}", block_q("?")),
         None => {
@@ -2083,6 +2366,8 @@ fn show(d: &str) -> Result<()> {
     println!();
     let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);
+    // Run milestones are named by their run's alias.
+    let aliases = diffs::run_aliases(entries.iter().map(|e| &e["data"]));
     for e in entries {
         let at = e["at"].as_str().unwrap_or_default();
         let hm = at.get(11..16).unwrap_or(at);
@@ -2092,6 +2377,7 @@ fn show(d: &str) -> Result<()> {
             Some("claim") => format!("session {} ({})", e["data"]["session"].as_str().unwrap_or("?"), e["data"]["source"].as_str().unwrap_or("?")),
             Some("release") => e["data"]["reason"].as_str().unwrap_or_default().to_string(),
             Some("observed") => match e["data"]["what"].as_str() {
+                Some("run") => diffs::run_label(&e["data"], e["data"]["run"].as_str().and_then(|r| aliases.get(r)).map(String::as_str)).unwrap_or_default(),
                 Some("linear") => {
                     let changed: Vec<&str> = e["data"]["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     let i = &e["data"]["issue"];
@@ -2233,5 +2519,60 @@ mod cli_tests {
         assert_eq!(enc("herdr:t2h"), "herdr:t2h");
         assert_eq!(enc("b&docket=D-1"), "b%26docket%3DD-1");
         assert_eq!(enc("é"), "%C3%A9");
+    }
+
+    /// `boot_and_supervise_publisher`
+    /// starts the publisher without delaying `server::serve`, while
+    /// `wait_for_boot_if_control` gates controllers until `exec.publisher_gen`
+    /// and `exec.publisher_authority` commit. Also checks that `server::router`
+    /// serves `/api/v1/effects` and `/api/v1/lineages/{lineage}`, and restores
+    /// env vars via `settings::EnvGuard` under `ENV_LOCK`.
+    #[tokio::test]
+    async fn publisher_boots_before_controllers_and_router_merges_m4_routes() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::path::Path;
+        use tower::ServiceExt;
+
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m4g-boot-{}", control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let _env =
+            crate::settings::EnvGuard::set(&[("WH_STATE", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path())), ("WH_LOOP_STEP_MS", Some(Path::new("60000")))]);
+
+        let shared = hub::Shared::new(hub::test_core());
+        // Seed control_id as `Store::open` / `control::embedded::install_booted` does.
+        {
+            let mut core = shared.lock();
+            core.store.meta_set(control::store::META_CONTROL, "c9f0f895fb98ab9159f51fd0297e236d").unwrap();
+            core.store.meta_set(control::store::META_AUTHORITY, "1").unwrap();
+        }
+
+        let _retry_guard = control::effects::guard_retry_registry().await;
+        register_effect_hooks();
+        boot_and_supervise_publisher(shared.clone());
+        control::publisher::wait_for_boot_if_control(&shared).await;
+
+        // Immediately once wait_for_boot_if_control returns (before any controller runs),
+        // generation == 1 and publisher_authority == 1 are already committed.
+        {
+            let core = shared.lock();
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_GEN).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_AUTHORITY).unwrap().as_deref(), Some("1"));
+            assert_eq!(core.store.meta_get(control::publisher::META_PUBLISHER_RESTORED_AT).unwrap(), None);
+        }
+
+        // Router serves both merged M4 route modules.
+        let app = server::router(shared.clone());
+        let res = app.clone().oneshot(Request::builder().uri("/api/v1/effects").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["effects"], json!([]));
+
+        let res = app.oneshot(Request::builder().uri("/api/v1/lineages/build:D-99").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

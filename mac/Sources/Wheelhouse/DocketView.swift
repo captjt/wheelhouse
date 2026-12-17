@@ -41,10 +41,11 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
     let decisionsCount = page.decisions.count
     let artifactsCount = page.entries.filter { $0.kind == "artifact" }.count
     let ev = page.evidence
+    let verifiedChecks = ev.checks.filter(\.isVerified)
     let verifyBadge: String? = {
-        if ev.checks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
-        if !ev.checks.isEmpty { return "\(ev.checks.count)" }
-        if ev.needs && ev.lines.isEmpty { return "Needs" }
+        if verifiedChecks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
+        if !verifiedChecks.isEmpty { return "\(verifiedChecks.count)" }
+        if ev.needs && ev.verifiedLines.isEmpty { return "Needs" }
         return nil
     }()
 
@@ -52,7 +53,7 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
         .activity: DocketTabInfo(tab: .activity, label: DocketSectionTab.activity.label, count: page.entries.count, dot: false, badge: nil),
         .calls: DocketTabInfo(tab: .calls, label: DocketSectionTab.calls.label, count: callsCount, dot: false, badge: callsCount > 0 ? "\(callsCount)" : nil),
         .decisions: DocketTabInfo(tab: .decisions, label: DocketSectionTab.decisions.label, count: decisionsCount, dot: false, badge: decisionsCount > 0 ? "\(decisionsCount)" : nil),
-        .verify: DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: ev.checks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge),
+        .verify: DocketTabInfo(tab: .verify, label: DocketSectionTab.verify.label, count: verifiedChecks.count, dot: !ev.isEmpty && verifyBadge == nil, badge: verifyBadge),
         .artifacts: DocketTabInfo(tab: .artifacts, label: DocketSectionTab.artifacts.label, count: artifactsCount, dot: false, badge: artifactsCount > 0 ? "\(artifactsCount)" : nil),
     ]
     if !d.isCall {
@@ -150,6 +151,7 @@ struct DocketWindow: View {
     @Environment(Store.self) private var store
 
     var body: some View {
+        @Bindable var nav = nav
         DocketView(id: id, standalone: true)
             .modifier(AddCallSheets(nav: nav))
             .environment(nav)
@@ -162,7 +164,9 @@ struct DocketWindow: View {
             .sheet(item: Binding(get: { nav.holding.map(IdBox.init) }, set: { nav.holding = $0?.id })) { b in HoldSheet(id: b.id) }
             .modifier(PenAskAlert(nav: nav))
             .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
-            .sheet(item: Binding(get: { nav.closing }, set: { nav.closing = $0 })) { c in CloseOnWordSheet(closing: c) }
+            .sheet(item: $nav.closing) { c in CloseOnWordSheet(closing: c) }
+            .sheet(item: $nav.inspectingRun) { target in RunDetailSheet(target: target) }
+            .sheet(item: $nav.inspectingEffect) { target in EffectDetailSheet(target: target) }
             .background(WindowReader { Windows.register($0, nav) })
             .navigationTitle(store.docket(id).map { "\($0.id) · \($0.title)" } ?? id)
     }
@@ -233,6 +237,8 @@ struct DocketView: View {
         // Again when this docket changes (an event names it, or its line in
         // the hub's state changed), and only then: not for another's.
         .task(id: "\(id) \(store.changes(of: id))") { loader.load(id, hub: store.hub, epoch: store.epoch) }
+        // Load full run history (up to 200) for this docket so runs older than the 7-day feed snapshot appear.
+        .task(id: "\(id):\(store.runBook.snapshotGeneration)") { await store.runBook.loadDocketRuns(id) }
         // While the Listener reads a call, look again now and then: it can take minutes.
         .task(id: page?.calls?.contains(where: \.reading) == true) {
             guard page?.calls?.contains(where: \.reading) == true else { return }
@@ -539,7 +545,10 @@ struct DocketBody: View {
             ForEach(activeMessages) { m in MessageCard(m: m) }
             ReviewPanel(d: d)
             BuildPanel(d: d)
+            LineagesSection(d: d)
             SubagentsSection(d: d)
+            RunsSection(d: d)
+            EffectsSection(d: d)
             if !d.isCall { AgentsSection(d: d) }
 
             // Segmented tab strip for secondary sections, synced to ui.desktop.docket_tabs.
@@ -564,8 +573,10 @@ struct DocketBody: View {
                         if shown.count < all.count {
                             Button("Show \(all.count - shown.count) earlier entries") { earlier = true }.buttonStyle(.link)
                         }
+                        // Run milestones are named by their run's alias, from the page's own entries.
+                        let aliases = runAliases(page.entries)
                         LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner) }
+                            ForEach(shown) { e in ActivityRow(e: e, d: d, owner: store.owner, aliases: aliases) }
                         }
                     }
                     .id("activity")

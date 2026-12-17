@@ -550,7 +550,7 @@ mod tests {
             assert!(matches!(err, SettingsError::Bad { ref key, .. } if key.as_deref() == Some("ui.phone.tabs")), "{err:?}");
         }
 
-        // S2 guard: clearing whole top-level `ui` section is refused.
+        // Guard: clearing whole top-level `ui` section is refused.
         let err = apply_change(&shared, &json!({ "ui": null })).unwrap_err();
         assert!(matches!(err, SettingsError::Bad { ref key, .. } if key.as_deref() == Some("ui")), "{err:?}");
 

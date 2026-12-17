@@ -1,7 +1,8 @@
 // Verify, in words, and the Inbox's attention beside your asks.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { attentionShown, cantRun, checkState, checkWord, duration, independence, notRun, shortSha, verifyShown, whyWord } from "../src/evidence.ts";
+import { attentionShown, cantRun, checkState, checkWord, duration, evidenceMarkLabel, evidenceTooltip, independence, isVerifiedEvidence, notRun, reportedEvidence, shortSha, verifiedEvidence, verifyShown, whyWord } from "../src/evidence.ts";
 import type { Attention, Evidence } from "../src/api.ts";
 
 const ev = (e: Partial<Evidence> = {}): Evidence => ({ needs: false, evidence: [], checks: [], repo: "acme/api", configured: [], running: false, verdicts: [], hold: null, closed_on: null, ...e });
@@ -80,4 +81,38 @@ test("attention leaves out what's already an ask, and keeps the rest in order", 
   );
   assert.deepEqual(attentionShown(undefined, []), []);
   assert.equal(attentionShown([att[2], att[2]], []).length, 1, "the same thing once");
+});
+
+test("two quarantined runs on one docket are two attention items", () => {
+  const item = (run: string) => ({ docket: "D-61", title: "Fix it", kind: "quarantined", run, text: `${run} stalled starting`, actions: [] });
+  const shown = attentionShown([item("a".repeat(32)), item("b".repeat(32)), item("a".repeat(32))], []);
+  assert.deepEqual(
+    shown.map((a) => a.run),
+    ["a".repeat(32), "b".repeat(32)],
+  );
+  // stalled.json's item, as the hub sends it.
+  const stalled = JSON.parse(readFileSync(new URL("../../tests/fixtures/execution/v1/api/stalled.json", import.meta.url), "utf8"));
+  assert.equal(attentionShown([stalled.steps[1].attention], []).length, 1);
+});
+
+test("said lines stay reported and never count as witnessed or checkable evidence", () => {
+  const mixed = ev({
+    needs: true,
+    evidence: [
+      { how: "witnessed", what: "`test` passed at 2222222" },
+      { how: "checkable", what: "PR #88 merged" },
+      { how: "said", what: "`lint` passed on mbp at 2222222, not repeated here yet" },
+    ],
+  });
+  assert.equal(isVerifiedEvidence(mixed.evidence[0]), true);
+  assert.equal(isVerifiedEvidence(mixed.evidence[1]), true);
+  assert.equal(isVerifiedEvidence(mixed.evidence[2]), false);
+  assert.equal(verifiedEvidence(mixed).length, 2);
+  assert.equal(reportedEvidence(mixed).length, 1);
+  assert.equal(evidenceMarkLabel("witnessed"), "witnessed");
+  assert.equal(evidenceMarkLabel("checkable"), "checkable");
+  assert.equal(evidenceMarkLabel("said"), "reported");
+  assert.match(evidenceTooltip("witnessed"), /Wheelhouse saw it/);
+  assert.match(evidenceTooltip("checkable"), /anyone can read again/);
+  assert.match(evidenceTooltip("said"), /Reported by a worker or agent/);
 });

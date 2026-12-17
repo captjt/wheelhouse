@@ -212,4 +212,36 @@ test("docketTabCounts computes accurate badges and Verify status", () => {
   });
   assert.equal(evOnly.verify, 1);
   assert.equal(evOnly.verifyStatus, "pass");
+
+  // Reported-only (`how: "said"`) evidence never passes the Verify gate or counts as verified evidence
+  const saidOnly = docketTabCounts({
+    docket: { status: "in_progress" },
+    entries: [],
+    evidence: {
+      needs: true,
+      running: false,
+      checks: [],
+      verdicts: [],
+      evidence: [{ how: "said", what: "`test` passed on mbp at 2222222, not repeated here yet" }],
+      configured: [],
+    },
+  });
+  assert.equal(saidOnly.verify, 0);
+  assert.equal(saidOnly.verifyStatus, "pending");
+
+  // A worker-reported (`mark: "said"`) passing check never turns Verify badge to "pass"
+  const saidCheck = docketTabCounts({
+    docket: { status: "in_progress" },
+    entries: [],
+    evidence: {
+      needs: true,
+      running: false,
+      checks: [{ name: "test", required: true, ok: true, exit: 0, mark: "said", head: "abc", seq: 3, at: "t", command: "cargo test", ms: 100 }],
+      verdicts: [],
+      evidence: [{ how: "said", what: "`test` passed on mbp" }],
+      configured: [],
+    },
+  });
+  assert.notEqual(saidCheck.verifyStatus, "pass");
+  assert.equal(saidCheck.verifyStatus, "pending");
 });

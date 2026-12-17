@@ -1,0 +1,187 @@
+{
+  "about": "M1, one Mac (the MacBook Pro's own hub). A start through POST /api/v1/runs, through to Running. Proves one run per request and the A1→A11 path.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/runs",
+    "body": {
+      "v": 1,
+      "request_id": "d799ea38df6c4621924c0e6580551bf0",
+      "spec": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        }
+      }
+    }
+  },
+  "normalized_spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+  "response": {
+    "status": 202,
+    "headers": {
+      "location": "/api/v1/runs/7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c"
+    },
+    "body_bytes": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}"
+  },
+  "then": {
+    "rows_note": "The *_final rows show the columns that matter here, not every column.",
+    "runtime_create_calls": 1,
+    "exec_requests": [
+      {
+        "principal": "owner",
+        "request_id": "d799ea38df6c4621924c0e6580551bf0",
+        "spec_digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+        "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "response": "{\"run\":{\"run\":\"7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c\",\"alias\":\"D-57/r1\",\"docket\":\"D-57\",\"role\":{\"kind\":\"agent\"},\"spec_digest\":\"sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d\",\"desired\":\"run\",\"status\":\"queued\",\"revision\":1,\"project\":\"folder:/Users/you/git/api\",\"priority\":\"interactive\",\"created_at\":\"2026-12-12T18:04:11.120Z\",\"updated_at\":\"2026-12-12T18:04:11.120Z\"},\"request\":{\"id\":\"d799ea38df6c4621924c0e6580551bf0\",\"replayed\":false}}"
+      }
+    ],
+    "exec_runs_final": {
+      "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+      "docket": "D-57",
+      "ordinal": 1,
+      "status": "running",
+      "desired": "run",
+      "revision": 5,
+      "current_n": 1,
+      "origin": "api",
+      "made_docket": 1,
+      "holds_role": 1
+    },
+    "exec_attempts_final": [
+      {
+        "run_id": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "n": 1,
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "activation": "required",
+        "offer_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "phase": "running",
+        "workspace_key": "folder:5f0c2a9be1d84f7aa0c3e6d1b2f49a77:/Users/you/git/api"
+      }
+    ],
+    "exec_bindings_final": [
+      {
+        "binding": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+        "attempt": {
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+          "n": 1
+        },
+        "generation": 1,
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "runtime": "rex",
+        "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+        "session": "session:wh-1",
+        "window": "window:7",
+        "block": "block:91",
+        "label": "D-57",
+        "correlation": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+        "state": "live"
+      }
+    ],
+    "attached_binding_example": {
+      "about": "A wh join run's binding: no correlation, born live (A32).",
+      "binding": {
+        "binding": "9e8d7c6b5a4938271605f4e3d2c1b0a9",
+        "attempt": {
+          "run": "5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d",
+          "n": 1
+        },
+        "generation": 1,
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "runtime": "rex",
+        "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+        "session": "session:wh-1",
+        "block": "block:44",
+        "label": "D-57",
+        "state": "live"
+      }
+    },
+    "record": [
+      {
+        "kind": "open",
+        "actor": {
+          "type": "person",
+          "id": "you"
+        },
+        "body": "Fix the flaky retry test",
+        "data": {
+          "protocol": "agent",
+          "title_source": "prompt",
+          "started": true,
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c"
+        }
+      },
+      {
+        "kind": "observed",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "data": {
+          "what": "run",
+          "v": 1,
+          "event": "requested",
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+          "alias": "D-57/r1",
+          "role": {
+            "kind": "agent"
+          },
+          "origin": "api",
+          "spec": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+          "placement": "pin"
+        }
+      },
+      {
+        "kind": "claim",
+        "actor": {
+          "type": "hub",
+          "id": "hub@mbp"
+        },
+        "data": {
+          "source": "wheelhouse",
+          "agent": {
+            "app": "claude-code",
+            "host": "local",
+            "block": "block:91",
+            "rex_session": "wheelhouse",
+            "pane": "D-57",
+            "cwd": "~/git/api"
+          },
+          "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+          "attempt": 1,
+          "binding": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+          "generation": 1,
+          "worker": "mbp"
+        }
+      },
+      {
+        "kind": "note",
+        "actor": {
+          "type": "person",
+          "id": "you"
+        },
+        "body": "Fix the flaky retry test",
+        "data": {
+          "via": "prompt",
+          "from": "wheelhouse",
+          "block": "block:91"
+        }
+      }
+    ]
+  }
+}

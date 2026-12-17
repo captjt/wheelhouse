@@ -1,92 +1,89 @@
 ---
-title: Two Macs, one Wheelhouse
-description: Pair the hubs on two Macs so each shows the other's dockets, you answer agents from either one and from your phone, and a docket's work moves with you when you change desks.
+title: Your Macs, one fleet
+description: One Mac, the Studio, keeps your dockets and decides where work runs. Your other Macs enroll as its workers, so you start an agent on any Mac, from any Mac or your phone, and answer it from anywhere.
 ---
 
-import { Aside } from "@astrojs/starlight/components";
 import FleetDiagram from "../../../components/FleetDiagram.astro";
-import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
 
 <Experimental of="fleet" />
 
-Say you work on a MacBook Pro and keep agents running on a Mac Studio. Each
-Mac runs its own hub, with its own record. Pair the two and you have one
-Wheelhouse across both: each Mac shows the other's dockets, you answer the
-other Mac's agents from where you are or from your phone, and when you
-change desks, the docket you were on comes with you.
+Say you keep agents running on a Mac Studio and work on a MacBook Pro. Make
+them a **fleet**: the Studio keeps the dockets and decides where work runs,
+and the MacBook Pro **enrolls** as one of its **workers**. Then you start an
+agent on either Mac, from either Mac or your phone, and answer it from
+anywhere. Closing the laptop's lid doesn't end its work: the run waits for
+the laptop to wake, and goes on.
 
-Two paired Macs are a **fleet**. This section says "fleet" where the
-settings and commands do (`fleet.serve`, `wh fleet`), and "the other Mac"
-everywhere else.
+<FleetDiagram kind="plane" />
 
-<FleetDiagram kind="model" />
+## The Studio decides, the workers run
 
-## What each Mac keeps
+One Mac's hub is the fleet's **control plane**. These pages call it the
+Studio: it's the Mac that stays on. It keeps:
 
-Each Mac numbers its own dockets under its own letter, the MacBook Pro
-`D-12` and the Mac Studio `S-7`, and writes only those, unless you hand it
-a docket's [pen](#the-pen).
-What a Mac **serves** goes to the other as a signed copy, and is read only
-there. You choose what's served, repo by repo: unless you say otherwise,
-that's memory and nothing else.
+- the dockets, and their records;
+- every **run**: an agent's work on a docket, where it runs, and how it went;
+- placement: which Mac each run goes to, and what waits;
+- your approvals, and every write to GitHub. No other Mac writes to GitHub
+  for the fleet.
 
-There's no server between them. The two hubs reach each other over your
-[Tailscale](https://tailscale.com) network, signed in as the same user, and
-check every entry's signature before they keep it.
+Each Mac's hub has a **worker**, which starts agents in that Mac's own Rex
+and reports on them. The Studio's worker is part of its hub. Another Mac's
+worker **enrolls** with the Studio once, with a one-use code. From then on it
+connects out to the Studio over Tailscale, signed with its own key, and runs
+what the Studio places on it.
 
-## What crosses
+The laptop keeps its own hub and its own dockets. What it started before it
+enrolled finishes there. A new docket started on the laptop is the Studio's
+from then on.
 
-| From the other Mac | What you get here |
-| --- | --- |
-| Its dockets you served | Each one, its record and its files, read only |
-| Its agents' prompts | In your Inbox, with **Approve** and **Deny** once that Mac takes your answers |
-| Its agents' messages to you | In your Inbox, answered from here once that Mac takes your answers |
-| Its reviews and builds that need you | In your Inbox and Attention, read only: you answer them there |
-| Its memory | Recalled here, labelled with the Mac it came from |
-| Whether it's awake | On its items: "Mac Studio asleep" when it isn't heard from |
+## What you get
 
-A note you write on one of its dockets, or a message to its agents, goes to
-that Mac while it's awake, and its hub writes it there. Nothing is queued
-for later.
+- **An agent on any Mac.** `wh run start --on mbp`, or pick the Mac in the
+  web app's start sheet for a Git repo. Or leave it to the Studio. See
+  [Start runs on any Mac](/fleet/runs/).
+- **One place to answer.** The Studio's app, on the Studio, the laptop or
+  your phone, shows every run on every Mac. Approve a permission prompt,
+  answer a question, message the agent, or cancel it, wherever it runs.
+- **A closed lid is a pause.** The run shows as unreachable after about 30
+  seconds, keeps running, and goes on where it was when the lid opens. See
+  [When a Mac sleeps](/fleet/asleep/).
+- **Review and Build for every Mac.** The Studio takes in the PRs and issues,
+  places each role on a worker that can run it, and is the one Mac that
+  posts and pushes. See [Review and Build in a fleet](/fleet/controllers/).
 
-<Shot name="fleet-inbox" alt="The Inbox on the MacBook Pro: a permission prompt from an agent on the Mac Studio with Approve and Deny, and a question from another, each marked Mac Studio" />
+<Shot name="fleet-run-inbox" alt="The Inbox on the Mac Studio, under On other Macs: S-6/r1 on mbp asks to run Bash: pnpm test --filter webhooks, with Approve and Deny, and beside it the docket's Chat, with a box to message the agent on mbp" />
 
-## The pen
+## Paired hubs, the old way
 
-One Mac writes a docket at a time: the one holding its **pen**. A docket's
-pen starts on the Mac that opened it. Hand it to the other Mac when you
-move there, and the docket's work goes with it: commits not pushed and
-changes not committed, into a worktree of its own on the other Mac. Ask for
-it back when you return. [Hand off work with the pen](/fleet/pen/) shows
-how.
-
-## Review and Build
-
-Review and Build's intake run on one Mac at a time. Move them to the other
-Mac between rounds, with their working state, and back:
-[Move Review and Build](/fleet/controllers/).
+Before workers, two Macs in a fleet were **paired**: each hub keeps its own
+dockets, follows the other's read only, answers its agents, and hands a
+docket's **pen** (who writes it, with its work) between them. Pairing still
+works for Macs already paired, but it's the old way and will be removed.
+Workers do what it did, with no pen to hand over: set up a new fleet with
+them. See [Pair two hubs](/fleet/pair/) if you have paired Macs today.
 
 ## Words this section uses
 
 | Word | Means |
 | --- | --- |
-| Node id | A Mac's short id in the fleet, such as `mbp` or `studio`. It goes into every entry the Mac signs, so it's set once, for life |
-| Prefix | The letter a Mac numbers its dockets under: `D` on the first Mac, `S` on another. Never `F` |
-| Root key | The key that adds a Mac to the fleet or removes one. It's on the Mac that made the fleet, with a sealed backup you keep elsewhere |
-| Fleet log | `F-0`: the fleet's own docket. It lists each Mac and its keys, signed by the root key |
-| Serve | Send a docket to the other Mac, read only. `fleet.serve` says which |
-| Pen | Which Mac writes a docket now |
+| Control plane | The Studio's hub: it keeps the dockets and their runs, places each run, holds your approvals and writes to GitHub |
+| Worker | What runs agents on a Mac, in that Mac's Rex. Every hub has one; another Mac's enrolls with the Studio |
+| Run | An agent's work on a docket, named after it: `S-12/r1` is S-12's first run |
+| Attempt | One try of a run, on one worker. A run has one unless you retry it: `S-12/r1.2` is the second |
+| Placement | Where a run goes: Auto, This Mac, a worker by name, or a pool |
+| Pool | A name for a group of workers, such as `mac` |
+| Invite | A one-use code, made on the Studio, that lets one Mac enroll |
+| Node id, prefix | A Mac's short name (`studio`) and the letter it numbers its dockets under (`S`) |
+| Pen | For paired hubs, the old way: which Mac writes a docket now |
 
 ## What you need
 
-- Two Macs, each with Wheelhouse installed and its own hub.
-- Tailscale on both, signed in as the same user, with the web app published
-  on each (`wh web --publish`).
-- Ten minutes at both Macs at once: pairing has you read six words off one
-  screen and type them on the other.
-
-<Aside type="note" title="What's next">
-  Today a fleet is two Macs. Starting an agent on the other Mac, and the
-  Mac Studio running Review and Build for both, come later.
-</Aside>
+- Wheelhouse on each Mac, each with its hub running (`wh up`), on the same
+  build.
+- Rex on each Mac. A fleet runs agents in Rex only: an agent you start in
+  Herdr starts as it always has, on the Mac you start it from.
+- Tailscale on each Mac, signed in as you, with the Studio's web app
+  published (`wh web --publish`). Your phone uses that app.

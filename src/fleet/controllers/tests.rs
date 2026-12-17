@@ -19,6 +19,26 @@ fn view(node: &str, heard: Option<i64>, s: Option<std::result::Result<PeerSaid, 
     View { node: node.into(), name: node.into(), heard, said_at: heard, said: s, asleep_at: None }
 }
 
+/// A config folder of the test's own, with a review config listing one
+/// repo, in place of `~/.config/wheelhouse`. Set while the caller holds
+/// `settings::ENV_LOCK`; put back when the guard drops.
+fn stand_in_config(tag: &str) -> (crate::hub::TestDir, crate::settings::EnvGuard) {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-ctl-{tag}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let cfg = dir.0.join("cfg");
+    std::fs::create_dir_all(dir.0.join("api/.git")).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let review = cfg.join("review.lua");
+    std::fs::write(&review, format!("return {{ repos = {{ [\"acme/api\"] = {{ checkout = {:?} }} }} }}\n", dir.0.join("api").display().to_string())).unwrap();
+    let env = crate::settings::EnvGuard::set(&[
+        ("WH_CONFIG", Some(&cfg)),
+        ("WH_SETTINGS", Some(&cfg.join("settings.json"))),
+        ("WH_REVIEW_CONFIG", Some(&review)),
+        ("WH_BUILD_CONFIG", Some(&cfg.join("build.lua"))),
+    ]);
+    (dir, env)
+}
+
 // ---- what a peer says ----
 
 /// An older build says nothing of controllers: all off. What's there is
@@ -415,6 +435,9 @@ fn in_a_fleet_builds_intake_waits_to_be_turned_on() {
 fn a_mac_that_yielded_stays_off_until_turned_on_here_again() {
     use crate::fleet::roster::tests::Log;
     use crate::record::Key;
+    // Turning Review on reads its config: the test's own, never yours.
+    let _env_lock = crate::settings::ENV_LOCK.blocking_lock();
+    let (_cfg, _env) = stand_in_config("yielded");
     let mut core = test_core();
     let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner"))]);
     core.link.roster = Some(log.roster.clone());
@@ -472,4 +495,110 @@ fn a_peers_words_show_as_text_only() {
     busy["queued"] = json!([{ "docket": "D-1\u{1b}[2J" }, { "docket": "D-2" }]);
     let e = read_handover(Ctl::Build, "studio", "mbp", "mbp", &busy, &set(&[]), &set(&[]), Opts::default()).unwrap_err().to_string();
     assert!(e.contains("(D-2)") && !e.contains('\u{1b}'), "{e}");
+}
+
+/// A hub linked via `execution.control` refuses `wh review on`
+/// and `wh build resume`, even before fleet peering is checked.
+#[tokio::test]
+async fn linked_hub_refuses_turning_controllers_on() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (dir, _env) = stand_in_config("linked-refuse");
+    let settings_path = dir.0.join("cfg/settings.json");
+    let shared = Shared::new(test_core());
+
+    // Without execution.control, prepare_on passes (not in a fleet).
+    assert!(prepare_on(&shared, Ctl::Review, Opts::default()).await.is_ok());
+    assert!(prepare_on(&shared, Ctl::Build, Opts::default()).await.is_ok());
+
+    // With execution.control set, both Review and Build are refused with the same words.
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+    for c in Ctl::ALL {
+        let err = prepare_on(&shared, c, Opts::default()).await.unwrap_err().to_string();
+        assert_eq!(err, "Review and Build take new work on the Studio (studio): turn them on there", "for {c:?}");
+    }
+}
+
+/// Route-level refusal on a hub with `execution.control` set and NO fleet roster.
+#[tokio::test]
+async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (dir, _env) = stand_in_config("linked-routes");
+    let settings_path = dir.0.join("cfg/settings.json");
+    std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+
+    let shared = Shared::new(test_core());
+    assert!(!shared.lock().link.in_fleet(), "test hub must not have a fleet roster");
+    let app = crate::server::router(shared.clone());
+
+    let cases = [
+        ("/api/review/settings", json!({ "enabled": true })),
+        ("/api/build/settings", json!({ "paused": false })),
+        ("/api/settings", json!({ "review": { "enabled": true } })),
+        ("/api/settings", json!({ "build": { "paused": false } })),
+    ];
+    for (uri, payload) in cases {
+        let req = Request::post(uri)
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{uri} with {payload} must answer 409 Conflict");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let msg = body["error"].as_str().unwrap_or("");
+        assert_eq!(msg, "Review and Build take new work on the Studio (studio): turn them on there", "{uri} body={body}");
+    }
+
+    // Turning controllers OFF still succeeds on a linked hub.
+    let req_off = Request::post("/api/review/settings")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "enabled": false }).to_string()))
+        .unwrap();
+    let res_off = app.clone().oneshot(req_off).await.unwrap();
+    assert_eq!(res_off.status(), StatusCode::OK, "turning review off on a linked hub must still succeed");
+
+    // A single POST /api/settings patch setting BOTH execution.control AND review.enabled=true
+    // (or build.paused=false) on an unlinked hub is refused with 409 Conflict, leaving both unwritten.
+    std::fs::write(&settings_path, "{}").unwrap();
+    for combo in [
+        json!({ "execution": { "control": "https://studio.ts.net" }, "review": { "enabled": true } }),
+        json!({ "execution": { "control": "https://studio.ts.net" }, "build": { "paused": false } }),
+    ] {
+        let req = Request::post("/api/settings")
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(combo.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "combined patch {combo} must answer 409 Conflict");
+    }
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}", "refused combined patch must not write settings.json");
+    assert!(!on(&shared.lock(), Ctl::Review), "refused combined patch must not enable Review");
+
+    // Restoring a settings.json from .history/ that has execution.control set while Review is
+    // currently enabled is refused with 409 Conflict.
+    shared.lock().store.meta_set("review.enabled", "1").unwrap();
+    let hist_dir = dir.0.join("cfg/.history");
+    std::fs::create_dir_all(&hist_dir).unwrap();
+    let hist_id = "settings.json.20261213T120000Z";
+    std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+    let cur_hash = crate::settings::history::list(Some("settings.json")).unwrap().into_iter().find(|e| e.id == hist_id).unwrap().target_hash;
+    let req_restore = Request::post("/api/settings/history/restore")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "id": hist_id, "base": cur_hash }).to_string()))
+        .unwrap();
+    let res_restore = app.clone().oneshot(req_restore).await.unwrap();
+    assert_eq!(res_restore.status(), StatusCode::CONFLICT, "restoring linked settings.json while Review is on must answer 409 Conflict");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}", "refused history restore must not overwrite settings.json");
 }

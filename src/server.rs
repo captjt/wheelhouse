@@ -123,6 +123,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/review/preview", post(review_native_preview))
         .route("/api/review/post", post(review_native_post))
         .route("/api/review/dismiss", post(review_native_dismiss))
+        .route("/api/review/retry", post(review_native_retry))
+        .route("/api/review/check-now", post(review_native_check_now))
         .route("/api/share", post(share_start))
         .route("/api/share/stop", post(share_stop))
         .route("/api/hook", post(hook))
@@ -141,8 +143,23 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/events", get(events))
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::routes())
+        .merge(crate::control::api::routes())
+        .merge(crate::control::changes::routes())
+        .merge(crate::control::pools::routes())
+        .merge(crate::control::placement::routes())
+        .merge(crate::control::effects::routes())
+        .merge(crate::control::lineages::routes())
+        .merge(crate::control::health::routes())
+        .merge(crate::control::bindings::routes())
+        .merge(crate::control::enroll::routes())
+        .merge(crate::control::worker_api::routes(shared.clone()))
+        .merge(crate::control::agent_api::routes(shared.clone()))
+        .merge(crate::worker::remote::routes())
+        .merge(crate::worker::status::routes())
         .fallback(asset)
         .layer(middleware::from_fn(etag))
+        // An agent never answers its own permission prompt (crate::peer).
+        .layer(middleware::from_fn_with_state(shared.clone(), crate::peer::no_agent_answers))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
         .with_state(shared)
 }
@@ -199,27 +216,54 @@ pub async fn serve(shared: Shared) -> Result<()> {
     let app = router(shared.clone());
     // Vectors and other words the memory search lacks (crate::memory_find).
     crate::memory_find::warm(shared.clone());
-    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
-    let on_unix = async { axum::serve(unix, app.clone()).await.context("socket") };
+    // The worker's local endpoint is on the socket only, and an agent's
+    // `/agent/v1/*` there goes through its worker, which knows each caller's
+    // process.
+    let unix_app = match crate::worker::installed() {
+        Some(w) => crate::worker::local::with_agents(app.clone().merge(crate::worker::local::router(w.clone())), w, Some(shared.clone())),
+        None => app.clone(),
+    };
+    // Each request on the socket knows its peer (crate::peer), and is
+    // marked as the socket's, so one served without a peer fails closed.
+    let unix_app = unix_app.layer(axum::Extension(crate::peer::OnSocket));
+    let on_unix = async { crate::peer::serve(unix, unix_app).await.context("socket") };
     let on_http = async {
         let Some(addr) = http_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("Wheelhouse on http://{addr}");
-        axum::serve(tcp, app.clone()).await.context("http")
+        crate::peer::serve_http(tcp, app.clone()).await.context("http")
     };
+    let tailnet_shared = shared.clone();
     let on_tailnet = async {
         let Some(addr) = crate::tailnet::listen_addr() else { return std::future::pending::<Result<()>>().await };
         let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         say!("tailnet listener on {addr} (wh web publishes it)");
-        axum::serve(tcp, tailnet_app).await.context("tailnet")
+        serve_tailnet(tcp, tailnet_shared).await.context("tailnet")
     };
     tokio::try_join!(on_unix, on_http, on_tailnet)?;
     Ok(())
 }
 
+/// Serve the tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`)
+/// through [`crate::peer::serve_http`] so loopback connections from local agent
+/// processes forging `tailscale-user-login` are refused.
+pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) -> std::io::Result<()> {
+    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared, owner_only));
+    crate::peer::serve_http(tcp, tailnet_app).await
+}
+
 /// The tailnet listener answers only the Mac's own Tailscale user, as
 /// `tailscale serve` reports them. Nothing else is trusted there.
-async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
+    // A worker's routes are signed by its enrolled key on every request:
+    // a tagged node or a sandbox carries no
+    // Tailscale login. The host-name check still applies (`guard`).
+    // So is an agent's, by its run token, and through its worker,
+    // by the worker's key too (`control::agent_api`).
+    if is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path()) {
+        req.extensions_mut().insert(TailnetWorker);
+        return next.run(req).await;
+    }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
     match (login, owner) {
@@ -237,14 +281,16 @@ async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) 
 /// Our own host names only (DNS rebinding), and no cross-site writes but
 /// another fleet member's app's (`fleet::web`), on the routes it needs.
 async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
-    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some();
+    let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
     let h = req.headers();
     if !host_ok(h, via_tailnet) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
     // A peer's call is signed by its hub key, checked on every route
-    // (`fleet::api`): it's never a browser's, so carries no site to check.
-    let peer = req.uri().path().starts_with("/fleet/v1/");
+    // (`fleet::api`), and a worker's by its enrolled key (`/worker/v1`,
+    // `control::worker_api`): never a browser's, so neither carries a site
+    // to check.
+    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -312,6 +358,18 @@ fn preflight(origin: &str) -> Response {
 #[derive(Clone, Copy)]
 pub(crate) struct ViaTailnet;
 
+/// Set on a worker's request that came through the tailnet listener: no
+/// owner check (it's signed instead), so it's not `ViaTailnet`, but its
+/// tailnet host name is still this Mac's.
+#[derive(Clone, Copy)]
+pub(crate) struct TailnetWorker;
+
+/// The worker transport's routes, exactly: no
+/// other path under `/worker/v1/` skips a check.
+fn is_worker_route(path: &str) -> bool {
+    crate::control::worker_api::is_route(path)
+}
+
 /// Loopback names always; a tailnet name only through the tailnet listener,
 /// which has already checked the caller is the owner (`owner_only`).
 fn host_ok(h: &HeaderMap, via_tailnet: bool) -> bool {
@@ -342,7 +400,7 @@ fn same_origin(h: &HeaderMap, origin: &str) -> bool {
 
 // ---- handlers ----
 
-type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
+pub(crate) type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.to_string() })))
@@ -665,9 +723,19 @@ async fn new_docket(State(shared): State<Shared>, Json(req): Json<NewDocket>) ->
     if title.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "a docket needs a title"));
     }
+    // On a Mac whose worker serves the Studio too, a new docket is the
+    // Studio's (an `S-` docket), as a start's is: made there, or refused, saying so.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets", &json!({ "title": title })).await);
+    }
     let mut core = shared.lock();
     let id = core.open(&Who::Owner, title, json!({ "protocol": "none", "title_source": "person" })).map_err(internal)?;
     Ok(Json(json!({ "docket": id })))
+}
+
+/// The Studio's answer to a request this Mac sent it, as this hub answers.
+fn studio_answer((status, v): (StatusCode, Value)) -> ApiResult {
+    if status.is_success() { Ok(Json(v)) } else { Err((status, Json(v))) }
 }
 
 #[derive(Deserialize)]
@@ -678,17 +746,61 @@ struct Note {
     block: Option<String>,
 }
 
-async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Note>) -> ApiResult {
+/// Resolve who is calling a message, note, or compose route.
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its sender is strictly its classified pane (never `me` /
+/// `Who::Owner`). If that pane is not a live agent pane in the mirror, the
+/// request is refused with 403 `AGENT_NEEDS_PANE`.
+fn resolved_caller_with(
+    core: &crate::hub::Core,
+    block: Option<&str>,
+    agent: Option<&crate::peer::AgentCaller>,
+    needs_pane: &str,
+) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
+    let Some(a) = agent else {
+        return Ok(crate::messages::caller(core, block));
+    };
+    let c = crate::messages::caller(core, Some(a.block.as_str()));
+    if matches!(c.who, Who::Agent { .. }) { Ok(c) } else { Err((StatusCode::FORBIDDEN, Json(json!({ "error": needs_pane, "code": "forbidden" })))) }
+}
+
+fn resolved_caller(
+    core: &crate::hub::Core,
+    block: Option<&str>,
+    agent: Option<&crate::peer::AgentCaller>,
+) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
+    resolved_caller_with(core, block, agent, crate::peer::AGENT_NEEDS_PANE)
+}
+
+async fn note(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Note>) -> ApiResult {
     let body = req.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
+    }
+    let agent = agent.as_deref();
+    let missing = {
+        let core = shared.lock();
+        if agent.is_some() {
+            resolved_caller(&core, req.block.as_deref(), agent)?;
+        }
+        core.store.state(&id).map_err(internal)?.is_none()
+    };
+    // A docket only the Studio has (one it just made for this Mac):
+    // the note goes there, as the owner's (never for an agent caller).
+    if missing
+        && agent.is_none()
+        && let Some(s) = crate::control::forward::studio(&shared)
+    {
+        return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
     }
     let (home, by) = {
         let core = shared.lock();
         if core.store.state(&id).map_err(internal)?.is_none() {
             return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
         }
-        (core.pen_away(&id), crate::fleet::api::by_of(&core, req.block.as_deref()))
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        (core.pen_away(&id), crate::fleet::api::by_of(&core, from.block.as_deref()))
     };
     // A peer's docket: the note goes to it, now, and its hub writes it, as
     // told by this one.
@@ -697,13 +809,8 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
         return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
     }
     let mut core = shared.lock();
-    let who = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
-        Some(p) => {
-            Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) }
-        }
-        None => Who::Owner,
-    };
-    let s = core.append(&id, "note", &who, Some(body.to_string()), Value::Null).map_err(internal)?;
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+    let s = core.append(&id, "note", &from.who, Some(body.to_string()), Value::Null).map_err(internal)?;
     Ok(Json(json!({ "seq": s.seq, "id": s.id })))
 }
 
@@ -725,17 +832,31 @@ struct Pen {
 
 /// Give a docket's pen to the other Mac, or ask it for the pen: a
 /// person's, from the app or a shell that isn't an agent's (`fleet::pen`).
-async fn pen(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Pen>) -> ApiResult {
-    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+async fn pen(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Pen>) -> ApiResult {
+    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
     }
     let r = match req.action.as_str() {
         "give" => {
             // Agents at work on it here: refused, naming them, so the app
-            // can ask you to give it anyway (`force`).
+            // can ask you to give it anyway (`force`). Agents starting on
+            // it: refused, counting them (`starting`), for the same.
             let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
             match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force, req.without_work).await {
-                Err((s, m)) if s == StatusCode::CONFLICT && !here.is_empty() && m.contains("--force") => return Err((s, Json(json!({ "error": m, "agents": here })))),
+                Err((s, m)) if s == StatusCode::CONFLICT && m.contains("--force") => {
+                    let starting = shared.lock().starting.on(&id);
+                    if here.is_empty() && starting == 0 {
+                        return Err(fail(s, m));
+                    }
+                    let mut body = json!({ "error": m });
+                    if !here.is_empty() {
+                        body["agents"] = json!(here);
+                    }
+                    if starting > 0 {
+                        body["starting"] = json!(starting);
+                    }
+                    return Err((s, Json(body)));
+                }
                 r => r,
             }
         }
@@ -763,8 +884,8 @@ struct WorkRetry {
 
 /// Take a docket's work in now, its pen passed here and the work not yet
 /// (`wh pen work D-12 --retry`): a person's.
-async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<WorkRetry>) -> ApiResult {
-    if matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
+async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<WorkRetry>) -> ApiResult {
+    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person takes a docket's work in: from the app, or a shell that isn't an agent's"));
     }
     match crate::fleet::work::retry_now(&shared, &id).await {
@@ -811,7 +932,7 @@ async fn set(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Js
     // was said. It needs something witnessed or checkable, or your word.
     if req.status.as_deref() == Some("done") && st.status != "done" && crate::evidence::needs(&st) {
         let entries: Vec<(i64, record::Entry)> = core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| Some((s.seq, s.entry().ok()?))).collect();
-        if crate::evidence::of(&st, &entries).is_empty() {
+        if !crate::evidence::of(&st, &entries).iter().any(|e| matches!(e["how"].as_str(), Some("witnessed" | "checkable"))) {
             if !req.anyway {
                 return Err(fail(
                     StatusCode::CONFLICT,
@@ -1089,7 +1210,11 @@ async fn unqueue(State(shared): State<Shared>, Path((id, q)): Path<(String, i64)
 
 /// Type a message into the docket's agent and press Enter, if it's between
 /// turns (see `agents::can_send`).
-async fn send(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<SendReq>) -> ApiResult {
+async fn send(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendReq>) -> ApiResult {
+    // `/send` types into a pane as the owner; an agent uses `wh msg`.
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send as you; use wh msg to message another agent", "code": "forbidden" }))));
+    }
     // Another Mac's agent: typed in by its hub, if it takes that from this one.
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
         return relay(r);
@@ -1126,6 +1251,23 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         if let Some(why) = crate::fleet::answer::a_command(&text) {
             return Err(fail(StatusCode::BAD_REQUEST, why));
         }
+    }
+    // An agent another Mac's worker drives: typed by that worker, by its
+    // binding, only once it's ready, and never kept for later.
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        // Another Mac's forwarded message never takes this path: who sent
+        // it would be its word alone.
+        if via.is_some() {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
+            ));
+        }
+        if req.steer {
+            return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
+        }
+        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, v)| (s, Json(v)));
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -1256,6 +1398,9 @@ struct ComposeReq {
     images: Vec<crate::images::Ref>,
 }
 
+/// The composer's key for a remote agent's target: its binding.
+const REMOTE: &str = "binding:";
+
 /// Map typing/delivery errors: `MaybeTyped` and `PastedNoEnter` return 409
 /// Conflict (never 500) so no client retries a prompt that may already be in the pane.
 fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
@@ -1265,27 +1410,31 @@ fn submit_err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// What you typed in a docket's composer (`crate::compose`): a note, an
 /// instruction to its agents, a question for them, a decision, or the
 /// prompt for another agent (the app opens Add an agent with it).
-async fn compose(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<ComposeReq>) -> ApiResult {
+async fn compose(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ComposeReq>) -> ApiResult {
     // Images alone are a note of them.
     let cmd = if req.text.trim().is_empty() && !req.images.is_empty() { crate::compose::Command::Note(String::new()) } else { crate::compose::parse(&req.text).map_err(bad)? };
+    // Agents cannot run owner-only compose commands (`/decide`, `@agent`, `/task`).
+    if agent.is_some() && matches!(cmd, crate::compose::Command::Decide { .. } | crate::compose::Command::Instruct { .. } | crate::compose::Command::Task { .. }) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.'), "code": "forbidden" }))));
+    }
     // Every image checked before anything is kept or sent.
     let checked = crate::images::check(&shared.lock(), &req.images).map_err(bad)?;
-    run_command_with(&shared, id, cmd, checked).await
+    run_command_with(&shared, id, cmd, checked, agent.as_deref()).await
 }
 
 /// Carry out a composer command on a docket: what you typed, or a call's
 /// proposal you applied (`crate::calls`).
 async fn run_command(shared: &Shared, id: String, cmd: crate::compose::Command) -> ApiResult {
-    run_command_with(shared, id, cmd, Vec::new()).await
+    run_command_with(shared, id, cmd, Vec::new(), None).await
 }
 
 /// Keep a command's images on the docket, as References, once the command
 /// went through: one that's refused keeps nothing on the record.
-fn keep_images(core: &mut crate::hub::Core, id: &str, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
+fn keep_images(core: &mut crate::hub::Core, id: &str, who: &Who, images: &[crate::images::Shared]) -> Result<(), (StatusCode, Json<Value>)> {
     if images.is_empty() {
         return Ok(());
     }
-    crate::images::keep(core, id, &Who::Owner, images).map_err(internal)
+    crate::images::keep(core, id, who, images).map_err(internal)
 }
 
 /// A prompt's images: kept like any others, unless you keep your prompts
@@ -1295,7 +1444,7 @@ fn keep_prompt_images(core: &mut crate::hub::Core, id: &str, images: &[crate::im
     if crate::team::member::prompts_private(core, id) {
         return Ok(());
     }
-    keep_images(core, id, images)
+    keep_images(core, id, &Who::Owner, images)
 }
 
 /// What's typed to an agent, with its images' paths.
@@ -1306,7 +1455,7 @@ fn with_images(shared: &Shared, id: &str, text: &str, images: &[crate::images::S
     crate::images::with_block(text, &crate::images::block(&shared.lock(), id, images))
 }
 
-async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>) -> ApiResult {
+async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Command, images: Vec<crate::images::Shared>, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     use crate::compose::Command;
     if shared.lock().store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
@@ -1319,8 +1468,9 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
             let body =
                 if text.trim().is_empty() { format!("Shared {}", if images.len() == 1 { "an image".to_string() } else { format!("{} images", images.len()) }) } else { text };
             let mut core = shared.lock();
-            let s = core.append_with(&id, "note", &Who::Owner, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
-            keep_images(&mut core, &id, &images)?;
+            let from = resolved_caller(&core, None, agent)?;
+            let s = core.append_with(&id, "note", &from.who, Some(body), crate::images::data_of(&images), pinned).map_err(internal)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "note", "seq": s.seq, "images": shown })))
         }
         Command::Task { prompt } => {
@@ -1343,16 +1493,36 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                         Some((a.agent.block.clone(), names, shown))
                     })
                     .collect();
+                // Agents another Mac's worker drives for it: by binding.
+                let mut here = here;
+                for (b, run) in crate::control::bindings::remote_agents(core.store.conn(), &id).map_err(internal)? {
+                    let app = run.spec().map(|s| crate::control::store::word(&s.agent.app)).unwrap_or_default();
+                    let role = (run.role_kind != crate::execution::spec::RoleKind::Agent).then(|| crate::control::store::word(&run.role_kind));
+                    let names = crate::compose::names(&[&b.label], role.as_deref(), &app);
+                    let shown = format!("{} ({})", names.first().map(|n| format!("@{n}")).unwrap_or_default(), crate::mirror::app_name(&app));
+                    here.push((format!("{REMOTE}{}", b.binding_id), names, shown));
+                }
                 crate::compose::targets(&to, &here).map_err(conflict)?.into_iter().map(|(b, _, shown)| (b.clone(), shown.clone())).collect()
             };
             // Over the limit with its images' paths: refused below, before anything is kept.
             let here = with_images(shared, &id, &text, &images);
             let mut sent = Vec::new();
             for (block, shown) in targets {
+                // A remote agent, by its binding: typed by its worker.
+                let remote = block.strip_prefix(REMOTE).and_then(|b| crate::execution::ids::BindingId::parse(b).ok());
                 // An agent on another machine can't open a path on this Mac: its images are named.
-                let elsewhere = !images.is_empty() && crate::hosts::elsewhere(&shared.lock(), &block).is_some();
+                let elsewhere = !images.is_empty() && (remote.is_some() || crate::hosts::elsewhere(&shared.lock(), &block).is_some());
                 let text = if elsewhere { crate::images::with_block(&text, &crate::images::block_elsewhere(&images)) } else { here.clone() };
-                let r = send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await;
+                let r = match remote {
+                    Some(b) => {
+                        let row = crate::control::store::binding(shared.lock().store.conn(), b).ok().flatten();
+                        match row {
+                            Some(row) => crate::control::bindings::send(shared, &row, &text, None).await.map(Json).map_err(|(s, v)| (s, Json(v))),
+                            None => Err(fail(StatusCode::CONFLICT, "that agent's pane is gone")),
+                        }
+                    }
+                    None => send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await,
+                };
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
                     Err((_, Json(e))) => json!({ "to": shown, "ok": false, "error": e["error"] }),
@@ -1367,11 +1537,11 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
         }
         Command::Ask { question, options } => {
             let mut core = shared.lock();
-            let me = crate::messages::caller(&core, None);
+            let from = resolved_caller(&core, None, agent)?;
             // A short question is its own subject line.
             let subject = (!question.contains('\n') && question.len() <= crate::compose::MAX_SUBJECT).then(|| question.clone());
-            let m = crate::messages::send_with(&mut core, &me, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
-            keep_images(&mut core, &id, &images)?;
+            let m = crate::messages::send_with(&mut core, &from, &format!("@{id}"), subject, &question, options, crate::images::data_of(&images)).map_err(conflict)?;
+            keep_images(&mut core, &id, &from.who, &images)?;
             Ok(Json(json!({ "did": "asked", "message": m.id, "options": m.options, "images": shown })))
         }
         Command::Decide { key, subject, choice, text } => {
@@ -1389,7 +1559,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     let me = crate::messages::caller(&core, None);
                     // Its images on the answer's entry: each hub writes them out as it delivers it.
                     let r = crate::messages::reply_with(&mut core, &me, m.id, &answer, None, crate::images::data_of(&images)).map_err(conflict)?;
-                    keep_images(&mut core, &id, &images)?;
+                    keep_images(&mut core, &id, &Who::Owner, &images)?;
                     // A question you put to several agents: the others hear the answer too.
                     let mut told = Vec::new();
                     if m.from_addr == crate::messages::ME
@@ -1420,7 +1590,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                     data["images"] = json!(images);
                 }
                 let s = core.append_with(&id, "decision", &Who::Owner, Some(text), data, pinned).map_err(internal)?;
-                keep_images(&mut core, &id, &images)?;
+                keep_images(&mut core, &id, &Who::Owner, &images)?;
                 let line = match &subject {
                     Some(sub) => format!("Decided on {id}: {sub}: {choice}"),
                     None => format!("Decided on {id}: {choice}"),
@@ -1752,14 +1922,17 @@ struct IntentReq {
 }
 
 /// A new version of the docket's intent: yours, or an agent's from its pane.
-async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<IntentReq>) -> ApiResult {
+async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<IntentReq>) -> ApiResult {
     let mut core = shared.lock();
+    let agent = agent.as_deref();
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
     if req.take_linear {
         let l = st.linear.clone().ok_or_else(|| fail(StatusCode::CONFLICT, format!("{id} has no Linear issue")))?;
         let body = l.description.clone().unwrap_or_default();
-        let owner = core.owner.clone();
-        let s = core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": owner })).map_err(internal)?;
+        let taken_by = if agent.is_some() { from.addr } else { core.owner.clone() };
+        let s =
+            core.append(&id, "intent", &Who::Hub, Some(body), json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": taken_by })).map_err(internal)?;
         return Ok(Json(json!({ "seq": s.seq })));
     }
     // Saved back from a brief: without the files it put beside the images' links.
@@ -1771,13 +1944,8 @@ async fn set_intent(State(shared): State<Shared>, Path(id): Path<String>, Json(r
     if !crate::team::member::may(&core, &id, "intent") {
         return Err(fail(StatusCode::FORBIDDEN, format!("only an owner (or their agents) changes {id}'s intent")));
     }
-    let (who, source) = match req.block.as_deref().and_then(|b| core.mirror.panes.get(b)).filter(|p| p.is_agent()) {
-        Some(p) => (
-            Who::Agent { app: p.app().unwrap_or("agent").to_string(), block: p.block_id.clone(), session: core.agents.by_block.get(&p.block_id).and_then(|t| t.session.clone()) },
-            "agent",
-        ),
-        None => (Who::Owner, "person"),
-    };
+    let source = if matches!(from.who, Who::Agent { .. }) { "agent" } else { "person" };
+    let who = from.who;
     // Its images: every one checked, pinned by the intent's entry, then kept
     // once the intent is on the record (a refused intent keeps none).
     let found = crate::images::intent_images(&core, &body).map_err(bad)?;
@@ -1800,6 +1968,15 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A new docket from a Linear issue: its title, its link, its description as
 /// the intent, and its comments on the thread.
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
+    // The Studio's, when this Mac's worker serves one, unless a
+    // docket here has that issue already.
+    if let Some(s) = crate::control::forward::studio(&shared) {
+        let here = crate::linear::docket_of_issue(&shared.lock(), &req.key.trim().to_ascii_uppercase()).map_err(internal)?;
+        if let Some(d) = here {
+            return Ok(Json(json!({ "docket": d, "existing": true })));
+        }
+        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets/from-linear", &json!({ "key": req.key.trim() })).await);
+    }
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
     if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
@@ -1875,13 +2052,14 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     fail(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 
-async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -> ApiResult {
+async fn messages_send(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
     // (`@S-3`): to that peer, now.
     let (peer, by, from) = {
         let core = shared.lock();
-        let by = crate::fleet::api::by_of(&core, req.block.as_deref());
-        let from = crate::messages::caller(&core, req.block.as_deref());
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
         let peer = match req.to.split_once('/') {
             // A local session of that name keeps its own panes' addresses.
             Some((node, rest))
@@ -1910,7 +2088,7 @@ async fn messages_send(State(shared): State<Shared>, Json(req): Json<SendMsg>) -
         return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::send(&mut core, &from, &req.to, req.subject, &req.body, req.options).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }
@@ -1937,15 +2115,18 @@ fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::
     }
 }
 
-async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(req): Json<ReplyMsg>) -> ApiResult {
+async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReplyMsg>) -> ApiResult {
+    let agent = agent.as_deref();
     // A reply to a message from another Mac goes back to it now, and is
     // written here only once it took it: asleep, nothing is written.
     let fleet = {
         let core = shared.lock();
-        let from = crate::messages::caller(&core, req.block.as_deref());
-        crate::messages::fleet_reply_to(&core, &from, n)
-            .map_err(bad)?
-            .map(|(node, entry, subject)| (node, entry, subject, from, crate::fleet::api::by_of(&core, req.block.as_deref())))
+        if agent.is_some() && core.store.message(n).map_err(internal)?.is_some_and(|m| m.to_addr == crate::messages::ME) {
+            return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
+        }
+        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
+        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
+        crate::messages::fleet_reply_to(&core, &from, n).map_err(bad)?.map(|(node, entry, subject)| (node, entry, subject, from, by))
     };
     if let Some((node, entry, subject, from, by)) = fleet {
         if req.choice.is_some() {
@@ -1982,7 +2163,7 @@ async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, Json(r
         return Ok(Json(view));
     }
     let mut core = shared.lock();
-    let from = crate::messages::caller(&core, req.block.as_deref());
+    let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
 }
@@ -2039,8 +2220,22 @@ async fn traffic_one(State(shared): State<Shared>, Path((kind, n)): Path<(String
     }
 }
 
-async fn messages_done(State(shared): State<Shared>, Path(n): Path<i64>) -> ApiResult {
+async fn messages_done(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>) -> ApiResult {
     let mut core = shared.lock();
+    if let Some(a) = agent.as_deref() {
+        let from = resolved_caller(&core, None, Some(a))?;
+        let Some(msg) = core.store.message(n).map_err(internal)? else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("no message #{n}")));
+        };
+        if msg.to_addr == crate::messages::ME {
+            return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
+        }
+        let is_to = msg.to_block.as_deref() == from.block.as_deref() || msg.to_addr == from.addr;
+        let is_from = msg.from_block.as_deref() == from.block.as_deref() || msg.from_addr == from.addr;
+        if !(is_to || is_from) {
+            return Err(fail(StatusCode::FORBIDDEN, "an agent can close only its own messages"));
+        }
+    }
     core.store.set_message_status(n, "done", None).map_err(internal)?;
     core.live_changed();
     Ok(Json(json!({ "ok": true })))
@@ -2095,11 +2290,16 @@ struct JoinReq {
     role: Option<String>,
 }
 
-/// An agent already running joins a docket, beside the agents on it.
+/// An agent already running joins a docket, beside the agents on it. It
+/// attaches, never allocates: a pane a dispatched
+/// run holds is refused with its code, `binding_managed`.
 async fn join_docket(State(shared): State<Shared>, Json(req): Json<JoinReq>) -> ApiResult {
     let mut core = shared.lock();
     let role = req.role.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    agents::join(&mut core, &req.block, req.docket.trim(), role).map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    agents::join(&mut core, &req.block, req.docket.trim(), role).map(Json).map_err(|e| match e.downcast_ref::<crate::control::agent_tx::Managed>() {
+        Some(m) => (StatusCode::CONFLICT, Json(json!({ "error": m.0, "code": "binding_managed" }))),
+        None => fail(StatusCode::CONFLICT, format!("{e:#}")),
+    })
 }
 
 #[derive(Deserialize)]
@@ -2126,6 +2326,11 @@ async fn pane_name(State(shared): State<Shared>, Json(req): Json<NameReq>) -> Ap
     }
     let session = {
         let core = shared.lock();
+        // A pane this Mac's worker holds for another control plane keeps the
+        // name its run gave it.
+        if let Some(why) = agents::elsewhere_refusal(&core, &req.block) {
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": why, "code": "binding_managed" }))));
+        }
         core.mirror.panes.get(&req.block).map(|p| p.session_id.clone()).ok_or_else(|| fail(StatusCode::NOT_FOUND, "that pane isn't open"))?
     };
     crate::runtime::for_id(&req.block).rename(&session, &req.block, &name).await.map_err(internal)?;
@@ -2144,29 +2349,34 @@ async fn whoami(State(shared): State<Shared>, axum::extract::Query(q): axum::ext
     Ok(Json(json!({ "addr": who.addr, "docket": docket, "agent": who.block.is_some() })))
 }
 
-#[derive(Deserialize)]
-struct StartReq {
-    #[serde(default)]
-    app: String,
-    #[serde(default)]
-    cwd: String,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    /// Work on this docket instead of opening a new one.
-    #[serde(default)]
-    docket: Option<String>,
-    /// Where: `local`, `herdr:<machine>` or `rex:<host>` (crate::hosts).
-    #[serde(default)]
-    host: Option<String>,
-}
-
-async fn start_agent(State(shared): State<Shared>, Json(req): Json<StartReq>) -> ApiResult {
-    crate::start::start(&shared, &req.app, &req.cwd, req.prompt.as_deref(), req.title.as_deref(), req.docket.as_deref(), req.host.as_deref())
-        .await
-        .map(Json)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
+/// `POST /api/agents/start`: `wh start`'s and the
+/// apps' body, as a run through the dispatcher (`start::request`). The
+/// caller's `x-wh-request-id` replays one start; without it, each request
+/// is its own. 200 as today, plus `run`, `attempt` and `request_id`; 400
+/// `{error, code}`; 502 `outcome_unknown`.
+async fn start_agent(State(shared): State<Shared>, headers: axum::http::HeaderMap, Json(req): Json<crate::control::normalize::Legacy>) -> Response {
+    let request = match headers.get("x-wh-request-id") {
+        None => None,
+        Some(v) => match v.to_str().ok().map(str::trim).and_then(|s| crate::execution::ids::RequestId::parse(s).ok()) {
+            Some(id) => Some(id),
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "x-wh-request-id isn't a request ID (32 lowercase hex digits)", "code": "malformed" }))).into_response();
+            }
+        },
+    };
+    match crate::start::request(&shared, &req, request).await {
+        Ok(v) => Json(v).into_response(),
+        Err(a) => {
+            let mut res = (StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_REQUEST), Json(&a.body)).into_response();
+            // Admission's 429 says when to try again.
+            if let Some(ms) = a.body["retry_after_ms"].as_u64()
+                && let Ok(v) = header::HeaderValue::from_str(&crate::control::admission::retry_after_secs(ms).to_string())
+            {
+                res.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            res
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2262,6 +2472,7 @@ struct BuildStart {
 }
 
 async fn build_start(State(shared): State<Shared>, Json(req): Json<BuildStart>) -> ApiResult {
+    crate::build::steps::refuse_if_not_intake(&shared).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     crate::build::steps::start_from(&shared, &req.from, req.repo.as_deref()).await.map(Json).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
@@ -2303,6 +2514,9 @@ async fn apply_turning_on(
     if change.build_paused == Some(false) {
         let sh = shared.clone();
         let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
+    }
+    if change.review_enabled == Some(true) || change.build_paused == Some(false) {
+        ctl::refuse_if_linked(&shared.lock()).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     }
     let turns = {
         let core = shared.lock();
@@ -2420,7 +2634,13 @@ async fn review_status(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(crate::review::watch::status(&shared)))
 }
 
-async fn review_check(State(shared): State<Shared>) -> ApiResult {
+async fn review_check(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, body: Option<Json<Value>>) -> ApiResult {
+    if let Some(Json(v)) = body
+        && v.get("key").and_then(Value::as_str).is_some_and(|k| !k.trim().is_empty())
+    {
+        let req: ReviewAct = serde_json::from_value(v).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e}")))?;
+        return review_act(shared, req, "check", agent.as_deref()).await;
+    }
     shared.lock().review.check_now.notify_one();
     Ok(Json(json!({ "ok": true })))
 }
@@ -2502,6 +2722,15 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     // Review or Build's intake turned on here: the other Mac is asked first,
     // as `wh review on` does (no `--peer-away` from Settings).
     let mut change = crate::settings::patch_switches(&patch);
+    let v22 = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch);
+    if let Some(msg) = v22 {
+        return Err(fail(StatusCode::CONFLICT, msg));
+    }
+    if (change.review_enabled == Some(true) || change.build_paused == Some(false))
+        && let Some(msg) = crate::control::role::linked_refusal_for_patch(&shared.lock(), &patch)
+    {
+        return Err(fail(StatusCode::CONFLICT, msg));
+    }
     if change.build_paused == Some(false) {
         let sh = shared.clone();
         let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
@@ -2530,6 +2759,7 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -2646,10 +2876,12 @@ async fn settings_history_restore(State(shared): State<Shared>, Json(req): Json<
     let Some(base) = req.base else {
         return Err(fail(StatusCode::BAD_REQUEST, "base hash is required"));
     };
+    crate::control::role::refuse_history_restore(&shared.lock(), &req.id).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
     let v = tokio::task::spawn_blocking(move || crate::settings::restore_history_with_hub(&shared, &req.id, &base))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
         .map_err(settings_err)?;
+    crate::control::effects::wake_publisher();
     Ok(Json(v))
 }
 
@@ -2699,12 +2931,26 @@ struct ReviewAct {
     /// The digest of the draft the asker saw: a post refuses a changed one.
     #[serde(default)]
     digest: Option<String>,
+    /// Optional reviewer name for `retry`.
+    #[serde(default)]
+    reviewer: Option<String>,
 }
 
 /// Who's asking to post: you, the PR's checker, or another agent.
-fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::rounds::Asker {
+///
+/// When the peer middleware classified the caller as an agent (`agent` is
+/// `Some`), its verified pane determines whether it is this PR's checker; any
+/// other agent is always `Asker::Agent` and can never impersonate `Asker::Owner`
+/// by omitting or changing `block`.
+fn asker(shared: &Shared, key: &str, block: Option<&str>, agent: Option<&crate::peer::AgentCaller>) -> crate::review::rounds::Asker {
     use crate::review::rounds::Asker;
-    let Some(b) = block else { return Asker::Owner };
+    let b = match agent {
+        Some(a) => a.block.as_str(),
+        None => match block {
+            Some(b) => b,
+            None => return Asker::Owner,
+        },
+    };
     let core = shared.lock();
     let e = crate::review::get(&core, key).ok().flatten();
     let pane = core.mirror.panes.get(b);
@@ -2714,20 +2960,20 @@ fn asker(shared: &Shared, key: &str, block: Option<&str>) -> crate::review::roun
     if is_checker {
         return Asker::Checker;
     }
-    if core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
+    if agent.is_some() || core.agents.by_block.contains_key(b) || pane.is_some_and(|p| p.is_agent()) {
         return Asker::Agent(b.to_string());
     }
     Asker::Owner
 }
 
-async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
+async fn review_act(shared: Shared, req: ReviewAct, what: &str, agent: Option<&crate::peer::AgentCaller>) -> ApiResult {
     let key = req.key.trim().to_string();
     if crate::review::pr::parse_key(&key).is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{key}: give the PR as owner/name#n")));
     }
-    let who = asker(&shared, &key, req.block.as_deref());
-    if what == "dismiss" && who != crate::review::rounds::Asker::Owner {
-        return Err(fail(StatusCode::FORBIDDEN, "only you can dismiss a review"));
+    let who = asker(&shared, &key, req.block.as_deref(), agent);
+    if matches!(what, "dismiss" | "retry" | "check") && who != crate::review::rounds::Asker::Owner {
+        return Err(fail(StatusCode::FORBIDDEN, format!("only you can {what} a review")));
     }
     // In a task of its own: a client that stops waiting (the app gives up
     // after a while; a post with many replies takes longer) doesn't cut a
@@ -2739,6 +2985,8 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
         match what.as_str() {
             "preview" => crate::review::rounds::post(&shared, &key, true, who, None).await,
             "post" => crate::review::rounds::post(&shared, &key, false, who, req.digest.as_deref()).await,
+            "retry" => crate::review::v2::retry_action(&shared, &key, req.reviewer.as_deref()).await,
+            "check" => crate::review::v2::check_now_action(&shared, &key).await,
             _ => crate::review::rounds::dismiss(&shared, &key).await,
         }
     });
@@ -2747,15 +2995,23 @@ async fn review_act(shared: Shared, req: ReviewAct, what: &str) -> ApiResult {
 }
 
 async fn review_native_preview(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "preview").await
+    review_act(shared, req, "preview", None).await
 }
 
-async fn review_native_post(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "post").await
+async fn review_native_post(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "post", agent.as_deref()).await
 }
 
-async fn review_native_dismiss(State(shared): State<Shared>, Json(req): Json<ReviewAct>) -> ApiResult {
-    review_act(shared, req, "dismiss").await
+async fn review_native_dismiss(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "dismiss", agent.as_deref()).await
+}
+
+async fn review_native_retry(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "retry", agent.as_deref()).await
+}
+
+async fn review_native_check_now(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReviewAct>) -> ApiResult {
+    review_act(shared, req, "check", agent.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -2771,8 +3027,8 @@ struct ShareReq {
     block: Option<String>,
 }
 
-async fn share_start(State(shared): State<Shared>, Json(req): Json<ShareReq>) -> ApiResult {
-    let from = crate::messages::caller(&shared.lock(), req.block.as_deref());
+async fn share_start(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ShareReq>) -> ApiResult {
+    let from = resolved_caller(&shared.lock(), req.block.as_deref(), agent.as_deref())?;
     if from.block.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "share from an agent's pane: the preview lives as long as it does"));
     }
@@ -2787,8 +3043,8 @@ struct ShareStop {
     block: Option<String>,
 }
 
-async fn share_stop(State(shared): State<Shared>, Json(req): Json<ShareStop>) -> ApiResult {
-    let from = crate::messages::caller(&shared.lock(), req.block.as_deref());
+async fn share_stop(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ShareStop>) -> ApiResult {
+    let from = resolved_caller(&shared.lock(), req.block.as_deref(), agent.as_deref())?;
     let n = crate::preview::stop(&shared, &from, req.port).await.map_err(internal)?;
     Ok(Json(json!({ "stopped": n })))
 }
@@ -2873,7 +3129,7 @@ async fn artifacts_list(State(shared): State<Shared>, Path(id): Path<String>) ->
 }
 
 #[derive(Deserialize)]
-struct Attach {
+pub(crate) struct Attach {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2884,7 +3140,7 @@ struct Attach {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
-    block: Option<String>,
+    pub(crate) block: Option<String>,
     /// An image kept to compare with one already on the docket (its #):
     /// a screenshot of what was built, against the reference it follows.
     #[serde(default)]
@@ -2892,13 +3148,20 @@ struct Attach {
 }
 
 /// Keep a file or a link on a docket: `wh attach`, or the app.
-async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, Json(req): Json<Attach>) -> ApiResult {
-    use base64::Engine;
+async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Attach>) -> ApiResult {
     let mut core = shared.lock();
+    let from = resolved_caller(&core, req.block.as_deref(), agent.as_deref())?;
+    attach_as(&mut core, &id, &from, req)
+}
+
+/// `artifacts_attach` for a caller already known: a local pane's, or a
+/// remote agent's by its run token (`control::agent_api`).
+pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach) -> ApiResult {
+    use base64::Engine;
+    let id = id.to_string();
     if core.store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
     }
-    let from = crate::messages::caller(&core, req.block.as_deref());
     let bytes = match &req.content {
         Some(c) => Some(base64::engine::general_purpose::STANDARD.decode(c).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("content isn't base64: {e}")))?),
         None => None,
@@ -2916,7 +3179,7 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
         && let Some(b) = &bytes
     {
         let digest = format!("sha256:{}", crate::record::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b)));
-        if let Some(seq) = crate::artifacts::existing(&core, &id, Some(&digest), None, &crate::artifacts::clean_name(&name), &json!({})).map_err(internal)? {
+        if let Some(seq) = crate::artifacts::existing(core, &id, Some(&digest), None, &crate::artifacts::clean_name(&name), &json!({})).map_err(internal)? {
             return Ok(Json(json!({ "seq": seq, "new": false })));
         }
     }
@@ -2936,14 +3199,14 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
             };
             return Err(fail(StatusCode::BAD_REQUEST, format!("--against compares an image an agent can open with an image: {why}")));
         }
-        let found = crate::images::list(&core, &id).map_err(internal)?.into_iter().any(|a| a["seq"] == n);
+        let found = crate::images::list(core, &id).map_err(internal)?.into_iter().any(|a| a["seq"] == n);
         if !found {
             return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} isn't an image on {id}: `wh images {id}` lists them")));
         }
         extra["against"] = json!(n);
     }
     let a = crate::artifacts::New { title, name, bytes, url: req.url.clone(), source: source.into(), group: Some("Attached".into()), extra };
-    let (seq, new) = crate::artifacts::attach(&mut core, &id, &from.who, a).map_err(bad)?;
+    let (seq, new) = crate::artifacts::attach(core, &id, &from.who, a).map_err(bad)?;
     Ok(Json(json!({ "seq": seq, "new": new })))
 }
 
@@ -3044,12 +3307,36 @@ struct Hook {
     memory_auto: Option<bool>,
 }
 
-async fn hook(State(shared): State<Shared>, Json(req): Json<Hook>) -> ApiResult {
+async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer): crate::worker::local::PeerPid, Json(req): Json<Hook>) -> ApiResult {
     // A prompt's memory waits 4 s at the client (crate::hooks): answer by 3.5.
     let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
     let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    // A pane this Mac's worker holds for another
+    // control plane (one that lost WH_SOCKET) is never a docket's here: its
+    // hook goes to the worker, as a `Hook` event on its run's stream.
+    // The worker `wh serve` booted, read with no hub lock; a
+    // hub with none installed (a test's) is asked under its lock.
+    let held = match crate::worker::installed() {
+        Some(w) => w.partition.remote(&req.block).map(|h| (w, h)),
+        None => {
+            let core = shared.lock();
+            agents::served_elsewhere(&core, &req.block).and_then(|h| Some((core.runs.worker.clone()?, h)))
+        }
+    };
+    if let Some((w, h)) = held {
+        // A hook for a remote pane without its run token must
+        // come over the local socket from a process in that pane, never from
+        // HTTP or another local process by block alone.
+        let Some(pid) = peer else {
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "A hook for a remote run's pane must come from that pane over the local socket." }))));
+        };
+        match w.remote_hook(&req.block, pid, &req.event, &req.agent, &req.payload).await {
+            Ok(_) => return Ok(Json(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }))),
+            Err(e) => return Err((StatusCode::FORBIDDEN, Json(json!({ "error": e.to_string() })))),
+        }
+    }
     // The hook's own work first: memory can't hold it up.
     let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
     // Which repo: git, off the lock, with a deadline (the client waits 2s).
@@ -3144,11 +3431,13 @@ struct MemoryWrite {
     block: Option<String>,
 }
 
-async fn memory_remember(State(shared): State<Shared>, Json(mut req): Json<MemoryWrite>) -> ApiResult {
+async fn memory_remember(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(mut req): Json<MemoryWrite>) -> ApiResult {
     req.write.repo = repo_in(Some(&req.write.repo), req.cwd.as_deref()).await?;
+    let agent = agent.as_deref();
     let done = {
         let mut core = shared.lock();
-        let who = who_in(&core, req.block.as_deref());
+        let who =
+            if agent.is_some() { resolved_caller_with(&core, req.block.as_deref(), agent, crate::peer::AGENT_MEMORY_NEEDS_PANE)?.who } else { who_in(&core, req.block.as_deref()) };
         crate::memory::remember(&mut core, &who, req.write).map_err(refused)?
     };
     // Embed it, and give it other words, in the background.
@@ -3157,27 +3446,27 @@ async fn memory_remember(State(shared): State<Shared>, Json(mut req): Json<Memor
 }
 
 #[derive(Deserialize)]
-struct MemoryRecall {
+pub(crate) struct MemoryRecall {
     #[serde(default)]
-    query: Option<String>,
+    pub(crate) query: Option<String>,
     #[serde(default)]
-    id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
-    repo: Option<String>,
+    pub(crate) repo: Option<String>,
     #[serde(default)]
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     #[serde(default)]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
     /// Agents' memories not yet accepted too.
     #[serde(default)]
-    all: bool,
+    pub(crate) all: bool,
     #[serde(default)]
-    block: Option<String>,
+    pub(crate) block: Option<String>,
     #[serde(default)]
-    mode: Option<String>,
+    pub(crate) mode: Option<String>,
 }
 
-async fn memory_recall(State(shared): State<Shared>, Json(req): Json<MemoryRecall>) -> ApiResult {
+pub(crate) async fn memory_recall(State(shared): State<Shared>, Json(req): Json<MemoryRecall>) -> ApiResult {
     use crate::memory as m;
     if let Some(id) = req.id.as_deref() {
         let core = shared.lock();
@@ -3223,9 +3512,11 @@ struct MemoryId {
     block: Option<String>,
 }
 
-async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_forget(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
+    let agent = agent.as_deref();
     let mut core = shared.lock();
-    let who = who_in(&core, req.block.as_deref());
+    let who =
+        if agent.is_some() { resolved_caller_with(&core, req.block.as_deref(), agent, crate::peer::AGENT_MEMORY_NEEDS_PANE)?.who } else { who_in(&core, req.block.as_deref()) };
     let done = crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map_err(refused)?;
     drop(core);
     // No vector kept for what isn't handed out any more.
@@ -3234,9 +3525,9 @@ async fn memory_forget(State(shared): State<Shared>, Json(req): Json<MemoryId>) 
 }
 
 /// A person settles a conflict: keeps this version (Spec: "Memory across Macs").
-async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_keep(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
-    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+    if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person settles a conflict between memories: from the app, or a shell that isn't an agent's"));
     }
     let done = crate::memory::keep(&mut core, &req.id).map_err(refused)?;
@@ -3245,9 +3536,9 @@ async fn memory_keep(State(shared): State<Shared>, Json(req): Json<MemoryId>) ->
     Ok(Json(done))
 }
 
-async fn memory_accept(State(shared): State<Shared>, Json(req): Json<MemoryId>) -> ApiResult {
+async fn memory_accept(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let mut core = shared.lock();
-    if matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
+    if agent.is_some() || matches!(who_in(&core, req.block.as_deref()), Who::Agent { .. }) {
         return Err(fail(StatusCode::FORBIDDEN, "a person accepts a memory: from the app, or a shell that isn't an agent's"));
     }
     let done = crate::memory::accept(&mut core, &req.id).map_err(refused)?;
@@ -3527,8 +3818,8 @@ mod tests {
         // gives up meanwhile (as it did on a post with many replies).
         let lock = crate::review::lock(&shared, key);
         let held = lock.lock().await;
-        let req = ReviewAct { key: key.into(), block: None, digest: None };
-        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss")).await.is_err());
+        let req = ReviewAct { key: key.into(), block: None, digest: None, reviewer: None };
+        assert!(tokio::time::timeout(Duration::from_millis(100), review_act(shared.clone(), req, "dismiss", None)).await.is_err());
         drop(held);
         let mut state = String::new();
         for _ in 0..100 {
@@ -4049,6 +4340,28 @@ mod tests {
             assert_eq!(get_json(&app, &format!("/api/memory/map?repo=o/none{i}")).await.0, StatusCode::OK);
         }
         assert!(crate::memory_view::layouts_kept() <= before + 1, "layouts kept for empty repos");
+    }
+
+    /// `wh join` from a pane a dispatched run holds
+    /// is refused 409 `binding_managed`, naming the run; a pane that isn't
+    /// a run's joins as today, with the same JSON.
+    #[tokio::test]
+    async fn a_join_from_a_dispatched_runs_pane_is_binding_managed() {
+        let mut core = crate::control::admit::tests::core();
+        let (acc, _, _) = crate::control::admit::tests::running(&mut core, "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "block:j1");
+        let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
+        for b in ["block:j1", "block:j2"] {
+            let rec = crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() };
+            core.mirror.apply_pane_status("s1", b, vec![rec], Some(&fg), None);
+        }
+        agents::reconcile(&mut core, ["block:j2".to_string()]);
+        let d = core.open(&Who::Owner, "Elsewhere", json!({ "protocol": "none" })).unwrap();
+        let app = router(Shared::new(core));
+        let (st, v) = post_json(&app, "/api/join", json!({ "block": "block:j1", "docket": d })).await;
+        assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("binding_managed")), "{v}");
+        assert_eq!(v["error"], format!("this pane is {}'s", acc.alias));
+        let (st, v) = post_json(&app, "/api/join", json!({ "block": "block:j2", "docket": d })).await;
+        assert_eq!((st, v["docket"].as_str(), v["others"].as_u64()), (StatusCode::OK, Some(d.as_str()), Some(0)), "{v}");
     }
 
     #[tokio::test]
@@ -5009,5 +5322,247 @@ mod tests {
         assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "left");
         let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
         assert_eq!(r.headers()["content-security-policy"], APP_CSP, "no member, the policy as it ever was");
+    }
+
+    /// A reported check (`how: "said"`) appears in
+    /// `evidence::of`, yet never satisfies the done gate on a docket with
+    /// acceptance items; only a witnessed or checkable entry opens done.
+    #[tokio::test]
+    async fn reported_check_never_satisfies_done_gate() {
+        let shared = Shared::new(crate::hub::test_core());
+        let id = {
+            let mut core = shared.lock();
+            let id = core.open(&Who::Owner, "Verify reported checks", json!({})).unwrap();
+            core.append(&id, "intent", &Who::Owner, Some("## Acceptance\n- [ ] Tests pass".into()), json!({})).unwrap();
+            core.append(
+                &id,
+                "observed",
+                &Who::Hub,
+                Some("test: passed on mbp at 4a5b6c7 (reported)".into()),
+                json!({
+                    "what": "check-report",
+                    "name": "test",
+                    "head": "4a5b6c7890123456789012345678901234567890",
+                    "ok": true,
+                    "dirty": false,
+                    "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+                }),
+            )
+            .unwrap();
+            id
+        };
+        let app = router(shared.clone());
+        let set_done = || async {
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/dockets/{id}/set"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header("x-wheelhouse", "cli")
+                .body(axum::body::Body::from(r#"{"status":"done"}"#))
+                .unwrap();
+            app.clone().oneshot(req).await.unwrap()
+        };
+
+        // Reported check alone: evidence::of is non-empty (`said`), yet done is refused 409.
+        let r = set_done().await;
+        assert_eq!(r.status(), StatusCode::CONFLICT, "said check-report must never satisfy done");
+
+        // Witnessed check at the same head opens the done gate.
+        {
+            let mut core = shared.lock();
+            core.append(&id, "check", &Who::Hub, None, json!({ "name": "test", "ok": true, "required": true, "head": "4a5b6c7890123456789012345678901234567890" })).unwrap();
+        }
+        let r = set_done().await;
+        assert_eq!(r.status(), StatusCode::OK, "witnessed check must satisfy done");
+    }
+
+    /// Changing `execution.control` (via `POST /api/settings` or
+    /// `POST /api/settings/history/restore`) is refused with 409 naming the
+    /// live v2 Review/Build rounds ("finish or cancel them first"), while v1
+    /// rounds, terminal v2 rounds, and unrelated setting patches still pass.
+    #[tokio::test]
+    async fn r2_v22_live_v2_rounds_refuse_execution_control_change() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-control-change-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            // Live v2 Review round -> must block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 42, 'D-42', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#42", json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            // Live v2 Build round -> must block.
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-40", json!({ "engine": "v2", "state": "building" }).to_string()],
+            )
+            .unwrap();
+            // Live v1 Review round (`engine: "v1"`) and terminal v2 rounds -> must NOT block.
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 11, 'D-11', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#11", json!({ "engine": "v1", "state": "reviewing" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES (?1, 'acme/api', 12, 'D-12', ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["acme/api#12", json!({ "engine": "v2", "state": "merged" }).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO build_tasks (docket, body, updated_at) VALUES (?1, ?2, '2026-12-16T12:00:00Z')",
+                rusqlite::params!["D-13", json!({ "engine": "v2", "state": "discarded" }).to_string()],
+            )
+            .unwrap();
+        }
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. Changing execution.control while live v2 rounds exist -> 409 naming both rounds.
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "must refuse an execution.control change: {err}");
+        let msg = err["error"].as_str().unwrap_or("");
+        assert!(msg.contains("acme/api#42") && msg.contains("D-40") && msg.contains("finish or cancel them first"), "the error must name live rounds: {msg}");
+        assert!(!msg.contains("acme/api#11") && !msg.contains("acme/api#12") && !msg.contains("D-13"), "must not name v1 or terminal rounds: {msg}");
+
+        // 2. Unrelated setting patch (even under `execution`, without changing `execution.control`) still passes (200).
+        let (st, ok) = post("/api/settings", json!({ "execution": { "publisher": "hold" } })).await;
+        assert_eq!(st, StatusCode::OK, "unrelated patch must pass: {ok}");
+
+        // 3. Restoring a history entry that changes execution.control is also refused 409.
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "must refuse a history restore changing execution.control: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("finish or cancel them first"), "{err}");
+
+        // 4. Once both live v2 rounds finish, changing execution.control succeeds (200).
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            c.execute("UPDATE review_prs SET body = ?1 WHERE key = 'acme/api#42'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+            c.execute("UPDATE build_tasks SET body = ?1 WHERE docket = 'D-40'", [json!({ "engine": "v2", "state": "merged" }).to_string()]).unwrap();
+        }
+        let (st, ok) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        assert_eq!(st, StatusCode::OK, "changing execution.control must succeed once v2 rounds finish: {ok}");
+    }
+
+    /// A live v2 round started between the early
+    /// check in `settings_change` / `settings_history_restore` and the locked
+    /// write in `apply_change_with_hooks` / `restore_history_with_hub` must
+    /// still be refused (409) with `settings.json` unchanged.
+    #[tokio::test]
+    async fn r3_3_v22_round_started_between_check_and_write_is_refused() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-r3-3-v22-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{}\n").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        shared.lock().store.meta_set("r3_3.race", "1").unwrap();
+        // Simulated race: on the early check this probe sees nothing and inserts
+        // a live v2 round so the second check under `settings_lock` must catch it.
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO review_prs (key, repo, pr, docket, body, updated_at) VALUES ('acme/api#77', 'acme/api', 77, 'D-77', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "reviewing" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+
+        let app = router(shared.clone());
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-wheelhouse", "cli")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        // 1. `POST /api/settings` race.
+        let (st, err) = post("/api/settings", json!({ "execution": { "control": "https://studio.ts.net" } })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_race");
+        assert_eq!(st, StatusCode::CONFLICT, "a race on /api/settings must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("acme/api#77"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged");
+
+        // 2. `POST /api/settings/history/restore` race.
+        {
+            let mut core = shared.lock();
+            core.store.conn().execute("DELETE FROM review_prs WHERE key = 'acme/api#77'", []).unwrap();
+            core.store.meta_set("r3_3.restore_race", "1").unwrap();
+        }
+        let hist_dir = dir.0.join(".history");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let hist_id = "settings.json.20261216T120000Z";
+        std::fs::write(hist_dir.join(hist_id), r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+
+        crate::control::role::register_live_rounds(
+            "zz_r3_3_restore_race",
+            std::sync::Arc::new(|c: &rusqlite::Connection| {
+                let mine: bool = c.query_row("SELECT 1 FROM meta WHERE k = 'r3_3.restore_race'", [], |_| Ok(true)).unwrap_or(false);
+                if mine {
+                    let _ = c.execute("DELETE FROM meta WHERE k = 'r3_3.restore_race'", []);
+                    let _ = c.execute(
+                        "INSERT INTO build_tasks (docket, body, updated_at) VALUES ('D-88', ?1, '2026-12-16T12:00:00Z')",
+                        [json!({ "engine": "v2", "state": "running" }).to_string()],
+                    );
+                }
+                Vec::new()
+            }),
+        );
+        let (st, err) = post("/api/settings/history/restore", json!({ "id": hist_id, "base": base_hash })).await;
+        crate::control::role::unregister_live_rounds("zz_r3_3_restore_race");
+        assert_eq!(st, StatusCode::CONFLICT, "a race on history restore must be refused 409: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("D-88"), "{err}");
+        assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged after refused restore");
     }
 }

@@ -65,6 +65,12 @@ pub struct Store {
     /// PR (hundreds, most finished long ago) was most of what that cost.
     /// `put_review_pr` writes through.
     review: std::sync::Mutex<Option<ReviewRows>>,
+    /// Notified after a commit that wrote a change row: the change feed's
+    /// long poll arms itself on it before it reads.
+    changed: std::sync::Arc<tokio::sync::Notify>,
+    /// The newest change `seq` `changed` was notified for: a commit that
+    /// wrote none wakes nobody.
+    notified_seq: std::sync::atomic::AtomicI64,
 }
 
 /// Review's PRs by (repo, number, key): the order the table is read in.
@@ -171,6 +177,20 @@ impl Readers {
         }
         out.map(Some)
     }
+}
+
+/// What `Store::restore_from` did: the store's new feed epoch, its new
+/// authority and its new instance.
+#[allow(dead_code)] // `wh store restore` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub epoch: String,
+    pub authority: u64,
+    pub instance: String,
+    /// Where the store it replaced was moved, with its write-ahead files.
+    pub before: std::path::PathBuf,
+    /// The control plane IDs, (the replaced store's, the copy's), when they differ.
+    pub control: Option<(String, String)>,
 }
 
 /// The most entries `insert_ordered_batch` takes at once: a workspace's
@@ -446,6 +466,13 @@ fn last_of(conn: &Connection, docket: &str) -> Result<Option<(i64, [u8; 32], Str
     Ok(Some((seq, prev, writer)))
 }
 
+/// A docket's head as the change feed names it: the journal number
+/// of the entry `last_of` reads as its last (its seq when it has none), the
+/// number its change row carries.
+pub(crate) fn head_of(conn: &Connection, docket: &str) -> Result<Option<i64>> {
+    Ok(conn.prepare_cached("SELECT COALESCE(journal, seq) FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1")?.query_row(params![docket], |r| r.get(0)).optional()?)
+}
+
 /// Why `node` may not write `docket` next, held by `writer`.
 fn not_the_pen(docket: &str, writer: &str, node: &str) -> anyhow::Error {
     anyhow!("{docket}'s pen is {writer}'s: {node} writes it only once {writer} passes the pen")
@@ -631,6 +658,17 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
     crate::fleet::store::upgrade(conn)?;
+    // Fleet v2's control plane: its own tables, in
+    // one transaction, each made only if it isn't there. Older builds
+    // ignore them.
+    conn.execute_batch(crate::control::store::SCHEMA).context("making the control plane's tables")?;
+    // M3's columns, tables and triggers,
+    // right after them, in one transaction of their own.
+    crate::control::store::migrate_m3(conn, &crate::time::now_ms())?;
+    // Compaction's index, after it: a rebuild there drops it.
+    crate::control::compact::migrate(conn)?;
+    // M4's columns, tables, engine backfill and triggers.
+    crate::control::store::migrate_m4(conn, &crate::time::now_ms())?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_id ON entries(docket, id)")?;
     // Memory counts its entries on each write (crate::memory::rebuild_if_stale).
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_kind ON entries(kind)")?;
@@ -659,6 +697,173 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// One write transaction on the store (`Store::write`): what it writes
+/// commits together, or not at all. Only what the store's own writes are
+/// made of is here; a caller's other rows go through `conn`.
+pub struct Tx<'a> {
+    tx: rusqlite::Transaction<'a>,
+    own: &'a str,
+    /// Folded states written, to put in `parsed` once it commits.
+    states: Vec<String>,
+    /// Entries `append_staged` stored, in order, with what was signed.
+    staged: Vec<(Stored, crate::record::Entry)>,
+}
+
+#[allow(dead_code)] // Until Fleet v2's control plane (src/control/) writes through it.
+impl Tx<'_> {
+    /// The transaction's connection, for rows of a caller's own
+    /// (`crate::control::store`). Everything it reads sees what this
+    /// transaction wrote so far.
+    pub fn conn(&self) -> &Connection {
+        &self.tx
+    }
+
+    /// This store's own strand: its node id, or `local`.
+    pub fn own(&self) -> &str {
+        self.own
+    }
+
+    /// `Store::append_folded`, in this transaction: the next seq and
+    /// chain, the pen's rule (`may_write`, and the `entries_pen` trigger
+    /// behind it), the journal number, the files it names, and the fold.
+    pub fn append_folded(
+        &mut self,
+        docket: &str,
+        envelope: &str,
+        kind: &str,
+        at: &str,
+        keyid: &str,
+        fold: impl FnOnce(&Stored, Option<DocketState>) -> Option<DocketState>,
+    ) -> Result<Stored> {
+        let tx = &self.tx;
+        let own = self.own;
+        let pen = pen_of(kind, envelope);
+        let (seq, prev) = match last_of(tx, docket)? {
+            None => (1, chain::GENESIS),
+            Some((s, c, w)) => {
+                may_write(tx, docket, &w, own, pen.as_deref() == Some(own))?;
+                (s + 1, c)
+            }
+        };
+        let id = chain::entry_id(envelope.as_bytes());
+        let next = hex::encode(&chain::next(&prev, &id));
+        let id = chain::id_string(&id);
+        let j = journal_take(tx, 1)?;
+        tx.execute(
+            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen],
+        )?;
+        crate::fleet::store::files_put(tx, docket, own, envelope)?;
+        let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
+        let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![docket], |r| r.get(0)).optional()?;
+        let was = match was {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        };
+        if let Some(st) = fold(&stored, was) {
+            let json = serde_json::to_string(&st)?;
+            tx.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
+            self.states.push(json);
+        }
+        Ok(stored)
+    }
+
+    /// Store an entry `Signer::sign` made, and fold it into its docket's
+    /// state as `Core::append` does (`DocketState::apply`).
+    pub fn append_staged(&mut self, s: &crate::hub::Staged) -> Result<Stored> {
+        let stored = self.append_folded(&s.docket, &s.envelope, &s.kind, &s.at, &s.keyid, |x, was| {
+            let mut st = was.unwrap_or_else(|| DocketState::new(&s.docket));
+            st.apply(&x.node, x.seq, &x.chain, &s.entry);
+            Some(st)
+        })?;
+        self.staged.push((stored.clone(), s.entry.clone()));
+        Ok(stored)
+    }
+
+    /// The entries `append_staged` stored so far, in order: for what runs
+    /// after the commit (`Core::commit`).
+    pub(crate) fn take_staged(&mut self) -> Vec<(Stored, crate::record::Entry)> {
+        std::mem::take(&mut self.staged)
+    }
+
+    /// Run `f` as one part of this transaction (a SAVEPOINT): on an error,
+    /// what it wrote is undone, the parsed states and staged entries with
+    /// it, and the rest of the transaction goes on. For a batch whose items
+    /// may each be refused (`control::admit::batch`).
+    pub fn savepoint<R>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<R>) -> Result<R> {
+        let (states, staged) = (self.states.len(), self.staged.len());
+        self.tx.execute_batch("SAVEPOINT tx_part")?;
+        match f(self) {
+            Ok(r) => {
+                self.tx.execute_batch("RELEASE tx_part")?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.tx.execute_batch("ROLLBACK TO tx_part; RELEASE tx_part")?;
+                self.states.truncate(states);
+                self.staged.truncate(staged);
+                Err(e)
+            }
+        }
+    }
+
+    /// `Store::next_docket`, in this transaction.
+    pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
+        let tx = &self.tx;
+        let count: String = tx.query_row("SELECT v FROM meta WHERE k = 'docket_n'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| "0".into());
+        let mut n: i64 = count.parse().map_err(|_| anyhow::anyhow!("the store's docket count ({count:?}) isn't a number"))?;
+        let id = loop {
+            n += 1;
+            anyhow::ensure!(n > 0 && n <= 999_999_999, "this hub has numbered every docket it can");
+            let id = fleet.docket(n as u64);
+            let used: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1) OR EXISTS (SELECT 1 FROM dockets WHERE id = ?1)", params![id], |r| r.get(0))?;
+            if !used {
+                break id;
+            }
+        };
+        tx.execute("INSERT INTO meta (k, v) VALUES ('docket_n', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1", params![n.to_string()])?;
+        Ok((id, n))
+    }
+
+    /// `Store::put_blob`, in this transaction.
+    pub fn put_blob(&mut self, digest: &str, bytes: &[u8], at: &str) -> Result<()> {
+        put_blob(&self.tx, digest, bytes, at)
+    }
+
+    /// `Store::put_key`, in this transaction.
+    pub fn put_key(&mut self, keyid: &str, name: &str, at: &str) -> Result<()> {
+        put_key(&self.tx, keyid, name, at)
+    }
+
+    /// A docket's state as this transaction has it, with what it wrote.
+    pub fn state(&self, docket: &str) -> Result<Option<DocketState>> {
+        let json: Option<String> = self.tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![docket], |r| r.get(0)).optional()?;
+        Ok(match json {
+            Some(j) => Some(serde_json::from_str(&j)?),
+            None => None,
+        })
+    }
+}
+
+/// Keep a file under the sha256 of its bytes (once).
+fn put_blob(c: &Connection, digest: &str, bytes: &[u8], at: &str) -> Result<()> {
+    c.execute("INSERT OR IGNORE INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![digest, bytes.len() as i64, bytes, at])?;
+    Ok(())
+}
+
+/// Name a key this store's entries may be signed by.
+fn put_key(c: &Connection, keyid: &str, name: &str, at: &str) -> Result<()> {
+    let have: Option<String> = c.query_row("SELECT name FROM keys WHERE keyid = ?1", params![keyid], |r| r.get(0)).optional()?;
+    match have {
+        Some(n) if n != name => bail!("key {keyid} is already {n}"),
+        Some(_) => Ok(()),
+        None => {
+            c.execute("INSERT INTO keys (keyid, name, added_at) VALUES (?1, ?2, ?3)", params![keyid, name, at])?;
+            Ok(())
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -670,12 +875,25 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         let own = own_strand(&conn)?;
+        // A store copied from a backup isn't the one the file beside it
+        // names: its feed's cursors are made stale before anything is
+        // served.
+        let beside = path.parent().unwrap_or(Path::new(".")).join(crate::control::store::STORE_INSTANCE_FILE);
+        if let crate::control::store::Instance::Rotated { epoch, authority } = crate::control::store::check_instance(&conn, &beside)? {
+            say!(
+                "{} isn't the store {} names: a copy, or restored. Its change feed starts again (epoch {epoch}), and its authority is now {authority}.",
+                path.display(),
+                beside.display()
+            );
+        }
         Ok(Store {
             conn,
             own,
             parsed: Default::default(),
             readers: std::sync::Arc::new(Readers { path: Some(path.to_path_buf()), idle: Default::default() }),
             review: Default::default(),
+            changed: Default::default(),
+            notified_seq: Default::default(),
         })
     }
 
@@ -685,13 +903,123 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         let own = own_strand(&conn)?;
-        Ok(Store { conn, own, parsed: Default::default(), readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }), review: Default::default() })
+        Ok(Store {
+            conn,
+            own,
+            parsed: Default::default(),
+            readers: std::sync::Arc::new(Readers { path: None, idle: Default::default() }),
+            review: Default::default(),
+            changed: Default::default(),
+            notified_seq: Default::default(),
+        })
     }
 
     /// The node this store's own entries are on: its node id, or `local` on
     /// a hub that has none. Every docket this hub writes is on this strand.
     pub fn own(&self) -> &str {
         &self.own
+    }
+
+    /// After a commit: `changed` is notified when the newest change `seq`
+    /// moved (`sqlite_sequence`, which only grows), and not otherwise.
+    fn notify_changed(&self) {
+        let seq: i64 = self.conn.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'exec_changes'), 0)", [], |r| r.get(0)).unwrap_or(0);
+        if self.notified_seq.swap(seq, std::sync::atomic::Ordering::SeqCst) != seq {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Notified after each commit of a write, an ordered insert or a
+    /// docket's drop that wrote a change row. A waiter arms itself
+    /// (`notified()`, then `enable()`) before it reads, since a notice sent
+    /// before it armed never reaches it.
+    #[allow(dead_code)] // The feed's long poll waits on it.
+    pub fn changed(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.changed.clone()
+    }
+
+    /// `wh store restore`, with the hub stopped. Nothing live is
+    /// touched until the copy has passed: `backup` is copied beside the
+    /// store (a consistent copy, its write-ahead log included), checked (a
+    /// Wheelhouse store: `meta` and `entries`, and SQLite's `quick_check`),
+    /// and rotated as the check at open would (a new feed epoch, a new store
+    /// instance, the authority raised). Then the live store and its
+    /// write-ahead files move aside as `<db>.before-restore` (`.2`, `.3`, …
+    /// when one is there already), the copy takes its place, and the file
+    /// beside it names the copy's instance. What it did, for the CLI to say,
+    /// including whether the copy is another control plane's.
+    #[allow(dead_code)] // `wh store restore` calls it.
+    pub fn restore_from(backup: &Path, db: &Path) -> Result<Restored> {
+        use crate::control::store as cs;
+        ensure!(backup.is_file(), "{} isn't a file", backup.display());
+        if let (Ok(a), Ok(b)) = (backup.canonicalize(), db.canonicalize()) {
+            ensure!(a != b, "{} is the store itself", backup.display());
+        }
+        if let Some(dir) = db.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let control_of = |c: &Connection| -> Option<String> { c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |r| r.get(0)).optional().ok().flatten() };
+        let not_ours = |why: String| anyhow!("{} isn't a Wheelhouse store: {why}", backup.display());
+        // 1. The copy, beside the store, checked and rotated.
+        let tmp = db.with_extension("restoring");
+        let _ = std::fs::remove_file(&tmp);
+        let copied = (|| -> Result<(String, String, u64, Option<String>)> {
+            {
+                let src = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .map_err(|e| not_ours(e.to_string()))?;
+                src.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).map_err(|e| not_ours(e.to_string()))?;
+            }
+            let c = Connection::open(&tmp)?;
+            let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| not_ours(e.to_string()))?;
+            ensure!(check == "ok", not_ours(format!("SQLite's check says {check}")));
+            for table in ["meta", "entries"] {
+                let has: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+                ensure!(has, not_ours(format!("it has no {table} table")));
+            }
+            let theirs = control_of(&c);
+            let (epoch, instance, authority) = cs::rotate_meta(&c)?;
+            Ok((epoch, instance, authority, theirs))
+        })();
+        let (epoch, instance, authority, theirs) = match copied {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // 2. The live store aside, whole, then the copy in its place.
+        let name = db.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "wheelhouse.db".into());
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let mut before = dir.join(format!("{name}.before-restore"));
+        let mut n = 1;
+        while before.exists() {
+            n += 1;
+            before = dir.join(format!("{name}.before-restore.{n}"));
+        }
+        let ours = if db.exists() {
+            let live = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok();
+            let ours = live.as_ref().and_then(control_of);
+            drop(live);
+            std::fs::rename(db, &before).with_context(|| format!("moving {} aside", db.display()))?;
+            for suffix in ["-wal", "-shm"] {
+                let from = dir.join(format!("{name}{suffix}"));
+                if from.exists() {
+                    std::fs::rename(&from, dir.join(format!("{}{suffix}", before.file_name().unwrap_or_default().to_string_lossy())))?;
+                }
+            }
+            ours
+        } else {
+            None
+        };
+        std::fs::rename(&tmp, db).with_context(|| format!("putting {} in place", db.display()))?;
+        cs::write_instance(&dir.join(cs::STORE_INSTANCE_FILE), &instance)?;
+        // Migrated as any open migrates; the instance now matches.
+        drop(Store::open(db)?);
+        let control = match (ours, theirs) {
+            (Some(a), Some(b)) if a != b => Some((a, b)),
+            _ => None,
+        };
+        Ok(Restored { epoch, authority, instance, before, control })
     }
 
     /// Read-only connections to the same database, to read without the
@@ -733,6 +1061,7 @@ impl Store {
         tx.execute("DELETE FROM dockets WHERE id = ?1", params![docket])?;
         tx.commit()?;
         self.forget_parsed();
+        self.notify_changed();
         Ok(())
     }
 
@@ -804,8 +1133,7 @@ impl Store {
 
     /// Keep a file under the hex sha256 of its bytes (once).
     pub fn put_blob(&mut self, digest: &str, bytes: &[u8], at: &str) -> Result<()> {
-        self.conn.execute("INSERT OR IGNORE INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![digest, bytes.len() as i64, bytes, at])?;
-        Ok(())
+        put_blob(&self.conn, digest, bytes, at)
     }
 
     pub fn blob(&self, digest: &str) -> Result<Option<Vec<u8>>> {
@@ -949,21 +1277,7 @@ impl Store {
     /// (`fleet::resolve`). A number already used, by a count that fell
     /// behind (a store copied back, a hand edit), is skipped, never reused.
     pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
-        let tx = self.conn.transaction()?;
-        let count: String = tx.query_row("SELECT v FROM meta WHERE k = 'docket_n'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| "0".into());
-        let mut n: i64 = count.parse().map_err(|_| anyhow::anyhow!("the store's docket count ({count:?}) isn't a number"))?;
-        let id = loop {
-            n += 1;
-            anyhow::ensure!(n > 0 && n <= 999_999_999, "this hub has numbered every docket it can");
-            let id = fleet.docket(n as u64);
-            let used: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE docket = ?1) OR EXISTS (SELECT 1 FROM dockets WHERE id = ?1)", params![id], |r| r.get(0))?;
-            if !used {
-                break id;
-            }
-        };
-        tx.execute("INSERT INTO meta (k, v) VALUES ('docket_n', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1", params![n.to_string()])?;
-        tx.commit()?;
-        Ok((id, n))
+        self.write(|tx| tx.next_docket(fleet))
     }
 
     /// The node id this store was first run under, if any.
@@ -1037,42 +1351,28 @@ impl Store {
         keyid: &str,
         fold: impl FnOnce(&Stored, Option<DocketState>) -> Option<DocketState>,
     ) -> Result<Stored> {
-        let tx = self.conn.transaction()?;
-        let own = self.own.as_str();
-        let pen = pen_of(kind, envelope);
-        let (seq, prev) = match last_of(&tx, docket)? {
-            None => (1, chain::GENESIS),
-            Some((s, c, w)) => {
-                may_write(&tx, docket, &w, own, pen.as_deref() == Some(own))?;
-                (s + 1, c)
-            }
+        self.write(|tx| tx.append_folded(docket, envelope, kind, at, keyid, fold))
+    }
+
+    /// One write transaction (`BEGIN IMMEDIATE`), for several entries and
+    /// other rows that must commit together. On
+    /// `Ok`, it commits, then the parsed states take each state written. On
+    /// an error or a panic in `f`, nothing is kept: the transaction rolls
+    /// back as it's dropped.
+    pub fn write<R>(&mut self, f: impl FnOnce(&mut Tx<'_>) -> Result<R>) -> Result<R> {
+        let (out, states) = {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut t = Tx { tx, own: &self.own, states: Vec::new(), staged: Vec::new() };
+            let out = f(&mut t)?;
+            let Tx { tx, states, .. } = t;
+            tx.commit()?;
+            (out, states)
         };
-        let id = chain::entry_id(envelope.as_bytes());
-        let next = hex::encode(&chain::next(&prev, &id));
-        let id = chain::id_string(&id);
-        let j = journal_take(&tx, 1)?;
-        tx.execute(
-            "INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope, journal, pen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![docket, own, seq, id, next, kind, at, keyid, envelope, j, pen],
-        )?;
-        crate::fleet::store::files_put(&tx, docket, own, envelope)?;
-        let stored = Stored { docket: docket.to_string(), node: own.to_string(), seq, id, chain: next, envelope: envelope.to_string() };
-        let was: Option<String> = tx.query_row("SELECT state FROM dockets WHERE id = ?1", params![docket], |r| r.get(0)).optional()?;
-        let was = match was {
-            Some(s) => Some(serde_json::from_str(&s)?),
-            None => None,
-        };
-        let mut wrote = None;
-        if let Some(st) = fold(&stored, was) {
-            let json = serde_json::to_string(&st)?;
-            tx.execute("INSERT INTO dockets (id, n, state) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET state = ?3", params![st.id, docket_n(&st.id), json])?;
-            wrote = Some(json);
-        }
-        tx.commit()?;
-        if let Some(json) = wrote {
+        for json in states {
             self.parsed_put(&json);
         }
-        Ok(stored)
+        self.notify_changed();
+        Ok(out)
     }
 
     /// Store an entry another hub ordered (a workspace's), at the place it
@@ -1123,6 +1423,7 @@ impl Store {
         if let Some(json) = wrote {
             self.parsed_put(&json);
         }
+        self.notify_changed();
         Ok(())
     }
 
@@ -1161,6 +1462,9 @@ impl Store {
         let node = node.unwrap_or(&self.own).to_string();
         let node = node.as_str();
         let tx = self.conn.transaction()?;
+        // A bulk import: no change row per entry, one per docket at the end.
+        // The flag never outlives the transaction.
+        tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, '1')", [crate::control::store::META_CHANGES_BULK])?;
         // Each docket's place (the next seq, the chain so far) and state,
         // read once, kept as the batch goes.
         let mut heads: std::collections::HashMap<String, (i64, [u8; 32], Option<String>)> = Default::default();
@@ -1259,10 +1563,20 @@ impl Store {
                 wrote.push(json);
             }
         }
+        tx.execute("DELETE FROM meta WHERE k = ?1", [crate::control::store::META_CHANGES_BULK])?;
+        // One hint per docket the batch took an entry for, at its newest.
+        for (docket, _, _) in &states {
+            tx.execute(
+                "INSERT INTO exec_changes (subject, revision, op, docket, at)
+                 SELECT 'docket:' || docket, COALESCE(journal, seq), 'upsert', docket, at FROM entries WHERE docket = ?1 AND node = ?2 ORDER BY seq DESC LIMIT 1",
+                params![docket, node],
+            )?;
+        }
         tx.commit()?;
         for json in &wrote {
             self.parsed_put(json);
         }
+        self.notify_changed();
         Ok(Batch { taken, stopped })
     }
 
@@ -1607,15 +1921,7 @@ impl Store {
     }
 
     pub fn put_key(&mut self, keyid: &str, name: &str, at: &str) -> Result<()> {
-        let have: Option<String> = self.conn.query_row("SELECT name FROM keys WHERE keyid = ?1", params![keyid], |r| r.get(0)).optional()?;
-        match have {
-            Some(n) if n != name => bail!("key {keyid} is already {n}"),
-            Some(_) => Ok(()),
-            None => {
-                self.conn.execute("INSERT INTO keys (keyid, name, added_at) VALUES (?1, ?2, ?3)", params![keyid, name, at])?;
-                Ok(())
-            }
-        }
+        put_key(&self.conn, keyid, name, at)
     }
 
     /// Keep what transcripts' calls came to, a minute at a time, in one
@@ -1790,6 +2096,57 @@ mod tests {
         )
     }
 
+    /// The feed's docket hints: one change row per
+    /// entry taken one at a time, and one per docket for a batch, at its
+    /// newest entry, with the bulk flag gone once it commits.
+    #[test]
+    fn a_batch_writes_one_docket_hint_per_docket() {
+        let mut rnd = Rnd(7);
+        let recs = records(&mut rnd, 3, 12);
+        let all: Vec<Stored> = recs.iter().flatten().map(|(s, _)| s.clone()).collect();
+        let hints = |s: &Store| table(s, "SELECT subject || ' ' || revision || ' ' || docket || ' ' || at FROM exec_changes ORDER BY seq");
+        let (single, n) = one_at_a_time(&all);
+        assert_eq!(n, all.len());
+        assert_eq!(hints(&single).len(), all.len(), "one hint per entry, one at a time");
+        let mut batched = Store::in_memory().unwrap();
+        let b = batched.insert_ordered_batch(None, &all, opened, fold_in).unwrap();
+        assert!(b.stopped.is_none());
+        let newest = table(
+            &batched,
+            "SELECT 'docket:' || docket || ' ' || journal || ' ' || docket || ' ' || at FROM entries e WHERE seq = (SELECT MAX(seq) FROM entries WHERE docket = e.docket) ORDER BY docket",
+        );
+        assert_eq!(hints(&batched), newest, "one hint per docket, at its newest entry");
+        assert_eq!(batched.meta_get(crate::control::store::META_CHANGES_BULK).unwrap(), None, "the flag never outlives the batch");
+        // A later entry, one at a time, is a hint of its own again.
+        let next = records(&mut Rnd(8), 1, 1).remove(0).remove(0).0;
+        let next = Stored { docket: "D-9".into(), ..next };
+        let _ = batched.insert_ordered(&next, "open", "2026-12-09T11:00:00.000Z", "k", |_, was| was);
+        assert_eq!(hints(&batched).len(), recs.len() + 1);
+    }
+
+    /// `Store::changed` is notified after a commit that wrote a change row,
+    /// so the feed's long poll, armed before it reads, wakes; never for a
+    /// write that rolled back, nor for a commit that wrote none (the long
+    /// poll doesn't wake for nothing).
+    #[tokio::test]
+    async fn a_commit_notifies_changed_when_it_wrote_a_change() {
+        let mut s = Store::in_memory().unwrap();
+        let changed = s.changed();
+        let armed = changed.notified();
+        tokio::pin!(armed);
+        armed.as_mut().enable();
+        let failed: Result<()> = s.write(|tx| {
+            tx.conn().execute("INSERT INTO exec_pools (name, generation, created_at, updated_at) VALUES ('mac', 1, 'x', 'x')", [])?;
+            bail!("rolled back")
+        });
+        assert!(failed.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), armed.as_mut()).await.is_err(), "nothing committed");
+        s.write(|tx| Ok(tx.conn().execute("INSERT INTO meta (k, v) VALUES ('x', '1')", []).map(drop)?)).unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), armed.as_mut()).await.is_err(), "a commit with no change row");
+        s.write(|tx| Ok(tx.conn().execute("INSERT INTO exec_pools (name, generation, created_at, updated_at) VALUES ('mac', 1, 'x', 'x')", []).map(drop)?)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), armed).await.expect("notified after the commit that wrote one");
+    }
+
     /// The same entries give the same store, through a batch or one at a
     /// time: over many random interleavings of the dockets (each docket's
     /// own order is its record's), and batches of every size.
@@ -1923,6 +2280,162 @@ mod tests {
         s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
         assert!(s.insert_ordered_batch(None, &all[3..], opened, fold_in).unwrap().stopped.is_none());
         assert_eq!(contents(&s), contents(&one_at_a_time(&all).0));
+
+        // `Store::write`: several appends and rows
+        // of a caller's own commit all or nothing.
+        let mut w = Store::in_memory().unwrap();
+        let _ = w.states().unwrap();
+        let mine = |tx: &mut Tx<'_>, x: &Stored| {
+            let o = opened(x).unwrap();
+            tx.append_folded(&x.docket, &x.envelope, &o.kind, &o.at, &o.keyid, |s, was| {
+                let mut st = was;
+                fold_in(s, &o.with, &mut st);
+                st
+            })
+        };
+        let firsts: Vec<&Stored> = recs.iter().map(|d| &d[0].0).collect();
+        w.write(|tx| firsts.iter().try_for_each(|x| mine(tx, x).map(|_| ()))).unwrap();
+        let before = contents(&w);
+        let parsed: Vec<DocketState> = w.states().unwrap().iter().map(|x| (**x).clone()).collect();
+        let seconds: Vec<&Stored> = recs.iter().filter_map(|d| d.get(1).map(|x| &x.0)).collect();
+        assert!(seconds.len() == 2, "both dockets have a second entry");
+        // A panic after one append (in the fold of the next): nothing kept.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.write(|tx| {
+                mine(tx, seconds[0])?;
+                tx.conn().execute("INSERT INTO meta (k, v) VALUES ('mine', 'x')", [])?;
+                let o = opened(seconds[1]).unwrap();
+                tx.append_folded(&seconds[1].docket, &seconds[1].envelope, &o.kind, &o.at, &o.keyid, |_, _| panic!("the hub went away"))
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(contents(&w), before);
+        assert_eq!(w.meta_get("mine").unwrap(), None);
+        assert_eq!(w.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(), parsed);
+        // An error from the caller after both appends: nothing kept.
+        let err = w
+            .write(|tx| -> Result<()> {
+                mine(tx, seconds[0])?;
+                mine(tx, seconds[1])?;
+                // The state it reads is what it wrote so far.
+                assert_eq!(tx.state(&seconds[1].docket)?.unwrap().entries, 2);
+                anyhow::bail!("refused after the fact")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("refused after the fact"));
+        assert_eq!(contents(&w), before);
+        assert_eq!(w.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(), parsed);
+        // The database refuses the second: nothing kept.
+        w.conn.execute_batch(&format!("CREATE TRIGGER refuse BEFORE INSERT ON entries WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'disk full'); END", seconds[1].id)).unwrap();
+        let err = w.write(|tx| seconds.iter().try_for_each(|x| mine(tx, x).map(|_| ()))).unwrap_err();
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert_eq!(contents(&w), before);
+        w.conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        // It commits: both, and the parsed states have them.
+        w.write(|tx| seconds.iter().try_for_each(|x| mine(tx, x).map(|_| ()))).unwrap();
+        assert_eq!(w.states().unwrap().iter().map(|x| x.entries).sum::<i64>(), 4);
+        assert_eq!(on_disk(&w).iter().map(|x| (**x).clone()).collect::<Vec<_>>(), w.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>());
+    }
+
+    /// A part of a write that fails is undone, its folded state with it,
+    /// and the rest of the write commits (`Tx::savepoint`).
+    #[test]
+    fn a_failed_part_of_a_write_is_undone_and_the_rest_commits() {
+        let mut rnd = Rnd(11);
+        let recs = records(&mut rnd, 2, 30);
+        assert!(recs[0].len() >= 2, "D-1 has a second entry");
+        let mut s = Store::in_memory().unwrap();
+        let _ = s.states().unwrap();
+        let mine = |tx: &mut Tx<'_>, x: &Stored| {
+            let o = opened(x).unwrap();
+            tx.append_folded(&x.docket, &x.envelope, &o.kind, &o.at, &o.keyid, |s, was| {
+                let mut st = was;
+                fold_in(s, &o.with, &mut st);
+                st
+            })
+        };
+        s.write(|tx| {
+            mine(tx, &recs[0][0].0)?;
+            let part = tx.savepoint(|tx| -> Result<()> {
+                mine(tx, &recs[1][0].0)?;
+                tx.conn().execute("INSERT INTO meta (k, v) VALUES ('part', '1')", [])?;
+                anyhow::bail!("refused")
+            });
+            assert!(part.is_err());
+            assert!(tx.state(&recs[1][0].0.docket)?.is_none(), "undone inside the write");
+            tx.savepoint(|tx| mine(tx, &recs[0][1].0).map(|_| ()))
+        })
+        .unwrap();
+        assert_eq!(table(&s, "SELECT docket || '#' || seq FROM entries ORDER BY docket, seq"), ["D-1#1", "D-1#2"]);
+        assert_eq!(s.meta_get("part").unwrap(), None);
+        assert_eq!(
+            on_disk(&s).iter().map(|x| (**x).clone()).collect::<Vec<_>>(),
+            s.states().unwrap().iter().map(|x| (**x).clone()).collect::<Vec<_>>(),
+            "no parsed state of the undone part"
+        );
+    }
+
+    /// Two entries in one commit replicate as two appends do: each gets
+    /// its own journal number, in order, on this node's strand, and a
+    /// peer's cursor reads both, then nothing more.
+    #[test]
+    fn two_entries_in_one_commit_reach_a_peer_in_order() {
+        let mut rnd = Rnd(31);
+        let recs = records(&mut rnd, 2, 4);
+        let mut s = mbp();
+        let one = |tx: &mut Tx<'_>, x: &Stored| {
+            let o = opened(x).unwrap();
+            tx.append_folded(&x.docket, &x.envelope, &o.kind, &o.at, &o.keyid, |_, _| None)
+        };
+        s.write(|tx| one(tx, &recs[0][0].0).map(|_| ())).unwrap();
+        let (seen, cursor) = crate::fleet::store::changes(s.conn(), "mbp", 0, 100, |_| true).unwrap();
+        assert_eq!(seen.len(), 1);
+        let (a, b) = s.write(|tx| Ok((one(tx, &recs[1][0].0)?, one(tx, &recs[0][1].0)?))).unwrap();
+        assert_eq!((a.node.as_str(), b.node.as_str()), ("mbp", "mbp"));
+        let (next, end) = crate::fleet::store::changes(s.conn(), "mbp", cursor, 100, |_| true).unwrap();
+        assert_eq!(next.iter().map(|w| (w.docket.as_str(), w.seq, w.journal)).collect::<Vec<_>>(), [("D-2", 1, 2), ("D-1", 2, 3)]);
+        assert_eq!(next.iter().map(|w| w.envelope.clone()).collect::<Vec<_>>(), [recs[1][0].0.envelope.clone(), recs[0][1].0.envelope.clone()]);
+        let (none, _) = crate::fleet::store::changes(s.conn(), "mbp", end, 100, |_| true).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(crate::fleet::store::journal_head(s.conn()).unwrap(), 3);
+    }
+
+    /// The pen's rule holds inside a write as it does for one append: the
+    /// refused append fails the write, and what came before it in the same
+    /// transaction is gone too.
+    #[test]
+    fn the_pen_still_refuses_inside_a_write() {
+        let d = penned("D-1", &[("mbp", "open", None), ("mbp", "pen", Some("studio")), ("mbp", "note", None)]);
+        let mut s = mbp();
+        let mut rnd = Rnd(5);
+        let other = records(&mut rnd, 2, 2);
+        let mine = |tx: &mut Tx<'_>, x: &Stored| {
+            let kind = x.entry().unwrap().kind;
+            tx.append_folded(&x.docket, &x.envelope, &kind, "2026-12-10T00:00:00.000Z", "k", |_, _| None)
+        };
+        s.write(|tx| {
+            mine(tx, &d[0])?;
+            mine(tx, &d[1])
+        })
+        .unwrap();
+        let before = contents(&s);
+        let e = s
+            .write(|tx| {
+                mine(tx, &other[1][0].0)?;
+                mine(tx, &d[2])
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("D-1's pen is studio's"), "{e}");
+        assert_eq!(contents(&s), before, "the first append went with it");
+        // Under the database's own rule too (the trigger, for an older build).
+        let e = s
+            .write(|tx| {
+                tx.conn().execute("INSERT INTO entries (docket, node, seq, id, chain, kind, at, keyid, envelope) VALUES ('D-1', 'mbp', 3, 'x', 'y', 'note', 'z', 'k', 'e')", [])?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("pen is another Mac's"), "{e:#}");
+        assert_eq!(contents(&s), before);
     }
 
     /// Another writer appending while a batch runs (another connection to

@@ -793,6 +793,14 @@ async fn admit(shared: &Shared, node: &str, wires: Vec<Wire>) -> Result<()> {
             .filter_map(|(s, t)| t.e.as_ref().filter(|e| e.kind == crate::record::fold::PEN && e.data["to"].as_str() == Some(me.as_str())).map(|_| s.docket.as_str()))
             .collect();
         for d in arrived {
+            // What its runs couldn't write while it was away goes first, so
+            // settle finds their releases on the record.
+            // Not drained, settle waits too: it would say a release that's
+            // still queued, and the next drain would say it again.
+            if let Err(e) = crate::control::record_outbox::drain(&mut core, d) {
+                say!("runs: {d}: the entries that waited for its pen didn't go on the record, so its agents aren't settled yet: {e:#}");
+                continue;
+            }
             crate::agents::settle(&mut core, d);
         }
         // A pen passed here with its work: that comes next, off the lock.

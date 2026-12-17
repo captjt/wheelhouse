@@ -136,6 +136,27 @@ pub struct Pr {
     /// the docket's intent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated_at: Option<String>,
+    /// Execution engine for this PR: `"legacy"` or `"v2"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Resolved 40-hex commit SHA of the PR's base branch, for v2 workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_head: Option<String>,
+    /// Current checker run ID (hex) for v2 rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checker_run: Option<String>,
+    /// Latest proposed/active `review_post` effect ID (hex) for this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_effect: Option<String>,
+    /// Latest proposed/active `comment_reply` effect IDs (hex) for this round.
+    #[serde(default, deserialize_with = "list", skip_serializing_if = "Vec::is_empty")]
+    pub reply_effects: Vec<String>,
+    /// Prior checked review blob digest kept across a v2 checker-only refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_check_blob: Option<String>,
+    /// Context input blobs prepared for this round (serialized `InputRef`s).
+    #[serde(default, deserialize_with = "list", skip_serializing_if = "Vec::is_empty")]
+    pub context_blobs: Vec<Value>,
     #[serde(default, deserialize_with = "list")]
     pub history: Vec<Value>,
     /// Fields this version doesn't know, kept as they were.
@@ -188,6 +209,30 @@ pub struct Reviewer {
     /// waits a while.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_failed_at: Option<i64>,
+    /// Dispatched reviewer run ID (hex) for v2 rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Admitted `draft` result version for this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_version: Option<u32>,
+    /// Admitted `review.json` blob digest for this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_review: Option<String>,
+    /// Admitted `report.md` blob digest for this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_report: Option<String>,
+    /// Commit SHA covered by the admitted draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_head: Option<String>,
+    /// Head SHA for which `Command::Refresh` was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_sent_head: Option<String>,
+    /// Head SHA for which the delta `Deliver` was sent after `Refreshed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_delivered_head: Option<String>,
+    /// True when this reviewer's v2 run ended without an admitted draft.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_draft: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -229,6 +274,18 @@ impl Pr {
 
     pub fn phase(&self) -> &str {
         self.phase.as_deref().unwrap_or("reviewer")
+    }
+
+    /// Resolve this PR's effective engine: explicit wins; missing
+    /// is `"v2"`, except `"legacy"` when this hub's spawn runtime is Herdr.
+    pub fn effective_engine(&self) -> &'static str {
+        let herdr = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+        crate::control::store::effective_engine(self.engine.as_deref(), herdr)
+    }
+
+    /// True when this PR runs through the Fleet v2 dispatcher and publisher.
+    pub fn is_v2(&self) -> bool {
+        self.effective_engine() == crate::control::store::ENGINE_V2
     }
 
     /// The round's reviewers, primary first.

@@ -37,6 +37,71 @@ Inbox row), Approve is offered only for one short line; anything longer
 opens where it's shown whole. The Mac's banner buttons work only on an
 unlocked Mac.
 
+**An agent never acts as you on local listeners.** On the hub's Unix socket,
+the kernel says which process is calling. On the loopback HTTP listener
+(`127.0.0.1`) and the tailnet listener (`127.0.0.1:7501` behind `tailscale
+serve`), the hub maps the connection's TCP port to its owning process (`lsof`
+on macOS, `/proc/net/tcp` on Linux). Any process running under one of this
+Mac's agent panes is classified as an agent and refused with 403 on owner
+routes:
+
+- **Permission prompts:** any approve, deny or pick, or answer by binding
+  ("An agent can't answer a permission prompt; you do.").
+- **Settings:** any Settings write (`/api/settings*`, `/api/build/settings`,
+  `/api/review/settings`) ("An agent can't change Settings; you do.").
+- **Owner gate:** outward GitHub effects (`/api/v1/effects/{effect}/commands`),
+  workspace lineages (`/api/v1/lineages/{lineage}/commands`), host pools
+  (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites and commands
+  (`POST /api/v1/workers/invites`, `POST /api/v1/workers/{worker}/commands`),
+  typing into a remote agent's pane (`POST /api/v1/bindings/{binding}/deliveries`),
+  delivery resolution (`POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`),
+  and Review retry (`POST /api/review/retry`) ("An agent can't do this; it's
+  yours to do …"). `POST /api/v1/runs/{run}/commands` stays
+  open so agents can cancel their own runs, and `POST /api/review/post` checks
+  the caller's verified pane so a PR's checker can still post under `post =
+  "auto"` while other agents are refused.
+- **Hub setup and admin:** stopping the hub (`POST /api/hub/stop`), Setup writes
+  (`POST /api/setup/*`: `secret`, `hooks`, `skill`, `memory/model`, `tailnet`,
+  `push/unsubscribe`), push subscription management (`POST /api/push/subscribe`,
+  `POST /api/push/unsubscribe`), importing review config (`POST /api/import/rex-reviewer`),
+  Team writes (`POST /api/team/*`: `create`, `invite`,
+  `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`,
+  `dockets/{id}/{follow,people,trust}`), Fleet membership
+  (`POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`), and worker
+  enrollment (`POST /api/v1/worker/{enroll,leave,rotate}`) ("An agent can't
+  change the hub's setup; you do."). Workflow actions stay open to agents:
+  `POST /api/build/start`, `POST /api/build/discard`, `POST /api/review/pickup`,
+  `POST /api/review/check`, `POST /api/review/dismiss`, and
+  `POST /api/dockets/{id}/set`.
+- **Owner replies and decisions:** replying to a message addressed to `me`
+  (`POST /api/messages/{n}/reply`), forwarding an owner reply (`POST
+  /api/fleet/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
+  with `/decide`), and applying a call proposal (`POST /api/dockets/{id}/proposals/{n}`)
+  ("An agent can't answer for you; you do.").
+- **Agent attribution on messages, notes, intent, pen, artifacts, share, memory, send and compose:**
+  on `POST /api/messages`, `POST /api/messages/{n}/reply`, `POST /api/dockets/{id}/note`,
+  `POST /api/dockets/{id}/intent`, `POST /api/dockets/{id}/artifacts`,
+  `POST /api/share`, `POST /api/share/stop`, `POST /api/memory`,
+  `POST /api/memory/forget`, and composer notes or `/ask`, a
+  caller classified as an agent is always attributed to its verified pane, never
+  `me` or `source: "person"` (or refused with 403 if it has no live agent pane).
+  Owner-only typing, task prompts, pen moves, and memory acceptance or conflict
+  resolution (`POST /api/dockets/{id}/send`,
+  `POST /api/dockets/{id}/pen`, `POST /api/dockets/{id}/work`,
+  `POST /api/memory/accept`, `POST /api/memory/keep`, composer `@agent`
+  and `/task`) are refused with 403 for agents. On `POST /api/messages/{n}/done`,
+  an agent may close only messages addressed to it or sent by it, and never asks
+  addressed to `me`.
+
+That covers an agent's own `wh`, `curl` and the tools it starts, including a
+local agent that tries to forge `tailscale-user-login` against the tailnet
+listener. On the Unix socket, an unknown or already-exited peer process fails
+closed. On loopback and the tailnet listener, if the port-to-process lookup
+fails, the request is allowed and logged once so browsers and the Mac app are
+never locked out. On the tailnet, `tailscaled` is not an agent process, so
+remote requests pass through and the `tailscale-user-login` header is what
+grants owner.
+
 **What agents and PRs write can't run in the app.** Agent turns, messages,
 PR descriptions, review drafts and Linear text are Markdown. Wheelhouse
 renders them to HTML, sanitizes it (DOMPurify), and inserts the result as
@@ -160,10 +225,20 @@ reviews. Running as you, an agent can:
   `security` tool can read without asking;
 - undo the environment the wall sets up, and push with your credentials;
 - call the hub's API on 127.0.0.1 or its socket, the way the app and `wh`
-  do. A caller that doesn't say which pane it's in counts as you, so it
-  can approve prompts, post reviews or start agents. It can change
-  Settings too (docs/settings.md): a gate to `auto`, a repo's checks, a
-  guide or brief. Settings refuses what reaches outside the wall: agents'
+  do. The process-tree check stops an agent's direct tools from acting as you
+  on the socket, 127.0.0.1, or the tailnet listener, and stops a classified
+  agent from passing as `me` by omitting `block` on the classified routes
+  (messages, notes, intent, pen, artifacts, share, memory, compose, send,
+  Review post, and closing messages), but gaps remain:
+  - an agent process not traced to a pane (a detached daemon, or a `launchd` job);
+  - on the tailnet, the `tailscale-user-login` header is what grants owner, so
+    a worker Mac or remote caller with that login passes as the owner;
+  - on loopback and the tailnet listener, a failed port-to-process lookup logs
+    once and lets the request through;
+  - an agent running a command in a fresh pane through `rex` or `hc`;
+  - Herdr terminals (Herdr records carry no pid; Herdr is being dropped).
+  When a Settings write does get through (docs/settings.md), Settings
+  still refuses what reaches outside the wall: agents'
   programs and args, any extra argument to an agent but a model (`--model
   X` or `-m X`), `PATH`, `caches`, `extra_caches`, `wall.mcp`, Lua
   functions, and writing or restoring `review.lua` or `build.lua` over the

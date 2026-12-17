@@ -1,0 +1,181 @@
+{
+  "about": "M1, D-60/r1: a basic start on the legacy Rex host `rex:mini`. M0's create answers Unknown (A31u); the tracker adopts the pane by its label (A31a); its close ends the attempt through the tracker (A19t) with a control_observed receipt the hub's exec-control key signs.",
+  "keys": {
+    "exec_control": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+    "seeds": "This hub's exec-control key: bytes 64..95. Test only."
+  },
+  "steps": [
+    {
+      "step": "A30: begin, basic",
+      "attempt": {
+        "attempt": {
+          "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+          "n": 1
+        },
+        "alias": "D-60/r1.1",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "worker_label": "mbp",
+        "activation": "not_required",
+        "phase": "starting",
+        "observation": {
+          "quality": "current",
+          "age_ms": 0
+        },
+        "revision": 1,
+        "created_at": "2026-12-12T18:30:00.000Z"
+      }
+    },
+    {
+      "step": "A31u: M0's create outcome is unknown (rex -S mini new: no reply in 30 s)",
+      "event": "basic_unknown",
+      "attempt": {
+        "attempt": {
+          "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+          "n": 1
+        },
+        "alias": "D-60/r1.1",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "worker_label": "mbp",
+        "activation": "not_required",
+        "phase": "unknown",
+        "prior_phase": "starting",
+        "observation": {
+          "quality": "current",
+          "age_ms": 0
+        },
+        "revision": 2,
+        "reason": "create_unknown",
+        "created_at": "2026-12-12T18:30:00.000Z"
+      },
+      "blocks_pen": false,
+      "record": [
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "uncertain",
+            "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+            "attempt": 1,
+            "reason": "create_unknown"
+          }
+        }
+      ]
+    },
+    {
+      "step": "A31a: the follower shows a pane named D-60 on mini with its agent; the tracker adopts it by its label (m0-integrate)",
+      "event": "adopted",
+      "binding": {
+        "binding": "c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0c2",
+        "attempt": {
+          "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+          "n": 1
+        },
+        "generation": 1,
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "runtime": "rex",
+        "instance": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
+        "session": "session:wh-3",
+        "window": "window:2",
+        "block": "block:7",
+        "label": "D-60",
+        "state": "live"
+      },
+      "attempt": {
+        "attempt": {
+          "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+          "n": 1
+        },
+        "alias": "D-60/r1.1",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "worker_label": "mbp",
+        "activation": "not_required",
+        "phase": "running",
+        "observation": {
+          "quality": "current",
+          "age_ms": 0
+        },
+        "revision": 3,
+        "created_at": "2026-12-12T18:30:00.000Z"
+      },
+      "record": [
+        {
+          "kind": "claim",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "source": "wheelhouse",
+            "agent": {
+              "app": "claude-code",
+              "host": "rex:mini",
+              "block": "block:7",
+              "rex_session": "wheelhouse",
+              "pane": "D-60",
+              "cwd": "~/git/api"
+            },
+            "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+            "attempt": 1,
+            "binding": "c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0c2",
+            "generation": 1,
+            "worker": "mbp"
+          }
+        }
+      ]
+    },
+    {
+      "step": "A19t: the pane closed; the tracker's grace passes; its release ends the attempt with a control_observed receipt (no worker holds it)",
+      "event": "release",
+      "receipt_envelope": "{\"payloadType\":\"application/vnd.wheelhouse.receipt+json\",\"payload\":\"eyJ2IjoxLCJjbGFzcyI6ImNvbnRyb2xfb2JzZXJ2ZWQiLCJjb250cm9sIjoiOGYxNGU0NWZjZWVhMTY3YTVhMzZkZWRkNGJlYTI1NDMiLCJ3b3JrZXIiOiI1ZjBjMmE5YmUxZDg0ZjdhYTBjM2U2ZDFiMmY0OWE3NyIsImVucm9sbG1lbnQiOjEsImJvb3QiOiI5YjJlNGQ2ZjhhMWMzZTVmN2E5YjFkM2Y1ZTdjOWEyYiIsImF0dGVtcHQiOnsicnVuIjoiNGQ2ZjhhMGMyZTRhNmM4ZTBhMmM0ZTZhOGMwZTJhNGQiLCJuIjoxfSwiYmluZGluZyI6WyJjMmU0YTZjOGUwYTJjNGU2YThjMGUyYTRjNmU4YTBjMiIsMV0sIm91dGNvbWUiOiJleGl0ZWQiLCJyZWFzb24iOiJwYW5lX2Nsb3NlZCIsImV2ZW50c190aHJvdWdoIjowLCJ3b3Jrc3BhY2UiOiJyZWxlYXNlZCIsImF0IjoiMjAyNi0xMi0xMlQxOTowMjoxMy41MDBaIn0=\",\"signatures\":[{\"keyid\":\"ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d\",\"sig\":\"8WNlqVhwr13+/4reR/H/ceS97nR6H1IKfpvomfKqTarSHfiwzTnvDkwSiSZQAiLzjsNzw8qEBNyNHOiO3MVnDw==\"}]}",
+      "final_attempt_end": {
+        "outcome": "exited",
+        "reason": "pane_closed",
+        "at": "2026-12-12T19:02:13.500Z",
+        "receipt": "sha256:639bea9b27788ff627721230df0058b5440ae8d84407bd271857189a2a91838a"
+      },
+      "record": [
+        {
+          "kind": "release",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "reason": "pane closed",
+            "block": "block:7",
+            "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+            "attempt": 1
+          }
+        },
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "ended",
+            "run": "4d6f8a0c2e4a6c8e0a2c4e6a8c0e2a4d",
+            "attempt": 1,
+            "outcome": "exited",
+            "reason": "pane_closed"
+          },
+          "blobs": [
+            "sha256:639bea9b27788ff627721230df0058b5440ae8d84407bd271857189a2a91838a"
+          ]
+        }
+      ]
+    }
+  ],
+  "then": {
+    "runtime_create_calls": 1,
+    "settle_commands": 0
+  }
+}

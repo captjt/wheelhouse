@@ -92,7 +92,14 @@ import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
+import { runAliases, runLine } from "./runs";
+import { docketCrumb } from "./effects";
+import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
+import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
+import { RunsPanel } from "./RunViews";
+import { DocketEffectsPanel } from "./EffectViews";
+import { DocketLineagesPanel } from "./LineageViews";
 import { SubagentsSection } from "./Subagents";
 import { IconCode, IconDisplay } from "./icons";
 import {
@@ -170,19 +177,23 @@ export function docketTabCounts(
   const intent = !!page?.docket?.intent?.body?.trim();
   const artifacts = entries.filter((e) => e.kind === "artifact").length;
   const checks = ev?.checks ?? [];
+  const verifiedChecks = checks.filter((c) => c.mark !== "said");
   const verdicts = ev?.verdicts ?? [];
   const evidence = ev?.evidence ?? [];
-  const verify = checks.length + verdicts.length || evidence.length;
+  const verified = evidence.filter(
+    (e) => e.how === "witnessed" || e.how === "checkable",
+  );
+  const verify = verifiedChecks.length + verdicts.length || verified.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
   if (ev?.running) verifyStatus = "running";
   else if (
-    checks.some((c) => c.required && !c.ok) ||
+    verifiedChecks.some((c) => c.required && !c.ok) ||
     verdicts.some((v) => v.verdict === "fail")
   )
     verifyStatus = "fail";
   else if (
-    (checks.length > 0 && checks.every((c) => !c.required || c.ok)) ||
-    evidence.length > 0 ||
+    (verifiedChecks.length > 0 && verifiedChecks.every((c) => !c.required || c.ok)) ||
+    verified.length > 0 ||
     (!!ev?.closed_on && page?.docket?.status === "done")
   )
     verifyStatus = "pass";
@@ -259,6 +270,8 @@ export function DocketScreen({
     { docket: id, live: false },
     { paged: true },
   );
+  const remote = useRemoteAgents({ id });
+  const primaryRemote = mostUrgentRemoteAgent(remote);
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
   useEffect(() => {
@@ -646,7 +659,7 @@ export function DocketScreen({
         </Prop>
       )}
       {agentsOn(d).length > 1 && d.protocol !== "review" && !building && (
-        <AgentsProp d={d} />
+        <AgentsProp d={d} remote={remote} />
       )}
       {d.agent &&
         agentsOn(d).length <= 1 &&
@@ -660,7 +673,12 @@ export function DocketScreen({
               </span>
             </Prop>
             <Prop label="Now">
-              {!d.live && canStartAgent(d) ? (
+              {!d.live && primaryRemote ? (
+                <span className={`prop-val live-${remoteLiveIcon(primaryRemote)}`}>
+                  <LiveIcon state={remoteLiveIcon(primaryRemote)} />
+                  {remoteInspectorWords(primaryRemote)}
+                </span>
+              ) : !d.live && canStartAgent(d) ? (
                 <button
                   className="prop-btn muted"
                   onClick={() => hub.setDialog({ kind: "agent", id: d.id })}
@@ -881,10 +899,12 @@ export function DocketScreen({
           </span>
         </header>
       )}
-      {!embedded && !phone && (
+      {!embedded && !phone && (() => {
+        const crumb = docketCrumb(d, lastList);
+        return (
         <header className="view-head">
-          <a className="crumb" href={`#${lastList.path}`}>
-            {lastList.title}
+          <a className="crumb" href={`#${crumb.path}`}>
+            {crumb.title}
           </a>
           <IconChevron size={12} />
           <span className="crumb-here">{d.id}</span>
@@ -917,7 +937,8 @@ export function DocketScreen({
           {inspectorBtn}
           {d.live && <PaneButton id={d.id} live={d.live} />}
         </header>
-      )}
+        );
+      })()}
       {embedded && (
         <div className="embedded-head">
           <a className="row-id" href={`#/d/${d.id}`}>
@@ -965,12 +986,19 @@ export function DocketScreen({
                     <StatusIcon status={d.status} size={12} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
                   </button>
-                  {d.live && (
+                  {d.live ? (
                     <span className={`docket-status-pill live-${d.live.state}`}>
                       <LiveIcon state={d.live.state} size={12} />
                       {liveWord(d.live.state)}
                       {d.live.since ? ` · ${ago(d.live.since)}` : ""}
                     </span>
+                  ) : (
+                    primaryRemote && (
+                      <span className={`docket-status-pill live-${remoteLiveIcon(primaryRemote)}`}>
+                        <LiveIcon state={remoteLiveIcon(primaryRemote)} size={12} />
+                        {remoteInspectorWords(primaryRemote)}
+                      </span>
+                    )
                   )}
                   {d.hold && (
                     <button
@@ -1005,11 +1033,18 @@ export function DocketScreen({
                     <StatusIcon status={d.status} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
                   </button>
-                  {d.live && (
+                  {d.live ? (
                     <span className={`m-chip live-${d.live.state}`}>
                       <LiveIcon state={d.live.state} />
                       {liveWord(d.live.state)}
                     </span>
+                  ) : (
+                    primaryRemote && (
+                      <span className={`m-chip live-${remoteLiveIcon(primaryRemote)}`}>
+                        <LiveIcon state={remoteLiveIcon(primaryRemote)} />
+                        {remoteInspectorWords(primaryRemote)}
+                      </span>
+                    )
                   )}
                   <StaleChip live={d.live} />
                   {d.hand_to && (
@@ -1163,6 +1198,9 @@ export function DocketScreen({
                 ))}
               <ReviewPanel d={d} />
               <BuildPanel d={d} />
+              <DocketLineagesPanel d={d} />
+              <RunsPanel d={d} />
+              <DocketEffectsPanel d={d} />
               <SubagentsSection d={d} />
 
               {(() => {
@@ -1538,7 +1576,7 @@ export function DocketScreen({
 }
 
 /** A docket's agents, when it has several: each on its own line, to open, with the ones that left folded away. */
-function AgentsProp({ d }: { d: Docket }) {
+function AgentsProp({ d, remote = [] }: { d: Docket; remote?: RemoteAgent[] }) {
   const hub = useHub();
   const pane = usePane();
   // A shared docket's teammates' agents are on their Macs: the Team section lists them.
@@ -1550,7 +1588,8 @@ function AgentsProp({ d }: { d: Docket }) {
   const left = (d.agents ?? []).filter((a) => !a.on && mine(a));
   const [earlier, setEarlier] = useState(false);
   const row = (a: DocketAgent) => {
-    const state = a.live?.state;
+    const ra = remoteForAgent(a, remote);
+    const state = a.live?.state ?? (ra ? remoteLiveIcon(ra) : undefined);
     const rt = runtimeTitle(runtimeOf(a.block));
     const reason = staleReason(hub.state, a.live);
     return (
@@ -1563,7 +1602,9 @@ function AgentsProp({ d }: { d: Docket }) {
           reason ??
           (a.live
             ? `${focusHere(d) ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
-            : `Not running${a.left ? `: ${a.left}` : ""}`)
+            : ra
+              ? remoteInspectorWords(ra)
+              : `Not running${a.left ? `: ${a.left}` : ""}`)
         }
       >
         <AppAvatar app={a.app} size={16} />
@@ -1571,15 +1612,17 @@ function AgentsProp({ d }: { d: Docket }) {
           {agentLabel(a)}
           <span className="muted">
             {" "}
-            · {appName(a.app)} · {rt}
+            · {appName(a.app)} · {ra ? ra.worker : rt}
           </span>
           <span className={`da-state live-${state || "gone"}`}>
             <LiveIcon state={state ?? "idle"} size={11} />{" "}
-            {state
-              ? `${liveWord(state)}${a.live?.since ? ` · ${ago(a.live.since)}` : ""}`
-              : a.left
-                ? `Left · ${a.left}`
-                : "Not running"}
+            {a.live
+              ? `${liveWord(a.live.state)}${a.live.since ? ` · ${ago(a.live.since)}` : ""}`
+              : ra
+                ? remoteInspectorWords(ra)
+                : a.left
+                  ? `Left · ${a.left}`
+                  : "Not running"}
             <StaleChip live={a.live} />
           </span>
         </span>
@@ -2262,6 +2305,10 @@ function ActivityLine({
         );
       return sys(hubA, <>Linked {e.body}</>);
     case "observed":
+      if (data.what === "run") {
+        const line = runLine(data, runAliases(entries).get(data.run));
+        return line ? sys(hubA, <>{line}</>) : null;
+      }
       if (data.what === "listen")
         return sys(
           hubA,

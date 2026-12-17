@@ -130,6 +130,13 @@ in_rex() { env REX_BLOCK="$1" "$wh" "${@:2}"; }
 # A script plays the agent here, so its hooks skip the pane's-own-agent check.
 in_herdr() { env HC_TERMINAL_ID="$1" WH_HOOK_ANY_AGENT=1 "$wh" "${@:2}"; }
 rex_got() { jq -e --arg b "$1" --arg x "$2" '[.pasted[] | select(.block == $b and (.text | contains($x)))] | length >= 1' "$t/rex.json"; }
+# Wait for a message sent via `wh send` to finish delivery (paste + Enter on
+# Rex) so a delayed `send-key enter` cannot race the next step's prompts.
+msg_delivered() { # send-output
+  local mid
+  mid=$(sed -n 's/.*#\([0-9][0-9]*\).*/\1/p' <<<"$1" | head -1)
+  [ -n "$mid" ] && api "$base/api/messages/$mid" | jq -e '.status == "delivered"'
+}
 herdr_got() { jq -e --arg t "$1" --arg x "$2" '[.sent[] | select(.terminal == $t and (.text | contains($x)))] | length >= 1' "$t/hc.json"; }
 edit_rex() { # jq-filter [args...]
   local f=$1; shift
@@ -229,8 +236,9 @@ until_ "the renamed Herdr pane didn't get it" herdr_got t2 "Renamed in Herdr?"
 in_rex block:builder-2 name smith >/dev/null || fail "wh name in Rex"
 jq -e '.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2") | .label == "smith"' "$t/rex.json" >/dev/null || fail "the Rex block label wasn't set"
 until_ "the new Rex name isn't followed" has '.agents[] | select(.block == "block:builder-2") | .pane == "smith"'
-in_herdr t2 send --to api/smith "Renamed in Rex?" >/dev/null || fail "Herdr couldn't reach Rex's new name"
+sent_out=$(in_herdr t2 send --to api/smith "Renamed in Rex?") || fail "Herdr couldn't reach Rex's new name"
 until_ "the renamed Rex pane didn't get it" rex_got block:builder-2 "Renamed in Rex?"
+until_ "the renamed Rex message didn't finish delivery" msg_delivered "$sent_out"
 ok "web/critic in Herdr (label event), api/smith in Rex (block rename), each reached from the other"
 
 step "a hook from a pane, in each runtime"
@@ -527,8 +535,9 @@ edit_rex '.restarts += 1'
 until_ "it didn't say it lost Rex" grep -q "lost Rex" "$t/hub.log"
 until_ "it didn't follow Rex again" sh -c "[ \$(grep -c 'following Rex' '$t/hub.log') -gt $before ]"
 until_ "Rex isn't connected again" has '.runtimes[] | select(.name == "rex") | .connected'
-in_herdr t2 send --to api/smith "Still there in Rex?" >/dev/null || fail "Rex's pane after restart"
+sent_out=$(in_herdr t2 send --to api/smith "Still there in Rex?") || fail "Rex's pane after restart"
 until_ "Rex message after restart didn't arrive" rex_got block:builder-2 "Still there in Rex?"
+until_ "Rex message after restart didn't finish delivery" msg_delivered "$sent_out"
 has '[.agents[] | select(.runtime == "herdr")] | length == 2' >/dev/null || fail "Herdr's agents changed while Rex restarted"
 ok "both Herdr and Rex lost, followed again, and reachable; the other runtime untouched"
 
@@ -650,6 +659,7 @@ step_subagent_herdr_steer() {
     return 1
   fi
   reset_agents
+  until_ "t2 didn't settle to idle after Herdr subagent steer" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.state == \"idle\"" || return 1
   ok "Send now refused while Herdr subagent waited (PB-7)"
 }
 run_step "Herdr subagent prompt: Send now must refuse (PB-7)" step_subagent_herdr_steer
@@ -661,7 +671,7 @@ step_subagent_herdr_approve() {
     {id: "", state: "working", app: "claude-code", status_ms: $ms},
     {id: "sub1", state: "blocked", kind: "permission", app: "claude-code", msg: "Approve Herdr subagent?", updated_at: $at}
   ])' --arg at "$iso" --argjson ms "$ms_now"
-  until_ "Herdr subagent permission isn't answerable" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.answerable and .live.record == \"sub1\"" || { reset_agents; return 1; }
+  until_ "Herdr subagent permission isn't answerable" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.answerable and .live.record == \"sub1\" and .live.msg == \"Approve Herdr subagent?\"" || { reset_agents; return 1; }
   sleep 1
   local seen out
   seen=$(state | jq -c --arg d "$D_HERDR" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}')
@@ -672,6 +682,7 @@ step_subagent_herdr_approve() {
     return 1
   fi
   reset_agents
+  until_ "t2 didn't settle to idle after Herdr subagent approve" has ".dockets[] | select(.id == \"$D_HERDR\") | .live.state == \"idle\"" || return 1
   ok "Herdr subagent permission prompt approved and cleared (PB-8)"
 }
 run_step "Herdr subagent prompt: approve permission (PB-8)" step_subagent_herdr_approve

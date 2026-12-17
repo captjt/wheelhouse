@@ -44,7 +44,7 @@ pub async fn start(shared: &crate::hub::Shared, cfg: &Config, t: &mut Task) -> R
     let out = dir(t, n);
     std::fs::create_dir_all(&out)?;
     std::fs::create_dir_all(wt(t).join(".tmp/prereview/probes"))?;
-    let login = crate::review::github::login().await.unwrap_or_else(|_| "you".into());
+    let login = super::github_login(shared).await;
     let names = names(cfg);
     {
         let p = t.prereview.get_or_insert_with(|| json!({ "n": 0, "reviewers": {} }));

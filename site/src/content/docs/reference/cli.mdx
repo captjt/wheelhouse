@@ -73,6 +73,10 @@ Starts Claude Code (or Codex, Antigravity, or Pi) in a new pane, on a new
 docket, in `DIR` (the current folder by default), with your prompt. With
 `--docket`, it works on that docket instead, beside any agents already on it.
 It opens in Rex, or in Herdr when Settings says so (Runtimes in the web app, Agents in Wheelhouse.app).
+`--host rex:HOST` starts it on another [Rex host](/concepts/runtimes/#agents-on-other-hosts).
+
+Each start is a [run](/fleet/runs/), such as `D-12/r1`. To choose the Mac
+it runs on in a fleet, use [`wh run start`](#fleet).
 
 ### From an agent's pane
 
@@ -130,7 +134,7 @@ a shell. Without `--repo`, a command works on the repo of the folder you're in
 | `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
 | `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
 | `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |
-| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two Macs <Experimental of="fleet" tag />, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
+| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two paired Macs <Experimental of="fleet" tag />, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
 | `wh memory import DIR [--dry-run]` | Keep a Claude Code memory folder (`~/.claude/projects/…/memory`) as the repo's memories. Again later, a changed file supersedes what it gave and an unchanged one is skipped. `MEMORY.md` and index files are left out |
 | `wh memory stats` | What each repo holds, and what the hub has handed agents |
 | `wh memory model` | Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file checked against its pinned hash), so memories are found by meaning too. The hub never fetches it on its own |
@@ -206,9 +210,81 @@ See [Build](/features/build/).
 
 See [How teams work](/teams/overview/).
 
-## Two Macs
+## Fleet
 
-For [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. A Mac is named by its node id.
+For a [fleet](/fleet/overview/) <Experimental of="fleet" tag />: a Mac Studio
+as the control plane, and other Macs enrolled as its workers. A run is named
+by its docket, `S-12/r1`, and an attempt `S-12/r1.2`. Each command takes
+`--json`.
+
+### Runs
+
+| Command | What it does |
+| --- | --- |
+| `wh run start [-C DIR] [--docket D] "prompt"` | Start an agent as a run, and print `S-12/r1 queued (request …)`. `--codex`, `--agy`, `--pi` and `--title` as for `wh start`. `--wait` follows it until its agent runs |
+| `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers. Without them, a folder runs on this Mac and a Git workspace wherever it fits |
+| `wh run start … --repo OWNER/NAME --head SHA [--base SHA]` | A fresh Git checkout of that commit, in place of a folder |
+| `wh run start … --requires X`, `--priority interactive\|normal\|background` | A label or tool the worker must have (repeat it), and how soon it goes |
+| `wh run start … --preview` | Where it would start, or why it would wait. Starts nothing |
+| `wh run start … --request-id ID` | The same ID again answers the same run, never a second one |
+| `wh run ls [--all] [--docket D] [--worker W] [--project P] [--status queued]` | The live runs, newest first. A queued run says why it waits |
+| `wh run show RUN` | One run and its attempts, and what you can do now |
+| `wh run why RUN` | Why it waits, or why it went where it did |
+| `wh run follow RUN` | Each change, until it ends |
+| `wh run cancel RUN [--reason "…"] [--keep-pane]` | Cancel it. Its pane closes, unless `--keep-pane` |
+| `wh run retry RUN [--supersede]` | A new attempt of a run that failed, was lost, never started or was superseded. `--supersede` first ends an uncertain or quarantined attempt |
+| `wh run mark-lost RUN --reason "…"` | Its agent is gone: it ends lost, with no new attempt |
+| `wh run resolve RUN --as lost\|canceled --reason "…"` | End a quarantined run, once its pane is closed |
+
+See [Start runs on any Mac](/fleet/runs/).
+
+### Workers and pools
+
+On the Studio:
+
+| Command | What it does |
+| --- | --- |
+| `wh workers ls` | The workers: each one's state, when it was last heard, its pools, slots in use, Rex backend, and live runs |
+| `wh workers show W` | One worker, with its live attempts |
+| `wh workers invite NAME [--projects …] [--roles …] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME, shown once. `--rotate` makes one for a new key on a worker enrolled already |
+| `wh workers grant W [--projects …] [--roles …] [--slots N] [--pools …] [--labels …]` | Change what a worker takes. Each option given replaces its own |
+| `wh workers drain W`, `wh workers undrain W` | Send it no new runs, or send them again. What it runs goes on |
+| `wh workers revoke W --reason "…"` | It takes nothing more, and its key stops working. Its live runs go uncertain |
+| `wh pools ls`, `wh pools show NAME` | The pools, and who's in each |
+| `wh pools set NAME [--description …] [--projects …] [--roles …]` | Make a pool, or change what its runs may be |
+| `wh pools rm NAME` | Remove one no worker, invite or live run names |
+
+On the Mac that's a worker:
+
+| Command | What it does |
+| --- | --- |
+| `wh worker enroll --server URL` | Enroll with the Studio. It asks for the code, which never goes on the command line (`--code -` reads it from stdin) |
+| `wh worker status` | Its link to the Studio, its Rex backend and why, and what it runs |
+| `wh worker rotate` | A new key, with a code from `wh workers invite NAME --rotate` |
+| `wh worker leave [--new-key]` | Forget the Studio. Refused while its runs haven't ended here. `--new-key` for a Mac copied from another |
+
+See [Add a Mac as a worker](/fleet/workers/).
+
+### Effects and lineages
+
+| Command | What it does |
+| --- | --- |
+| `wh effect ls [--docket D] [--state S]` | GitHub writes, newest first: pushes, PRs, reviews, comments and reviewer requests |
+| `wh effect show EFFECT` | One, with its last 10 lookups |
+| `wh effect authorize EFFECT`, `wh effect deny EFFECT` | Send a proposed one, or don't |
+| `wh effect lookup EFFECT` | Look for an unknown one on GitHub now |
+| `wh effect resolve EFFECT --as confirmed\|failed --reason "…" [--pr N]` | Settle an unknown one on your word |
+| `wh effect retry EFFECT` | Try a failed one again |
+| `wh lineage show build:D-40` | A Build's working copy: its Mac, state, last writer and checkpoint |
+| `wh lineage preview build:D-40 [--to W]` | What moving it would restore, and leave out |
+| `wh lineage move build:D-40 [--to W] [--accept-loss]` | Move it to another worker, from its checkpoint. Previews and asks first |
+| `wh lineage restore build:D-40 --from-branch --reason "…"` | Start it again from its branch on GitHub |
+
+See [Review and Build in a fleet](/fleet/controllers/).
+
+### Paired hubs
+
+For [two paired hubs](/fleet/pair/). A Mac is named by its node id.
 
 | Command | What it does |
 | --- | --- |
@@ -218,6 +294,7 @@ For [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. A Mac i
 | `wh fleet restore-root FILE [--check]` | With `--check`, only say whether the backup opens and which key it is. Without, put the root key back on the Mac that made the fleet |
 | `wh fleet join --url URL` | On the Mac joining: print a pairing code and six words. URL is this Mac's address on your tailnet |
 | `wh fleet add NODE --prefix X --url URL [--code CODE]` | On the Mac holding the root key: add the Mac that ran `join`, with the code it printed. Asks for the six words, read off the other Mac's screen. URL is this Mac's address |
+| `wh fleet controllers` | Where Review and Build take new work, whether the other Mac is awake, and whether moving them here is safe now |
 | `wh fleet repos [--mine OWNER]` | This Mac's open dockets by repo, yours apart from the rest, and which are served now |
 | `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Shows what it will do and asks you to type NODE (`--yes` skips that). Can't be undone |
 | `wh fleet leave [--drop]` | Stop following the other Mac. `--drop` also takes its dockets out of this Mac's store |

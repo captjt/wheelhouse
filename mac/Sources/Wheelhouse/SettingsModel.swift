@@ -427,12 +427,15 @@ enum SettingsLive {
 
     // ---- registry-driven renderer helpers ----
 
-    /// All 19 schema `Kind`s rendered by `RegistryEntryRow`.
+    /// All 22 schema `Kind`s rendered by `RegistryEntryRow`. Fleet v2's
+    /// `accounts`, `aging` and `admission` show
+    /// read-only until their editors land; `wh settings` edits them.
     static let supportedSchemaKinds: Set<String> = [
         "bool", "int", "float", "choice", "text", "list",
         "agent", "agent_cfg", "path", "duration",
         "post_rule", "effort_rule", "gates", "checks", "prices",
         "doc", "secret", "lua_file", "saved_views",
+        "accounts", "aging", "admission",
     ]
 
     static let effortLevels: [String] = ["low", "medium", "high", "xhigh", "max"]

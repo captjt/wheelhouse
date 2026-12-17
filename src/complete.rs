@@ -130,6 +130,7 @@ pub const REVIEW: Words = &[
     ("preview", "see a round's checked review"),
     ("post", "post a round's checked review"),
     ("dismiss", "drop a round's checked review"),
+    ("retry", "retry a reviewer or checker in a round"),
 ];
 const POST_MODE: Words = &[("ask", "you post it"), ("auto", "the checker posts it"), ("config", "your rules, from Settings and review.lua")];
 pub const BUILD: Words = &[
@@ -155,6 +156,79 @@ pub fn words(list: Words) -> ArgValueCandidates {
 /// A docket: `wh show D-<Tab>`.
 pub fn dockets() -> ArgValueCompleter {
     ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/state")).map(|(t, state)| docket_candidates(&state, t)).unwrap_or_default())
+}
+
+/// A live run, by its alias: `wh run show D-<Tab>`.
+pub fn runs() -> ArgValueCompleter {
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(get("/api/v1/runs?status=live&limit=200")).map(|(t, v)| run_candidates(&v, t)).unwrap_or_default())
+}
+
+/// A worker, by its label: `wh workers show <Tab>`, `wh run start --on <Tab>`.
+pub fn workers() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/workers").map(|v| worker_candidates(&v)).unwrap_or_default())
+}
+
+/// A host pool, by its name: `wh pools set <Tab>`, `wh workers grant --pools <Tab>`.
+pub fn pools() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v, false)).unwrap_or_default())
+}
+
+/// Any pool (host or provider), by its name: `wh run start --pool <Tab>`,
+/// `wh pools show <Tab>`.
+pub fn all_pools() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| get("/api/v1/pools").map(|v| pool_candidates(&v, true)).unwrap_or_default())
+}
+
+/// An outward effect, by its short (or full) ID: `wh effect show <Tab>`.
+/// Follows `next` cursors across pages.
+pub fn effects() -> ArgValueCompleter {
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_effects(get)).map(|(t, v)| effect_candidates(&v, t)).unwrap_or_default())
+}
+
+/// A live, moving or parked workspace lineage: `wh lineage show <Tab>`.
+/// Follows `next` cursors across snapshot pages.
+pub fn lineages() -> ArgValueCompleter {
+    ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_lineages(get)).map(|(t, v)| lineage_candidates(&v, t)).unwrap_or_default())
+}
+
+fn fetch_paged_effects(mut fetch: impl FnMut(&str) -> Option<Value>) -> Option<Value> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    for page_idx in 0..20 {
+        let path = match &after {
+            Some(a) => format!("/api/v1/effects?limit=200&after={a}"),
+            None => "/api/v1/effects?limit=200".to_string(),
+        };
+        let Some(v) = fetch(&path) else {
+            return if page_idx == 0 { None } else { Some(serde_json::json!({ "effects": all })) };
+        };
+        all.extend(v["effects"].as_array().into_iter().flatten().cloned());
+        match v["next"].as_str() {
+            Some(n) if !n.is_empty() => after = Some(n.to_string()),
+            _ => break,
+        }
+    }
+    Some(serde_json::json!({ "effects": all }))
+}
+
+fn fetch_paged_lineages(mut fetch: impl FnMut(&str) -> Option<Value>) -> Option<Value> {
+    let mut all = Vec::new();
+    let mut page_tok: Option<String> = None;
+    for page_idx in 0..20 {
+        let path = match &page_tok {
+            Some(p) => format!("/api/v1/snapshot?kinds=lineage&limit=200&page={p}"),
+            None => "/api/v1/snapshot?kinds=lineage&limit=200".to_string(),
+        };
+        let Some(v) = fetch(&path) else {
+            return if page_idx == 0 { None } else { Some(serde_json::json!({ "items": all })) };
+        };
+        all.extend(v["items"].as_array().into_iter().flatten().cloned());
+        match v["next"].as_str() {
+            Some(n) if !n.is_empty() => page_tok = Some(n.to_string()),
+            _ => break,
+        }
+    }
+    Some(serde_json::json!({ "items": all }))
 }
 
 /// A message to you, or to this pane: `wh reply <Tab>`.
@@ -315,6 +389,104 @@ fn starting(typed: &str, list: Vec<CompletionCandidate>) -> Vec<CompletionCandid
 /// In-flight dockets, newest first, with their titles; closed ones too
 /// once a number is typed (`D-2<Tab>`), or when none is in flight. As it's
 /// typed: `D-12`, `d-12` or `12`.
+/// Live runs whose alias starts as typed (any case), with their status
+/// and role: `D-57/r1  running · agent`.
+fn run_candidates(list: &Value, typed: &str) -> Vec<CompletionCandidate> {
+    let typed = typed.to_ascii_uppercase();
+    list["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let alias = r["alias"].as_str()?;
+            alias.to_ascii_uppercase().starts_with(&typed).then(|| {
+                let role = r["role"]["instance"].as_str().or(r["role"]["kind"].as_str()).unwrap_or_default();
+                cand(alias, format!("{} · {role}", r["status"].as_str().unwrap_or_default()))
+            })
+        })
+        .collect()
+}
+
+/// Every worker's label, with its kind and state.
+fn worker_candidates(list: &Value) -> Vec<CompletionCandidate> {
+    list["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some(cand(w["label"].as_str()?, format!("{} · {}", w["kind"].as_str().unwrap_or_default(), w["state"].as_str().unwrap_or_default()))))
+        .collect()
+}
+
+/// Pool candidates: host pools only when `include_providers` is false (for
+/// commands that edit host pools or worker grants), or both host and provider
+/// pools when true (for `wh run start --pool` and `wh pools show`).
+fn pool_candidates(list: &Value, include_providers: bool) -> Vec<CompletionCandidate> {
+    list["pools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| include_providers || p["kind"] == "host")
+        .filter_map(|p| {
+            let help = if p["kind"] == "host" {
+                let n = p["members"].as_array().map_or(0, Vec::len);
+                format!("{n} worker{}", if n == 1 { "" } else { "s" })
+            } else {
+                "provider pool".to_string()
+            };
+            Some(cand(p["name"].as_str()?, help))
+        })
+        .collect()
+}
+
+/// Outward effects whose ID starts as typed (any case), using the 8-hex short
+/// ID when unique (or full ID when colliding or longer than 8 hex was typed).
+fn effect_candidates(list: &Value, typed: &str) -> Vec<CompletionCandidate> {
+    let typed = typed.trim().to_ascii_lowercase();
+    let effects: Vec<&Value> = list["effects"].as_array().into_iter().flatten().collect();
+    let mut short_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in &effects {
+        if let Some(id) = e["effect"].as_str() {
+            let short = &id[..id.len().min(8)];
+            *short_counts.entry(short).or_default() += 1;
+        }
+    }
+    effects
+        .into_iter()
+        .filter_map(|e| {
+            let id = e["effect"].as_str()?;
+            if !id.to_ascii_lowercase().starts_with(&typed) {
+                return None;
+            }
+            let short = &id[..id.len().min(8)];
+            let value = if typed.len() > 8 || short_counts.get(short).copied().unwrap_or(0) > 1 { id } else { short };
+            let state = e["state"].as_str().unwrap_or_default();
+            let kind = e["kind"].as_str().unwrap_or_default().replace('_', " ");
+            let target = e["target"].as_str().unwrap_or_default();
+            Some(cand(value, format!("{state} · {kind} · {target}")))
+        })
+        .collect()
+}
+
+/// Workspace lineages from `/api/v1/snapshot?kinds=lineage` starting as typed.
+fn lineage_candidates(snap: &Value, typed: &str) -> Vec<CompletionCandidate> {
+    let typed = typed.trim();
+    snap["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let obj = &item["object"];
+            let name = obj["lineage"].as_str()?;
+            name.starts_with(typed).then(|| {
+                let state = obj["state"].as_str().unwrap_or_default();
+                let repo = obj["repo"].as_str().unwrap_or_default();
+                let generation = obj["generation"].as_u64().unwrap_or(1);
+                cand(name, format!("{state} · {repo} · gen {generation}"))
+            })
+        })
+        .collect()
+}
+
 fn docket_candidates(state: &Value, typed: &str) -> Vec<CompletionCandidate> {
     let (lead, digits) = typed.split_at(typed.find(|c: char| c.is_ascii_digit()).unwrap_or(typed.len()));
     if !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -448,6 +620,65 @@ mod tests {
         let args = line.iter().map(Into::into).collect();
         let all = values(&clap_complete::engine::complete(&mut cmd, args, line.len() - 1, None).unwrap());
         all.into_iter().filter(|v| line.last().is_some_and(|l| l.starts_with('-')) || !v.starts_with('-')).collect()
+    }
+
+    /// Completion lists live run aliases and worker labels.
+    #[test]
+    fn run_aliases_and_worker_labels() {
+        let runs = json!({ "runs": [
+            { "alias": "D-57/r1", "status": "running", "role": { "kind": "agent" } },
+            { "alias": "D-57/r2", "status": "queued", "role": { "kind": "builder", "instance": "build:D-57/builder" } },
+            { "alias": "D-6/r1", "status": "uncertain", "role": { "kind": "agent" } },
+        ], "next": null });
+        let c = run_candidates(&runs, "d-57");
+        assert_eq!(values(&c), ["D-57/r1", "D-57/r2"]);
+        assert_eq!(helps(&c), ["running · agent", "queued · build:D-57/builder"]);
+        assert_eq!(values(&run_candidates(&runs, "")).len(), 3);
+        assert!(run_candidates(&runs, "S-").is_empty());
+        let workers = json!({ "workers": [{ "label": "mbp", "kind": "embedded", "state": "active" }] });
+        let c = worker_candidates(&workers);
+        assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
+        // The commands are there to complete (M3).
+        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
+        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "drain", "undrain", "revoke", "help"]);
+        assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "rotate", "leave", "help"]);
+        assert_eq!(tab(&["wh", "pools", ""]), ["ls", "show", "set", "rm", "help"]);
+        assert_eq!(tab(&["wh", "store", ""]), ["restore", "rotate", "help"]);
+        assert_eq!(tab(&["wh", "run", "start", "--priority", ""]), ["interactive", "normal", "background"]);
+        assert_eq!(tab(&["wh", "run", "ls", "--status", ""]), ["queued"]);
+        // Host pools only for edits; host and provider pools for `wh run start --pool`.
+        let pools = json!({ "pools": [
+            { "name": "mac", "kind": "host", "members": [{ "label": "mbp" }, { "label": "studio" }] },
+            { "name": "gpu", "kind": "host", "members": [] },
+            { "name": "yard:rex-claude", "kind": "provider", "members": [] },
+        ] });
+        let c = pool_candidates(&pools, false);
+        assert_eq!((values(&c), helps(&c)), (vec!["mac".to_string(), "gpu".to_string()], vec!["2 workers".to_string(), "0 workers".to_string()]));
+        let c = pool_candidates(&pools, true);
+        assert_eq!(
+            (values(&c), helps(&c)),
+            (vec!["mac".to_string(), "gpu".to_string(), "yard:rex-claude".to_string()], vec!["2 workers".to_string(), "0 workers".to_string(), "provider pool".to_string()])
+        );
+        assert_eq!(tab(&["wh", "run", "resolve", "D-1/r1", "--as", ""]), ["lost", "canceled"]);
+        assert_eq!(tab(&["wh", "effect", ""]), ["ls", "show", "authorize", "deny", "retry", "resolve", "lookup", "help"]);
+        assert_eq!(tab(&["wh", "effect", "ls", "--state", ""]), ["proposed", "authorized", "sending", "confirmed", "unknown", "denied", "invalidated", "failed"]);
+        assert_eq!(tab(&["wh", "effect", "resolve", "5ff69b3a", "--as", ""]), ["confirmed", "failed"]);
+        assert_eq!(tab(&["wh", "lineage", ""]), ["show", "preview", "move", "restore", "help"]);
+
+        let fx = json!({ "effects": [
+            { "effect": "5ff69b3ad5bb7e468bc7b922752f60d2", "state": "unknown", "kind": "pr_create", "target": "acme/api#88" },
+            { "effect": "6aa11111111111111111111111111111", "state": "proposed", "kind": "push", "target": "acme/api refs/heads/wh/D-40" },
+        ] });
+        let c = effect_candidates(&fx, "5ff");
+        assert_eq!((values(&c), helps(&c)), (vec!["5ff69b3a".to_string()], vec!["unknown · pr create · acme/api#88".to_string()]));
+        assert_eq!(values(&effect_candidates(&fx, "5ff69b3ad")), ["5ff69b3ad5bb7e468bc7b922752f60d2"]);
+
+        let lins = json!({ "items": [
+            { "object": { "lineage": "build:D-40", "state": "parked", "repo": "acme/api", "generation": 2 } },
+            { "object": { "lineage": "build:D-41", "state": "live", "repo": "acme/web", "generation": 1 } },
+        ] });
+        let c = lineage_candidates(&lins, "build:D-40");
+        assert_eq!((values(&c), helps(&c)), (vec!["build:D-40".to_string()], vec!["parked · acme/api · gen 2".to_string()]));
     }
 
     #[test]

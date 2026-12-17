@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS fleet_seen (  -- peers' requests that wrote here late
   what TEXT PRIMARY KEY,     -- the key and the hash of what it signed
   at INTEGER NOT NULL        -- when it came, ms: forgotten after twice the window
 );
+-- Its expiry sweep (seen_put) reads by time: workers' requests make it busy.
+CREATE INDEX IF NOT EXISTS fleet_seen_at ON fleet_seen(at);
 CREATE TABLE IF NOT EXISTS fleet_sent (  -- messages this hub sent a peer for one of its panes or you: a reply from that peer reaches only who sent one
   node TEXT NOT NULL,        -- the peer it went to
   entry TEXT NOT NULL,       -- the id of the entry the peer wrote of it, as the peer said: what a reply names

@@ -56,9 +56,11 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 - **Recap.** What happened today, this week, or in 30 days, as a standup
   note, and the tokens all of it took, by provider and model, with what
   they cost at each model's API price.
-- **Two Macs** (experimental). Pair the hubs on your laptop and your desktop: one Inbox
-  for both Macs' agents, and a docket handed to the other Mac takes its
-  unpushed commits and uncommitted changes with it.
+- **Fleet** (experimental). Your Mac Studio keeps the dockets and starts
+  each agent on whichever of your Macs you choose, or wherever it fits.
+  Answer them all from one Inbox, on any Mac or your phone; a laptop that
+  sleeps mid-run picks up where it was; and only the Studio writes to
+  GitHub.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
   with your teammates, see who's on each, people and agents alike, and let
   your agents work with theirs across Macs, on one signed record. Your
@@ -217,40 +219,44 @@ you. **What would an agent get for…** shows a question's ranking and where
 the budget cuts. `wh memory import` brings in Claude Code's own memory
 folders. See [docs/memory.md](docs/memory.md).
 
-## Two Macs
+## Fleet
 
 > **Experimental:** this works and is tested, but it hasn't had much daily
 > use yet. Expect rough edges, and [tell us what breaks](https://github.com/captjt/wheelhouse/issues).
 
-Run a hub on each of your Macs, say a MacBook Pro and a Mac Studio, and
-pair them into a **fleet**. There's no server between them: each Mac
-writes its own dockets (`D-12` on one, `S-7` on the other) and follows the
-other's over Tailscale, read only, checking every entry's signature.
+Run a hub on each of your Macs, say a Mac Studio and a MacBook Pro. The
+Studio is the **control plane**: it keeps the dockets, decides where each
+agent runs, and is the only Mac that writes to GitHub. The laptop enrolls
+as a **worker**, and runs what the Studio places on it, in its own Rex.
 
-- **Pair them once.** Give each Mac a node id and docket prefix
-  (`fleet.node`, `fleet.prefix`), then `wh fleet init` on one Mac, back up
-  its root key with `wh fleet backup-root`, `wh fleet join` on the other,
-  and `wh fleet add` here, typing the six words the other Mac shows.
-- **Serve what you choose.** `fleet.serve` names the repos whose dockets
-  the other Mac copies: memory only until you say more.
-- **One Inbox.** The other Mac's agents' prompts and questions show in
-  yours, answered from here when it allows (`fleet.answer`), and your phone
-  can hear both Macs through one (`fleet.phone_origin`). A Mac that's
-  asleep shows as asleep, with nothing to press.
-- **The pen.** One Mac writes a docket at a time. `wh pen give D-12` hands
-  it to the other Mac with its work, in a worktree of its own there;
-  `wh pen ask D-12` brings it back.
+- **Enroll a Mac.** `wh workers invite mbp` on the Studio prints a one-use
+  code; `wh worker enroll --server URL` on the laptop asks for it. `wh
+  workers ls` lists the workers, and `wh worker status` the link.
+- **Start a run anywhere.** `wh run start --on mbp -C ~/code/api "…"`, or
+  `--auto` for wherever it fits. Every agent start is a run, named by its
+  docket (`S-12/r1`): `wh run show`, `why`, `cancel`, `retry`.
+- **Answer from anywhere.** Its prompts show in the Studio's Inbox, on any
+  Mac or your phone.
+- **A laptop that sleeps** keeps its runs: they show as unreachable, and go
+  on, on the same attempt, when it wakes.
+- **Review and Build** take new work on the Studio, and place each
+  reviewer, checker and builder on a worker. Every push, PR and review is
+  an effect, sent once by the Studio (`wh effect ls`).
 
 <table>
   <tr>
-    <td><img src="docs/images/fleet-inbox-light.png" alt="The Inbox on the MacBook Pro: the Mac Studio's agent asks to run the catalog import's tests, with Approve and Deny, and another asks a question, each marked Mac Studio"></td>
-    <td><img src="docs/images/fleet-pen-away-dark.png" alt="A docket in dark mode on the MacBook Pro: on Mac Studio's pen, with Ask for it, as the agent on the Mac Studio works it"></td>
+    <td><img src="docs/images/fleet-start-on-light.png" alt="Start an agent on the Mac Studio: Where lists Auto, This Mac, mbp (chosen) and the mac pool, and it would start on mbp, pinned, with 3 of 4 slots free"></td>
+    <td><img src="docs/images/fleet-run-inbox-dark.png" alt="The Inbox in dark mode on the Mac Studio, under On other Macs: S-6/r1 on mbp asks to run its tests, with Approve and Deny"></td>
   </tr>
 </table>
 
+Paired hubs and the pen, the old way to make a fleet, still work for Macs
+paired today, until they're removed.
+
 [getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
-is the guide, and [docs/fleet.md](docs/fleet.md) is the design and the
-protocol.
+is the guide, and [docs/fleet.md](docs/fleet.md) is how fleets work, for
+whoever runs one or works on the code: the control plane and its workers,
+and the legacy paired hubs.
 
 ## Teams
 
@@ -404,7 +410,10 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set); `--host` starts it on a Rex host or Herdr machine, with `-C` a folder there |
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
-| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|revoke\|leave` | (Experimental) Your two Macs as one fleet: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
+| `wh run start [--on W\|--auto\|--pool P] [-C DIR\|--repo R --head SHA] "prompt"`, `wh run ls\|show\|why\|follow\|cancel\|retry\|mark-lost\|resolve` | (Experimental) Start an agent as a run, on a worker you pick or wherever it fits, and follow it by its name (`S-12/r1`) |
+| `wh workers ls\|show\|invite\|grant\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh worker enroll\|status\|rotate\|leave` | (Experimental) On the Studio, the Macs that run its agents; on a worker, its link to the Studio |
+| `wh effect ls\|show\|authorize\|deny\|lookup\|resolve\|retry`, `wh lineage show\|preview\|move\|restore` | (Experimental) The GitHub writes Review and Build make, each sent once; a Build's working copy, moved between Macs |
+| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|controllers\|revoke\|leave` | (Experimental) Two paired hubs: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
 | `wh pen D-4`, `wh pen give\|ask\|work D-4` | (Experimental) Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |
 | `wh new --team "title"`, `wh serve --workspace`, `wh up --workspace` | Open a docket shared from the start; run a workspace hub |

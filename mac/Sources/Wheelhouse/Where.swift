@@ -509,3 +509,495 @@ struct StartWords: View {
         .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }
+
+// MARK: - M3 Placement picker & 300 ms debounced preview
+
+enum WorkspaceChoice: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case folder
+    case git
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .folder: "Folder"
+        case .git: "Git repo"
+        }
+    }
+}
+
+enum TargetChoice: Hashable, Sendable {
+    case auto
+    case thisDevice
+    case pin(worker: String, label: String?)
+    case pool(String)
+
+    var key: String {
+        switch self {
+        case .auto: "auto"
+        case .thisDevice: "this_device"
+        case let .pin(w, _): "worker:\(w)"
+        case let .pool(p): "pool:\(p)"
+        }
+    }
+}
+
+/// Pure placement picker state shared by NewDocketSheet (Agent tab) and StartAgentSheet.
+struct PlacementState: Equatable, Sendable {
+    var workspace: WorkspaceChoice = .folder
+    var host: String = "local"
+    var cwd: String = ""
+    var repo: String = ""
+    var head: String = ""
+    var target: TargetChoice = .thisDevice
+    var requires: String = ""
+    var priority: Priority = .interactive
+
+    static func isValidRepo(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = t.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        func ok(_ p: Substring) -> Bool {
+            !p.isEmpty && p.count <= 100 && p.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "_" || $0 == "-"
+            }
+        }
+        return ok(parts[0]) && ok(parts[1])
+    }
+
+    static func isValidGitOid(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard t.count == 40 || t.count == 64 else { return false }
+        return t.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+        }
+    }
+
+    static func parseRequires(_ s: String) -> [String] {
+        var out: [String] = []
+        for raw in s.split(whereSeparator: { $0 == "," || $0.isWhitespace }) {
+            let t = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !out.contains(t) { out.append(t) }
+        }
+        return out
+    }
+
+    static func targetsForWorkspace(_ targets: [PlacementTarget], workspace: WorkspaceChoice) -> [PlacementTarget] {
+        if workspace == .folder {
+            if let local = targets.first(where: { $0.kind == .worker && $0.label == "This Mac" }) {
+                return [local]
+            }
+            return [PlacementTarget(
+                kind: .worker,
+                worker: nil,
+                pool: nil,
+                label: "This Mac",
+                reachable: true,
+                slots: nil,
+                members: [],
+                note: "this Mac"
+            )]
+        }
+        return targets
+    }
+
+    static func targetKey(_ t: PlacementTarget) -> String {
+        switch t.kind {
+        case .auto: "auto"
+        case .pool: "pool:\(t.pool ?? t.label)"
+        case .worker:
+            if t.label == "This Mac", t.worker == nil { "this_device" }
+            else { "worker:\(t.worker ?? t.label)" }
+        case let .other(k): "\(k):\(t.label)"
+        }
+    }
+
+    static func choice(from t: PlacementTarget) -> TargetChoice {
+        switch t.kind {
+        case .auto: .auto
+        case .pool: .pool(t.pool ?? t.label)
+        case .worker:
+            if let w = t.worker { .pin(worker: w, label: t.label) }
+            else { .thisDevice }
+        case .other: .auto
+        }
+    }
+
+    static func choice(fromDefault def: PlacementDefault, targets: [PlacementTarget], workspace: WorkspaceChoice) -> TargetChoice {
+        if workspace == .folder {
+            if let local = targets.first(where: { $0.kind == .worker && $0.label == "This Mac" }), let w = local.worker {
+                return .pin(worker: w, label: "This Mac")
+            }
+            return .thisDevice
+        }
+        switch def {
+        case .auto, .other:
+            return .auto
+        case let .pool(p):
+            return .pool(p)
+        case let .worker(w):
+            let match = targets.first(where: { $0.kind == .worker && $0.worker == w })
+            return .pin(worker: w, label: match?.label)
+        }
+    }
+
+    static func targetNote(_ t: PlacementTarget) -> String {
+        if t.kind == .pool {
+            return t.members.isEmpty ? t.note : "\(t.note) (\(t.members.joined(separator: ", ")))"
+        }
+        if let slots = t.slots {
+            let ratio = "\(slots.used)/\(slots.total)"
+            if t.note.localizedCaseInsensitiveContains("free") { return t.note }
+            return t.note.isEmpty ? ratio : "\(ratio) · \(t.note)"
+        }
+        return t.note
+    }
+
+    /// Merge server default without clobbering user edits.
+    mutating func applyTargetsDefault(_ res: PlacementTargets) {
+        if workspace == .folder {
+            guard host == "local" else { return }
+            target = Self.choice(fromDefault: res.default, targets: res.targets, workspace: .folder)
+        } else {
+            target = Self.choice(fromDefault: res.default, targets: res.targets, workspace: .git)
+        }
+    }
+
+    var problem: String? {
+        if workspace == .folder {
+            if cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return host == "local" ? "Pick a folder on this Mac." : "Pick a folder on that host."
+            }
+            return nil
+        }
+        let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.isEmpty { return "Enter a repository as owner/name." }
+        if !Self.isValidRepo(r) { return "A repository is owner/name (for example, acme/api)." }
+        let h = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.isEmpty { return "Enter the commit SHA (40 hex digits)." }
+        if !Self.isValidGitOid(h) { return "Head must be a 40- or 64-character hex commit SHA." }
+        return nil
+    }
+
+    func buildRawPlacement() -> [String: Any] {
+        let reqs = Self.parseRequires(requires)
+        if workspace == .folder {
+            if host != "local", host.hasPrefix("rex:") {
+                return ["mode": "basic", "host": host]
+            }
+            var obj: [String: Any] = ["mode": "this_device"]
+            if !reqs.isEmpty { obj["requires"] = reqs }
+            return obj
+        }
+        var obj: [String: Any]
+        switch target {
+        case .auto:
+            obj = ["mode": "auto"]
+        case .thisDevice:
+            obj = ["mode": "this_device"]
+        case let .pin(worker, _):
+            obj = ["mode": "pin", "worker": worker]
+        case let .pool(pool):
+            obj = ["mode": "pool", "pool": pool]
+        }
+        if !reqs.isEmpty { obj["requires"] = reqs }
+        return obj
+    }
+
+    /// Build a `RawRunSpec` for `/api/v1/placement/preview` or `/api/v1/runs`.
+    /// Returns nil when incomplete or for a Herdr host.
+    func buildRawRunSpec(docket: String?, app: String, prompt: String? = nil, title: String? = nil) -> [String: Any]? {
+        guard problem == nil else { return nil }
+        if workspace == .folder && host.hasPrefix("herdr:") { return nil }
+        let targetObj: [String: Any] = docket.map { ["kind": "docket", "docket": $0] } ?? ["kind": "new_docket"]
+        let workspaceObj: [String: Any] = workspace == .git
+            ? [
+                "kind": "git",
+                "repo": repo.trimmingCharacters(in: .whitespacesAndNewlines),
+                "head": head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                "mode": "isolated",
+            ]
+            : ["kind": "folder", "path": cwd.trimmingCharacters(in: .whitespacesAndNewlines)]
+        var spec: [String: Any] = [
+            "v": 1,
+            "target": targetObj,
+            "role": ["kind": "agent"],
+            "agent": ["app": app],
+            "workspace": workspaceObj,
+            "placement": buildRawPlacement(),
+            "priority": priority.rawValue,
+        ]
+        if let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            spec["prompt"] = ["text": p]
+        }
+        if docket == nil, let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            spec["title"] = t
+        }
+        return spec
+    }
+
+    /// Stable key driving the 300 ms debounced preview task.
+    func previewKey(docket: String?, app: String) -> String {
+        "\(docket ?? "new")|\(app)|\(workspace.rawValue)|\(host)|\(cwd.trimmingCharacters(in: .whitespacesAndNewlines))|\(repo.trimmingCharacters(in: .whitespacesAndNewlines))|\(head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(target.key)|\(requires.trimmingCharacters(in: .whitespacesAndNewlines))|\(priority.rawValue)"
+    }
+}
+
+extension PlacementTarget {
+    init(
+        kind: TargetKind,
+        worker: String?,
+        pool: String?,
+        label: String,
+        reachable: Bool,
+        slots: SlotPair?,
+        members: [String],
+        note: String
+    ) {
+        self.kind = kind
+        self.worker = worker
+        self.pool = pool
+        self.label = label
+        self.reachable = reachable
+        self.slots = slots
+        self.members = members
+        self.note = note
+    }
+}
+
+/// Workspace + placement target + priority + 300 ms debounced placement preview.
+struct PlacementPicker: View {
+    @Binding var state: PlacementState
+    let docket: String?
+    let app: String
+    var suggestedFolders: [String] = []
+    var labelWidth: CGFloat = 58
+
+    @Environment(Store.self) private var store
+    @State private var targetsResponse: PlacementTargets?
+    @State private var preview: Explanation?
+    @State private var previewError: String?
+    @State private var previewLoading = false
+    @State private var showWhy = false
+
+    private static let priorityOptions: [(Priority, String)] = [
+        (.interactive, "Interactive"),
+        (.normal, "Normal"),
+        (.background, "Background"),
+    ]
+
+    var body: some View {
+        let allTargets = targetsResponse?.targets ?? []
+        let shownTargets = PlacementState.targetsForWorkspace(allTargets, workspace: state.workspace)
+        let selectedRow = shownTargets.first { PlacementState.targetKey($0) == state.target.key }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text("Source")
+                    .foregroundStyle(.secondary)
+                    .frame(width: labelWidth, alignment: .leading)
+                Picker("", selection: $state.workspace) {
+                    ForEach(WorkspaceChoice.allCases) { choice in
+                        Text(choice.label).tag(choice)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+
+            if state.workspace == .folder {
+                WherePicker(
+                    host: $state.host,
+                    cwd: $state.cwd,
+                    suggested: suggestedFolders,
+                    labelWidth: labelWidth
+                )
+            } else {
+                HStack(spacing: 12) {
+                    Text("Repo")
+                        .foregroundStyle(.secondary)
+                        .frame(width: labelWidth, alignment: .leading)
+                    TextField("acme/api", text: $state.repo)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5, design: .monospaced))
+                }
+                HStack(spacing: 12) {
+                    Text("Head")
+                        .foregroundStyle(.secondary)
+                        .frame(width: labelWidth, alignment: .leading)
+                    TextField("40-character commit SHA", text: $state.head)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+            }
+
+            if state.workspace == .git || state.host == "local" {
+                HStack(spacing: 12) {
+                    Text("Target")
+                        .foregroundStyle(.secondary)
+                        .frame(width: labelWidth, alignment: .leading)
+                    if state.workspace == .folder {
+                        Text("This Mac (folder runs stay local)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(K.text2)
+                    } else {
+                        Menu {
+                            ForEach(shownTargets, id: \.label) { t in
+                                let key = PlacementState.targetKey(t)
+                                let note = PlacementState.targetNote(t)
+                                Button {
+                                    state.target = PlacementState.choice(from: t)
+                                } label: {
+                                    let text = note.isEmpty ? t.label : "\(t.label) (\(note))"
+                                    if key == state.target.key {
+                                        Label(text, systemImage: "checkmark")
+                                    } else {
+                                        Text(text)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(selectedRow?.label ?? fallbackTargetLabel)
+                        }
+                        .menuStyle(.button)
+                        .fixedSize()
+                        if let row = selectedRow {
+                            let note = PlacementState.targetNote(row)
+                            if !note.isEmpty {
+                                Text(note)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(row.reachable ? K.muted : K.blocked)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 12) {
+                    Text("Priority")
+                        .foregroundStyle(.secondary)
+                        .frame(width: labelWidth, alignment: .leading)
+                    Picker("", selection: $state.priority) {
+                        ForEach(Self.priorityOptions, id: \.0) { opt in
+                            Text(opt.1).tag(opt.0)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 12) {
+                    Text("Requires")
+                        .foregroundStyle(.secondary)
+                        .frame(width: labelWidth, alignment: .leading)
+                    TextField("Optional: tool:xcodebuild, label:gpu", text: $state.requires)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                }
+            }
+
+            previewStrip
+        }
+        .task(id: docket ?? "new") {
+            if let loaded = await store.runBook.fetchPlacementTargets(docket: docket) {
+                targetsResponse = loaded
+                state.applyTargetsDefault(loaded)
+            }
+        }
+        .onChange(of: state.workspace) { _, next in
+            if let targetsResponse {
+                state.target = PlacementState.choice(fromDefault: targetsResponse.default, targets: targetsResponse.targets, workspace: next)
+            } else {
+                state.target = next == .folder ? .thisDevice : .auto
+            }
+        }
+        .task(id: state.previewKey(docket: docket, app: app)) {
+            guard let spec = state.buildRawRunSpec(docket: docket, app: app) else {
+                preview = nil
+                previewError = nil
+                previewLoading = false
+                return
+            }
+            previewLoading = true
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            let res = await store.runBook.previewPlacement(spec: spec)
+            guard !Task.isCancelled else { return }
+            previewLoading = false
+            switch res {
+            case let .success(exp):
+                preview = exp
+                previewError = nil
+            case let .failure(err):
+                preview = nil
+                if case let .http(_, msg, _) = err {
+                    previewError = msg
+                } else {
+                    previewError = "Placement preview unavailable."
+                }
+            }
+        }
+    }
+
+    private var fallbackTargetLabel: String {
+        switch state.target {
+        case .auto: "Auto"
+        case .thisDevice: "This Mac"
+        case let .pin(w, label): label ?? String(w.prefix(8))
+        case let .pool(p): p
+        }
+    }
+
+    @ViewBuilder
+    private var previewStrip: some View {
+        if previewLoading {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Checking placement…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+            }
+            .padding(.leading, labelWidth + 12)
+        } else if let previewError {
+            Text(previewError)
+                .font(.system(size: 11.5))
+                .foregroundStyle(K.blocked)
+                .padding(.leading, labelWidth + 12)
+        } else if let preview {
+            let toneColor: Color = preview.text.hasPrefix("Would start")
+                ? K.working
+                : (preview.stage == .placed ? K.working : preview.stage == .held || preview.stage == .eligibility || preview.stage == .capacity || preview.stage == .permits ? K.blocked : K.progress)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle().fill(toneColor).frame(width: 7, height: 7)
+                    Text(preview.text)
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.text)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if !preview.candidates.isEmpty || !preview.permits.isEmpty {
+                        Button(showWhy ? "Hide why" : "Why") {
+                            showWhy.toggle()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11.5))
+                    }
+                }
+                if showWhy {
+                    ExplanationPanel(explanation: preview)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(K.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line))
+            .padding(.leading, labelWidth + 12)
+        }
+    }
+}
+

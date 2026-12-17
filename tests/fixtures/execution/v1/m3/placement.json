@@ -1,0 +1,1049 @@
+{
+  "about": "M3, on the Studio: one dispatcher pass. Three workers (mini isn't reporting; mbp reports no disk, which passes), two accounts, five queued runs and one held (D-65/r1, its pen away: not planned). D-60/r2 (background, 40 min) and D-61/r1 (normal, 11 min) both count as interactive by aging; D-60/r2's flow is older, so it takes the Studio's last slot and D-61/r1, eligible when the pass began, waits fair_share. D-62/r1 goes to mbp, where it was started, and fills the claude account. D-63/r1 (codex) waits no_capacity: the Studio, the only reporting worker with codex, got furthest down the rows and is now full (the codex account is also at its limit, a later row). D-66/r1 can't go back to mbp, which declined it 3 min ago (row 0), and lost the Studio's slot this pass. Computed from the rules, not typed.",
+  "given": {
+    "facts": {
+      "now": "2026-12-13T10:00:00.000Z",
+      "embedded_linked": true,
+      "links": {
+        "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3": {
+          "since_last_exchange_ms": 4000,
+          "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
+          "capacity": {
+            "slots_free": 3,
+            "slots_total": 4,
+            "unmanaged_agents": 0,
+            "disk_free_mb": 0,
+            "draining": false
+          }
+        },
+        "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c": {
+          "since_last_exchange_ms": 95000,
+          "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
+          "capacity": null
+        }
+      },
+      "held": {
+        "D-65": "pen_away"
+      }
+    },
+    "snapshot": {
+      "embedded": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+      "workers": [
+        {
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "label": "studio",
+          "kind": "embedded",
+          "state": "active",
+          "enrollment": 1,
+          "revision": 4,
+          "reachable": true,
+          "grant": {
+            "revision": 1,
+            "projects": [
+              "acme/*"
+            ],
+            "roles": [
+              "agent",
+              "reviewer",
+              "checker",
+              "builder",
+              "helper"
+            ],
+            "pools": [
+              "mac"
+            ],
+            "max_slots": 8,
+            "trust": "owner"
+          },
+          "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
+            "os": "macos",
+            "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "b9a53d91-c24a-4628-aff7-a2797ecafe4a",
+                "boot": "9631d0e7-6e99-475d-a93f-69ca7a66fe93",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              },
+              {
+                "app": "codex",
+                "hooks": true
+              }
+            ],
+            "tools": [
+              "git",
+              "rust"
+            ],
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/api",
+                "acme/web"
+              ]
+            },
+            "limits": {
+              "slots": 8,
+              "disk_free_mb": 40000,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
+          },
+          "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
+          "slots": 8,
+          "charged": 6,
+          "unmanaged": 1,
+          "preparing": 0,
+          "disk_free_mb": 40000,
+          "repos": [
+            "acme/api",
+            "acme/web"
+          ]
+        },
+        {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp",
+          "kind": "host",
+          "state": "active",
+          "enrollment": 1,
+          "revision": 7,
+          "reachable": true,
+          "grant": {
+            "revision": 1,
+            "projects": [
+              "acme/*"
+            ],
+            "roles": [
+              "agent",
+              "reviewer",
+              "checker",
+              "helper"
+            ],
+            "pools": [
+              "mac"
+            ],
+            "max_slots": 4,
+            "trust": "owner"
+          },
+          "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
+            "os": "macos",
+            "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "e2f38849-940d-4365-ae02-27834a297093",
+                "boot": "c6023c19-beb3-4bca-a2b5-d3729f31dee2",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              }
+            ],
+            "tools": [
+              "git",
+              "node"
+            ],
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/web"
+              ]
+            },
+            "limits": {
+              "slots": 4,
+              "disk_free_mb": 0,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
+          },
+          "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
+          "slots": 4,
+          "charged": 1,
+          "unmanaged": 0,
+          "preparing": 0,
+          "disk_free_mb": null,
+          "repos": [
+            "acme/web"
+          ]
+        },
+        {
+          "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+          "label": "mini",
+          "kind": "host",
+          "state": "active",
+          "enrollment": 1,
+          "revision": 3,
+          "reachable": false,
+          "grant": {
+            "revision": 1,
+            "projects": [
+              "acme/*"
+            ],
+            "roles": [
+              "agent",
+              "reviewer",
+              "checker",
+              "builder",
+              "helper"
+            ],
+            "pools": [
+              "mac"
+            ],
+            "max_slots": 4,
+            "trust": "owner"
+          },
+          "caps": {
+            "protocol": {
+              "major": 1,
+              "minor_min": 0,
+              "minor_max": 0
+            },
+            "features": [
+              "activation.exec_gate"
+            ],
+            "os": "macos",
+            "arch": "aarch64",
+            "runtimes": [
+              {
+                "kind": "rex",
+                "version": "1.0.1",
+                "instance": "12d11d44-9e32-43c1-a2eb-bf9268d4c9d8",
+                "boot": "d456c950-9a11-4fb7-ad86-7dfd752483d0",
+                "create_idempotency": "none",
+                "coverage": true,
+                "input": {
+                  "readiness": true,
+                  "paste": true,
+                  "keys": true,
+                  "answers": [
+                    "claude-code"
+                  ]
+                }
+              }
+            ],
+            "agents": [
+              {
+                "app": "claude-code",
+                "hooks": true
+              },
+              {
+                "app": "codex",
+                "hooks": true
+              }
+            ],
+            "tools": [
+              "git",
+              "rust"
+            ],
+            "workspace": {
+              "folder": true,
+              "modes": [
+                "isolated"
+              ],
+              "local_clone": true,
+              "bundles": false,
+              "repos": [
+                "acme/api"
+              ]
+            },
+            "limits": {
+              "slots": 4,
+              "disk_free_mb": 40000,
+              "max_bundle_mb": 64
+            },
+            "ephemeral": false
+          },
+          "minor": 0,
+          "features": [
+            "activation.exec_gate"
+          ],
+          "slots": 4,
+          "charged": 0,
+          "unmanaged": 0,
+          "preparing": 0,
+          "disk_free_mb": 40000,
+          "repos": [
+            "acme/api"
+          ]
+        }
+      ],
+      "pools": [],
+      "host_pools": {
+        "mac": {
+          "name": "mac",
+          "generation": 1,
+          "revision": 1,
+          "projects": [],
+          "roles": []
+        }
+      },
+      "accounts": [
+        {
+          "name": "claude",
+          "apps": [
+            "claude-code"
+          ],
+          "workers": [
+            "*"
+          ],
+          "max": 6,
+          "charged": 4
+        },
+        {
+          "name": "codex",
+          "apps": [
+            "codex"
+          ],
+          "workers": [
+            "*"
+          ],
+          "max": 2,
+          "charged": 2
+        }
+      ],
+      "runtimes": {},
+      "hosts": {},
+      "active": {
+        "repo:acme/api": 4,
+        "repo:acme/web": 3
+      },
+      "locked": [],
+      "tuning": {
+        "interactive_reserve": 1,
+        "max_offers_per_pass": 64,
+        "max_preparing": 4,
+        "normal_ages_ms": 600000,
+        "background_ages_ms": 1800000,
+        "project_max_active": null,
+        "min_disk_mb": 2048,
+        "declined_for_ms": 600000
+      }
+    },
+    "demand": [
+      {
+        "run": "4051d2823e1702dd9c7ca6d0e8d1b08d",
+        "revision": 1,
+        "docket": "D-61",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-61"
+          },
+          "role": {
+            "kind": "reviewer",
+            "instance": "review:acme/api#61/r1/claude"
+          },
+          "agent": {
+            "app": "claude-code"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/api",
+            "head": "2222222222222222222222222222222222222222",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto",
+            "requires": [
+              "rust"
+            ]
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "normal"
+        },
+        "project": "repo:acme/api",
+        "queue_seq": 41,
+        "waited_ms": 660000,
+        "origin": null,
+        "lineage_home": null,
+        "needs": [],
+        "declined": [],
+        "writer_key": null
+      },
+      {
+        "run": "211cc1930af50940dc7bd7456d92704e",
+        "revision": 1,
+        "docket": "D-62",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-62"
+          },
+          "role": {
+            "kind": "agent"
+          },
+          "agent": {
+            "app": "claude-code"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/web",
+            "head": "3333333333333333333333333333333333333333",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto"
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "interactive"
+        },
+        "project": "repo:acme/web",
+        "queue_seq": 42,
+        "waited_ms": 5000,
+        "origin": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "lineage_home": null,
+        "needs": [],
+        "declined": [],
+        "writer_key": null
+      },
+      {
+        "run": "583b14548cf85792e77bdfc0a7a4bfeb",
+        "revision": 1,
+        "docket": "D-63",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-63"
+          },
+          "role": {
+            "kind": "agent"
+          },
+          "agent": {
+            "app": "codex"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/web",
+            "head": "3333333333333333333333333333333333333333",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto"
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "interactive"
+        },
+        "project": "repo:acme/web",
+        "queue_seq": 43,
+        "waited_ms": 4000,
+        "origin": null,
+        "lineage_home": null,
+        "needs": [],
+        "declined": [],
+        "writer_key": null
+      },
+      {
+        "run": "b4b6242683dbc3cac34ce2d11db17ee5",
+        "revision": 1,
+        "docket": "D-60",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-60"
+          },
+          "role": {
+            "kind": "helper",
+            "instance": "helper:D-60/tidy"
+          },
+          "agent": {
+            "app": "claude-code"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/api",
+            "head": "2222222222222222222222222222222222222222",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto"
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "background"
+        },
+        "project": "repo:acme/api",
+        "queue_seq": 40,
+        "waited_ms": 2400000,
+        "origin": null,
+        "lineage_home": null,
+        "needs": [],
+        "declined": [],
+        "writer_key": null
+      },
+      {
+        "run": "30f4930ea804aa3b71a7dfcb0d259cd2",
+        "revision": 2,
+        "docket": "D-66",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-66"
+          },
+          "role": {
+            "kind": "agent"
+          },
+          "agent": {
+            "app": "claude-code"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/web",
+            "head": "3333333333333333333333333333333333333333",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto"
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "interactive"
+        },
+        "project": "repo:acme/web",
+        "queue_seq": 44,
+        "waited_ms": 240000,
+        "origin": null,
+        "lineage_home": null,
+        "needs": [],
+        "declined": [
+          {
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "reason": "disk_low",
+            "permanent": false,
+            "ago_ms": 180000
+          }
+        ],
+        "writer_key": null
+      }
+    ],
+    "aliases": {
+      "4051d2823e1702dd9c7ca6d0e8d1b08d": "D-61/r1",
+      "211cc1930af50940dc7bd7456d92704e": "D-62/r1",
+      "583b14548cf85792e77bdfc0a7a4bfeb": "D-63/r1",
+      "b4b6242683dbc3cac34ce2d11db17ee5": "D-60/r2",
+      "30f4930ea804aa3b71a7dfcb0d259cd2": "D-66/r1",
+      "becc245e4dba19d9a31f55d81932b7eb": "D-65/r1"
+    },
+    "held": [
+      "becc245e4dba19d9a31f55d81932b7eb"
+    ],
+    "fair": {
+      "clock": 0,
+      "served": []
+    },
+    "effective": {
+      "D-61/r1": "interactive",
+      "D-62/r1": "interactive",
+      "D-63/r1": "interactive",
+      "D-60/r2": "interactive",
+      "D-66/r1": "interactive"
+    }
+  },
+  "rows": [
+    {
+      "class": "interactive",
+      "flow": "repo:acme/api|helper",
+      "run": "D-60/r2",
+      "rows": {
+        "studio": [],
+        "mbp": [
+          "no_source"
+        ],
+        "mini": [
+          "worker_unreachable"
+        ]
+      }
+    },
+    {
+      "class": "interactive",
+      "flow": "repo:acme/api|reviewer",
+      "run": "D-61/r1",
+      "rows": {
+        "studio": [
+          "no_capacity"
+        ],
+        "mbp": [
+          "missing_tool",
+          "no_source"
+        ],
+        "mini": [
+          "worker_unreachable"
+        ]
+      }
+    },
+    {
+      "class": "interactive",
+      "flow": "repo:acme/web|agent",
+      "run": "D-62/r1",
+      "rows": {
+        "studio": [
+          "no_capacity"
+        ],
+        "mbp": [],
+        "mini": [
+          "worker_unreachable",
+          "no_source"
+        ]
+      }
+    },
+    {
+      "class": "interactive",
+      "flow": "repo:acme/api|reviewer",
+      "run": "D-61/r1",
+      "rows": {
+        "studio": [
+          "no_capacity",
+          "permit_exhausted"
+        ],
+        "mbp": [
+          "missing_tool",
+          "no_source",
+          "permit_exhausted"
+        ],
+        "mini": [
+          "worker_unreachable",
+          "permit_exhausted"
+        ]
+      }
+    },
+    {
+      "class": "interactive",
+      "flow": "repo:acme/web|agent",
+      "run": "D-63/r1",
+      "rows": {
+        "studio": [
+          "no_capacity",
+          "permit_exhausted"
+        ],
+        "mbp": [
+          "missing_agent",
+          "permit_exhausted"
+        ],
+        "mini": [
+          "worker_unreachable",
+          "no_source",
+          "permit_exhausted"
+        ]
+      }
+    },
+    {
+      "class": "interactive",
+      "flow": "repo:acme/web|agent",
+      "run": "D-66/r1",
+      "rows": {
+        "studio": [
+          "no_capacity",
+          "permit_exhausted"
+        ],
+        "mbp": [
+          "declined_here",
+          "permit_exhausted"
+        ],
+        "mini": [
+          "worker_unreachable",
+          "no_source",
+          "permit_exhausted"
+        ]
+      }
+    }
+  ],
+  "plan": {
+    "offers": [
+      {
+        "run": "b4b6242683dbc3cac34ce2d11db17ee5",
+        "alias": "D-60/r2",
+        "revision": 1,
+        "to": {
+          "kind": "worker",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+          "attempt_kind": "embedded"
+        },
+        "slots": 1,
+        "permits": [
+          "claude"
+        ],
+        "flow": {
+          "project": "repo:acme/api",
+          "role": "helper"
+        },
+        "effective": "interactive",
+        "rank": {
+          "affinity": 1,
+          "origin": false,
+          "free_permille": 0,
+          "tie": "f62faa330172d1da"
+        },
+        "score": 100,
+        "note": {
+          "codes": [
+            "only_worker",
+            "repo_cached"
+          ],
+          "text": "This Mac · the only worker · checkout here"
+        }
+      },
+      {
+        "run": "211cc1930af50940dc7bd7456d92704e",
+        "alias": "D-62/r1",
+        "revision": 1,
+        "to": {
+          "kind": "worker",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "attempt_kind": "remote"
+        },
+        "slots": 1,
+        "permits": [
+          "claude"
+        ],
+        "flow": {
+          "project": "repo:acme/web",
+          "role": "agent"
+        },
+        "effective": "interactive",
+        "rank": {
+          "affinity": 1,
+          "origin": true,
+          "free_permille": 500,
+          "tie": "b37077e345925c34"
+        },
+        "score": 135,
+        "note": {
+          "codes": [
+            "only_worker",
+            "repo_cached",
+            "origin"
+          ],
+          "text": "mbp · the only worker · checkout here · where you started it"
+        }
+      }
+    ],
+    "waits": [
+      {
+        "run": "4051d2823e1702dd9c7ca6d0e8d1b08d",
+        "alias": "D-61/r1",
+        "revision": 1,
+        "code": "fair_share",
+        "text": "Waiting · other runs took the free slots first this pass"
+      },
+      {
+        "run": "583b14548cf85792e77bdfc0a7a4bfeb",
+        "alias": "D-63/r1",
+        "revision": 1,
+        "code": "no_capacity",
+        "text": "Waiting · no free slot: studio 8 of 8"
+      },
+      {
+        "run": "30f4930ea804aa3b71a7dfcb0d259cd2",
+        "alias": "D-66/r1",
+        "revision": 2,
+        "code": "fair_share",
+        "text": "Waiting · other runs took the free slots first this pass"
+      }
+    ],
+    "fair": {
+      "clock": 2,
+      "served": [
+        {
+          "project": "repo:acme/api",
+          "role": "helper",
+          "at": 1
+        },
+        {
+          "project": "repo:acme/web",
+          "role": "agent",
+          "at": 2
+        }
+      ]
+    }
+  },
+  "explanation": {
+    "run": "4051d2823e1702dd9c7ca6d0e8d1b08d",
+    "revision": 1,
+    "status": "queued",
+    "stage": "queue",
+    "code": "fair_share",
+    "text": "Waiting · other runs took the free slots first this pass",
+    "queue": {
+      "priority": "normal",
+      "effective": "interactive",
+      "waited_ms": 660000,
+      "ahead_in_flow": 0,
+      "flows": 2
+    },
+    "candidates": [
+      {
+        "kind": "worker",
+        "label": "studio",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "eligible": false,
+        "reasons": [
+          "no_capacity",
+          "permit_exhausted"
+        ],
+        "slots": [
+          8,
+          8
+        ],
+        "score": 0,
+        "chosen": false
+      },
+      {
+        "kind": "worker",
+        "label": "mbp",
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "eligible": false,
+        "reasons": [
+          "missing_tool",
+          "no_source",
+          "permit_exhausted"
+        ],
+        "slots": [
+          2,
+          4
+        ],
+        "score": 0,
+        "chosen": false
+      },
+      {
+        "kind": "worker",
+        "label": "mini",
+        "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+        "eligible": false,
+        "reasons": [
+          "worker_unreachable",
+          "permit_exhausted"
+        ],
+        "slots": [
+          0,
+          4
+        ],
+        "score": 0,
+        "chosen": false
+      }
+    ],
+    "permits": [
+      {
+        "account": "claude",
+        "charged": 6,
+        "max": 6
+      },
+      {
+        "account": "codex",
+        "charged": 2,
+        "max": 2
+      }
+    ],
+    "at": "2026-12-13T10:00:00.000Z"
+  },
+  "preview": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/placement/preview",
+      "body": {
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-62"
+          },
+          "role": {
+            "kind": "agent"
+          },
+          "agent": {
+            "app": "claude-code"
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/web",
+            "head": "3333333333333333333333333333333333333333",
+            "mode": "isolated"
+          }
+        }
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "stage": "permits",
+        "code": "permit_exhausted",
+        "text": "Waiting · the claude account is at its limit (6 of 6)",
+        "candidates": [
+          {
+            "kind": "worker",
+            "label": "studio",
+            "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+            "eligible": false,
+            "reasons": [
+              "no_capacity",
+              "permit_exhausted"
+            ],
+            "slots": [
+              8,
+              8
+            ],
+            "score": 0,
+            "chosen": false
+          },
+          {
+            "kind": "worker",
+            "label": "mbp",
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "eligible": false,
+            "reasons": [
+              "permit_exhausted"
+            ],
+            "slots": [
+              2,
+              4
+            ],
+            "score": 0,
+            "chosen": false
+          },
+          {
+            "kind": "worker",
+            "label": "mini",
+            "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+            "eligible": false,
+            "reasons": [
+              "worker_unreachable",
+              "no_source",
+              "permit_exhausted"
+            ],
+            "slots": [
+              0,
+              4
+            ],
+            "score": 0,
+            "chosen": false
+          }
+        ],
+        "permits": [
+          {
+            "account": "claude",
+            "charged": 6,
+            "max": 6
+          },
+          {
+            "account": "codex",
+            "charged": 2,
+            "max": 2
+          }
+        ],
+        "at": "2026-12-13T10:00:00.000Z"
+      }
+    },
+    "note": "A run not made: no run, revision or status, and nothing written. It would wait for the claude account, which this pass filled."
+  },
+  "held": {
+    "run": "becc245e4dba19d9a31f55d81932b7eb",
+    "alias": "D-65/r1",
+    "docket": "D-65",
+    "facts_held": "pen_away",
+    "in_demand": false,
+    "explanation": {
+      "run": "becc245e4dba19d9a31f55d81932b7eb",
+      "revision": 3,
+      "status": "queued",
+      "stage": "held",
+      "code": "pen_away",
+      "text": "Waiting · D-65's pen is on mbp: it starts when the pen comes back",
+      "at": "2026-12-13T10:00:00.000Z"
+    },
+    "note": "Its docket is in Facts.held: it is never planned, so it takes no slot; its stored queue reason stays."
+  },
+  "tie_example": {
+    "about": "Two candidates equal in affinity, origin and load: the lower tie hash wins.",
+    "run": "04cd58a6ca4a732222ef9ea879d665c9",
+    "candidates": [
+      {
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "line": "wh-rank/v1\\n04cd58a6ca4a732222ef9ea879d665c9\\n5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "tie": "c64459281be8bb98"
+      },
+      {
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "line": "wh-rank/v1\\n04cd58a6ca4a732222ef9ea879d665c9\\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "tie": "f73c829f6055d13f"
+      }
+    ],
+    "winner": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+  }
+}

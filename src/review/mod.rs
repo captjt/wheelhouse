@@ -18,7 +18,11 @@ pub mod posting;
 pub mod pr;
 pub mod rounds;
 pub mod rules;
+pub mod v2;
 pub mod watch;
+
+#[allow(unused_imports)]
+pub use v2::{ReviewEffectHook, ReviewRetryHandler, on_effect, register_hooks};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -40,12 +44,12 @@ pub fn session_name() -> String {
 /// Worktrees, bundled guides, the draft format: `$WH_REVIEW_DATA`, or
 /// `~/.local/share/wheelhouse/review`.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("WH_REVIEW_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/share/wheelhouse/review"))
+    std::env::var_os("WH_REVIEW_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/share/wheelhouse/review"))
 }
 
 /// Shared caches the agents write to (Cargo's, so far).
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("WH_REVIEW_CACHE").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".cache/wheelhouse"))
+    std::env::var_os("WH_REVIEW_CACHE").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".cache/wheelhouse"))
 }
 
 /// The first part of `path`, from its `.tmp` folder down, that's a symbolic
@@ -130,6 +134,9 @@ pub struct Hub {
     pub panes: BTreeMap<String, (String, String)>,
     /// When the hub last tried to read what each PR is for.
     pub integrate_tried: HashMap<String, std::time::Instant>,
+    /// PR keys whose review effect was invalidated with `HeadMoved` so the next
+    /// `step_reviewing` reads the PR head live off the hook.
+    pub head_check_needed: std::collections::HashSet<String>,
 }
 
 // ---- Settings ----
@@ -197,7 +204,7 @@ pub fn config(shared: &Shared) -> Result<Arc<Config>> {
 
 /// One PR at a time: the loop and your actions take its lock.
 pub fn lock(shared: &Shared, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    shared.lock().review.locks.entry(key.to_string()).or_default().clone()
+    shared.lock().review.locks.entry(key.to_ascii_lowercase()).or_default().clone()
 }
 
 // ---- The PRs ----
@@ -417,7 +424,7 @@ pub fn event(core: &mut Core, p: &Pr, kind: &str, data: Value, who: &Who) -> Res
 // ---- Moving over from rex-reviewer ----
 
 pub fn rex_reviewer_state_dir() -> PathBuf {
-    std::env::var_os("REX_REVIEWER_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/state/rex-reviewer"))
+    std::env::var_os("REX_REVIEWER_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/state/rex-reviewer"))
 }
 
 /// Whether rex-reviewer's watcher has run lately (it steps at least every

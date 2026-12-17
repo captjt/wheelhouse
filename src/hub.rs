@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use crate::agents::Tracker;
 use crate::mirror::Mirror;
 use crate::record::entry::Actor;
-use crate::record::{DocketState, Entry, Envelope, Keyring, Stored, verify};
-use crate::store::Store;
+use crate::record::{Entry, Envelope, Keyring, Stored, verify};
+use crate::store::{Store, Tx};
 
 pub struct Core {
     pub store: Store,
@@ -44,6 +44,24 @@ pub struct Core {
     /// Dockets whose work, its pen passed here, isn't taken in yet: each
     /// one's tries (`fleet::work::retry_pending`).
     pub work_tries: std::collections::HashMap<String, crate::fleet::work::Try>,
+    /// Agents starting on each docket: admitted, their panes not on the
+    /// record yet (`start::start`). A pen doesn't move from under one.
+    ///
+    /// Lock order: the hub lock first, then this one's, never the reverse.
+    pub starting: crate::start::Starting,
+    /// Fleet v2's dispatcher, for this boot: its embedded worker, its wakes
+    /// and the runs callers wait on (`control::dispatch`).
+    pub runs: crate::control::dispatch::Runs,
+    /// The worker transport's memory: requests seen,
+    /// waiting exchanges, events held past a hole, when each worker last
+    /// exchanged. Cloned out and used off the hub lock.
+    pub workers: crate::control::worker_api::Links,
+    /// Remote bindings' views, fed by their workers' events
+    /// (`control::live`); a remote block never enters `agents.by_block`.
+    pub live: crate::control::live::Bindings,
+    /// The clock Fleet v2's timers read: the
+    /// system's in `serve`, a `FakeClock` in a test or the simulator.
+    pub clock: Arc<dyn crate::clock::Clock>,
     /// Previews up now, by their tailnet port.
     pub previews: std::collections::BTreeMap<u16, crate::preview::Live>,
     /// The Review protocol's live state.
@@ -53,6 +71,9 @@ pub struct Core {
     /// Something live changed since the last `live` event went out: events
     /// go out at most a few times a second (`run_live`), not once per change.
     pub live_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Dockets whose live state changed without a global live sweep:
+    /// emitted as `{"type": "live", "dockets": [...]}` when `live_dirty` isn't set.
+    pub live_dockets: Arc<Mutex<BTreeSet<String>>>,
     /// Monotonic settings version (starts at 1, bumped on every settings change).
     pub settings_version: u64,
     /// Serializes settings file/doc writes and watcher polls off the main `Core`
@@ -111,11 +132,22 @@ impl Drop for TestDir {
 }
 
 #[derive(Clone)]
-pub struct Shared(Arc<Mutex<Core>>);
+pub struct Shared {
+    core: Arc<Mutex<Core>>,
+    /// Run admission's token buckets: behind their
+    /// own leaf lock, never taken under the hub lock.
+    admission: Arc<crate::control::admission::Admission>,
+}
 
 impl Shared {
     pub fn new(core: Core) -> Self {
-        Shared(Arc::new(Mutex::new(core)))
+        let admission = Arc::new(crate::control::admission::Admission::new(core.clock.clone()));
+        Shared { core: Arc::new(Mutex::new(core)), admission }
+    }
+
+    /// Run admission's limits and buckets, taken without the hub lock.
+    pub fn admission(&self) -> &crate::control::admission::Admission {
+        &self.admission
     }
 
     /// The hub, to itself. Everything waits while it's held (an agent's
@@ -125,7 +157,7 @@ impl Shared {
     pub fn lock(&self) -> CoreGuard<'_> {
         let at = std::panic::Location::caller();
         let asked = std::time::Instant::now();
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let waited = asked.elapsed();
         if waited >= slow_lock() {
             say!("waited {} ms for the hub's lock at {at}", waited.as_millis());
@@ -197,6 +229,8 @@ impl Core {
     /// time, so a later start under another one is refused.
     pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::fleet::Identity) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
+        // One clock for every Fleet v2 timer: the links read it too.
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
         let mut core = Core {
             store,
             keys,
@@ -213,10 +247,16 @@ impl Core {
             linear_skipped: Default::default(),
             pen_skipped: Default::default(),
             work_tries: Default::default(),
+            starting: Default::default(),
+            runs: Default::default(),
+            workers: crate::control::worker_api::Links::with_clock(clock.clone()),
+            live: Default::default(),
+            clock,
             previews: Default::default(),
             review: Default::default(),
             build: Default::default(),
             live_dirty: Default::default(),
+            live_dockets: Default::default(),
             settings_version: 1,
             settings_lock: Arc::new(Mutex::new(crate::watch::State::default())),
             listing: Default::default(),
@@ -338,17 +378,7 @@ impl Core {
     }
 
     fn actor(&self, who: &Who) -> (Actor, String) {
-        match who {
-            Who::Hub => (Actor::new("hub", &self.fleet.hub_actor()), "hub".into()),
-            Who::Owner => (Actor::new("person", &self.owner), "owner".into()),
-            // The key keeps its file's name (`agent-claude-code@local`) on
-            // every node: a key's name is this Mac's label for it, never
-            // checked against the actor, so no key is renamed or replaced
-            // when the hub takes a node id (docs/fleet.md).
-            Who::Agent { app, block, session } => {
-                (Actor::new("agent", &self.fleet.agent_actor(app)).with("block", block.as_str()).with("session", session.clone()), format!("agent-{app}@local"))
-            }
-        }
+        actor_of(&self.fleet, &self.owner, who)
     }
 
     /// Sign, chain, store and fold one entry.
@@ -369,35 +399,44 @@ impl Core {
         docket != crate::fleet::roster::LOG && self.pen_away(docket).is_none()
     }
 
+    /// Why this hub can't write `docket` now, as `append` would refuse it,
+    /// or None: checked before anything is done for it that `append` can't
+    /// take back (an agent started on it, say). A shared docket is written
+    /// through its workspace, unless this hub stopped following it; any
+    /// other only by the Mac that holds its pen, and only one of this hub's
+    /// own, or one whose pen was passed here.
+    pub fn unwritable(&self, docket: &str) -> Option<String> {
+        let docket = self.team.as_ref().and_then(|t| t.aliases.get(docket)).map_or(docket, String::as_str);
+        if let Some(t) = self.team.as_ref().filter(|t| t.shares(docket)) {
+            return t.halted.get(docket).map(|why| format!("{docket} isn't followed: {why}"));
+        }
+        if docket == crate::fleet::roster::LOG {
+            return Some(format!("{docket} is the fleet's log, not a docket to work on"));
+        }
+        if let Some(holder) = self.pen_away(docket) {
+            return Some(away(docket, &holder));
+        }
+        (!self.owns_or_holds(docket)).then(|| format!("{docket} isn't one of this hub's dockets"))
+    }
+
+    /// This hub's own docket (its prefix's), or a fleet docket whose pen
+    /// was passed to it on the record (a pen is only ever passed on a
+    /// docket the receiver holds).
+    fn owns_or_holds(&self, docket: &str) -> bool {
+        owns_or_holds(&self.fleet, docket, || self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some()))
+    }
+
     /// A `pen` this hub may write: by the hub, on a fleet docket, passing
     /// it to another live node of the fleet's, for a person's request. Who
     /// asked is said in `request`; the hub signs it.
     fn pen_ok(&self, docket: &str, who: &Who, data: &Value) -> Result<()> {
-        anyhow::ensure!(matches!(who, Who::Hub), "a pen is passed by the hub, for a person");
-        if data["request"]["how"] == "reclaim" {
-            let holder = self.pen_away(docket).unwrap_or_default();
-            anyhow::ensure!(self.reclaims(docket, &holder, data), "{docket}'s pen is taken back only by its home, from a node the fleet log revoked");
-            return Ok(());
-        }
-        anyhow::ensure!(crate::fleet::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
-        let r = self.link.roster.as_ref().ok_or_else(|| anyhow::anyhow!("this hub isn't in a fleet: {docket} has no pen to pass"))?;
-        let e = crate::record::Entry { data: data.clone(), ..crate::record::Entry::new(docket, crate::record::fold::PEN, "", crate::record::entry::Actor::new("hub", "hub")) };
-        let to = crate::record::fold::pen_to(&e).ok_or_else(|| anyhow::anyhow!("a pen names the node it goes to"))?;
-        anyhow::ensure!(Some(to) != self.fleet.node(), "{docket}'s pen is this Mac's already");
-        anyhow::ensure!(r.nodes.get(to).is_some_and(|n| n.revoked_at.is_none()), "{to} isn't a node of this fleet's");
-        anyhow::ensure!(data["request"]["by"].as_str().is_some_and(|b| !b.is_empty()), "a pen names who asked for it");
-        if !data["work"].is_null() {
-            crate::fleet::work::Meta::from_peer(&data["work"])?;
-        }
-        Ok(())
+        pen_ok(&self.fleet, &self.link, self.pen_away(docket), docket, who, data)
     }
 
     /// Whether `data` is this hub, `docket`'s home, taking its pen back from
     /// `holder`, a node the fleet log revoked (`fleet::pen::reclaim`).
     fn reclaims(&self, docket: &str, holder: &str, data: &Value) -> bool {
-        let me = self.fleet.node();
-        let revoked = self.link.roster.as_ref().and_then(|r| r.nodes.get(holder)).is_some_and(|n| n.revoked_at.is_some());
-        data["request"]["how"] == "reclaim" && data["request"]["revoked"].as_str() == Some(holder) && data["to"].as_str() == me && self.fleet.owns(docket) && revoked
+        reclaims(&self.fleet, &self.link, docket, holder, data)
     }
 
     /// The Mac writing `docket` now, when it isn't this one: the one its
@@ -405,20 +444,14 @@ impl Core {
     /// whose prefix it has. None: this hub writes it (its own, or one whose
     /// pen it holds), or it's no fleet docket another Mac numbers.
     pub fn pen_away(&self, docket: &str) -> Option<String> {
-        let me = self.fleet.node();
         let pen = self.store.state_arc(docket).ok().flatten().and_then(|st| st.pen.as_ref().map(|p| p.to.clone()));
-        match pen {
-            // Passed: whoever has it, this hub or not. A hub with no node
-            // id isn't in a fleet: nothing of a pen means anything there.
-            Some(to) if me.is_some() => (Some(to.as_str()) != me).then_some(to),
-            _ => self.link.peer_home(&self.fleet, docket),
-        }
+        pen_away(&self.fleet, &self.link, pen, docket)
     }
 
     /// Count a write skipped because `docket` is another Mac's: what looks
     /// only at `writable` dockets (Review, Linear) and so never tries one.
     /// Beside the writes refused, it's what says whether two Macs need to
-    /// write one docket at once (docs/fleet.md, "The count"). Nothing for
+    /// write one docket at once. Nothing for
     /// this hub's own dockets.
     pub fn count_skipped(&self, docket: &str, kind: &str, via: &str) {
         if let Some(home) = self.pen_away(docket)
@@ -455,57 +488,101 @@ impl Core {
             // it would have is counted: one whose pen left here (an agent
             // here still at work on it, say) as skipped, and said once.
             let moved = self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
-            let via = match who {
-                Who::Agent { .. } => "agent",
-                _ => "hub",
-            };
-            let _ = crate::fleet::store::count_write(self.store.conn(), docket, &holder, kind, via, if moved { "skipped" } else { "refused" });
-            if moved && self.pen_skipped.insert(docket.to_string()) {
-                say!("fleet: {docket}'s pen is {holder}'s: what this Mac would write on it (its agents' turns, notes, claims) is counted and not kept (wh fleet)");
-            }
-            anyhow::bail!(
-                "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
-            );
+            self.count_refused(&Refusal { docket: docket.to_string(), holder: holder.clone(), kind: kind.to_string(), via: via_of(who), moved });
+            anyhow::bail!("{}", away(docket, &holder));
         }
-        // This hub's own, or one whose pen it holds (passed to it on the
-        // record, so it's held here: a pen is only ever passed on a docket
-        // the receiver holds).
-        let held = || self.store.state_arc(docket).ok().flatten().is_some_and(|st| st.pen.is_some());
-        anyhow::ensure!(self.fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held()), "{docket} isn't one of this hub's dockets");
+        anyhow::ensure!(self.owns_or_holds(docket), "{docket} isn't one of this hub's dockets");
         if kind == crate::record::fold::PEN {
             self.pen_ok(docket, who, &data)?;
         }
-        let (actor, key_name) = self.actor(who);
-        let at = crate::time::now_ms();
-        let mut e = Entry::new(docket, kind, &at, actor);
-        e.body = body;
-        e.data = data;
-        e.blobs = blobs;
-        e.replaces = replaces;
-        let (envelope, keyid, new_key) = {
-            let (key, new) = self.keys.get_or_create(&key_name)?;
-            (Envelope::sign(&e.to_bytes(), key).to_string_compact(), key.keyid(), new)
+        let (stored, _) = self.commit(std::slice::from_ref(who), |tx, s| {
+            let staged = s.sign_entry(tx, docket, kind, who, body, data, blobs, replaces)?;
+            tx.append_staged(&staged)
+        })?;
+        Ok(stored)
+    }
+
+    /// Several entries and other writes in one commit. First, outside any
+    /// transaction, each signer in `as_` gets
+    /// its key, in the order `append` has always made one: the keyring, the
+    /// store's `keys`, then the fleet log, so the log names a key before
+    /// anything it signs is stored. Then `f` gets the store's transaction
+    /// and a signer. Once it commits, each entry it stored is folded into
+    /// memory and announced, as `append` does. A write refused for a pen
+    /// that's away is counted after the transaction, whether it committed
+    /// or not.
+    pub fn commit<R>(&mut self, as_: &[Who], f: impl FnOnce(&mut Tx<'_>, &mut Signer<'_>) -> Result<R>) -> Result<(R, Vec<Staged>)> {
+        let mut prepared = BTreeSet::new();
+        for who in as_ {
+            let (_, name) = self.actor(who);
+            if prepared.contains(&name) {
+                continue;
+            }
+            self.ready_key(&name)?;
+            prepared.insert(name);
+        }
+        // The control key, made at start: ready if the keyring has it.
+        if self.keys.iter().any(|k| k.name == CONTROL_KEY) {
+            prepared.insert(CONTROL_KEY.to_string());
+        }
+        let Core { store, keys, fleet, fleet_held, owner, team, link, .. } = self;
+        let mut signer = Signer { keys, fleet, fleet_held, owner, team: team.as_ref(), link, refused: Vec::new(), prepared, staged: Vec::new() };
+        let out = store.write(|tx| {
+            let r = f(tx, &mut signer)?;
+            Ok((r, tx.take_staged()))
+        });
+        let Signer { refused, staged, .. } = signer;
+        for r in &refused {
+            self.count_refused(r);
+        }
+        let (r, stored) = out?;
+        let mut staged = staged;
+        for (st, e) in stored {
+            if let Some(slot) = staged.iter_mut().find(|x| x.stored.is_none() && x.envelope == st.envelope) {
+                slot.stored = Some(st.clone());
+            }
+            crate::memory::after_append(&mut self.store, &st, &e);
+            let _ = self.events.send(json!({ "type": "docket", "docket": st.docket }));
+        }
+        Ok((r, staged))
+    }
+
+    /// A key made ready to sign with, outside any transaction: in the
+    /// keyring (made the first time), named in the store's `keys`, and on
+    /// the fleet log when it's one a peer must know (`fleet::link::new_key`).
+    fn ready_key(&mut self, name: &str) -> Result<()> {
+        let (keyid, new) = {
+            let (key, new) = self.keys.get_or_create(name)?;
+            (key.keyid(), new)
         };
-        // What a peer, or a workspace, takes: a long text goes as a file.
-        let max = crate::team::roster::MAX_ENVELOPE;
-        anyhow::ensure!(envelope.len() <= max, "an entry of {} KB: at most {} KB. Attach a long text as a file", envelope.len() / 1024, max / 1024);
-        if new_key {
-            self.store.put_key(&keyid, &key_name, &at)?;
+        if new {
+            self.store.put_key(&keyid, name, &crate::time::now_ms())?;
         }
         // On the fleet log before anything it signs goes out, on the Mac
         // that holds the root. On another, its peers stop at what it signs
         // until the root names it (wh fleet add, again), then follow on.
-        if let Err(err) = crate::fleet::link::new_key(self, &key_name) {
-            say!("fleet: the new key {key_name} isn't on the fleet log: {err:#}");
+        if let Err(err) = crate::fleet::link::new_key(self, name) {
+            say!("fleet: the new key {name} isn't on the fleet log: {err:#}");
         }
-        let stored = self.store.append_folded(docket, &envelope, kind, &at, &keyid, |s, was| {
-            let mut st = was.unwrap_or_else(|| DocketState::new(docket));
-            st.apply(&s.node, s.seq, &s.chain, &e);
-            Some(st)
-        })?;
-        crate::memory::after_append(&mut self.store, &stored, &e);
-        let _ = self.events.send(json!({ "type": "docket", "docket": docket }));
-        Ok(stored)
+        Ok(())
+    }
+
+    /// Make the hub's `exec-control` key ready, the
+    /// way `commit` makes a signer's: before any transaction, never under
+    /// one. It signs Fleet v2's control messages and a basic attempt's
+    /// receipts, never a record entry, so it isn't on the fleet log. Once
+    /// made, every `commit` finds it ready (`Signer::sign_control`).
+    pub fn ready_control_key(&mut self) -> Result<()> {
+        self.ready_key(CONTROL_KEY)
+    }
+
+    /// Count a write refused because `docket`'s pen is another Mac's, and
+    /// say once that this Mac skips writes to one whose pen left it.
+    fn count_refused(&mut self, r: &Refusal) {
+        let _ = crate::fleet::store::count_write(self.store.conn(), &r.docket, &r.holder, &r.kind, r.via, if r.moved { "skipped" } else { "refused" });
+        if r.moved && self.pen_skipped.insert(r.docket.clone()) {
+            say!("fleet: {}'s pen is {}'s: what this Mac would write on it (its agents' turns, notes, claims) is counted and not kept (wh fleet)", r.docket, r.holder);
+        }
     }
 
     /// Open a new docket with its first entry.
@@ -522,6 +599,27 @@ impl Core {
     /// `live` event goes out with the next beat of `run_live`.
     pub fn live_changed(&self) {
         self.live_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Something live changed only on `dockets`. When no global
+    /// `live_changed()` also fired before the next beat, `run_live` sends
+    /// `{"type": "live", "dockets": [...]}` so other dockets don't refetch.
+    pub fn live_changed_for(&self, dockets: &[String]) {
+        if dockets.is_empty() {
+            return;
+        }
+        let mut set = self.live_dockets.lock().unwrap_or_else(|e| e.into_inner());
+        for d in dockets {
+            if !d.is_empty() {
+                set.insert(d.clone());
+            }
+        }
+    }
+
+    /// Take the pending `live` event payload, if any (tests).
+    #[cfg(test)]
+    pub(crate) fn take_live_event(&self) -> Option<Value> {
+        take_live_payload(&self.live_dirty, &self.live_dockets)
     }
 
     /// Record a settings change from any source (API save, meta toggle, doc
@@ -728,18 +826,311 @@ impl Core {
 /// Send the `live` event when something live changed: at most every 300 ms,
 /// however many changes come in between, so a busy Rex doesn't make every
 /// app refetch on every keystroke.
+fn take_live_payload(dirty: &std::sync::atomic::AtomicBool, dockets: &Mutex<BTreeSet<String>>) -> Option<Value> {
+    let global = dirty.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let mut set = dockets.lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<String> = if set.is_empty() { Vec::new() } else { std::mem::take(&mut *set).into_iter().collect() };
+    drop(set);
+    if global {
+        Some(json!({ "type": "live" }))
+    } else if !list.is_empty() {
+        Some(json!({ "type": "live", "dockets": list }))
+    } else {
+        None
+    }
+}
+
 pub async fn run_live(shared: Shared) {
-    let (dirty, events) = {
+    let (dirty, dockets, events) = {
         let core = shared.lock();
-        (core.live_dirty.clone(), core.events.clone())
+        (core.live_dirty.clone(), core.live_dockets.clone(), core.events.clone())
     };
     let mut beat = tokio::time::interval(std::time::Duration::from_millis(300));
     loop {
         beat.tick().await;
-        if dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            let _ = events.send(json!({ "type": "live" }));
+        if let Some(ev) = take_live_payload(&dirty, &dockets) {
+            let _ = events.send(ev);
         }
     }
+}
+
+/// Why this hub doesn't write `docket`: `holder` does now.
+/// The control plane's key in the hub keyring: it
+/// signs Welcome and enrollment replies, and a basic attempt's receipts.
+pub const CONTROL_KEY: &str = "exec-control";
+
+/// Who an entry is from, as the count of refused writes says it.
+fn via_of(who: &Who) -> &'static str {
+    match who {
+        Who::Agent { .. } => "agent",
+        _ => "hub",
+    }
+}
+
+/// The actor an entry is signed as, and the name of the key that signs it.
+fn actor_of(fleet: &crate::fleet::Identity, owner: &str, who: &Who) -> (Actor, String) {
+    match who {
+        Who::Hub => (Actor::new("hub", &fleet.hub_actor()), "hub".into()),
+        Who::Owner => (Actor::new("person", owner), "owner".into()),
+        // The key keeps its file's name (`agent-claude-code@local`) on
+        // every node: a key's name is this Mac's label for it, never
+        // checked against the actor, so no key is renamed or replaced
+        // when the hub takes a node id (docs/fleet.md).
+        Who::Agent { app, block, session } => {
+            (Actor::new("agent", &fleet.agent_actor(app)).with("block", block.as_str()).with("session", session.clone()), format!("agent-{app}@local"))
+        }
+    }
+}
+
+/// The Mac writing `docket` now, when it isn't this one, given where its
+/// pen was last passed (`pen`): that Mac, or else its home. None: this hub
+/// writes it.
+fn pen_away(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, pen: Option<String>, docket: &str) -> Option<String> {
+    let me = fleet.node();
+    match pen {
+        // Passed: whoever has it, this hub or not. A hub with no node
+        // id isn't in a fleet: nothing of a pen means anything there.
+        Some(to) if me.is_some() => (Some(to.as_str()) != me).then_some(to),
+        _ => link.peer_home(fleet, docket),
+    }
+}
+
+/// This hub's own docket (its prefix's), or a fleet docket whose pen was
+/// passed to it on the record (`held`).
+fn owns_or_holds(fleet: &crate::fleet::Identity, docket: &str, held: impl FnOnce() -> bool) -> bool {
+    fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held())
+}
+
+/// Whether `data` is this hub, `docket`'s home, taking its pen back from
+/// `holder`, a node the fleet log revoked (`fleet::pen::reclaim`).
+fn reclaims(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, docket: &str, holder: &str, data: &Value) -> bool {
+    let me = fleet.node();
+    let revoked = link.roster.as_ref().and_then(|r| r.nodes.get(holder)).is_some_and(|n| n.revoked_at.is_some());
+    data["request"]["how"] == "reclaim" && data["request"]["revoked"].as_str() == Some(holder) && data["to"].as_str() == me && fleet.owns(docket) && revoked
+}
+
+/// A `pen` this hub may write: by the hub, on a fleet docket, passing it to
+/// another live node of the fleet's, for a person's request. Who asked is
+/// said in `request`; the hub signs it. `away`: the docket's holder now,
+/// when it isn't this hub.
+fn pen_ok(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, away: Option<String>, docket: &str, who: &Who, data: &Value) -> Result<()> {
+    anyhow::ensure!(matches!(who, Who::Hub), "a pen is passed by the hub, for a person");
+    if data["request"]["how"] == "reclaim" {
+        let holder = away.unwrap_or_default();
+        anyhow::ensure!(reclaims(fleet, link, docket, &holder, data), "{docket}'s pen is taken back only by its home, from a node the fleet log revoked");
+        return Ok(());
+    }
+    anyhow::ensure!(crate::fleet::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
+    let r = link.roster.as_ref().ok_or_else(|| anyhow::anyhow!("this hub isn't in a fleet: {docket} has no pen to pass"))?;
+    let e = crate::record::Entry { data: data.clone(), ..crate::record::Entry::new(docket, crate::record::fold::PEN, "", crate::record::entry::Actor::new("hub", "hub")) };
+    let to = crate::record::fold::pen_to(&e).ok_or_else(|| anyhow::anyhow!("a pen names the node it goes to"))?;
+    anyhow::ensure!(Some(to) != fleet.node(), "{docket}'s pen is this Mac's already");
+    anyhow::ensure!(r.nodes.get(to).is_some_and(|n| n.revoked_at.is_none()), "{to} isn't a node of this fleet's");
+    anyhow::ensure!(data["request"]["by"].as_str().is_some_and(|b| !b.is_empty()), "a pen names who asked for it");
+    if !data["work"].is_null() {
+        crate::fleet::work::Meta::from_peer(&data["work"])?;
+    }
+    Ok(())
+}
+
+/// A write refused because its docket's pen is another Mac's, counted once
+/// the transaction is over (`fleet_writes`).
+struct Refusal {
+    docket: String,
+    holder: String,
+    kind: String,
+    via: &'static str,
+    /// Its pen left this Mac (skipped), rather than never being here (refused).
+    moved: bool,
+}
+
+/// Why this hub can't write a docket now (`Signer::writable`, `sign`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Until Fleet v2's control plane (src/control/) calls `writable`.
+pub enum Unwritable {
+    /// Its pen is another Mac's now. An edge that must commit queues its
+    /// entries in `exec_record_outbox` on this one.
+    PenAway { docket: String, holder: String },
+    /// A shared docket: its entries go through its workspace's outbox,
+    /// never a `Core::commit`.
+    Shared { docket: String },
+    /// The fleet's log, not a docket to work on.
+    FleetLog,
+    /// Neither this hub's own nor one whose pen was passed here.
+    NotOurs { docket: String },
+}
+
+impl std::fmt::Display for Unwritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unwritable::PenAway { docket, holder } => f.write_str(&away(docket, holder)),
+            Unwritable::Shared { docket } => write!(f, "{docket} is shared through a Teams workspace: its entries go through the workspace"),
+            Unwritable::FleetLog => write!(f, "{} is the fleet's log, not a docket to work on", crate::fleet::roster::LOG),
+            Unwritable::NotOurs { docket } => write!(f, "{docket} isn't one of this hub's dockets"),
+        }
+    }
+}
+
+impl std::error::Error for Unwritable {}
+
+/// An entry signed for a docket and not stored yet (`Signer::sign`), then
+/// stored by `Tx::append_staged`. `stored` is filled in once its commit
+/// went through (`Core::commit`).
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub docket: String,
+    pub kind: String,
+    pub at: String,
+    pub keyid: String,
+    pub envelope: String,
+    pub entry: Entry,
+    pub stored: Option<Stored>,
+}
+
+/// What `append` checks and signs, without storing: everything it
+/// reads besides the store, borrowed from `Core` beside the store's
+/// transaction (`Core::commit`).
+#[allow(dead_code)] // Until Fleet v2's control plane (src/control/) signs with it.
+pub struct Signer<'a> {
+    keys: &'a mut Keyring,
+    fleet: &'a crate::fleet::Identity,
+    fleet_held: &'a Option<String>,
+    owner: &'a str,
+    team: Option<&'a crate::team::member::Team>,
+    link: &'a crate::fleet::link::Link,
+    refused: Vec<Refusal>,
+    /// The keys `commit` made ready: the only ones this signer signs with.
+    prepared: BTreeSet<String>,
+    /// What it signed, in order.
+    staged: Vec<Staged>,
+}
+
+#[allow(dead_code)] // Until Fleet v2's control plane (src/control/) signs with it.
+impl Signer<'_> {
+    /// `append`'s checks, then the signature: the entry, signed as `who`,
+    /// for `tx.append_staged`. Reads the docket's state through `tx`. A
+    /// shared docket, a docket whose pen is away (`Unwritable`, which an
+    /// edge that must commit takes as its cue to queue the entry instead),
+    /// and one that isn't this hub's are refused here, before anything
+    /// is stored. A docket `next_docket` just made is this hub's own and
+    /// passes. Never makes a key: one `commit` didn't make ready is an
+    /// error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(&mut self, tx: &Tx<'_>, docket: &str, kind: &str, who: &Who, body: Option<String>, data: Value, blobs: Vec<String>) -> Result<Staged> {
+        self.sign_entry(tx, docket, kind, who, body, data, blobs, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_entry(
+        &mut self,
+        tx: &Tx<'_>,
+        docket: &str,
+        kind: &str,
+        who: &Who,
+        body: Option<String>,
+        data: Value,
+        blobs: Vec<String>,
+        replaces: Option<String>,
+    ) -> Result<Staged> {
+        let docket = self.alias(docket);
+        if self.team.is_some_and(|t| t.shares(&docket)) {
+            return Err(Unwritable::Shared { docket }.into());
+        }
+        let st = tx.state(&docket)?;
+        let held = st.as_ref().is_some_and(|s| s.pen.is_some());
+        if let Some(holder) = pen_away(self.fleet, self.link, st.as_ref().and_then(|s| s.pen.as_ref().map(|p| p.to.clone())), &docket)
+            && !(kind == crate::record::fold::PEN && reclaims(self.fleet, self.link, &docket, &holder, &data))
+        {
+            self.refused.push(Refusal { docket: docket.clone(), holder: holder.clone(), kind: kind.to_string(), via: via_of(who), moved: held });
+            return Err(Unwritable::PenAway { docket, holder }.into());
+        }
+        anyhow::ensure!(owns_or_holds(self.fleet, &docket, || held), "{docket} isn't one of this hub's dockets");
+        if kind == crate::record::fold::PEN {
+            let away = pen_away(self.fleet, self.link, st.as_ref().and_then(|s| s.pen.as_ref().map(|p| p.to.clone())), &docket);
+            pen_ok(self.fleet, self.link, away, &docket, who, &data)?;
+        }
+        let (actor, key_name) = actor_of(self.fleet, self.owner, who);
+        anyhow::ensure!(self.prepared.contains(&key_name), "the key {key_name} wasn't made ready for this commit");
+        let at = crate::time::now_ms();
+        let mut e = Entry::new(&docket, kind, &at, actor);
+        e.body = body;
+        e.data = data;
+        e.blobs = blobs;
+        e.replaces = replaces;
+        let (key, _) = self.keys.get_or_create(&key_name)?;
+        let envelope = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+        let keyid = key.keyid();
+        // What a peer, or a workspace, takes: a long text goes as a file.
+        let max = crate::team::roster::MAX_ENVELOPE;
+        anyhow::ensure!(envelope.len() <= max, "an entry of {} KB: at most {} KB. Attach a long text as a file", envelope.len() / 1024, max / 1024);
+        let staged = Staged { docket, kind: kind.to_string(), at, keyid, envelope, entry: e, stored: None };
+        self.staged.push(staged.clone());
+        Ok(staged)
+    }
+
+    /// Accept's and A1's recheck: this hub writes `docket` now
+    /// (its own, or one whose pen is here; not a shared docket, and not a
+    /// shared docket's local alias).
+    pub fn writable(&self, tx: &Tx<'_>, docket: &str) -> std::result::Result<(), Unwritable> {
+        let docket = self.alias(docket);
+        if self.team.is_some_and(|t| t.shares(&docket)) {
+            return Err(Unwritable::Shared { docket });
+        }
+        if docket == crate::fleet::roster::LOG {
+            return Err(Unwritable::FleetLog);
+        }
+        let st = tx.state(&docket).ok().flatten();
+        let held = st.as_ref().is_some_and(|s| s.pen.is_some());
+        if let Some(holder) = pen_away(self.fleet, self.link, st.and_then(|s| s.pen.map(|p| p.to)), &docket) {
+            return Err(Unwritable::PenAway { docket, holder });
+        }
+        if !owns_or_holds(self.fleet, &docket, || held) {
+            return Err(Unwritable::NotOurs { docket });
+        }
+        Ok(())
+    }
+
+    /// A new docket's name, in this transaction: refused while this hub's
+    /// settings name another prefix than the one it runs under, as
+    /// `Core::open` is.
+    pub fn next_docket(&self, tx: &mut Tx<'_>) -> Result<(String, i64)> {
+        if let Some(p) = self.fleet_held {
+            anyhow::bail!("this hub numbers dockets under {}-, but its settings now say {p}-: it opens no docket until it starts again (wh down && wh up)", self.fleet.prefix());
+        }
+        tx.next_docket(self.fleet)
+    }
+
+    /// Sign `payload` under `payload_type` with this hub's `exec-control`
+    /// key: a basic attempt's `control_observed`
+    /// receipt. Never a record entry. The key is made before any
+    /// transaction (`Core::ready_control_key`); one that isn't ready is
+    /// refused, never made here under the transaction.
+    pub fn sign_control(&mut self, payload_type: &str, payload: &[u8]) -> Result<String> {
+        anyhow::ensure!(self.prepared.contains(CONTROL_KEY), "the {CONTROL_KEY} key isn't ready: Core::ready_control_key makes it, outside a transaction");
+        let (key, _) = self.keys.get_or_create(CONTROL_KEY)?;
+        Ok(Envelope::sign_as(payload_type, payload, key).to_string_compact())
+    }
+
+    /// Who this hub is in the fleet.
+    pub fn fleet(&self) -> &crate::fleet::Identity {
+        self.fleet
+    }
+
+    /// You, as the record names you (`Who::Owner`'s actor).
+    pub fn owner(&self) -> &str {
+        self.owner
+    }
+
+    /// The docket a shared docket's local alias stands for, or `docket`.
+    fn alias(&self, docket: &str) -> String {
+        self.team.and_then(|t| t.aliases.get(docket)).map_or(docket, String::as_str).to_string()
+    }
+}
+
+fn away(docket: &str, holder: &str) -> String {
+    format!(
+        "{docket} is written on {holder} now: this Mac holds a copy. A note for it goes to {holder} as a live call (wh note), when it's awake; or ask {holder} for the pen (wh pen ask {docket})"
+    )
 }
 
 #[cfg(test)]
@@ -826,10 +1217,83 @@ mod tests {
         assert!(named.contains(&"agent-claude-code@local".to_string()), "{named:?}");
         assert!(core.verify(&id).unwrap().ok);
     }
+
+    /// `Core::commit`: several entries, on two
+    /// dockets and by two signers, and rows of the caller's own, commit
+    /// together; each is folded and announced once it has. One that fails
+    /// keeps nothing, and announces nothing.
+    #[test]
+    fn a_commit_stores_several_entries_or_none() {
+        let mut core = test_core();
+        let a = core.open(&Who::Owner, "First", json!({})).unwrap();
+        let b = core.open(&Who::Owner, "Second", json!({})).unwrap();
+        let mut events = core.events.subscribe();
+        let (n, staged) = core
+            .commit(&[Who::Hub, Who::Owner], |tx, s| {
+                let one = s.sign(tx, &a, "note", &Who::Owner, Some("one".into()), json!({}), Vec::new())?;
+                tx.append_staged(&one)?;
+                let two = s.sign(tx, &b, "observed", &Who::Hub, None, json!({ "what": "run", "v": 1, "event": "requested" }), Vec::new())?;
+                tx.append_staged(&two)?;
+                let three = s.sign(tx, &a, "set", &Who::Hub, None, json!({ "status": "in_progress" }), Vec::new())?;
+                tx.append_staged(&three)?;
+                tx.conn().execute("INSERT INTO meta (k, v) VALUES ('mine', '1')", [])?;
+                Ok(3)
+            })
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(
+            staged.iter().map(|x| (x.docket.as_str(), x.kind.as_str(), x.stored.as_ref().map(|y| y.seq))).collect::<Vec<_>>(),
+            [(a.as_str(), "note", Some(2)), (b.as_str(), "observed", Some(2)), (a.as_str(), "set", Some(3))]
+        );
+        let st = core.store.state(&a).unwrap().unwrap();
+        assert_eq!((st.status.as_str(), st.entries), ("in_progress", 3));
+        assert_eq!(core.store.meta_get("mine").unwrap().as_deref(), Some("1"));
+        let said: Vec<String> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| e["docket"].as_str().map(str::to_string)).collect();
+        assert_eq!(said, [a.clone(), b.clone(), a.clone()]);
+        assert!(core.verify(&a).unwrap().ok && core.verify(&b).unwrap().ok);
+        assert!(core.rebuild_check().unwrap().is_empty());
+
+        // A refusal in the middle: the entry before it is gone too.
+        let before = (core.store.entries(&a).unwrap().len(), core.store.entries(&b).unwrap().len());
+        let err = core
+            .commit(&[Who::Hub, Who::Owner], |tx, s| {
+                let one = s.sign(tx, &a, "note", &Who::Owner, Some("kept?".into()), json!({}), Vec::new())?;
+                tx.append_staged(&one)?;
+                let pen = s.sign(tx, &b, "pen", &Who::Owner, None, json!({ "to": "studio" }), Vec::new())?;
+                tx.append_staged(&pen)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("a pen is passed by the hub"), "{err}");
+        assert_eq!((core.store.entries(&a).unwrap().len(), core.store.entries(&b).unwrap().len()), before);
+        assert_eq!(core.store.state(&a).unwrap().unwrap().entries, 3);
+        assert!(events.try_recv().is_err(), "nothing announced");
+    }
+
+    /// A signer signs only with the keys its commit made ready: it never
+    /// makes one under the store's transaction.
+    #[test]
+    fn a_signer_never_makes_a_key() {
+        let mut core = test_core();
+        let d = core.open(&Who::Owner, "Keys", json!({})).unwrap();
+        let agent = Who::Agent { app: "codex".into(), block: "block:9".into(), session: None };
+        let err = core.commit(&[Who::Hub], |tx, s| s.sign(tx, &d, "note", &agent, Some("hi".into()), json!({}), Vec::new()).map(|_| ())).unwrap_err();
+        assert!(err.to_string().contains("agent-codex@local wasn't made ready"), "{err}");
+        assert!(!core.store.keys().unwrap().iter().any(|(_, n)| n == "agent-codex@local"));
+        // Made ready by the commit, it's made once, kept, and signs.
+        let ((), staged) = core
+            .commit(std::slice::from_ref(&agent), |tx, s| {
+                let x = s.sign(tx, &d, "note", &agent, Some("hi".into()), json!({}), Vec::new())?;
+                tx.append_staged(&x).map(|_| ())
+            })
+            .unwrap();
+        assert!(core.store.keys().unwrap().iter().any(|(_, n)| n == "agent-codex@local"));
+        assert_eq!(staged[0].stored.as_ref().map(|x| x.seq), Some(2));
+        assert!(core.verify(&d).unwrap().ok);
+    }
 }
 
 #[cfg(test)]
-mod fleet_tests {
+pub(crate) mod fleet_tests {
     use super::*;
     use crate::fleet::Identity;
 
@@ -1091,7 +1555,7 @@ mod fleet_tests {
     async fn an_agents_docket_is_served_by_its_folders_repo_once_known() {
         let ds = scratch();
         let git = |dir: &std::path::Path, args: &[&str]| {
-            let ok = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap().status.success();
+            let ok = std::process::Command::new("git").args(args).current_dir(dir).envs(crate::paths::test_git_env()).output().unwrap().status.success();
             assert!(ok, "git {args:?}");
         };
         let folder = |name: &str, remote: Option<&str>| {
@@ -2667,6 +3131,7 @@ mod fleet_tests {
                 .arg(dir)
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
                 .args(args)
+                .envs(crate::paths::test_git_env())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -3399,6 +3864,264 @@ mod fleet_tests {
 
     /// A hub on files in `dir`, as `wh serve` opens one: the identity
     /// `fleet::resolve` gives these settings and this store, or why not.
+    /// Two hubs in a fleet, mbp and studio, each serving its fleet routes
+    /// and knowing the other's, as passing pens; mbp serves every docket.
+    async fn live_pair(dm: &std::path::Path, ds: &std::path::Path) -> (Shared, Shared) {
+        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::fleet::store as fs;
+        let mut mbp = hub(dm, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let mut studio = hub(ds, Some("studio"), Some("S")).unwrap();
+        let (sh, so) = (studio.keys.get_or_create("hub").unwrap().0.clone(), studio.keys.get_or_create("owner").unwrap().0.clone());
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        studio.link.roster = Some(log.roster.clone());
+        mbp.link.serve = vec!["*".into()];
+        let (mbp, studio) = (Shared::new(mbp), Shared::new(studio));
+        let mut at = std::collections::HashMap::new();
+        for (name, h) in [("mbp", &mbp), ("studio", &studio)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            at.insert(name, format!("http://{}", l.local_addr().unwrap()));
+            let app = crate::fleet::api::routes().with_state(h.clone());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        let peer = |node: &str, url: String| fs::Peer {
+            node: node.into(),
+            url,
+            journal_id: None,
+            cursor: 0,
+            hello: Some(serde_json::json!({ "pen": crate::fleet::pen::PEN })),
+            skew_ms: None,
+            last_ok: None,
+            last_error: None,
+        };
+        fs::peer_put(mbp.lock().store.conn(), &peer("studio", at["studio"].clone())).unwrap();
+        fs::peer_put(studio.lock().store.conn(), &peer("mbp", at["mbp"].clone())).unwrap();
+        (mbp, studio)
+    }
+
+    /// `from`'s entries that `to` takes in, as it follows it.
+    async fn follow(from: &Shared, to: &Shared, to_node: &str, from_node: &str) {
+        let wires = {
+            let core = from.lock();
+            let served = crate::fleet::link::served(&core).unwrap();
+            crate::fleet::store::changes(core.store.conn(), core.store.own(), 0, 500, |d| served.has_for(d, to_node)).unwrap().0
+        };
+        crate::fleet::follow::take(to, from_node, wires).await.unwrap();
+    }
+
+    /// A stand-in `rex` that keeps every call it gets, and makes nothing:
+    /// what a refused start must never reach.
+    fn recorder(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("calls.log");
+        let bin = dir.join("runtime-recorder");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\necho 'Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled' >&2\nexit 4\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+
+    /// A start on a docket this hub holds only a copy of, or one
+    /// that's closed or on hold, is refused before any runtime call: no
+    /// pane, no task, and no start left in flight.
+    #[tokio::test]
+    async fn a_start_this_hub_cant_admit_reaches_no_runtime() {
+        let _env = crate::settings::ENV_LOCK.lock().await;
+        let (dm, ds, dr) = (scratch(), scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let d = mbp.lock().open(&Who::Owner, "mbp's", Value::Null).unwrap();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        assert_eq!(studio.lock().pen_away(&d).as_deref(), Some("mbp"), "the studio holds a copy");
+        let (shut, held) = {
+            let mut core = studio.lock();
+            let shut = core.open(&Who::Owner, "Shut", Value::Null).unwrap();
+            core.append(&shut, "set", &Who::Owner, None, json!({ "status": "done" })).unwrap();
+            let held = core.open(&Who::Owner, "Held", Value::Null).unwrap();
+            core.append(&held, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
+            (shut, held)
+        };
+        let (bin, log) = recorder(&dr);
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> = ["WH_REX", "WH_RUNTIME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("WH_REX", &bin);
+            std::env::set_var("WH_RUNTIME", "rex");
+        }
+        let cwd = dr.to_string_lossy().to_string();
+        let mut refused = Vec::new();
+        for (docket, host) in [(&d, None), (&d, Some("rex:mini")), (&shut, None), (&held, None)] {
+            refused.push((docket.clone(), host, crate::start::start(&studio, "claude", &cwd, Some("isolated test"), None, Some(docket), host).await));
+        }
+        // The stand-in sees what does reach it: a pane opened directly.
+        let control =
+            crate::runtime::Kind::Rex.get().open(None, crate::start::SESSION, "control", &cwd, &["claude".into(), "control".into()], crate::runtime::Place::Tab, None).await;
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        for (docket, host, r) in refused {
+            let e = format!("{:#}", r.expect_err("refused"));
+            let why = if docket == d {
+                "is written on mbp now, and this Mac holds a copy: start its agent on mbp"
+            } else if docket == shut {
+                "is done: reopen it first"
+            } else {
+                "is on hold (waiting on review)"
+            };
+            assert!(e.contains(why), "{docket} on {host:?}: {e}");
+            assert_eq!(studio.lock().starting.on(&docket), 0);
+        }
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("isolated test"), "no task went out: {calls}");
+        let control = format!("{:#}", control.expect_err("the stand-in refuses"));
+        assert!(control.contains("no Rex server is running"), "{control}");
+        assert!(calls.lines().count() == 1 && calls.contains("new wheelhouse") && calls.contains("control"), "one call, the control's only: {calls}");
+        assert_eq!(studio.lock().store.entries(&d).unwrap().len(), mbp.lock().store.entries(&d).unwrap().len(), "nothing written on the copy");
+    }
+
+    /// With a cancel: a run starting on a
+    /// docket holds its pen; given with force, the run is canceled first
+    /// (A20, on the record before the pen), and the reply names it.
+    #[tokio::test]
+    async fn a_forced_give_cancels_the_runs_starting_and_names_them() {
+        use crate::control::admit::tests as at;
+        use crate::control::store as cs;
+        use crate::fleet::pen;
+        use axum::http::StatusCode;
+        let (dm, ds) = (scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let acc = {
+            let mut core = mbp.lock();
+            at::enroll(&mut core);
+            at::registered(&mut core, "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", "block:p5").0
+        };
+        let d = acc.docket.clone();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
+        assert!(s == StatusCode::CONFLICT && why.contains("has a run starting"), "{s} {why}");
+        let v = pen::give(&mbp, &d, None, true, false).await.unwrap();
+        let alias = format!("{}.1", acc.alias);
+        assert_eq!((&v["canceled"], &v["not_canceled"]), (&json!([alias]), &json!([])), "{v}");
+        let core = mbp.lock();
+        let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
+        assert_eq!((r.desired, r.status), (crate::execution::state::Desired::Cancel, crate::execution::state::RunStatus::Stopping));
+        let kinds: Vec<(String, Value)> = core.store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).map(|e| (e.kind, e.data)).collect();
+        let asked = kinds.iter().position(|(_, data)| data["event"] == "cancel-requested").expect("cancel-requested on the record");
+        let pen_at = kinds.iter().position(|(k, _)| k == "pen").expect("the pen");
+        assert!(asked < pen_at, "the cancel goes on the record while this Mac still writes it");
+        assert_eq!(core.pen_away(&d).as_deref(), Some("studio"));
+    }
+
+    /// A docket's pen doesn't move from under an agent starting on it.
+    /// Given from here, or asked for from the other Mac, it's refused while
+    /// the start is in flight, saying so (and counting it, for the apps).
+    /// Forced, it goes, said on the record first; the start, once its pane
+    /// opens, leaves the pane on a docket this Mac writes (the one the
+    /// mirror made for it, when there's one) and says so.
+    #[tokio::test]
+    async fn a_pen_stays_while_an_agent_starts_on_its_docket() {
+        use crate::fleet::pen;
+        use axum::http::StatusCode;
+        let (dm, ds) = (scratch(), scratch());
+        let (mbp, studio) = live_pair(&dm, &ds).await;
+        let d = mbp.lock().open(&Who::Owner, "Starting", Value::Null).unwrap();
+        follow(&mbp, &studio, "studio", "mbp").await;
+        let pens = |h: &Shared| h.lock().store.entries(&d).unwrap().iter().filter(|s| s.entry().unwrap().kind == "pen").count();
+        let started = |prompt: Option<&str>| crate::start::Started {
+            docket: d.clone(),
+            made: false,
+            app: "claude-code",
+            host: "local".into(),
+            runtime: crate::runtime::Kind::Rex,
+            pane: d.clone(),
+            shown: "~/api".into(),
+            prompt: prompt.map(str::to_string),
+            others: 0,
+        };
+        let created = |b: &str| Ok(crate::runtime::Created { session_id: "session:wheelhouse".into(), window_id: None, block_id: b.into() });
+
+        // A start admitted on mbp, its pane opening: its ticket, as `start` takes it.
+        let ticket = mbp.lock().starting.begin(&d);
+        let (s, why) = pen::give(&mbp, &d, None, false, false).await.unwrap_err();
+        assert!(s == StatusCode::CONFLICT && why.contains(&format!("An agent is starting on {d} here")) && why.contains("--force"), "{s} {why}");
+        let (s, why) = pen::ask(&studio, &d).await.unwrap_err();
+        assert!(s == StatusCode::BAD_GATEWAY && why.contains(&format!("An agent is starting on {d} on mbp: ask again once it's done")), "{s} {why}");
+        assert!(mbp.lock().pen_away(&d).is_none() && pens(&mbp) == 0, "the pen stayed");
+        // The apps' refusal counts it, as it names agents at work, so a
+        // later app can offer to give it anyway.
+        {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/dockets/{d}/pen"))
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"action": "give"}"#))
+                .unwrap();
+            let res = crate::server::router(mbp.clone()).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(v["starting"] == 1 && v.get("agents").is_none() && v["error"].as_str().unwrap().contains("--force"), "{v}");
+        }
+
+        // Its pane on the record: the pen moves again.
+        let v = crate::start::settle(&mbp, ticket, started(None), created("block:first")).unwrap();
+        assert_eq!(v["block"], "block:first");
+        assert_eq!(mbp.lock().starting.on(&d), 0);
+        crate::agents::gone_for_good(&mut mbp.lock(), "block:first");
+
+        // Forced while two more start: on the record before the pen goes.
+        let ticket = mbp.lock().starting.begin(&d);
+        let ticket2 = mbp.lock().starting.begin(&d);
+        let v = pen::give(&mbp, &d, None, true, false).await.unwrap();
+        assert!(v["to"] == "studio" && v["starting"] == 2, "{v}");
+        let entries: Vec<crate::record::Entry> = mbp.lock().store.entries(&d).unwrap().iter().map(|s| s.entry().unwrap()).collect();
+        let (said, pen_entry) = (&entries[entries.len() - 2], &entries[entries.len() - 1]);
+        assert!(pen_entry.kind == "pen" && said.kind == "note" && said.data["starting"] == 2, "{said:?}");
+        assert!(said.body.as_deref().unwrap().contains("2 agents were starting on") && said.body.as_deref().unwrap().contains("counted, not kept"), "{said:?}");
+        let n = mbp.lock().store.entries(&d).unwrap().len();
+        // One pane opens after the mirror gave it a docket of its own: it
+        // stays there, a docket this Mac writes, and the start says so.
+        let mine = {
+            let mut core = mbp.lock();
+            let o = core.open(&Who::Hub, "Claude Code in api", json!({ "protocol": "agent" })).unwrap();
+            let a = crate::record::fold::AgentRef {
+                app: "claude-code".into(),
+                host: "local".into(),
+                block: "block:seen".into(),
+                rex_session: "wheelhouse".into(),
+                pane: d.clone(),
+                cwd: None,
+            };
+            crate::agents::adopt(&mut core, &o, &a, None);
+            o
+        };
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket, started(Some("Fix it")), created("block:seen")).unwrap_err());
+        assert!(e.contains(&format!("{d}'s agent started in wheelhouse/{d}")) && e.contains(&format!("it stays on {mine}")) && e.contains("written on studio now"), "{e}");
+        // The other opens before the mirror sees it: it isn't put on the
+        // docket this Mac doesn't write, so the mirror gives it one.
+        let e = format!("{:#}", crate::start::settle(&mbp, ticket2, started(Some("Fix it")), created("block:late")).unwrap_err());
+        assert!(e.contains("it gets a docket of its own here once Wheelhouse sees it"), "{e}");
+        let core = mbp.lock();
+        assert_eq!(core.agents.by_block["block:seen"].docket, mine, "the pane keeps the docket this Mac writes");
+        assert!(core.store.state(&mine).unwrap().unwrap().is_open(), "{mine} isn't dropped");
+        assert!(!core.agents.by_block.contains_key("block:late"), "not followed on a docket this Mac doesn't write");
+        assert_eq!(core.store.entries(&d).unwrap().len(), n, "nothing written on a docket this Mac doesn't write");
+        assert_eq!(core.starting.on(&d), 0);
+    }
+
     fn hub(dir: &std::path::Path, node: Option<&str>, prefix: Option<&str>) -> Result<Core> {
         let store = Store::open(&dir.join("wheelhouse.db"))?;
         let s = crate::fleet::Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
@@ -3414,6 +4137,93 @@ mod fleet_tests {
 
     fn agent(block: &str) -> Who {
         Who::Agent { app: "claude-code".into(), block: block.into(), session: Some("s1".into()) }
+    }
+
+    /// mbp, in a fleet with the studio, holding none of the studio's
+    /// dockets yet: what a test needs to pass one of its own dockets' pen
+    /// away (`pen_to_studio`).
+    pub(crate) fn mbp_with_studio(dir: &std::path::Path) -> (Core, crate::record::Key) {
+        use crate::fleet::roster::tests::{Log, key_data};
+        let mut mbp = hub(dir, Some("mbp"), Some("D")).unwrap();
+        let (mh, mo) = (mbp.keys.get_or_create("hub").unwrap().0.clone(), mbp.keys.get_or_create("owner").unwrap().0.clone());
+        let (sh, so) = (crate::record::Key::generate("hub"), crate::record::Key::generate("owner"));
+        let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
+        log.push("node", serde_json::json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        let fid = log.roster.id.clone();
+        log.push("key", key_data(&fid, "studio", "hub", &sh)).unwrap();
+        log.push("key", key_data(&fid, "studio", "owner", &so)).unwrap();
+        mbp.link.roster = Some(log.roster.clone());
+        (mbp, sh)
+    }
+
+    /// B-3: the hub's `exec-control` key is made outside any transaction,
+    /// the way a signer's key is (the keyring, then the store's `keys`);
+    /// every commit after finds it ready, and the receipt it signs verifies.
+    /// The fleet log doesn't name it: it signs no entry.
+    #[test]
+    fn the_control_key_is_made_outside_a_transaction() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        let seed = dir.join("keys").join(format!("{CONTROL_KEY}.seed"));
+        assert!(!seed.exists(), "no hub makes it until it's asked for");
+        core.ready_control_key().unwrap();
+        assert!(seed.exists());
+        let named: Vec<String> = core.store.keys().unwrap().into_iter().filter(|(_, n)| n == CONTROL_KEY).map(|(k, _)| k).collect();
+        assert_eq!(named.len(), 1, "named in the store");
+        core.ready_control_key().unwrap();
+        assert_eq!(core.store.keys().unwrap().iter().filter(|(_, n)| n == CONTROL_KEY).count(), 1, "once");
+        let (env, _) = core.commit(&[Who::Hub], |_, s| s.sign_control("application/vnd.wheelhouse.receipt+json", b"{}")).unwrap();
+        let env: Envelope = serde_json::from_str(&env).unwrap();
+        assert_eq!(env.verify_as("application/vnd.wheelhouse.receipt+json", |k| k == named[0]).unwrap(), named[0]);
+    }
+
+    /// B-3: a signer only uses the control key a commit made ready; with
+    /// none, it refuses and makes none, so a transaction that rolls back
+    /// leaves no key behind.
+    #[test]
+    fn the_signer_never_makes_the_control_key() {
+        let dir = scratch();
+        let mut core = hub(&dir, Some("mbp"), Some("D")).unwrap();
+        core.keys = Keyring::in_memory();
+        let err = core.commit(&[Who::Hub], |_, s| s.sign_control("application/vnd.wheelhouse.receipt+json", b"{}")).unwrap_err();
+        assert!(err.to_string().contains("isn't ready"), "{err}");
+        assert!(!core.keys.iter().any(|k| k.name == CONTROL_KEY), "no key made under the transaction");
+    }
+
+    /// Pass `docket`'s pen to the studio, as a person's give does.
+    pub(crate) fn pen_to_studio(core: &mut Core, docket: &str) {
+        core.append(docket, "pen", &Who::Hub, None, serde_json::json!({ "to": "studio", "request": { "by": "you", "on": "mbp", "how": "give" } })).unwrap();
+        assert_eq!(core.pen_away(docket).as_deref(), Some("studio"));
+    }
+
+    /// A docket whose pen is away is refused by the signer, as `append`
+    /// refuses it, with `Unwritable::PenAway` (an edge that must commit
+    /// queues its entries on it); the refusal is counted after the
+    /// transaction, though it didn't commit. `writable` says so first.
+    #[test]
+    fn the_signer_refuses_a_docket_whose_pen_is_away_and_counts_it() {
+        let dir = scratch();
+        let (mut core, _) = mbp_with_studio(&dir);
+        let d = core.open(&Who::Owner, "Moving", json!({})).unwrap();
+        let mine = core.open(&Who::Owner, "Staying", json!({})).unwrap();
+        pen_to_studio(&mut core, &d);
+        let skipped = |core: &Core| crate::fleet::store::writes(core.store.conn()).unwrap()["by_outcome"]["skipped"].as_i64().unwrap_or(0);
+        let before = skipped(&core);
+        let err = core
+            .commit(&[Who::Hub], |tx, s| {
+                assert_eq!(s.writable(tx, &mine), Ok(()));
+                assert_eq!(s.writable(tx, &d), Err(Unwritable::PenAway { docket: d.clone(), holder: "studio".into() }));
+                assert_eq!(s.writable(tx, crate::fleet::roster::LOG), Err(Unwritable::FleetLog));
+                assert_eq!(s.writable(tx, "S-4"), Err(Unwritable::PenAway { docket: "S-4".into(), holder: "studio".into() }));
+                assert_eq!(s.writable(tx, "ACME-4"), Err(Unwritable::NotOurs { docket: "ACME-4".into() }));
+                let x = s.sign(tx, &mine, "note", &Who::Hub, Some("here".into()), json!({}), Vec::new())?;
+                tx.append_staged(&x)?;
+                s.sign(tx, &d, "release", &Who::Hub, None, json!({ "block": "block:1" }), Vec::new()).map(|_| ())
+            })
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<Unwritable>(), Some(&Unwritable::PenAway { docket: d.clone(), holder: "studio".into() }));
+        assert_eq!(core.store.entries(&mine).unwrap().len(), 1, "nothing of it committed");
+        assert_eq!(skipped(&core), before + 1, "counted once");
     }
 
     #[test]

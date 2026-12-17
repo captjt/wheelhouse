@@ -1,0 +1,122 @@
+{
+  "about": "M1. The create call's reply is lost. The run stays uncertain, never failed, and reconciles without a second start. Proves the create's three outcomes and T05 (a crash after creation).",
+  "steps": [
+    {
+      "step": "journal: launch intent (spawn 1), before the create call",
+      "journal": {
+        "wj_launches": {
+          "binding_id": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+          "spawn": 1,
+          "correlation": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+          "create_state": "pending"
+        }
+      }
+    },
+    {
+      "step": "A9",
+      "worker_event": {
+        "type": "create_uncertain",
+        "binding": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+        "why": "rex new: no reply in 30 s"
+      },
+      "attempt": {
+        "phase": "unknown",
+        "prior_phase": "starting",
+        "reason": "create_unknown"
+      },
+      "record": [
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "uncertain",
+            "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+            "attempt": 1,
+            "reason": "create_unknown"
+          }
+        }
+      ]
+    },
+    {
+      "step": "evidence: the pane's wrapper status record",
+      "program_status": {
+        "id": "wh",
+        "state": "working",
+        "app": "wh",
+        "title": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+        "msg": "Waiting for Wheelhouse to start this agent",
+        "owner": {
+          "pid": 48213,
+          "name": "wh"
+        }
+      }
+    },
+    {
+      "step": "A7 (Registered while Unknown)",
+      "local_request": {
+        "path": "/worker/local/v1/register",
+        "body": {
+          "correlation": "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a",
+          "block": "block:91",
+          "pid": 48213
+        }
+      },
+      "journal": {
+        "wj_launches": {
+          "create_state": "created",
+          "registered_block": "block:91"
+        }
+      },
+      "worker_event": {
+        "type": "registered",
+        "binding": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+        "block": "block:91"
+      },
+      "exec_bindings": {
+        "binding_id": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+        "state": "pending",
+        "block": "block:91"
+      }
+    },
+    {
+      "step": "A23 (prior phase Starting, a pending binding with its wrapper present)",
+      "attempt": {
+        "phase": "starting"
+      },
+      "record": [
+        {
+          "kind": "observed",
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "reconciled",
+            "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+            "attempt": 1
+          }
+        }
+      ]
+    },
+    {
+      "step": "A10, A11",
+      "attempt": {
+        "phase": "running"
+      }
+    }
+  ],
+  "legacy_route": {
+    "path": "POST /api/agents/start",
+    "status": 502,
+    "body": {
+      "error": "D-57's agent may have started: Rex didn't answer. Wheelhouse is checking; wh run show D-57/r1 says what happened.",
+      "code": "outcome_unknown",
+      "docket": "D-57",
+      "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+      "request_id": "d799ea38df6c4621924c0e6580551bf0"
+    }
+  },
+  "then": {
+    "runtime_create_calls": 1,
+    "docket_status": "in_progress"
+  }
+}

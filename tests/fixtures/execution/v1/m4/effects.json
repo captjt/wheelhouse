@@ -1,0 +1,439 @@
+{
+  "about": "M4: the effect ledger. (1) T15: a Build's push confirms; the publisher crashes after GitHub made the PR and before it wrote that down; at boot the PR effect is Unknown, a lookup at least 2 min after the send finds the PR by its head, and no second PR is made; its reviewers go as their own effect after it. (2) T14: a review posts but its answer is lost; the publisher's lookup finds it by its marker (with v=1). (3) A lookup that fails stays Unknown; two absent reads 60 s apart prove a reply absent, and it's sent once more. (4) A store restored from before the push; at boot the Authorized rows are Unknown, a Proposed review stays Proposed, and the lookups find what GitHub has. (5) A crash between E6 and its hook: the hook runs at boot. (6) A reply Unknown at MAX_SENDS with a recorded absence: the owner's retry takes E14 and proposes v2. The PR's reviewers name their PR as {from_parent: pr_number}, resolved at send. fake-gh's writes.jsonl shows one push, one PR, one reviewers request, one review, two replies.",
+  "markers": [
+    {
+      "op_key": "review:acme/api#61:r2:reply:9001:v1",
+      "marker": "<!-- wh-effect f0afabbd8eb6f08e -->",
+      "rule": "the first 16 hex of sha256(op_key)"
+    },
+    {
+      "op_key": "review:acme/api#61:r2:post:2222222222222222222222222222222222222222:v1",
+      "marker": "<!-- pr-review round=2 head=2222222222222222222222222222222222222222 v=1 -->"
+    }
+  ],
+  "payloads": [
+    {
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "bytes": "{\"kind\":\"push\",\"repo\":\"acme/api\",\"branch\":\"wh/D-40\",\"new\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"bundle\":\"sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d\",\"rewrite\":false}",
+      "digest": "sha256:df1713da364f9bdfe555024bb8a69edf57dcf2ce2a8004c65818816d058dd8b6"
+    },
+    {
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "bytes": "{\"kind\":\"pr_create\",\"repo\":\"acme/api\",\"base\":\"main\",\"branch\":\"wh/D-40\",\"head\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"title\":\"fix(pay): bound the retry\",\"body\":\"sha256:8879f558ba3c84df6e6ae07ad3b465c95f9750365fe347fe9676236f811dee5e\",\"draft\":false}",
+      "digest": "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986"
+    },
+    {
+      "effect": "eb549cfb302325c3cfd10c4724b51da0",
+      "bytes": "{\"kind\":\"reviewers_request\",\"repo\":\"acme/api\",\"pr\":{\"from_parent\":\"pr_number\"},\"reviewers\":[\"dana\"]}",
+      "digest": "sha256:ba59659a5c3a2cd12623892968dbbaefa96f15c7fb8904fb2fe8dfdf5491ada9"
+    },
+    {
+      "effect": "196459b0f53b8ad2739bd3221600550f",
+      "bytes": "{\"kind\":\"review_post\",\"repo\":\"acme/api\",\"pr\":61,\"head\":\"2222222222222222222222222222222222222222\",\"marker\":\"round=2 head=2222222222222222222222222222222222222222 v=1\",\"review\":{\"event\":\"COMMENT\",\"commit_id\":\"2222222222222222222222222222222222222222\",\"body\":\"Two findings.\\n\\n<!-- pr-review round=2 head=2222222222222222222222222222222222222222 v=1 -->\",\"comments\":[]}}",
+      "digest": "sha256:d92a645b115ee23bfe65018f899062cdf2c4b2f7e69e750d24d43e185d9cec28"
+    },
+    {
+      "effect": "837c47bd6253613287f2887b83c31896",
+      "bytes": "{\"kind\":\"comment_reply\",\"repo\":\"acme/api\",\"pr\":61,\"reply_to\":9001,\"body\":\"Fixed in 4a5b6c7.\\n\\n<!-- wh-effect f0afabbd8eb6f08e -->\"}",
+      "digest": "sha256:3e62e8a8dc1b2ac5e9b736a363023fe5be4899c6170364c822a60db8e637b635"
+    },
+    {
+      "effect": "45c8ec43babd310b8ef7ce92d8eea815",
+      "bytes": "{\"kind\":\"review_post\",\"repo\":\"acme/api\",\"pr\":62,\"head\":\"5555555555555555555555555555555555555555\",\"marker\":\"round=1 head=5555555555555555555555555555555555555555 v=1\",\"review\":{\"event\":\"APPROVE\",\"commit_id\":\"5555555555555555555555555555555555555555\",\"body\":\"Looks right.\\n\\n<!-- pr-review round=1 head=5555555555555555555555555555555555555555 v=1 -->\",\"comments\":[]}}",
+      "digest": "sha256:81ab0b3acfd79f1a8c89a8ec43728c6b3083a1711adcfd958223e5f633f45ac4"
+    },
+    {
+      "name": "the PR body",
+      "bytes": "Adds a bounded retry.\n\nCloses #17",
+      "digest": "sha256:8879f558ba3c84df6e6ae07ad3b465c95f9750365fe347fe9676236f811dee5e"
+    }
+  ],
+  "t15": [
+    {
+      "step": "E1 ×3",
+      "what": "open_pr proposes the push, the PR (parent: the push) and its reviewers (parent: the PR)",
+      "rows": [
+        {
+          "effect_id": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "op_key": "build:D-40:open:push:wh/D-40:4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b:v1",
+          "controller": "build",
+          "kind": "push",
+          "docket": "D-40",
+          "repo": "acme/api",
+          "payload": "sha256:df1713da364f9bdfe555024bb8a69edf57dcf2ce2a8004c65818816d058dd8b6",
+          "state": "proposed",
+          "revision": 1
+        },
+        {
+          "effect_id": "5f2af97c7f55e80de20289756831369b",
+          "op_key": "build:D-40:open:pr:wh/D-40:v1",
+          "controller": "build",
+          "kind": "pr_create",
+          "docket": "D-40",
+          "repo": "acme/api",
+          "payload": "sha256:fec2b2151c6e1d02eb51d310fcd29a0f6ffa209a7bbb1cf0b454c0c9c0099986",
+          "state": "proposed",
+          "parent": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "revision": 1
+        },
+        {
+          "effect_id": "eb549cfb302325c3cfd10c4724b51da0",
+          "op_key": "build:D-40:open:rerequest:v1",
+          "controller": "build",
+          "kind": "reviewers_request",
+          "docket": "D-40",
+          "repo": "acme/api",
+          "payload": "sha256:ba59659a5c3a2cd12623892968dbbaefa96f15c7fb8904fb2fe8dfdf5491ada9",
+          "state": "proposed",
+          "parent": "5f2af97c7f55e80de20289756831369b",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "step": "E2 ×3",
+      "what": "your answer at the open gate authorizes the whole chain in one transaction, with one basis",
+      "basis": {
+        "kind": "approval",
+        "entry": "sha256:66cf4f028caff07a6abc233a609db241d4c964ce761e61654663db93fbb27dd2",
+        "detail": "you approved opening the PR at 4a5b6c7"
+      },
+      "checks": [
+        "approved_head == push.new",
+        "the PR body digest is the asked text's",
+        "no .tmp/ files between base_head and new"
+      ]
+    },
+    {
+      "step": "E5",
+      "at": "11:30:00",
+      "what": "preflight: git ls-remote <url> refs/heads/wh/D-40 is empty (lease none holds); Sending committed before the push",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "sending",
+      "sends": 1,
+      "publisher": 3
+    },
+    {
+      "step": "E6",
+      "what": "pushed",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "confirmed",
+      "receipt": {
+        "kind": "pushed",
+        "branch": "wh/D-40",
+        "sha": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b"
+      },
+      "handled_at": "11:30:02"
+    },
+    {
+      "step": "E5",
+      "at": "11:30:03",
+      "what": "the parent is Confirmed; preflight: GET repos/acme/api/pulls?head=acme:wh/D-40&state=all is empty (sends 0: one Absent counts); Sending committed",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "sending",
+      "sends": 1,
+      "publisher": 3,
+      "sent_at": "11:30:03"
+    },
+    {
+      "step": "crash",
+      "what": "WH_FAULT=publisher.sent: GitHub made #88; the process died before E6 committed",
+      "fake_gh_writes": [
+        {
+          "kind": "pr",
+          "number": 88,
+          "head": "wh/D-40"
+        }
+      ]
+    },
+    {
+      "step": "boot",
+      "what": "publisher generation 4; older tasks aborted and joined; every Sending row is Unknown (E8)",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "unknown",
+      "reason": "publisher_restarted"
+    },
+    {
+      "step": "lookup",
+      "at": "11:31:00",
+      "what": "started under 2 min after sent_at: an Absent here wouldn't count; this one is put off to 11:32:03"
+    },
+    {
+      "step": "E9",
+      "at": "11:32:03",
+      "what": "lookup: GET repos/acme/api/pulls?head=acme:wh/D-40&state=all",
+      "lookup": {
+        "found": "found",
+        "receipt": {
+          "kind": "pr",
+          "number": 88,
+          "url": "https://github.com/acme/api/pull/88",
+          "reused": false
+        }
+      },
+      "note": "reused is false: #88 was made after this effect's first send.",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "confirmed"
+    },
+    {
+      "step": "E5, E6",
+      "what": "the reviewers request, its parent now Confirmed: the publisher resolves pr from the parent's receipt and sends POST repos/acme/api/pulls/88/requested_reviewers. The payload digest, approved at the gate, is over the reference, not 88.",
+      "resolved": {
+        "pr": 88
+      },
+      "effect": "eb549cfb302325c3cfd10c4724b51da0",
+      "state": "confirmed",
+      "receipt": {
+        "kind": "requested",
+        "reviewers": [
+          "dana"
+        ]
+      }
+    },
+    {
+      "step": "after",
+      "what": "build::on_effect wrote pr_number 88 and one opened event; handled_at set for each",
+      "fake_gh_writes_total": {
+        "push": 1,
+        "pr": 1,
+        "requested_reviewers": 1
+      }
+    }
+  ],
+  "t14_lost_reply": [
+    {
+      "step": "E1, E2",
+      "what": "post = auto: the owner's standing order in review.lua, checked when the checker's READY_TO_POST fires; the basis names it",
+      "row": {
+        "effect_id": "196459b0f53b8ad2739bd3221600550f",
+        "op_key": "review:acme/api#61:r2:post:2222222222222222222222222222222222222222:v1",
+        "controller": "review",
+        "kind": "review_post",
+        "docket": "D-42",
+        "repo": "acme/api",
+        "payload": "sha256:d92a645b115ee23bfe65018f899062cdf2c4b2f7e69e750d24d43e185d9cec28",
+        "state": "authorized",
+        "revision": 2
+      },
+      "basis": {
+        "kind": "policy",
+        "detail": "post = \"auto\" in review.lua for acme/api"
+      }
+    },
+    {
+      "step": "E5",
+      "at": "12:00:00",
+      "what": "preflight: GET repos/acme/api/pulls/61/reviews has no review with the marker; the PR is open at the head",
+      "state": "sending"
+    },
+    {
+      "step": "E8",
+      "what": "GitHub posted it; the connection dropped before the answer",
+      "state": "unknown",
+      "reason": "lookup_needed",
+      "fake_gh_writes": [
+        {
+          "kind": "review",
+          "pr": 61,
+          "id": 5001
+        }
+      ]
+    },
+    {
+      "step": "E9",
+      "at": "12:02:00",
+      "what": "lookup: GET repos/acme/api/pulls/61/reviews, paginated",
+      "lookup": {
+        "found": "found",
+        "receipt": {
+          "kind": "review",
+          "id": 5001,
+          "url": "https://github.com/acme/api/pull/61#pullrequestreview-5001",
+          "state": "COMMENTED"
+        }
+      },
+      "state": "confirmed"
+    }
+  ],
+  "lookup_fails": [
+    {
+      "step": "E8",
+      "at": "12:05:00",
+      "what": "the reply timed out",
+      "row": {
+        "effect_id": "837c47bd6253613287f2887b83c31896",
+        "op_key": "review:acme/api#61:r2:reply:9001:v1",
+        "controller": "review",
+        "kind": "comment_reply",
+        "docket": "D-42",
+        "repo": "acme/api",
+        "payload": "sha256:3e62e8a8dc1b2ac5e9b736a363023fe5be4899c6170364c822a60db8e637b635",
+        "state": "unknown",
+        "parent": "196459b0f53b8ad2739bd3221600550f",
+        "reason": "lookup_needed",
+        "sends": 1,
+        "sent_at": "12:05:00"
+      }
+    },
+    {
+      "step": "lookup",
+      "at": "12:07:00",
+      "what": "GET repos/acme/api/pulls/61/comments answers 502",
+      "lookup": {
+        "found": "failed",
+        "why": "HTTP 502"
+      },
+      "state": "unknown",
+      "next_at": "12:08:00"
+    },
+    {
+      "step": "lookup",
+      "at": "12:08:00",
+      "what": "the list answered without the marker: a first Absent read",
+      "lookup": {
+        "found": "absent"
+      },
+      "state": "unknown",
+      "absent_at": "12:08:00"
+    },
+    {
+      "step": "E10",
+      "at": "12:09:00",
+      "what": "a second Absent read 60 s later: proved absent; sends 1 < 3, basis set",
+      "lookup": {
+        "found": "absent"
+      },
+      "state": "authorized"
+    },
+    {
+      "step": "E5, E6",
+      "what": "sent again; confirmed",
+      "state": "confirmed",
+      "sends": 2,
+      "receipt": {
+        "kind": "comment",
+        "id": 9002,
+        "url": "https://github.com/acme/api/pull/61#discussion_r9002"
+      }
+    }
+  ],
+  "t20_restore": [
+    {
+      "step": "backup",
+      "what": "the store is backed up with the push and PR Authorized, before the push; and PR #62's review (ask mode) Proposed at preview, not yet approved",
+      "rows": [
+        {
+          "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "state": "authorized"
+        },
+        {
+          "effect": "5f2af97c7f55e80de20289756831369b",
+          "state": "authorized"
+        },
+        {
+          "effect_id": "45c8ec43babd310b8ef7ce92d8eea815",
+          "op_key": "review:acme/api#62:r1:post:5555555555555555555555555555555555555555:v1",
+          "controller": "review",
+          "kind": "review_post",
+          "docket": "D-44",
+          "repo": "acme/api",
+          "payload": "sha256:81ab0b3acfd79f1a8c89a8ec43728c6b3083a1711adcfd958223e5f633f45ac4",
+          "state": "proposed",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "step": "sent after the backup",
+      "what": "the push and the PR went out (as in t15)"
+    },
+    {
+      "step": "restore",
+      "what": "restored into a new hub; its store_instance didn't match, so exec.authority 1 → 2 and the feed epoch rotates"
+    },
+    {
+      "step": "E13",
+      "what": "boot: exec.authority (2) differs from exec.publisher_authority (1): every Authorized or Sending row is Unknown; the Proposed review stays Proposed",
+      "rows": [
+        {
+          "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+          "state": "unknown",
+          "reason": "restored"
+        },
+        {
+          "effect": "5f2af97c7f55e80de20289756831369b",
+          "state": "unknown",
+          "reason": "restored"
+        },
+        {
+          "effect": "45c8ec43babd310b8ef7ce92d8eea815",
+          "state": "proposed"
+        }
+      ]
+    },
+    {
+      "step": "E9",
+      "what": "push: git ls-remote <url> refs/heads/wh/D-40 shows the new tip",
+      "effect": "5ff69b3ad5bb7e468bc7b922752f60d2",
+      "state": "confirmed"
+    },
+    {
+      "step": "E9",
+      "what": "pr: the pulls list finds #88 by its head",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "confirmed"
+    },
+    {
+      "step": "after",
+      "fake_gh_writes_total": {
+        "push": 1,
+        "pr": 1
+      },
+      "note": "The #62 review waits for your approval again: nothing sends what nobody approved in this ledger."
+    }
+  ],
+  "retry_at_cap": [
+    {
+      "step": "before",
+      "what": "a reply Unknown after its third send; two absent reads 60 s apart are recorded",
+      "row": {
+        "effect": "837c47bd6253613287f2887b83c31896",
+        "op_key": "review:acme/api#61:r2:reply:9001:v1",
+        "state": "unknown",
+        "sends": 3,
+        "absent_at": "12:31:00",
+        "reason": "lookup_needed"
+      }
+    },
+    {
+      "step": "E14",
+      "what": "the owner's retry: the old row is Failed (retried), and the controller proposes v2 in the same transaction",
+      "row": {
+        "effect": "837c47bd6253613287f2887b83c31896",
+        "state": "failed",
+        "reason": "retried"
+      },
+      "proposed": {
+        "op_key": "review:acme/api#61:r2:reply:9001:v2",
+        "marker": "<!-- wh-effect 0cea115ed59e637e -->",
+        "state": "proposed"
+      },
+      "note": "The v+1 rule allows it at once: the older version is Failed, no longer Unknown, so no 409."
+    }
+  ],
+  "hook_after_crash": [
+    {
+      "step": "E6",
+      "what": "the PR confirmed; WH_FAULT=publisher.confirmed kills the process before the hook",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "state": "confirmed",
+      "handled_at": null
+    },
+    {
+      "step": "boot",
+      "what": "exec_effects_unhandled finds it; build::on_effect runs: pr_number is unset, so it's written; the opened event isn't there, so it's written once",
+      "effect": "5f2af97c7f55e80de20289756831369b",
+      "handled_at": "11:33:00"
+    }
+  ]
+}

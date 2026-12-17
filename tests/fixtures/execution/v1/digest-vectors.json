@@ -1,0 +1,300 @@
+{
+  "about": "Run-spec digest vectors. `raw` decodes as RawRunSpec (or, for A, the legacy start body); `normalized` is the RunSpec; `canonical` is UTF-8; the digest is sha256 of \"wh-run-spec/v1\\n\" followed by it.",
+  "vectors": [
+    {
+      "name": "A: legacy wh start on this Mac",
+      "raw": {
+        "kind": "legacy_start",
+        "body": {
+          "app": "claude",
+          "cwd": "~/git/api",
+          "prompt": "  Fix the flaky retry test\n",
+          "title": "",
+          "host": "local"
+        },
+        "ctx": {
+          "home": "/Users/you",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        }
+      },
+      "normalized": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "canonical": "{\"agent\":{\"app\":\"claude-code\"},\"placement\":{\"mode\":\"pin\",\"worker\":\"5f0c2a9be1d84f7aa0c3e6d1b2f49a77\"},\"priority\":\"interactive\",\"prompt\":{\"text\":\"Fix the flaky retry test\"},\"resources\":{\"slots\":1},\"role\":{\"kind\":\"agent\"},\"target\":{\"kind\":\"new_docket\"},\"v\":1,\"workspace\":{\"kind\":\"folder\",\"path\":\"/Users/you/git/api\"}}",
+      "digest": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d"
+    },
+    {
+      "name": "B: a reviewer, fields in another order, spelled loosely",
+      "raw": {
+        "kind": "raw_run_spec",
+        "body": {
+          "priority": "normal",
+          "placement": {
+            "requires": [
+              "rust",
+              "Git",
+              "git",
+              ""
+            ],
+            "mode": "auto"
+          },
+          "workspace": {
+            "mode": "isolated",
+            "head": "2222222222222222222222222222222222222222",
+            "base": "1111111111111111111111111111111111111111",
+            "repo": "captjt/wheelhouse",
+            "kind": "git"
+          },
+          "prompt": {
+            "text": "Review PR 61 at its head.\n"
+          },
+          "agent": {
+            "effort": " high ",
+            "app": "claude"
+          },
+          "role": {
+            "instance": "review:captjt/wheelhouse#61/r1/claude",
+            "kind": "reviewer"
+          },
+          "target": {
+            "docket": "d-42",
+            "kind": "docket"
+          },
+          "v": 1
+        },
+        "ctx": {
+          "home": "/Users/you",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        }
+      },
+      "normalized": {
+        "v": 1,
+        "target": {
+          "kind": "docket",
+          "docket": "D-42"
+        },
+        "role": {
+          "kind": "reviewer",
+          "instance": "review:captjt/wheelhouse#61/r1/claude"
+        },
+        "agent": {
+          "app": "claude-code",
+          "effort": "high"
+        },
+        "prompt": {
+          "text": "Review PR 61 at its head."
+        },
+        "workspace": {
+          "kind": "git",
+          "repo": "captjt/wheelhouse",
+          "base": "1111111111111111111111111111111111111111",
+          "head": "2222222222222222222222222222222222222222",
+          "mode": "isolated"
+        },
+        "placement": {
+          "mode": "auto",
+          "requires": [
+            "git",
+            "rust"
+          ]
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "normal"
+      },
+      "canonical": "{\"agent\":{\"app\":\"claude-code\",\"effort\":\"high\"},\"placement\":{\"mode\":\"auto\",\"requires\":[\"git\",\"rust\"]},\"priority\":\"normal\",\"prompt\":{\"text\":\"Review PR 61 at its head.\"},\"resources\":{\"slots\":1},\"role\":{\"instance\":\"review:captjt/wheelhouse#61/r1/claude\",\"kind\":\"reviewer\"},\"target\":{\"docket\":\"D-42\",\"kind\":\"docket\"},\"v\":1,\"workspace\":{\"base\":\"1111111111111111111111111111111111111111\",\"head\":\"2222222222222222222222222222222222222222\",\"kind\":\"git\",\"mode\":\"isolated\",\"repo\":\"captjt/wheelhouse\"}}",
+      "digest": "sha256:0ceb28fbb60f97cd921f8ee147bf30f34656270564dd2ce469374577cdc94269"
+    }
+  ],
+  "refused": [
+    {
+      "name": "agent role with an instance",
+      "raw": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent",
+          "instance": "x"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "code": "invalid_spec"
+    },
+    {
+      "name": "zero slots",
+      "raw": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        },
+        "resources": {
+          "slots": 0
+        },
+        "priority": "interactive"
+      },
+      "code": "invalid_spec"
+    },
+    {
+      "name": "unknown app",
+      "raw": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "opencode"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "code": "invalid_spec"
+    },
+    {
+      "name": "spec version 2",
+      "raw": {
+        "v": 2,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "code": "unsupported_version"
+    },
+    {
+      "name": "relative folder for another worker",
+      "raw": {
+        "v": 1,
+        "target": {
+          "kind": "new_docket"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+        },
+        "resources": {
+          "slots": 1
+        },
+        "priority": "interactive"
+      },
+      "code": "invalid_spec"
+    },
+    {
+      "name": "not a RawRunSpec at all",
+      "raw": {
+        "v": 1,
+        "target": "D-42"
+      },
+      "code": "malformed"
+    }
+  ]
+}

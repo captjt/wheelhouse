@@ -1,0 +1,152 @@
+{
+  "about": "M4: checks run where the checkout is, reported until the control plane repeats them. mbp holds build:D-40 (generation 1) and reports both checks passing, run in a scratch worktree at the head; the hub writes check-report entries (said); passed_at still says they haven't run; the control plane repeats them from the bundle and writes check entries (witnessed); now passed_at holds.",
+  "command": {
+    "cmd_seq": 31,
+    "lane": "run",
+    "body": {
+      "type": "run_checks",
+      "body": {
+        "lineage": "build:D-40",
+        "generation": 1,
+        "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+        "checks": [
+          {
+            "name": "test",
+            "run": "cargo test",
+            "timeout_s": 900,
+            "required": true,
+            "digest": "sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02"
+          },
+          {
+            "name": "fmt",
+            "run": "cargo fmt --check",
+            "timeout_s": 120,
+            "required": true,
+            "digest": "sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19"
+          }
+        ]
+      }
+    }
+  },
+  "where": "a scratch worktree at the head (git worktree add --detach), removed after: never the lineage's own worktree",
+  "outputs": [
+    {
+      "digest": "sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403",
+      "purpose": "check_output",
+      "put": "PUT /worker/v1/blobs/{digest}?lineage=build:D-40&generation=1&purpose=check_output"
+    }
+  ],
+  "event": {
+    "stream": {
+      "kind": "principal"
+    },
+    "bytes": "{\"type\":\"checks_reported\",\"lineage\":\"build:D-40\",\"generation\":1,\"head\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"dirty\":false,\"reports\":[{\"name\":\"test\",\"digest\":\"sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02\",\"exit\":0,\"ok\":true,\"ms\":61200,\"output\":\"sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403\",\"patch\":null},{\"name\":\"fmt\",\"digest\":\"sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19\",\"exit\":0,\"ok\":true,\"ms\":900,\"output\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"patch\":null}]}",
+    "digest": "sha256:da8e10784d76a09d34a8d2aaebde7e7bbda7b799aa7eafdc0078e68fd8bf2dda"
+  },
+  "reported_entries": [
+    {
+      "kind": "observed",
+      "who": "hub",
+      "mark": "said",
+      "data": {
+        "what": "check-report",
+        "v": 1,
+        "name": "test",
+        "exit": 0,
+        "ok": true,
+        "ms": 61200,
+        "output": "sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403",
+        "patch": null,
+        "digest": "sha256:4e740f9df063168339f44a70ffbd6eb100147bd3a1ba4f2bb87c65c53ef76a02",
+        "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+        "dirty": false,
+        "reported_by": {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp"
+        }
+      }
+    },
+    {
+      "kind": "observed",
+      "who": "hub",
+      "mark": "said",
+      "data": {
+        "what": "check-report",
+        "v": 1,
+        "name": "fmt",
+        "exit": 0,
+        "ok": true,
+        "ms": 900,
+        "output": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "patch": null,
+        "digest": "sha256:9619f14d68a5e6d9094e436065451b9831a3d965292b460ac6d5662007dc8d19",
+        "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+        "dirty": false,
+        "reported_by": {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp"
+        }
+      }
+    }
+  ],
+  "passed_at_before": {
+    "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+    "result": "`test` hasn't run at 4a5b6c7, `fmt` hasn't run at 4a5b6c7"
+  },
+  "repeat": {
+    "where": "<WH_STATE>/checks/D-40, a worktree of the Studio's own clone at the bundle's tip",
+    "runner": "checks::walled, as Build's checks run today",
+    "check_entries": [
+      {
+        "kind": "check",
+        "who": "hub",
+        "mark": "witnessed",
+        "data": {
+          "name": "test",
+          "command": "cargo test",
+          "required": true,
+          "repo": "acme/api",
+          "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+          "base": "1111111111111111111111111111111111111111",
+          "dirty": false,
+          "exit": 0,
+          "ok": true,
+          "run": "d-40-20261213t113000000z",
+          "why": "repeat of mbp's report"
+        }
+      },
+      {
+        "kind": "check",
+        "who": "hub",
+        "mark": "witnessed",
+        "data": {
+          "name": "fmt",
+          "command": "cargo fmt --check",
+          "required": true,
+          "repo": "acme/api",
+          "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+          "base": "1111111111111111111111111111111111111111",
+          "dirty": false,
+          "exit": 0,
+          "ok": true,
+          "run": "d-40-20261213t113000000z",
+          "why": "repeat of mbp's report"
+        }
+      }
+    ]
+  },
+  "passed_at_after": {
+    "head": "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b",
+    "result": "ok"
+  },
+  "evidence": [
+    {
+      "how": "witnessed",
+      "what": "`test`, `fmt` passed at 4a5b6c7"
+    },
+    {
+      "how": "said",
+      "what": "`test` passed on mbp at 4a5b6c7"
+    }
+  ]
+}

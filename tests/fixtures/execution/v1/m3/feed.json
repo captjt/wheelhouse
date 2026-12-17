@@ -1,0 +1,961 @@
+{
+  "about": "M3, on the Studio: the change feed, as its triggers write it. A snapshot in two pages from cursor 1342 (each item carries the cursor's seq): the run, every worker not removed (studio, mbp, mini), the pool, the docket. Then mbp stops reporting: the freshness sweep writes exec_attempts.obs_quality, whose trigger writes the run's row (1343, no run revision) and mbp's (1344), and exec_workers.obs_quality (1345). The owner drains mbp (1346), which writes pool mac's row too (1347, a member's state), and mini is revoked (1348, a removal). The changes page sends each subject once at its last row; clients keep the object from the higher seq, so the run's object at revision 3 with an unreachable attempt replaces the snapshot's at revision 3. Then an empty long poll, and 410 for a cursor below the floor, above the newest row, and of another epoch.",
+  "given": {
+    "epoch": "3f9a2c4e5b6d7081",
+    "floor": 1200,
+    "max_seq_at_snapshot": 1342,
+    "store_instance": "9d3e5f1a2b4c6d8e0f1a3b5c7d9e1f20",
+    "run_spec": {
+      "v": 1,
+      "target": {
+        "kind": "docket",
+        "docket": "D-12"
+      },
+      "role": {
+        "kind": "agent"
+      },
+      "agent": {
+        "app": "claude-code"
+      },
+      "workspace": {
+        "kind": "git",
+        "repo": "acme/api",
+        "head": "4444444444444444444444444444444444444444",
+        "mode": "isolated"
+      },
+      "placement": {
+        "mode": "auto"
+      },
+      "resources": {
+        "slots": 1
+      },
+      "priority": "interactive"
+    },
+    "run_spec_note": "D-12/r2's normalized spec: an isolated Git run placed auto, so it may run on mbp; spec_digest is its digest, project its repo."
+  },
+  "snapshot": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/snapshot?limit=3"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c1.3f9a2c4e5b6d7081.1342",
+          "items": [
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "run",
+                "run": "d3a8b6676c7f581c469403bd19b45747"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "run": "d3a8b6676c7f581c469403bd19b45747",
+                "alias": "D-12/r2",
+                "docket": "D-12",
+                "role": {
+                  "kind": "agent"
+                },
+                "spec_digest": "sha256:75f1ab14f0549fc1468ca70e666940b7130186880fe29ac73f661176db00dccc",
+                "desired": "run",
+                "status": "running",
+                "revision": 3,
+                "current": 1,
+                "project": "repo:acme/api",
+                "priority": "interactive",
+                "created_at": "2026-12-13T09:58:00.000Z",
+                "updated_at": "2026-12-13T09:59:30.000Z",
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "worker_label": "mbp",
+                    "activation": "required",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "current",
+                      "age_ms": 1200
+                    },
+                    "revision": 6,
+                    "created_at": "2026-12-13T09:58:01.000Z"
+                  }
+                ],
+                "permitted": [
+                  "cancel"
+                ]
+              }
+            },
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "worker",
+                "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+                "label": "studio",
+                "kind": "embedded",
+                "state": "active",
+                "enrollment": 1,
+                "revision": 3,
+                "observation": {
+                  "quality": "current",
+                  "age_ms": 0
+                },
+                "capacity": null,
+                "charged": 0,
+                "slots": 8,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "6a1d9f3e-2b4c-4e7a-8c1d-3f5e7a9b1c2d",
+                      "boot": "1c3e5a7b-9d2f-4a6c-8e1b-3d5f7a9c1e3b",
+                      "create_idempotency": "server_lifetime",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api",
+                      "acme/web"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 8,
+                    "disk_free_mb": 409600,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer",
+                    "checker",
+                    "builder",
+                    "helper"
+                  ],
+                  "pools": [
+                    "mac"
+                  ],
+                  "max_slots": 8,
+                  "trust": "owner"
+                },
+                "pools": [
+                  "mac"
+                ],
+                "runtimes": [
+                  {
+                    "instance": "6a1d9f3e-2b4c-4e7a-8c1d-3f5e7a9b1c2d",
+                    "boot": "1c3e5a7b-9d2f-4a6c-8e1b-3d5f7a9c1e3b",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": null,
+                "attempts": [],
+                "quarantine_reason": null,
+                "last_seen_at": null
+              }
+            },
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "worker",
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+              },
+              "op": "upsert",
+              "revision": 6,
+              "object": {
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                "label": "mbp",
+                "kind": "host",
+                "state": "active",
+                "enrollment": 1,
+                "revision": 6,
+                "observation": {
+                  "quality": "current",
+                  "age_ms": 1200
+                },
+                "capacity": {
+                  "slots_free": 3,
+                  "slots_total": 4,
+                  "unmanaged_agents": 0,
+                  "disk_free_mb": 29952,
+                  "draining": false
+                },
+                "charged": 1,
+                "slots": 4,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                      "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                      "create_idempotency": "server_lifetime",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api",
+                      "acme/web"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 4,
+                    "disk_free_mb": 181248,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer"
+                  ],
+                  "pools": [
+                    "mac"
+                  ],
+                  "max_slots": 4,
+                  "trust": "owner"
+                },
+                "pools": [
+                  "mac"
+                ],
+                "runtimes": [
+                  {
+                    "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                    "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": {
+                  "connection": 3,
+                  "session_age_ms": 120000,
+                  "minor": 0,
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "commands_pending": 0,
+                  "events_held": 0,
+                  "streams_stopped": 0,
+                  "inventory_rev": 41,
+                  "last_register_at": "2026-12-13T09:58:00.000Z"
+                },
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "current",
+                      "age_ms": 1200
+                    },
+                    "held": false
+                  }
+                ],
+                "quarantine_reason": null,
+                "last_seen_at": "2026-12-13T10:00:01.000Z"
+              }
+            }
+          ],
+          "page": "p1.3f9a2c4e5b6d7081.1342.worker.a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/snapshot?limit=3&page=p1.3f9a2c4e5b6d7081.1342.worker.a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c1.3f9a2c4e5b6d7081.1342",
+          "items": [
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "worker",
+                "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+                "label": "mini",
+                "kind": "host",
+                "state": "active",
+                "enrollment": 1,
+                "revision": 3,
+                "observation": {
+                  "quality": "unreachable",
+                  "since": "2026-12-13T09:40:00.000Z"
+                },
+                "capacity": null,
+                "charged": 0,
+                "slots": 4,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "8e2c4a6b-1d3f-4b5a-9c7e-2f4a6c8e1b3d",
+                      "boot": "4d6f8a1c-3e5b-4c7d-9a2e-6b8d1f3a5c7e",
+                      "create_idempotency": "server_lifetime",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 4,
+                    "disk_free_mb": 40960,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer",
+                    "checker",
+                    "builder",
+                    "helper"
+                  ],
+                  "max_slots": 4,
+                  "trust": "owner"
+                },
+                "pools": [],
+                "runtimes": [
+                  {
+                    "instance": "8e2c4a6b-1d3f-4b5a-9c7e-2f4a6c8e1b3d",
+                    "boot": "4d6f8a1c-3e5b-4c7d-9a2e-6b8d1f3a5c7e",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": null,
+                "attempts": [],
+                "quarantine_reason": null,
+                "last_seen_at": "2026-12-13T09:40:00.000Z"
+              }
+            },
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "pool",
+                "pool": "mac"
+              },
+              "op": "upsert",
+              "revision": 1,
+              "object": {
+                "name": "mac",
+                "kind": "host",
+                "generation": 2,
+                "projects": [],
+                "roles": [],
+                "members": [
+                  {
+                    "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+                    "label": "studio",
+                    "state": "active"
+                  },
+                  {
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "label": "mbp",
+                    "state": "active"
+                  }
+                ],
+                "revision": 1
+              }
+            },
+            {
+              "seq": 1342,
+              "subject": {
+                "kind": "docket",
+                "docket": "D-12"
+              },
+              "op": "upsert",
+              "revision": 907,
+              "object": {
+                "docket": "D-12",
+                "head": 907,
+                "status": "in_progress"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "writes_after": [
+    {
+      "sql": "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = … WHERE run_id = <r12> AND n = 1",
+      "trigger": "exec_changes_attempt",
+      "row": {
+        "seq": 1343,
+        "subject": "run:d3a8b6676c7f581c469403bd19b45747",
+        "revision": 3,
+        "op": "upsert",
+        "docket": "D-12"
+      },
+      "exec_runs_revision": 3
+    },
+    {
+      "sql": "UPDATE exec_attempts SET obs_quality = 'unreachable', obs_at = … WHERE run_id = <r12> AND n = 1",
+      "trigger": "exec_changes_attempt",
+      "row": {
+        "seq": 1344,
+        "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "revision": 6,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_workers_revision": 6
+    },
+    {
+      "sql": "UPDATE exec_workers SET obs_quality = 'unreachable' WHERE worker_id = <mbp>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1345,
+        "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "revision": 7,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_workers_revision": 7
+    },
+    {
+      "sql": "UPDATE exec_workers SET state = 'draining' WHERE worker_id = <mbp>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1346,
+        "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "revision": 8,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_workers_revision": 8
+    },
+    {
+      "sql": "UPDATE exec_workers SET state = 'draining' WHERE worker_id = <mbp>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1347,
+        "subject": "pool:mac",
+        "revision": 1,
+        "op": "upsert",
+        "docket": null
+      },
+      "exec_pools_revision": 1
+    },
+    {
+      "sql": "UPDATE exec_workers SET state = 'revoked' WHERE worker_id = <mini>",
+      "trigger": "exec_changes_worker",
+      "row": {
+        "seq": 1348,
+        "subject": "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c",
+        "revision": 4,
+        "op": "remove",
+        "docket": null
+      },
+      "exec_workers_revision": 4
+    }
+  ],
+  "changes": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1342&limit=500&wait_ms=25000"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "changes": [
+            {
+              "seq": 1343,
+              "subject": {
+                "kind": "run",
+                "run": "d3a8b6676c7f581c469403bd19b45747"
+              },
+              "op": "upsert",
+              "revision": 3,
+              "object": {
+                "run": "d3a8b6676c7f581c469403bd19b45747",
+                "alias": "D-12/r2",
+                "docket": "D-12",
+                "role": {
+                  "kind": "agent"
+                },
+                "spec_digest": "sha256:75f1ab14f0549fc1468ca70e666940b7130186880fe29ac73f661176db00dccc",
+                "desired": "run",
+                "status": "running",
+                "revision": 3,
+                "current": 1,
+                "project": "repo:acme/api",
+                "priority": "interactive",
+                "created_at": "2026-12-13T09:58:00.000Z",
+                "updated_at": "2026-12-13T09:59:30.000Z",
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "worker_label": "mbp",
+                    "activation": "required",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "unreachable",
+                      "since": "2026-12-13T10:00:31.000Z"
+                    },
+                    "revision": 6,
+                    "created_at": "2026-12-13T09:58:01.000Z"
+                  }
+                ],
+                "permitted": [
+                  "cancel"
+                ]
+              }
+            },
+            {
+              "seq": 1346,
+              "subject": {
+                "kind": "worker",
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+              },
+              "op": "upsert",
+              "revision": 8,
+              "object": {
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                "label": "mbp",
+                "kind": "host",
+                "state": "draining",
+                "enrollment": 1,
+                "revision": 8,
+                "observation": {
+                  "quality": "unreachable",
+                  "since": "2026-12-13T10:00:01.000Z"
+                },
+                "capacity": {
+                  "slots_free": 3,
+                  "slots_total": 4,
+                  "unmanaged_agents": 0,
+                  "disk_free_mb": 29952,
+                  "draining": true
+                },
+                "charged": 1,
+                "slots": 4,
+                "capabilities": {
+                  "protocol": {
+                    "major": 1,
+                    "minor_min": 0,
+                    "minor_max": 0
+                  },
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "os": "macos",
+                  "arch": "aarch64",
+                  "runtimes": [
+                    {
+                      "kind": "rex",
+                      "version": "1.0.1",
+                      "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                      "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                      "create_idempotency": "server_lifetime",
+                      "coverage": true,
+                      "input": {
+                        "readiness": true,
+                        "paste": true,
+                        "keys": true,
+                        "answers": [
+                          "claude-code",
+                          "agy"
+                        ]
+                      }
+                    }
+                  ],
+                  "agents": [
+                    {
+                      "app": "claude-code",
+                      "version": "2.1.341",
+                      "hooks": true
+                    },
+                    {
+                      "app": "codex",
+                      "hooks": true
+                    }
+                  ],
+                  "tools": [
+                    "git",
+                    "node",
+                    "rust"
+                  ],
+                  "workspace": {
+                    "folder": true,
+                    "modes": [
+                      "isolated"
+                    ],
+                    "local_clone": true,
+                    "bundles": true,
+                    "repos": [
+                      "acme/api",
+                      "acme/web"
+                    ]
+                  },
+                  "limits": {
+                    "slots": 4,
+                    "disk_free_mb": 181248,
+                    "max_bundle_mb": 64
+                  },
+                  "ephemeral": false
+                },
+                "grant": {
+                  "revision": 1,
+                  "projects": [
+                    "acme/*"
+                  ],
+                  "roles": [
+                    "agent",
+                    "reviewer"
+                  ],
+                  "pools": [
+                    "mac"
+                  ],
+                  "max_slots": 4,
+                  "trust": "owner"
+                },
+                "pools": [
+                  "mac"
+                ],
+                "runtimes": [
+                  {
+                    "instance": "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21",
+                    "boot": "0b6f2c1e-6d0a-4c4e-9a53-2f7c0d8e5b41",
+                    "backend": "api",
+                    "coverage": {
+                      "coverage": "complete"
+                    },
+                    "quarantined": false
+                  }
+                ],
+                "link": {
+                  "connection": 3,
+                  "session_age_ms": 120000,
+                  "minor": 0,
+                  "features": [
+                    "activation.exec_gate"
+                  ],
+                  "commands_pending": 0,
+                  "events_held": 0,
+                  "streams_stopped": 0,
+                  "inventory_rev": 41,
+                  "last_register_at": "2026-12-13T09:58:00.000Z"
+                },
+                "attempts": [
+                  {
+                    "attempt": {
+                      "run": "d3a8b6676c7f581c469403bd19b45747",
+                      "n": 1
+                    },
+                    "alias": "D-12/r2.1",
+                    "phase": "running",
+                    "observation": {
+                      "quality": "unreachable",
+                      "since": "2026-12-13T10:00:31.000Z"
+                    },
+                    "held": false
+                  }
+                ],
+                "quarantine_reason": null,
+                "last_seen_at": "2026-12-13T10:00:01.000Z"
+              }
+            },
+            {
+              "seq": 1347,
+              "subject": {
+                "kind": "pool",
+                "pool": "mac"
+              },
+              "op": "upsert",
+              "revision": 1,
+              "object": {
+                "name": "mac",
+                "kind": "host",
+                "generation": 2,
+                "projects": [],
+                "roles": [],
+                "members": [
+                  {
+                    "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+                    "label": "studio",
+                    "state": "active"
+                  },
+                  {
+                    "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                    "label": "mbp",
+                    "state": "draining"
+                  }
+                ],
+                "revision": 1
+              }
+            },
+            {
+              "seq": 1348,
+              "subject": {
+                "kind": "worker",
+                "worker": "c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"
+              },
+              "op": "remove",
+              "revision": 4
+            }
+          ],
+          "next": "c1.3f9a2c4e5b6d7081.1348",
+          "more": false
+        }
+      },
+      "note": "Rows 1344 and 1345 collapse into 1346 (one change per subject per page, at its last row). The run change keeps revision 3: its attempt changed, not its run row. A client holding the snapshot's run (seq 1342) keeps this one (seq 1343). Pool mac's members show mbp draining (1347); mini is removed (1348)."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1348&kinds=run&wait_ms=25000"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "changes": [],
+          "next": "c1.3f9a2c4e5b6d7081.1348",
+          "more": false
+        }
+      },
+      "note": "Armed on Store::changed before reading; nothing after 1348 for 25 s: an empty page. With a filter, next is the highest seq scanned."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1100"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is older than the changes Wheelhouse keeps. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "0c41d2aa"
+          }
+        }
+      },
+      "note": "1100 is below the floor (1200)."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.3f9a2c4e5b6d7081.1500"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is newer than any change here: the store was replaced. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "41aa09d3"
+          }
+        }
+      },
+      "note": "1500 is above MAX(seq) (1348): a store copied from a backup that kept its epoch."
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/changes?cursor=c1.0000000000000001.1345"
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "cursor_expired",
+            "message": "That cursor is from before this hub was restored. Take a fresh snapshot.",
+            "retry": "never",
+            "correlation": "7e02b915"
+          }
+        }
+      },
+      "note": "Another epoch: the store was restored since (its store_instance didn't match the file beside it, so the epoch rotated)."
+    }
+  ],
+  "hint": {
+    "type": "changes",
+    "seq": 1348
+  }
+}

@@ -1,0 +1,172 @@
+{
+  "about": "M2. A lost acknowledgment for S-61/r1, its four branches, with exact bytes and a signed receipt. Each runs across a database restart. Proves T05 and T08.",
+  "keys": {
+    "worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "seed": "bytes 32..63. Test only."
+  },
+  "given": {
+    "event_13": {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+          "n": 1
+        }
+      },
+      "seq": 13,
+      "event": "e1000000000000000000000000000013",
+      "lane": "run",
+      "digest": "sha256:3a186f80091e98860d56231e0d37a2670c9c37023811ed3e08dc8dfc12241936",
+      "bytes": "{\"type\":\"ended\",\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
+    },
+    "receipt_payload_type": "application/vnd.wheelhouse.receipt+json",
+    "receipt_blob_digest": "sha256:803e88691b2b8b93c0e5df2159166ae9de43d1939104d178166cc858032f424f"
+  },
+  "branches": [
+    {
+      "name": "the control plane committed 13 and the reply was lost; the worker replays 13",
+      "control_committed": 13,
+      "worker_acked": 12,
+      "send": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13,
+          "event": "e1000000000000000000000000000013",
+          "lane": "run",
+          "digest": "sha256:3a186f80091e98860d56231e0d37a2670c9c37023811ed3e08dc8dfc12241936",
+          "bytes": "{\"type\":\"ended\",\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
+        }
+      ],
+      "reply_acks": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13
+        }
+      ],
+      "disposition": "duplicate",
+      "new_results": 0,
+      "new_notifications": 0,
+      "attempt_phase": "ended"
+    },
+    {
+      "name": "13 again with different bytes",
+      "control_committed": 13,
+      "worker_acked": 12,
+      "send": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13,
+          "event": "e1000000000000000000000000000013",
+          "lane": "run",
+          "digest": "sha256:d0c7390a201e418d22190cab0191d3725d5a38cf6b759d19c7a9b02ad104db27",
+          "bytes": "{\"type\":\"ended\" ,\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
+        }
+      ],
+      "reply_acks": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13
+        }
+      ],
+      "disposition": "conflict",
+      "attempt_phase": "ended",
+      "stream": "stopped",
+      "reason": "stream_conflict",
+      "about": "an Ended attempt stays Ended (A26); the conflict is kept and the stream stops"
+    },
+    {
+      "name": "12 never arrived; 13 comes first",
+      "control_committed": 11,
+      "worker_acked": 11,
+      "send": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13,
+          "event": "e1000000000000000000000000000013",
+          "lane": "run",
+          "digest": "sha256:3a186f80091e98860d56231e0d37a2670c9c37023811ed3e08dc8dfc12241936",
+          "bytes": "{\"type\":\"ended\",\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
+        }
+      ],
+      "reply_acks": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 11
+        }
+      ],
+      "need": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "from_seq": 12
+        }
+      ],
+      "disposition": "held"
+    },
+    {
+      "name": "attempt 2 has since won; 13 is for attempt 1",
+      "control_committed": 13,
+      "worker_acked": 12,
+      "current_attempt": 2,
+      "send": [
+        {
+          "stream": {
+            "kind": "attempt",
+            "attempt": {
+              "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+              "n": 1
+            }
+          },
+          "seq": 13,
+          "event": "e1000000000000000000000000000013",
+          "lane": "run",
+          "digest": "sha256:3a186f80091e98860d56231e0d37a2670c9c37023811ed3e08dc8dfc12241936",
+          "bytes": "{\"type\":\"ended\",\"receipt\":\"{\\\"payloadType\\\":\\\"application/vnd.wheelhouse.receipt+json\\\",\\\"payload\\\":\\\"eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjRhNmM4ZTBiMmQ0ZjZhOGMwZTJiNGQ2ZjhhMGMyZTRiIiwiYXR0ZW1wdCI6eyJydW4iOiIzZDVmN2E5YzFlMmI0ZDZmOGEwYzJlNGI2ZDhmMGExYyIsIm4iOjF9LCJiaW5kaW5nIjpbIjRiNmQ4ZjBhMmM0ZTZhOGIwZDJmNGE2YzhlMGIyZDRmIiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjoxMywid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTJUMTk6MzA6NDAuMDAyWiJ9\\\",\\\"signatures\\\":[{\\\"keyid\\\":\\\"ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7\\\",\\\"sig\\\":\\\"4ruphKZECyWdHri+adnn6XZtY3wtyltdbkAV5VlUw3EVCCsmu6r/R/8n4kGJ78r9MedikaZ1wcr2aVXck8tvDQ==\\\"}]}\"}"
+        }
+      ],
+      "disposition": "late",
+      "attempt_2_unchanged": true
+    }
+  ]
+}

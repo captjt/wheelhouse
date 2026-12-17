@@ -1,0 +1,1061 @@
+/* Runs and workers (RunViews.tsx, Workers.tsx): a docket's runs, a run as
+   `wh run show` says it, and the workers runs go to. The app's own tokens
+   only, so dark and light follow them. */
+
+.runs {
+  margin-top: 22px;
+}
+.run-list,
+.worker-list,
+.run-attempts,
+.worker-attempts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.run-list,
+.worker-list {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.run-row + .run-row,
+.worker-row + .worker-row {
+  border-top: 1px solid var(--line);
+}
+.run-line,
+.worker-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  text-align: left;
+  font-size: 13px;
+}
+.run-line:hover,
+.worker-line:hover {
+  background: var(--hover);
+}
+.run-top,
+.worker-top,
+.run-attempt-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+.run-alias,
+.worker-label {
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.run-worker,
+.run-when {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.run-when {
+  min-width: 28px;
+  text-align: right;
+}
+/* A long worker label gives way, with an ellipsis; the alias, status and age never do. */
+.run-top > .run-alias,
+.run-top > .run-chip,
+.run-top > .run-when,
+.worker-top > .run-chip,
+.worker-top > .run-when {
+  flex-shrink: 0;
+}
+.run-top > .run-worker,
+.worker-top > .worker-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.run-why {
+  color: var(--text-2);
+  font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-row-error .run-why {
+  color: var(--error);
+}
+.run-row-warn .run-why {
+  color: var(--blocked);
+}
+.run-row-idle .run-alias,
+.run-row-done .run-alias {
+  color: var(--text-2);
+}
+.run-more {
+  margin-top: 8px;
+}
+
+/* A status, as a chip: the CLI's words in the app's colors. */
+.run-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.run-working {
+  color: var(--working);
+  background: var(--success-tint);
+}
+.run-progress {
+  color: var(--text-2);
+  background: var(--recessed);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.run-warn {
+  color: var(--blocked);
+  background: var(--warning-tint);
+}
+.run-error {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.run-done {
+  color: var(--done);
+  background: var(--accent-soft);
+}
+.run-idle {
+  color: var(--muted);
+  background: var(--recessed);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+/* A run's detail: `wh run show`. */
+.modal.run-modal {
+  width: min(600px, calc(100vw - 32px));
+}
+.run-head {
+  font-size: 14px;
+}
+.run-head .run-alias {
+  font-size: 15px;
+  font-weight: 600;
+}
+.run-sub {
+  margin: 0 0 10px;
+}
+.run-note {
+  margin: 0 0 10px;
+  color: var(--text-2);
+}
+.run-attempt {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+.run-attempt + .run-attempt {
+  margin-top: 6px;
+}
+.run-attempt.current {
+  border-color: var(--line-2);
+}
+.run-phase {
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.run-phase-quarantined,
+.run-phase-unknown {
+  color: var(--blocked);
+  font-weight: 500;
+}
+.run-phase-quarantined {
+  color: var(--error);
+}
+.run-phase-running,
+.run-phase-waiting {
+  color: var(--working);
+}
+.run-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 6px 0 0;
+  font-size: 12.5px;
+}
+.run-facts dt {
+  color: var(--muted);
+}
+.run-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.run-actions,
+.run-form-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.run-form-foot {
+  justify-content: flex-end;
+}
+.run-none {
+  margin: 14px 0 0;
+}
+.run-why-not {
+  margin: 8px 0 0;
+}
+.run-said .btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.run-form {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.run-said {
+  margin: 0 0 10px;
+}
+.run-ask {
+  margin: 0 0 10px;
+  line-height: 1.5;
+}
+.run-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px 0;
+  cursor: pointer;
+}
+.run-seg {
+  display: flex;
+  flex-wrap: wrap;
+}
+.run-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.set-input.run-input {
+  width: 100%;
+  height: 32px;
+}
+
+/* Workers (Settings › Workers). */
+.worker-detail {
+  padding: 2px 12px 10px;
+}
+.worker-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.worker-attempts {
+  margin-top: 8px;
+}
+.worker-attempt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+  font-size: 13px;
+}
+.worker-attempt:hover {
+  background: var(--hover);
+}
+
+/* The Inbox's quarantined run and fleet attention items: icons and actions. */
+.att-quarantined,
+.att-fleet {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.att-run-there {
+  display: block;
+  margin-top: 6px;
+}
+.att-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+/* Inviting a Mac, and its code shown once (Settings › Workers). */
+.worker-invite {
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+}
+.worker-invite .run-field {
+  margin-bottom: 10px;
+}
+.worker-invite select.run-input {
+  max-width: 220px;
+}
+.worker-code {
+  border-color: var(--line-2);
+}
+.worker-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 6px 0;
+}
+.worker-code-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--recessed);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.worker-code-cmd {
+  user-select: text;
+}
+.worker-code-row .btn {
+  flex-shrink: 0;
+}
+.worker-code-once {
+  margin: 4px 0 12px;
+  color: var(--blocked);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.worker-code-on {
+  margin: 0;
+}
+/* Revoke: the one worker action that can't be taken back. */
+.btn.worker-revoke {
+  color: var(--error);
+}
+.btn.btn-primary.worker-revoke-go:not(:disabled) {
+  background: var(--error);
+  border-color: var(--error);
+  color: var(--on-accent);
+}
+.worker-elsewhere {
+  margin-top: 16px;
+}
+
+/* A remote agent's permission prompt: Approve and Deny, and what came of it. */
+.prompt-card {
+  display: block;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--warning-tint);
+}
+.prompt-card.prompt-row {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+}
+.prompt-head {
+  display: block;
+  margin-bottom: 6px;
+}
+.prompt-words {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.prompt-said {
+  display: block;
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.prompt-said.ok strong {
+  color: var(--working);
+}
+.prompt-said.warn strong {
+  color: var(--blocked);
+}
+.prompt-said.bad strong {
+  color: var(--error);
+}
+.prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* A docket's Chat with its agent on another Mac, and T11's block on typing. */
+.chat-remote {
+  color: var(--text-2);
+}
+.chat-t11 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 12px 8px;
+}
+.chat-t11-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  line-height: 1.5;
+}
+.chat-t11-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Placement picker (Where.tsx) and preview: rows, sheet, preview line. */
+.where .nd-label {
+  width: 74px;
+  flex-shrink: 0;
+}
+.where-targets-row {
+  align-items: flex-start;
+}
+.where-target-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.where-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.where-target-row + .where-target-row {
+  border-top: 1px solid var(--line);
+}
+.where-target-row:hover {
+  background: var(--hover);
+}
+.where-target-row.on {
+  background: var(--sel);
+}
+.where-target-row.away {
+  color: var(--text-2);
+}
+.where-dot.reachable {
+  background: var(--working);
+}
+.where-dot.unreachable {
+  background: var(--blocked);
+}
+.where-target-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.where-slots {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.where-target-note {
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.where-kind-chip {
+  font-size: 10.5px;
+  padding: 0 6px;
+  line-height: 16px;
+}
+.where-folder-only {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.where-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--sel);
+  font-size: 12.5px;
+  color: var(--text);
+}
+.where-sheet-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--elev);
+  color: var(--text);
+  text-align: left;
+  font-size: 13px;
+}
+.where-sheet-trigger-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.where-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 4px 82px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--recessed);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+.where-preview-working {
+  background: var(--success-tint);
+  border-color: color-mix(in oklch, var(--working) 30%, var(--line));
+  color: var(--text);
+}
+.where-preview-warn {
+  background: var(--warning-tint);
+  border-color: color-mix(in oklch, var(--blocked) 35%, var(--line));
+  color: var(--text);
+}
+.where-preview-error {
+  background: var(--danger-tint);
+  border-color: color-mix(in oklch, var(--error) 35%, var(--line));
+  color: var(--error);
+}
+.where-preview-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.where-preview-dot.run-working {
+  background: var(--working);
+}
+.where-preview-dot.run-warn {
+  background: var(--blocked);
+}
+.where-preview-dot.run-error {
+  background: var(--error);
+}
+.where-preview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Placement explanation in RunDetail (RunViews.tsx). */
+.run-explain {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+}
+.run-explain-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.run-explain-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.run-why-btn {
+  flex-shrink: 0;
+}
+.run-explain-queue {
+  margin-top: 6px;
+}
+.run-explain-body {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.run-explain-sub {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+.run-cand-list,
+.run-permit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--recessed);
+}
+.run-cand-row {
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+.run-cand-row + .run-cand-row {
+  border-top: 1px solid var(--line);
+}
+.run-cand-row.chosen {
+  background: var(--success-tint);
+}
+.run-cand-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-cand-label {
+  font-weight: 500;
+}
+.run-cand-slots {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.run-cand-reasons {
+  margin-top: 3px;
+}
+.run-permit-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+}
+.run-permit-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+/* Pools (Settings › Pools). */
+.pool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.pool-row {
+  padding: 10px 12px;
+}
+.pool-row + .pool-row {
+  border-top: 1px solid var(--line);
+}
+.pool-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pool-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.pool-desc {
+  margin: 4px 0 0;
+}
+.pool-row-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+.pool-member-link {
+  text-decoration: none;
+}
+.pool-member-link:hover {
+  filter: brightness(0.95);
+}
+.pool-provider-group {
+  margin-top: 16px;
+}
+
+@media (max-width: 760px) {
+  .pool-row-actions {
+    width: 100%;
+    margin-top: 4px;
+  }
+  .pool-row-actions .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .pool-member-link {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 12px;
+  }
+  .run-why-btn {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+  .where .nd-label {
+    width: auto;
+  }
+  .where-preview {
+    margin-left: 0;
+  }
+  .where-target-row {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .where-ws-seg button,
+  .where-priority-seg button,
+  .where-browse {
+    min-height: 44px;
+  }
+  .modal.where-sheet-modal {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: 100%;
+    max-width: none;
+    max-height: 75dvh;
+    border-radius: 16px 16px 0 0;
+    margin: 0;
+    background: var(--popover);
+  }
+  .where-sheet-modal {
+    background: var(--popover);
+  }
+  .where-sheet-modal .nd-head {
+    padding: 4px 16px 10px;
+    margin-bottom: 0;
+  }
+  .where-sheet-modal .ask-pad {
+    padding: 0 12px 12px;
+    margin-bottom: 0;
+  }
+  /* A phone: rows wrap instead of scrolling sideways, and every control is a thumb's size. */
+  .run-line,
+  .worker-line {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .run-why {
+    white-space: normal;
+  }
+  .run-actions .btn,
+  .run-form-foot .btn,
+  .att-run-actions .btn,
+  .prompt-actions .btn,
+  .chat-t11-actions .btn,
+  .worker-code-row .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .run-check {
+    min-height: 44px;
+  }
+  .run-check input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    min-height: 18px;
+    flex-shrink: 0;
+  }
+  .set-input.run-input {
+    height: 44px;
+    font-size: 16px;
+  }
+  .worker-invite select.run-input {
+    max-width: none;
+  }
+  .chat-t11-actions {
+    flex: 1 1 100%;
+  }
+  .chat-t11-actions .btn {
+    flex: 1 1 0;
+  }
+  .worker-attempt {
+    min-height: 44px;
+    align-items: center;
+  }
+  .effects-filter button,
+  .run-effect-pill,
+  .effect-parent-btn,
+  .lineage-err-actions .btn {
+    min-height: 44px;
+  }
+}
+
+/* ---- M4: Effects, Lineages, Run results & rounds (EffectViews.tsx, LineageViews.tsx, RunViews.tsx) ---- */
+
+.effects-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.effects-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+}
+.effects-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 880px;
+}
+.effects-lead {
+  margin: 0;
+}
+.effects-filter {
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+.effects-filter button {
+  width: auto;
+  height: 28px;
+  padding: 0 11px;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .effects-scroll {
+    padding: 0 16px 28px;
+  }
+  .effect-line .run-top {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+}
+.phone .effects-view {
+  display: block;
+}
+.phone .effects-scroll {
+  overflow: visible;
+  padding: 0 16px 28px;
+}
+.effect-docket-tag {
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.effect-target {
+  color: var(--text-2);
+  font-size: 12.5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.effect-sends {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.effect-guidance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  margin: 10px 0 12px;
+  font-size: 13px;
+}
+.effect-guidance-warn {
+  background: color-mix(in srgb, var(--blocked) 10%, var(--elev));
+  border-color: color-mix(in srgb, var(--blocked) 35%, var(--line));
+}
+.effect-guidance-error {
+  background: color-mix(in srgb, var(--error) 10%, var(--elev));
+  border-color: color-mix(in srgb, var(--error) 35%, var(--line));
+}
+.effect-guidance-info {
+  background: color-mix(in srgb, var(--accent) 8%, var(--elev));
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.effect-guidance-next {
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.effect-lookups,
+.run-results,
+.lineage-excluded {
+  margin-top: 14px;
+}
+.effect-lookup-list,
+.run-result-list,
+.run-result-files,
+.lineage-excluded-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+.effect-lookup-row,
+.lineage-excluded-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--elev);
+  font-size: 12.5px;
+}
+.effect-lookup-row + .effect-lookup-row,
+.lineage-excluded-row + .lineage-excluded-row,
+.run-result-card + .run-result-card {
+  margin-top: 6px;
+}
+.lineage-excluded-row.warn {
+  border-color: color-mix(in srgb, var(--blocked) 45%, var(--line));
+}
+.effect-lookup-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.effect-pr-fields {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .effect-pr-fields {
+    grid-template-columns: 1fr;
+  }
+}
+.lineage-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lineage-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lineage-state-warn {
+  border-color: color-mix(in srgb, var(--blocked) 45%, var(--line));
+}
+.lineage-loss {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0;
+}
+.lineage-loss-check {
+  margin-top: 4px;
+}
+.lineage-err-actions {
+  margin-top: 8px;
+}
+.run-group + .run-group {
+  margin-top: 10px;
+}
+.run-round-head {
+  font-weight: 600;
+  margin: 0 0 5px 2px;
+}
+.run-role-tag {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.run-res-chip {
+  font-size: 11px;
+}
+.run-row-effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.run-effect-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--main);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.run-effect-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.run-result-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--elev);
+  padding: 8px 10px;
+}
+.run-result-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+.run-result-file + .run-result-file {
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}

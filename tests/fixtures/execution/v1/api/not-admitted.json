@@ -1,0 +1,153 @@
+{
+  "about": "M1, D-59/r1 on the Mac's own worker. The activation was consumed and the journal says `exec: admitting` when the hub stops (T05's `exec.admitting` kill point). After the restart its attempt is Unknown with prior Starting, its wrapper is gone, and NotAdmitted ends it through A12 from Unknown. Pins NotAdmitted and ExecReport `admitting`.",
+  "steps": [
+    {
+      "step": "the activation consumed, the wrapper's /exec in flight; the journal says admitting before the control plane is called",
+      "local_request": {
+        "path": "/worker/local/v1/exec",
+        "body": {
+          "correlation": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a",
+          "ok": true
+        }
+      },
+      "journal": {
+        "launch": {
+          "attempt": {
+            "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
+            "n": 1
+          },
+          "binding": "6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e",
+          "generation": 1,
+          "correlation": "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a",
+          "spawn": 1,
+          "intent_at": "2026-12-12T18:20:01.000Z",
+          "create": {
+            "create": "created",
+            "session": "session:wh-1",
+            "window": "window:9",
+            "block": "block:120"
+          },
+          "registered": {
+            "block": "block:120",
+            "pid": 51007,
+            "at": "2026-12-12T18:20:02.100Z"
+          },
+          "activation": {
+            "activation": "a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0",
+            "consumed_at": "2026-12-12T18:20:02.900Z",
+            "exec": {
+              "exec": "admitting"
+            }
+          }
+        }
+      }
+    },
+    {
+      "step": "kill point exec.admitting: the hub stops before A11 commits; the wrapper never got its answer and didn't exec"
+    },
+    {
+      "step": "boot: the follower hasn't read Rex in full yet; the reconciliation finds doubt (A22 from Starting)",
+      "attempt": {
+        "attempt": {
+          "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
+          "n": 1
+        },
+        "alias": "D-59/r1.1",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "worker_label": "mbp",
+        "activation": "required",
+        "phase": "unknown",
+        "prior_phase": "starting",
+        "observation": {
+          "quality": "unknown",
+          "reason": "coverage_partial"
+        },
+        "revision": 5,
+        "reason": "coverage_partial",
+        "created_at": "2026-12-12T18:20:00.000Z"
+      },
+      "record": [
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "uncertain",
+            "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
+            "attempt": 1,
+            "reason": "coverage_partial"
+          }
+        }
+      ]
+    },
+    {
+      "step": "the first complete read: the pane shows a shell, the registered pid is gone (activation consumed, exec admitting, control Unknown with prior Starting, the wrapper gone)",
+      "worker_event": {
+        "type": "not_admitted",
+        "activation": "a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0",
+        "binding": "6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e",
+        "reason": "wrapper_gone"
+      },
+      "edge": "A12 (Unknown, prior Starting: guard prior_starting)",
+      "attempt": {
+        "attempt": {
+          "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
+          "n": 1
+        },
+        "alias": "D-59/r1.1",
+        "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "worker_label": "mbp",
+        "activation": "required",
+        "phase": "ended",
+        "observation": {
+          "quality": "current",
+          "age_ms": 0
+        },
+        "revision": 6,
+        "end": {
+          "outcome": "not_started",
+          "reason": "not_admitted",
+          "at": "2026-12-12T18:24:30.000Z"
+        },
+        "created_at": "2026-12-12T18:20:00.000Z"
+      },
+      "record": [
+        {
+          "kind": "observed",
+          "actor": {
+            "type": "hub",
+            "id": "hub@mbp"
+          },
+          "data": {
+            "what": "run",
+            "v": 1,
+            "event": "ended",
+            "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
+            "attempt": 1,
+            "outcome": "not_started",
+            "reason": "not_admitted"
+          }
+        }
+      ]
+    }
+  ],
+  "variant_wrapper_alive": {
+    "about": "The same journal, with the wrapper alive: it polls /activate again, gets the same Launch, and its retried /exec commits A23a (Unknown with prior Starting to Running) through started_embedded. Then the journal says started.",
+    "edge": "A23a",
+    "journal_exec_after": {
+      "exec": "started"
+    }
+  },
+  "then": {
+    "runtime_create_calls": 1,
+    "claims": 0,
+    "exec_bindings": {
+      "binding_id": "6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e",
+      "state": "released"
+    }
+  }
+}

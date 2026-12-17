@@ -65,21 +65,59 @@ sentence worked out from your config:
 | **Standing orders** | What Wheelhouse does on its own, as sentences: Review's and Build's switches, and who posts a checked review for every repo (Ask, Auto, or When… a rule holds) |
 | **Gates** | Each of Build's gates: ask you, or go ahead |
 | **Runtimes** | Where new agents open (Rex or Herdr) and whether each runtime is followed. Agents already running stay where they are. In Wheelhouse.app, this sits under **Agents** |
-| **Agents** | Build's builder, checker, pre-reviewers, fix rounds, draft PRs, and merge or rebase; Review's reviewers, checker, effort, and model pins |
+| **Workers** | The Macs that run this hub's agents <Experimental of="fleet" tag />: each one's state, when it was last heard, its slots, pools and Rex backend; **Invite a Mac**; and drain, grant or revoke. See [Add a Mac as a worker](/fleet/workers/) |
+| **Pools** | Named groups of workers a run, or a repo's Review and Build roles, can be placed in <Experimental of="fleet" tag /> |
+| **Agents** | Build's builder, checker, pre-reviewers, fix rounds, draft PRs, and merge or rebase; Review's reviewers, checker, effort, and model pins; and how runs are placed and how this Mac drives Rex ([below](#runs-and-workers)) |
 | **Repos** | Notes for agents, base branch, how much of the plan goes on the PR, witnessed checks, posting rules, effort, and review or style guides |
-| **Build & Review** | Limits, polling intervals, branch prefix, Linear and GitHub sources, and protocol options |
+| **Build**, **Review** | Limits, polling intervals, branch prefix, Linear and GitHub sources, protocol options, and where each repo's roles run in a fleet |
 | **Guides & briefs** | The Markdown each agent is given: edit it, compare with the built-in copy, reset it, or write a guide of your own |
 | **Memory** | Session mode (`recall`, `index`, `digest`, `off`), auto hand-outs, budgets, meaning floor, picker timeout, and the embedding model and Anthropic key |
 | **Notifications** | Turn Mac notifications and Web Push on or off, inspect subscribed phones, and (on the Mac) pick a sound pack |
 | **Costs** | Custom token prices for Recap, in US dollars per million tokens |
 | **Setup** | Linear and Anthropic keys in the Keychain, Claude Code and Antigravity hooks, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub** |
 | **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
-| **Hub** | This Mac's place in a [fleet of two Macs](#two-macs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
+| **Hub** | This Mac's place among [paired hubs](#paired-hubs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
 | **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, and phone tabs |
 
-### Two Macs
+### Runs and workers
 
-Under **Hub**, for [two paired Macs](/fleet/overview/) <Experimental of="fleet" tag />. Set them on each Mac.
+Under **Agents** <Experimental of="fleet" tag />. Every agent Wheelhouse
+starts is a [run](/fleet/runs/), so these count on one Mac too. In a fleet,
+the Studio's settings place runs; a worker's own `execution.rex` and
+`execution.slots` are about its Mac. Times are in seconds.
+
+| Key | Label | Default | What it does |
+| --- | --- | --- | --- |
+| `execution.rex` | Worker drives Rex by | `auto` | How this Mac drives its own Rex. `auto` uses Rex's API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set. After 3 failed reconnects to the API, it goes back to the command. `cli` always runs the command; `api` uses the API with no fallback. `wh worker status` and `wh workers ls` show which is in use. Takes effect when the hub starts again |
+| `execution.slots` | Runs at once on this Mac | `0`, no limit | How many runs this Mac's worker takes at once. Set it to have Wheelhouse queue work fairly across projects. An enrolled worker's limit is its grant's. Takes effect when the hub starts again |
+| `execution.accounts` | Agent accounts | `[]` | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers, and how many agents at once. A run that would go over waits |
+| `execution.interactive_reserve` | Slots kept for interactive work | `1` | How many of each worker's slots other work leaves free for interactive runs |
+| `execution.aging` | Waiting runs move up after | `{"normal": "10m", "background": "30m"}` | How long a normal run waits before it counts as interactive, and a background run before it counts as normal |
+| `execution.project_max_active` | Live runs per project | unset, no limit | The most runs one project has live at once |
+| `execution.min_disk` | Free disk a worker needs, in MB | `2048` | A worker with less free takes no new run |
+| `execution.max_preparing` | Runs preparing at once per worker | `4` | So a burst never takes every worker's preparation |
+| `execution.max_offers_per_pass`, `execution.admission` | Runs placed per pass, New run limits | `64`; 20 a second, bursts of 100, 1,000 waiting, 200 per project | Limits that keep a flood of starts in check |
+| `execution.register_deadline` | Wrapper register deadline | `60` | How long a run's new pane has to start. Past it, the pane closes and the try ends not started. Takes effect when the hub starts again |
+| `execution.starting_stall` | Stalled start after | `600` | How long a start may make no progress before it's quarantined for you. Takes effect when the hub starts again |
+| `execution.unknown_stall` | Uncertain run quarantined after | `1800` | How long a run may stay uncertain before it's quarantined for you. Takes effect when the hub starts again |
+| `execution.withdraw_after` | Take back an offer after | `120` | How long past its 30 seconds unheard a worker may stay quiet before a run it was offered, and never started, goes to another |
+| `execution.offer_unacked_after`, `execution.declined_for` | Take back an unanswered offer after, Skip a worker that turned a run down for | `10`, `600` | When an offer no worker took goes back, and how long a worker that turned one down isn't asked again |
+| `execution.control` | Studio control plane | unset | The Studio this Mac's worker is enrolled with. `wh worker enroll` sets it and `wh worker leave` clears it |
+| `execution.publisher` | Outward publisher | `on` | `hold` stops every GitHub write the Studio would send, while lookups go on. See [Only the Studio writes to GitHub](/fleet/controllers/#only-the-studio-writes-to-github) |
+| `execution.lineage_auto_move` | Move a Build lineage automatically after | `1800` | How long a Build's Mac may be unreachable, with a run waiting for it, before its work moves to another worker on its own |
+| `execution.blob_grace` | Upload grace after attempt end | `600` | How long a worker may still send an ended run's outputs and checkpoint |
+| `execution.events_keep`, `execution.events_drop`, `execution.changes_keep` | Keep worker events whole for, Drop worker events after, Keep the change feed for | 7 days, 30 days, 7 days | How long workers' events and the apps' change feed are kept |
+
+Under **Review** and **Build**, for each repo:
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `review.repos.<repo>.placement`, `build.repos.<repo>.placement` | `auto` | Where the repo's reviewers, checkers and builders run: `auto`, `pool:<name>` or `pin:<label>` |
+| `review.repos.<repo>.requires`, `build.repos.<repo>.requires` | `[]` | What a worker needs for them, such as `xcode` or `os:macos` |
+
+### Paired hubs
+
+Under **Hub**, for [two paired hubs](/fleet/pair/) <Experimental of="fleet" tag />. Set them on each Mac.
 
 | Key | Label | Default | What it does |
 | --- | --- | --- | --- |

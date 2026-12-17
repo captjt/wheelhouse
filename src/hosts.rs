@@ -121,12 +121,16 @@ pub async fn list(shared: &crate::hub::Shared) -> Value {
                 let note = match link {
                     None => Some("connecting".to_string()),
                     Some(l) if !l.connected => Some(l.error.clone().unwrap_or_else(|| "not reached".into())),
-                    _ => None,
+                    // Followed, but read in part (`Mirror::settle_coverage`): ready, and says so.
+                    Some(l) => l.error.clone(),
                 };
                 out.push(json!({ "id": format!("rex:{label}"), "kind": "rex", "name": label, "title": label, "state": if ready { "connected" } else { "unreachable" }, "ready": ready, "note": note }));
             }
         }
-        Err(e) => out.push(json!({ "id": "rex", "kind": "rex", "name": "Rex", "title": "Rex", "state": "error", "ready": false, "note": format!("{e:#}") })),
+        Err(e) if crate::runtime::rex::installed() => {
+            out.push(json!({ "id": "rex", "kind": "rex", "name": "Rex", "title": "Rex", "state": "error", "ready": false, "note": format!("{e:#}") }))
+        }
+        Err(_) => {}
     }
     out.extend(herdr_rows);
     Value::Array(out)
@@ -152,7 +156,8 @@ pub async fn browse(host: &Host, path: &str) -> Result<Value> {
 /// path an agent starts in. `~/x` becomes the host's own home's `x`.
 pub async fn resolve(host: &Host, path: &str) -> Result<String> {
     // A Rex host lists folders only through a terminal there: with none, a
-    // full path is taken as it is (Rex refuses one that isn't there).
+    // full path is taken as it is. Rex doesn't refuse one that isn't there:
+    // its terminal starts in the home folder instead.
     if let Host::Rex(h) = host
         && !crate::runtime::rex::Rex::has_terminal(h)
     {

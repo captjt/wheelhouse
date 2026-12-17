@@ -161,7 +161,8 @@ page | jq -e '[.entries[] | select(.data.replies_to)] | length == 1' >/dev/null 
 ok "the builder and the reviewer got it, not the planner; the reply came back on $D's thread"
 
 step "two agents ask; approving one answers only its pane"
-set_rex block:builder-2 "[{state: \"blocked\", kind: \"permission\", app: \"claude-code\", msg: \"Run cargo test?\", updated_at: \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]"
+at_ms=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+set_rex block:builder-2 "[{state: \"blocked\", kind: \"permission\", app: \"claude-code\", msg: \"Run cargo test?\", updated_at: \"$at_ms\"}]"
 set_herdr t1 '.status = {state: "blocked", kind: "permission", app: "claude-code", msg: "Run npm test?"} | .status_ms = $ms'
 until_ "both aren't asking" has "[.asks[] | select(.docket == \"$D\")] | length == 2"
 has "[.asks[] | select(.docket == \"$D\") | .block] | sort == [\"block:builder-2\", \"herdr:t1\"]" >/dev/null || fail "the asks don't say which agent"

@@ -1,0 +1,384 @@
+{
+  "about": "M3: rotating the laptop's key by invite. The invite names the live worker mbp; wh worker rotate writes worker.seed.next and worker.enroll.next, then proves continuity with the old key; the control plane swaps the key, raises the enrollment, records both keys in exec_worker_keys, moves the old enrollment's pending Activate to the new one, and moves every live attempt to the new enrollment, the one with nothing unacked included. An Ended signed by the old key before the rotation and resent afterwards is admitted (its receipt names enrollment 1); the other attempt ends later, signed by the new key at enrollment 2, and is admitted too. A replay of the same Enroll gets the same Enrolled. The embedded worker's rekey raises its enrollment the same way.",
+  "keys": {
+    "old": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+    "new": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+    "control": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "seeds": "old: bytes 32..63 (the laptop, as wire/); new: bytes 96..127; control: 32 bytes of 7. Test only."
+  },
+  "invite": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/workers/invites",
+      "body": {
+        "label": "mbp",
+        "kind": "host",
+        "rotate": true
+      }
+    },
+    "before": {
+      "exec_invites": [
+        {
+          "invite_id": "c446f75aeaff18d9a6bbf5bc5d834eb3",
+          "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "expires_at": "2026-12-12T18:00:00.000Z",
+          "used_at": null
+        }
+      ]
+    },
+    "expired_cleared": {
+      "invite_id": "c446f75aeaff18d9a6bbf5bc5d834eb3",
+      "used_at": "2026-12-12T18:00:00.000Z",
+      "used_by": "expired"
+    },
+    "response": {
+      "status": 201,
+      "body": {
+        "invite": "6850f5f46a9a458a6e4c5803183195e4",
+        "code": "whinv1_ERERERERERERERERERERERERERERERERERERERERERE.fe812c12f3ab4ce6ac5db69ac352f906",
+        "expires_at": "2026-12-13T10:15:00.000Z",
+        "control": {
+          "id": "c9f0f895fb98ab9159f51fd0297e236d",
+          "fingerprint": "fe812c12f3ab4ce6ac5db69ac352f906",
+          "endpoint": "https://studio.example.ts.net:7500"
+        },
+        "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3"
+      }
+    },
+    "exec_invites": {
+      "invite_id": "6850f5f46a9a458a6e4c5803183195e4",
+      "code_hash": "f539d5fc0db34b5a7f6136d0933237b2d5acc982650a93a3638f8e0755789f6f",
+      "kind": "host",
+      "label": "mbp",
+      "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "used_at": null
+    },
+    "note": "An old rotation invite that expired unused is marked dead first, so it never blocks this one."
+  },
+  "worker_before_sending": {
+    "files": [
+      "worker.seed (the old key)",
+      "worker.seed.next (the new key, 0600)",
+      "worker.enroll.next (the Enroll below, code included, 0600)"
+    ],
+    "note": "Both written before the Enroll leaves."
+  },
+  "enroll": {
+    "prior_signed_lines": "wh-rotate/v1\nc9f0f895fb98ab9159f51fd0297e236d\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n1\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829",
+    "request": {
+      "method": "POST",
+      "path": "/worker/v1/enroll",
+      "body": {
+        "v": 1,
+        "code": "whinv1_ERERERERERERERERERERERERERERERERERERERERERE.fe812c12f3ab4ce6ac5db69ac352f906",
+        "kind": "host",
+        "key": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+        "label": "mbp",
+        "prior": {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "enrollment": 1,
+          "sig": "k+HyWA4FkOSlGszS+lZ11F0mDUGAmRVkZziJzeEeF0Nmxw6KKmM5z+rFmxH96itKK8xUReUPT0jzi4z3dLz4Cw=="
+        }
+      }
+    },
+    "response": {
+      "status": 200,
+      "body": {
+        "control": "c9f0f895fb98ab9159f51fd0297e236d",
+        "authority": 1,
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "enrollment": 2,
+        "grant": {
+          "revision": 1,
+          "projects": [
+            "captjt/*"
+          ],
+          "roles": [
+            "agent",
+            "reviewer"
+          ],
+          "max_slots": 4,
+          "trust": "owner"
+        },
+        "control_key": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "signature": "3fd4yevJk0uhWhX6LSMxfSsQll3f24ILTrisfNVD+l0PlHqlflpCRhtveo2oi+XIMCiXbJKJs0/dWg6oF8FcDw=="
+      }
+    },
+    "enrolled_signed_lines": "wh-enrolled/v1\nc9f0f895fb98ab9159f51fd0297e236d\n1\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n2\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829"
+  },
+  "exec_workers": {
+    "before": {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "key": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "enrollment": 1,
+      "connection": 3,
+      "state": "active"
+    },
+    "after": {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "key": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+      "enrollment": 2,
+      "connection": 0,
+      "session_id": null,
+      "state": "active"
+    }
+  },
+  "exec_worker_keys": [
+    {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "enrollment": 1,
+      "key": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "retired_at": "2026-12-13T10:03:00.000Z"
+    },
+    {
+      "worker_id": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "enrollment": 2,
+      "key": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+      "retired_at": null
+    }
+  ],
+  "exec_outbox_moved": {
+    "before": {
+      "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "cmd_seq": 41,
+      "command_id": "0624c43dbcb9660b26c2e2fb09965e4f",
+      "state": "pending",
+      "type": "activate",
+      "run_id": "4807490032634aa8bd19a8b06c2a2c2a",
+      "n": 1
+    },
+    "after": {
+      "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "cmd_seq": 1,
+      "command_id": "0624c43dbcb9660b26c2e2fb09965e4f",
+      "state": "pending",
+      "type": "activate",
+      "run_id": "4807490032634aa8bd19a8b06c2a2c2a",
+      "n": 1
+    },
+    "note": "Moved, not copied: the same command_id, the new enrollment's first cmd_seq (a rotation starts it at 1). Commands for Ended attempts are voided."
+  },
+  "exec_attempts": [
+    {
+      "run_id": "4807490032634aa8bd19a8b06c2a2c2a",
+      "n": 1,
+      "phase_before": "running",
+      "phase_after": "running",
+      "enrollment_before": 1,
+      "enrollment_after": 2,
+      "first_enrollment": 1,
+      "observation_after": {
+        "quality": "unknown",
+        "reason": "unreconciled"
+      },
+      "why": "it had a pending Activate, which moved"
+    },
+    {
+      "run_id": "41462886099060618ca8023ffe9e24ee",
+      "n": 1,
+      "phase_before": "running",
+      "phase_after": "running",
+      "enrollment_before": 1,
+      "enrollment_after": 2,
+      "first_enrollment": 1,
+      "observation_after": {
+        "quality": "unknown",
+        "reason": "unreconciled"
+      },
+      "why": "nothing unacked: it moves anyway, as every live attempt does"
+    }
+  ],
+  "exec_audit": [
+    {
+      "principal": "owner",
+      "action": "invite",
+      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "reason": "rotate"
+    },
+    {
+      "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "action": "rotate",
+      "subject": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+      "reason": null
+    }
+  ],
+  "old_key_receipt": {
+    "about": "mbp journaled Ended (seq 10) with this receipt before the rotation, and resends it on the new enrollment's session.",
+    "envelope": {
+      "payloadType": "application/vnd.wheelhouse.receipt+json",
+      "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MSwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0ODA3NDkwMDMyNjM0YWE4YmQxOWE4YjA2YzJhMmMyYSIsIm4iOjF9LCJiaW5kaW5nIjpbImQ1YmZjZjM4ZmVjMmE1MGJlZjY5YWU3YThkNDU3OTM5IiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjo5LCJ3b3Jrc3BhY2UiOiJyZWxlYXNlZCIsImF0IjoiMjAyNi0xMi0xM1QxMDowMjo0MC4wMDBaIn0=",
+      "signatures": [
+        {
+          "keyid": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+          "sig": "HbOOBJLwAygPSdUfJ3ubS69irTT9EqPB0Zfr2Q/xeAgcKPOwiQ6vemI3swFh7nGtr6AXu8XvohiRuHm0akHZCQ=="
+        }
+      ]
+    },
+    "payload": "{\"v\":1,\"class\":\"worker\",\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":1,\"boot\":\"7d88fa2ca9793b59b220813fe4c27475\",\"attempt\":{\"run\":\"4807490032634aa8bd19a8b06c2a2c2a\",\"n\":1},\"binding\":[\"d5bfcf38fec2a50bef69ae7a8d457939\",1],\"outcome\":\"exited\",\"reason\":\"agent_exited\",\"exit\":0,\"events_through\":9,\"workspace\":\"released\",\"at\":\"2026-12-13T10:02:40.000Z\"}",
+    "check": {
+      "key_of_enrollment": 1,
+      "first_enrollment": 1,
+      "enrollment": 2,
+      "rule": "first_enrollment ≤ receipt.enrollment ≤ enrollment"
+    },
+    "result": {
+      "edge": "A19",
+      "outcome": "exited",
+      "reason": "agent_exited"
+    }
+  },
+  "new_key_receipt": {
+    "about": "S-62/r1 had nothing unacked at the rotation and ends after it; its receipt is signed by the new key and names enrollment 2.",
+    "envelope": {
+      "payloadType": "application/vnd.wheelhouse.receipt+json",
+      "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MiwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0MTQ2Mjg4NjA5OTA2MDYxOGNhODAyM2ZmZTllMjRlZSIsIm4iOjF9LCJiaW5kaW5nIjpbImUxMWFmZDhjYWU4NDlhYzY2MWM0NzBlYWZlM2VjMjc4IiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjozMSwid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTNUMTA6MjA6MDAuMDAwWiJ9",
+      "signatures": [
+        {
+          "keyid": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
+          "sig": "s91zO7kPTWA2roHgj1kLO3pK4+BvnggeRDjV3DlH6HBiUYzxv7KyDTNqFXx5yXWHWaKR8/vCouT/JeNotF3DCg=="
+        }
+      ]
+    },
+    "payload": "{\"v\":1,\"class\":\"worker\",\"control\":\"c9f0f895fb98ab9159f51fd0297e236d\",\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"enrollment\":2,\"boot\":\"7d88fa2ca9793b59b220813fe4c27475\",\"attempt\":{\"run\":\"41462886099060618ca8023ffe9e24ee\",\"n\":1},\"binding\":[\"e11afd8cae849ac661c470eafe3ec278\",1],\"outcome\":\"exited\",\"reason\":\"agent_exited\",\"exit\":0,\"events_through\":31,\"workspace\":\"released\",\"at\":\"2026-12-13T10:20:00.000Z\"}",
+    "check": {
+      "key_of_enrollment": 2,
+      "first_enrollment": 1,
+      "enrollment": 2,
+      "rule": "first_enrollment ≤ receipt.enrollment ≤ enrollment"
+    },
+    "result": {
+      "edge": "A19",
+      "outcome": "exited",
+      "reason": "agent_exited"
+    },
+    "without_r2_N1": "exec_attempts.enrollment would still be 1, and a receipt naming 2 would be refused as above the attempt's enrollment"
+  },
+  "replay": {
+    "about": "The Enrolled was lost; mbp sends the same Enroll again (same code, same new key).",
+    "response": {
+      "status": 200,
+      "body": {
+        "control": "c9f0f895fb98ab9159f51fd0297e236d",
+        "authority": 1,
+        "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "enrollment": 2,
+        "grant": {
+          "revision": 1,
+          "projects": [
+            "captjt/*"
+          ],
+          "roles": [
+            "agent",
+            "reviewer"
+          ],
+          "max_slots": 4,
+          "trust": "owner"
+        },
+        "control_key": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "signature": "3fd4yevJk0uhWhX6LSMxfSsQll3f24ILTrisfNVD+l0PlHqlflpCRhtveo2oi+XIMCiXbJKJs0/dWg6oF8FcDw=="
+      }
+    },
+    "note": "Same enrollment (2), same signature: nothing changes."
+  },
+  "boot_with_next": {
+    "about": "If mbp crashed before renaming worker.seed.next, at boot it sends worker.enroll.next again: the same Enroll. It never registers with the next key first.",
+    "answers": [
+      {
+        "answer": "the same Enrolled (the replay above)",
+        "then": "verify it, rename worker.seed.next over worker.seed, delete worker.enroll.next"
+      },
+      {
+        "answer": "the signed 403 (the code is used by another key, or expired unused)",
+        "then": "delete both files; keep the old key"
+      },
+      {
+        "answer": "a signed not_enrolled after the request authenticated",
+        "then": "delete both files; keep the old key"
+      },
+      {
+        "answer": "a transport failure, a 5xx or a 429",
+        "then": "back off and send the same Enroll again"
+      }
+    ]
+  },
+  "embedded_rekey": {
+    "about": "wh worker leave --new-key on the Studio: embedded::rekeyed applies it like a rotation, with no invite.",
+    "exec_workers": {
+      "before": {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "key": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+        "enrollment": 1
+      },
+      "after": {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "key": "ed25519:4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+        "enrollment": 2
+      }
+    },
+    "exec_worker_keys": [
+      {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "enrollment": 1,
+        "key": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+        "retired_at": "2026-12-13T11:00:00.000Z"
+      },
+      {
+        "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "enrollment": 2,
+        "key": "ed25519:4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+        "retired_at": null
+      }
+    ],
+    "exec_attempts": "every embedded attempt not Ended: enrollment 1 → 2",
+    "exec_audit": [
+      {
+        "principal": "owner",
+        "action": "rotate",
+        "subject": "worker:5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
+        "reason": "rekey"
+      }
+    ],
+    "keys": "the embedded worker's old key: bytes 64..95; new: bytes 160..191. Test only."
+  },
+  "refused": [
+    {
+      "case": "prior signed by another key",
+      "status": 403,
+      "body": {
+        "error": {
+          "code": "forbidden",
+          "message": "That code can't be used.",
+          "retry": "never",
+          "correlation": "4d1a7b20"
+        }
+      }
+    },
+    {
+      "case": "a second live rotation invite for mbp",
+      "status": 409,
+      "body": {
+        "error": {
+          "code": "label_taken",
+          "message": "mbp already has a rotation invite, until 10:15.",
+          "retry": "after_change",
+          "correlation": "83cc0e19"
+        }
+      }
+    },
+    {
+      "case": "rotate a revoked worker",
+      "status": 404,
+      "body": {
+        "error": {
+          "code": "not_found",
+          "message": "There's no live worker mbp to rotate: invite it again instead.",
+          "retry": "never",
+          "correlation": "a90f2d55"
+        }
+      }
+    }
+  ],
+  "quarantined": {
+    "about": "A quarantined worker (a cloned key) may rotate, and stays quarantined until the owner revokes it: rotation is never a remedy for a clone."
+  }
+}

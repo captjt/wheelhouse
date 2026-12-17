@@ -114,12 +114,14 @@ dev:
 # The README's screenshots (the web app, on a Mac and a phone, and
 # Wheelhouse.app) and the social preview card, from a made-up world; then
 # the Teams ones, from a made-up workspace (docs/teams-guide.md); then the
-# two-Mac ones, from two made-up hubs paired with each other (docs/fleet.md).
+# two-Mac ones, from two made-up hubs paired with each other (docs/fleet.md);
+# then a made-up control plane and the Mac enrolled as its worker.
 [doc("Every screenshot, from made-up worlds.")]
 screenshots:
     scripts/screenshots.sh
     scripts/team-screenshots.sh
     scripts/fleet-screenshots.sh
+    scripts/workers-screenshots.sh
 
 # Make the screenshots' made-up world and keep it running, for `just shots`.
 shots-serve:

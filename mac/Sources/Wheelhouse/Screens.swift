@@ -13,6 +13,7 @@ struct InboxScreen: View {
     @State private var showSnoozed = false
     @State private var revisingRow: (msgId: Int, option: String)?
     @State private var replyingRowId: String?
+    @State private var inboxRunAction: (runId: String, action: RunAction?)?
 
     var body: some View {
         let snoozeStore = InboxSnoozeStore.shared
@@ -184,7 +185,10 @@ struct InboxScreen: View {
             if !concerns.isEmpty {
                 Section {
                     ForEach(concerns) { c in
-                        ConcernRow(c: c)
+                        ConcernRow(c: c, onRunAction: { runId, action in
+                            nav.select(c.id, in: .inbox)
+                            inboxRunAction = (runId, action)
+                        })
                             .tag(c.id)
                             .swipeActions(edge: .trailing) { concernSwipe(c) }
                     }
@@ -221,7 +225,39 @@ struct InboxScreen: View {
     @ViewBuilder
     private func inboxDetail(concern: Concern?, current: InboxItem?, concerns: [Concern]) -> some View {
         if let c = concern ?? (current == nil ? concerns.first : nil) {
-            if let id = c.docket, store.docket(id) != nil {
+            if c.kind == "quarantined", c.remoteQuarantinedWords == nil, let runId = c.targetRunId {
+                let selectedAction = Binding<RunAction?>(
+                    get: { inboxRunAction?.runId == runId ? inboxRunAction?.action : nil },
+                    set: { next in inboxRunAction = next.map { (runId, $0) } }
+                )
+                RunDetailView(
+                    runId: runId,
+                    externalAction: selectedAction,
+                    onOpenDocket: c.docket.flatMap { id in store.docket(id) != nil ? { nav.show($0, store: store) } : nil }
+                )
+                .id("run:\(runId)")
+            } else if c.kind == "effect", let effectId = c.effect {
+                EffectDetailView(
+                    effectId: effectId,
+                    onOpenDocket: c.docket.flatMap { id in store.docket(id) != nil ? { nav.show($0, store: store) } : nil },
+                    onOpenRun: { nav.openRun($0) },
+                    onSelectEffect: { nav.openEffect($0) }
+                )
+                .id("effect:\(effectId)")
+            } else if c.kind == "effect" {
+                ContentUnavailableView {
+                    Label(c.title, systemImage: c.symbol)
+                } description: {
+                    Text(inlineMarkdown(c.text))
+                } actions: {
+                    Button("Open Effects") { nav.go(.effects) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(K.accent)
+                }
+                .id(c.id)
+            } else if c.kind == "worker" || c.kind == "fleet" {
+                FleetConcernDetail(concern: c).id(c.id)
+            } else if let id = c.docket, store.docket(id) != nil {
                 DocketView(id: id, embedded: true).id(id)
             } else if let m = c.memory {
                 ConcernMemory(start: m).id(m)
@@ -789,12 +825,14 @@ struct InboxHeader<Icon: View>: View {
 /// Something worth a look: what it is, on which docket, and since when.
 struct ConcernRow: View {
     let c: Concern
+    var onRunAction: ((String, RunAction?) -> Void)? = nil
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
 
     static func tint(_ kind: String) -> Color {
         switch kind {
-        case "failing": K.error
-        case "held", "build", "review": K.blocked
+        case "failing", "quarantined", "worker", "fleet": K.error
+        case "held", "build", "review", "effect", "lineage": K.blocked
         case "long": K.progress
         case "word": K.accent
         default: K.faint
@@ -823,6 +861,72 @@ struct ConcernRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                if c.kind == "quarantined" {
+                    if let remote = c.remoteQuarantinedWords {
+                        Text(remote)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                            .lineLimit(2)
+                    } else if let runId = c.targetRunId {
+                        let openRun: (RunAction?) -> Void = { action in
+                            if let onRunAction {
+                                onRunAction(runId, action)
+                            } else {
+                                nav.openRun(runId, action: action)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Button("Inspect") { openRun(nil) }
+                            if c.prefersResolve {
+                                Button("Resolve") { openRun(.resolve) }
+                            } else {
+                                Button("Retry") { openRun(.retry) }
+                            }
+                            Button("Mark lost") { openRun(.markLost) }
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .padding(.top, 2)
+                    }
+                } else if c.kind == "effect" {
+                    HStack(spacing: 6) {
+                        if let effectId = c.effect {
+                            Button("Inspect") { nav.openEffect(effectId) }
+                            if c.permitted.contains(.authorize) {
+                                Button("Authorize") { nav.openEffect(effectId, action: .authorize) }
+                            } else if c.permitted.contains(.lookup) {
+                                Button("Look again") { nav.openEffect(effectId, action: .lookup) }
+                            } else if c.permitted.contains(.retry) {
+                                Button("Retry") { nav.openEffect(effectId, action: .retry) }
+                            }
+                        } else {
+                            Button("Open Effects") { nav.go(.effects) }
+                        }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
+                } else if c.kind == "lineage", let docketId = c.docket, store.docket(docketId) != nil {
+                    HStack(spacing: 6) {
+                        Button("Open \(docketId)") { nav.show(docketId, store: store) }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
+                } else if c.kind == "worker" || c.kind == "fleet" {
+                    HStack(spacing: 6) {
+                        if let workerId = c.targetWorkerId {
+                            Button("Open worker") { nav.openWorker(workerId) }
+                        } else if let runId = c.targetRunId {
+                            Button("Open run") { nav.openRun(runId) }
+                        } else {
+                            Button("Open Workers") { nav.openWorker(nil) }
+                        }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
+                }
             }
         }
         .padding(.vertical, 5)
@@ -1220,5 +1324,111 @@ private struct ConcernMemory: View {
     var body: some View {
         let id = shown ?? start
         MemoryDetail(id: id, open: { shown = $0 }, changed: {}).id(id)
+    }
+}
+
+/// Detail pane for a quarantined worker or fleet health attention item.
+private struct FleetConcernDetail: View {
+    let concern: Concern
+    @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
+
+    var body: some View {
+        let worker = concern.targetWorkerId.flatMap { store.runBook.worker($0) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    Image(systemName: concern.symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(K.error)
+                        .frame(width: 32, height: 32)
+                        .background(K.dangerTint, in: RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text(concern.title.isEmpty ? concern.label : concern.title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(K.text)
+                            Chip(text: concern.check?.replacingOccurrences(of: "_", with: " ") ?? concern.label, color: K.error)
+                        }
+                        if let at = concern.at {
+                            Text("Since \(stamp(at)) (\(agoLong(at)))")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(K.muted)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                }
+
+                Text(concern.text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(K.text2)
+                    .textSelection(.enabled)
+
+                if let worker {
+                    Panel {
+                        HStack(spacing: 8) {
+                            Text(worker.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
+                            Chip(text: worker.state.rawValue, color: K.execution(worker.tone))
+                            Spacer()
+                            Text("\(worker.attempts.count) live").font(.system(size: 11.5)).foregroundStyle(K.muted)
+                        }
+                        Text("\(worker.kind.wordsText) · seen: \(worker.seenWords) · \(worker.slotsWords)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(K.muted)
+                        if !worker.attempts.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(worker.attempts) { a in
+                                    Button { nav.openRun(a.attempt.run) } label: {
+                                        HStack(spacing: 6) {
+                                            Text(a.alias).font(.system(size: 12, design: .monospaced)).foregroundStyle(K.link)
+                                            Chip(text: a.phase.rawValue.replacingOccurrences(of: "_", with: " "), color: K.muted)
+                                            Spacer()
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !concern.actions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Suggested commands").sectionLabel()
+                        ForEach(concern.actions, id: \.self) { cmd in
+                            Text(cmd)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(K.text2)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if let workerId = concern.targetWorkerId {
+                        Button("Open in Settings › Workers") { nav.openWorker(workerId) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(K.accent)
+                            .controlSize(.small)
+                    } else if let runId = concern.targetRunId {
+                        Button("Open run") { nav.openRun(runId) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(K.accent)
+                            .controlSize(.small)
+                    } else {
+                        Button("Open Settings › Workers") { nav.openWorker(nil) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(K.accent)
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 720, alignment: .leading)
+        }
     }
 }

@@ -140,11 +140,14 @@ struct PaletteOverlay: View {
                 out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
             }
         }
+        out.append(Command(id: "go-effects", group: "Go to", label: "Effects", symbol: Place.effects.symbol, keywords: "effects github push pr review publish unknown failed") { reveal(); nav.go(.effects) })
         out.append(Command(id: "go-s", group: "Go to", label: "Settings", symbol: "gearshape", hint: "⌘,", keywords: "settings preferences config options") { openSettingsTab("orders") })
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },
             Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Rex, Herdr, builder, checker", symbol: "person.2", keywords: "settings runtime rex herdr claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
+            Command(id: "settings-workers", group: "Settings", label: "Workers: enrolled Macs, drain, undrain, revoke", symbol: "server.rack", keywords: "settings workers fleet drain undrain revoke slots pools link grant invite rotate") { openSettingsTab("workers") },
+            Command(id: "settings-pools", group: "Settings", label: "Pools: host pools and provider offers", symbol: "square.grid.2x2", keywords: "settings pools host provider members offers") { openSettingsTab("pools") },
             Command(id: "settings-repos", group: "Settings", label: "Repos: notes, checks, review guide", symbol: "folder", keywords: "settings checks base branch plan notes rules") { openSettingsTab("repos") },
             Command(id: "settings-guides", group: "Settings", label: "Guides and briefs", symbol: "text.book.closed", keywords: "settings guide brief prompt markdown pr style plan format") { openSettingsTab("guides") },
             Command(id: "th-system", group: "Theme", label: "Theme: System", symbol: "circle.lefthalf.filled", keywords: "appearance mode auto") { UserDefaults.standard.set("system", forKey: "theme") },
@@ -291,10 +294,11 @@ struct NewDocketSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var note = ""
-    @State private var cwd = ""
-    @State private var host = Where.lastHost()
+    @State private var placement = PlacementState(host: Where.lastHost())
     @State private var app = "claude-code"
     @State private var busy = false
+    @State private var submitError: String?
+    @State private var requestIds = StableCommandId()
 
     /// Where agents have worked on this Mac, newest first.
     private var folders: [String] {
@@ -358,29 +362,38 @@ struct NewDocketSheet: View {
 
     private var agent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Editor(text: $note, placeholder: "What should the agent do? (its first prompt; the docket is named from it)", minHeight: 110, maxHeight: 280, focus: true, onSubmit: start)
-            WherePicker(host: $host, cwd: $cwd, suggested: folders)
+            Editor(text: $note, placeholder: "What should the agent do? (its first prompt; the docket is named from it)", minHeight: 96, maxHeight: 240, focus: true, onSubmit: start)
+            PlacementPicker(state: $placement, docket: nil, app: app, suggestedFolders: folders, labelWidth: 58)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    Text("Agent").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Text("Agent").foregroundStyle(.secondary).frame(width: 58, alignment: .leading)
                     Picker("", selection: $app) {
                         ForEach(startApps, id: \.self) { Text(appName($0)).tag($0) }
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 GridRow {
-                    Text("Title").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Text("Title").foregroundStyle(.secondary).frame(width: 58, alignment: .leading)
                     TextField("Optional: named from the prompt otherwise", text: $title).textFieldStyle(.roundedBorder)
                 }
             }
+            if let submitError {
+                Text(submitError).font(.system(size: 12)).foregroundStyle(K.error)
+            }
             HStack {
-                StartWords(host: host, tail: "named after the docket.")
+                if placement.workspace == .folder {
+                    StartWords(host: placement.host, tail: "named after the docket.")
+                } else {
+                    Text("Starts as a managed run on the chosen target.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(busy ? "Starting…" : "Start agent") { start() }
                     .buttonStyle(.borderedProminent).tint(K.accent)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(cwd.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                    .disabled(placement.problem != nil || busy)
             }
         }
         .padding(16)
@@ -396,11 +409,35 @@ struct NewDocketSheet: View {
     }
 
     private func start() {
-        let dir = cwd.trimmingCharacters(in: .whitespaces)
-        guard !dir.isEmpty, !busy else { return }
+        guard placement.problem == nil, !busy else { return }
+        submitError = nil
         busy = true
-        Task {
-            if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: host) { done(id) } else { busy = false }
+        if placement.workspace == .folder {
+            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+            Task {
+                if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: placement.host) { done(id) } else { busy = false }
+            }
+        } else {
+            guard let spec = placement.buildRawRunSpec(docket: nil, app: app, prompt: note, title: title) else {
+                busy = false
+                return
+            }
+            let reqId = requestIds.id(for: "\(placement.previewKey(docket: nil, app: app))|\(note)|\(title)")
+            Task {
+                let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
+                switch res {
+                case let .success(run):
+                    store.toast("Queued \(run.alias)")
+                    done(run.docket)
+                case let .failure(err):
+                    if case let .http(_, msg, _) = err {
+                        submitError = msg
+                    } else {
+                        submitError = "Could not start the run."
+                    }
+                    busy = false
+                }
+            }
         }
     }
 
@@ -423,13 +460,14 @@ struct StartAgentSheet: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
-    @State private var cwd = ""
-    @State private var host = "local"
+    @State private var placement = PlacementState()
     @State private var app = "claude-code"
     @State private var folders: [String] = []
     /// Where the hub says this docket's agent should start, on this Mac.
     @State private var suggested: String?
     @State private var busy = false
+    @State private var submitError: String?
+    @State private var requestIds = StableCommandId()
     /// Host and folder are set once, before the picker reads the hosts.
     @State private var placed = false
 
@@ -441,65 +479,103 @@ struct StartAgentSheet: View {
                 Text(others > 0 ? "Add an agent to \(id)" : "Start an agent on \(id)").font(.system(size: 14, weight: .semibold))
                 if let t = d?.title { Text(t).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail) }
             }
-            Editor(text: $note, placeholder: "What should the agent do first? Leave it empty to start it idle.", minHeight: 80, maxHeight: 220, focus: true, onSubmit: start)
-            if placed { WherePicker(host: $host, cwd: $cwd, suggested: folders) }
+            Editor(text: $note, placeholder: "What should the agent do first? Leave it empty to start it idle.", minHeight: 80, maxHeight: 200, focus: true, onSubmit: start)
+            if placed {
+                PlacementPicker(state: $placement, docket: id, app: app, suggestedFolders: folders, labelWidth: 58)
+            }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    Text("Agent").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Text("Agent").foregroundStyle(.secondary).frame(width: 58, alignment: .leading)
                     Picker("", selection: $app) {
                         ForEach(startApps, id: \.self) { Text(appName($0)).tag($0) }
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
             }
+            if let submitError {
+                Text(submitError).font(.system(size: 12)).foregroundStyle(K.error)
+            }
             HStack {
-                StartWords(host: host, tail: others > 0
-                    ? "It joins \(id) beside the \(others == 1 ? "one" : "\(others)") already there\(others == 1 ? "" : ", each in its own pane"), and reads its intent."
-                    : "named \(id). The agent works on this docket and reads its intent.")
+                if placement.workspace == .folder {
+                    StartWords(host: placement.host, tail: others > 0
+                        ? "It joins \(id) beside the \(others == 1 ? "one" : "\(others)") already there\(others == 1 ? "" : ", each in its own pane"), and reads its intent."
+                        : "named \(id). The agent works on this docket and reads its intent.")
+                } else {
+                    Text("Starts as a managed run on \(id).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(busy ? "Starting…" : others > 0 ? "Add Agent" : "Start Agent") { start() }
                     .buttonStyle(.borderedProminent).tint(K.accent)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(cwd.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                    .disabled(placement.problem != nil || busy)
             }
         }
         .padding(16)
-        .frame(width: 560)
+        .frame(width: 600)
         .task {
             if note.isEmpty { note = prompt.map { "Read wh brief \(id), then: \($0)" } ?? "Read wh brief \(id), then work on its intent." }
             // Where its agent before it was (this Mac included); the last host used only for a docket that had none.
             if let a = d?.agent {
                 app = startApp(for: a.app)
-                host = Where.hostOk(a.host ?? "local") ? a.host ?? "local" : "local"
-                if cwd.isEmpty { cwd = Where.folder(ofAgent: a.cwd, host: a.host) }
+                placement.host = Where.hostOk(a.host ?? "local") ? a.host ?? "local" : "local"
+                if placement.cwd.isEmpty { placement.cwd = Where.folder(ofAgent: a.cwd, host: a.host) }
             } else {
-                host = Where.lastHost()
+                placement.host = Where.lastHost()
             }
             placed = true
             let f = await store.folders(for: id)
             folders = f.all
             suggested = f.suggested.map(shortPath)
-            if cwd.isEmpty, host == "local", let s = suggested { cwd = s }
+            if placement.cwd.isEmpty, placement.host == "local", let s = suggested { placement.cwd = s }
         }
         // The host it had went to This Mac (not ready), after the hub's suggestion came.
-        .onChange(of: host) { _, h in
-            if h == "local", cwd.isEmpty, let s = suggested { cwd = s }
+        .onChange(of: placement.host) { _, h in
+            if h == "local", placement.cwd.isEmpty, let s = suggested { placement.cwd = s }
         }
     }
 
     private func start() {
-        let dir = cwd.trimmingCharacters(in: .whitespaces)
-        guard !dir.isEmpty, !busy else { return }
+        guard placement.problem == nil, !busy else { return }
+        submitError = nil
         busy = true
-        Task {
-            if await store.startAgent(app: app, cwd: dir, prompt: note.trimmingCharacters(in: .whitespacesAndNewlines), title: nil, docket: id, host: host) != nil {
-                store.reload()
-                // The composer's /task that asked for it is done with.
-                if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
-                dismiss()
-            } else {
+        let trimmedPrompt = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if placement.workspace == .folder {
+            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+            Task {
+                if await store.startAgent(app: app, cwd: dir, prompt: trimmedPrompt, title: nil, docket: id, host: placement.host) != nil {
+                    store.reload()
+                    // The composer's /task that asked for it is done with.
+                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
+                    dismiss()
+                } else {
+                    busy = false
+                }
+            }
+        } else {
+            guard let spec = placement.buildRawRunSpec(docket: id, app: app, prompt: trimmedPrompt, title: nil) else {
                 busy = false
+                return
+            }
+            let reqId = requestIds.id(for: "\(placement.previewKey(docket: id, app: app))|\(trimmedPrompt)")
+            Task {
+                let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
+                switch res {
+                case let .success(run):
+                    store.reload()
+                    store.toast("Queued \(run.alias) on \(id)")
+                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
+                    dismiss()
+                case let .failure(err):
+                    if case let .http(_, msg, _) = err {
+                        submitError = msg
+                    } else {
+                        submitError = "Could not start the run."
+                    }
+                    busy = false
+                }
             }
         }
     }

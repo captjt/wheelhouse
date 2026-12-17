@@ -10,6 +10,13 @@ import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
 
+<Aside type="caution" title="The old way">
+Paired hubs are the old way to make a fleet, and will be removed. For a new
+fleet, [enroll your other Macs as workers](/fleet/workers/): the Studio keeps
+every docket and runs work on whichever Mac fits, with no pen to hand over.
+These pages are for Macs that are paired today.
+</Aside>
+
 One Mac writes a docket at a time: the one holding its **pen**. A docket's
 pen starts on the Mac that opened it. While the other Mac holds it, the
 docket is read only here, and the other Mac's agents work on it.
@@ -144,6 +151,12 @@ A pen isn't passed:
   above.
 - **To a Mac whose Wheelhouse doesn't pass pens.** Update it.
 - **While the work the pen brought isn't in yet**, as above.
+- **While a [run](/fleet/runs/) on the docket is starting, or uncertain**:
+  "D-12 has a run starting (D-12/r2): try again when it's running, or cancel
+  it". A quarantined run doesn't hold the pen: the move says so on the
+  record.
+
+A run queued for a docket whose pen is away waits until the pen comes back.
 
 Agents never move a pen. Run from an agent's pane, `wh pen give` and `wh
 pen ask` are refused: "a person passes a docket's pen: from the app, or a

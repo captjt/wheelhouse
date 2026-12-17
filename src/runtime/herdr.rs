@@ -634,6 +634,7 @@ fn record_of(id: &str, v: &Value) -> Option<Record> {
         title: str_of("title"),
         msg: str_of("msg"),
         updated_at: str_of("updated_at").or_else(|| v["status_ms"].as_i64().and_then(crate::time::from_unix_ms)),
+        owner: None,
     })
 }
 
@@ -680,6 +681,7 @@ fn build(terms: &BTreeMap<String, Term>) -> Mirror {
             label: labels["wh.session"].as_str().or(where_space).map(str::to_string).unwrap_or_else(|| if space.is_empty() { "herdr".into() } else { space.to_string() }),
             windows: vec![],
             host: None,
+            coverage: crate::mirror::Coverage::Complete,
         });
         let window_id = labels["herdr.tab"].as_str().map(|t| format!("{TAB}{t}"));
         if let Some(w) = &window_id

@@ -146,7 +146,7 @@ enum Snapshot {
         // The real refusal: D-1 has acceptance items and nothing behind them.
         Shot(name: "closing", place: .active, select: "D-1", target: .sheet) { nav in
             Task {
-                if let p = try? await Store.shared.page("D-1"), p.evidence.needs, p.evidence.lines.isEmpty, p.docket.status != .done {
+                if let p = try? await Store.shared.page("D-1"), p.evidence.needs, p.evidence.verifiedLines.isEmpty, p.docket.status != .done {
                     Store.shared.setStatus("D-1", .done)
                 } else {
                     nav.closing = Closing(id: "D-1", why: "", from: .in_progress)
@@ -246,6 +246,69 @@ enum Snapshot {
             }
         },
         Shot(name: "settings-broken", place: .inbox, target: .settings, tab: "orders", optIn: true),
+        // M3 opt-in shots for runs, run detail (with explanation) and Settings › Workers.
+        Shot(name: "runs", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", optIn: true) { _ in docketTab("docket") },
+        Shot(name: "run-detail", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", target: .sheet, optIn: true) { nav in
+            docketTab("docket")
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let docket = ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1"
+                let runId = ProcessInfo.processInfo.environment["WH_SNAP_RUN_ID"]
+                    ?? Store.shared.runBook.runs(for: docket).first?.run
+                    ?? Store.shared.runBook.runs.values.first?.run
+                if let runId {
+                    nav.openRun(runId)
+                }
+            }
+        },
+        Shot(name: "settings-workers", place: .inbox, target: .settings, tab: "workers", optIn: true) { _ in
+            Task {
+                try? await Task.sleep(for: .milliseconds(400))
+                let target = Store.shared.runBook.orderedWorkers.first { $0.kind != .embedded } ?? Store.shared.runBook.orderedWorkers.first
+                WorkersNav.shared.selectedWorkerId = target?.worker
+            }
+        },
+        Shot(name: "inbox-attention", place: .inbox, optIn: true) { nav in
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let target = Store.shared.concerns.first { $0.kind == "effect" }
+                    ?? Store.shared.concerns.first { $0.kind == "quarantined" }
+                    ?? Store.shared.concerns.first { $0.kind == "worker" || $0.kind == "fleet" }
+                    ?? Store.shared.concerns.first
+                if let id = target?.id {
+                    nav.select(id, in: .inbox)
+                }
+            }
+        },
+        // M4 opt-in shots for effects, lineages, results/rounds, and M3 parity (pools, workers, placement).
+        Shot(name: "effects", place: .effects, optIn: true) { nav in
+            Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                let target = Store.shared.runBook.orderedEffects.first { $0.state == .unknown }
+                    ?? Store.shared.runBook.orderedEffects.first
+                if let id = target?.effect {
+                    nav.select(id, in: .effects)
+                }
+            }
+        },
+        Shot(name: "docket-m4", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", optIn: true) { _ in
+            docketTab("docket")
+        },
+        Shot(name: "docket-m4-review", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_REVIEW_DOCKET"] ?? "D-42", optIn: true) { _ in
+            docketTab("docket")
+        },
+        Shot(name: "lineage-move", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", target: .sheet, optIn: true) { _ in
+            docketTab("docket")
+            Task {
+                try? await Task.sleep(for: .milliseconds(700))
+                let docket = ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40"
+                NotificationCenter.default.post(name: .snapshotLineageMove, object: "build:\(docket)")
+            }
+        },
+        Shot(name: "settings-pools", place: .inbox, target: .settings, tab: "pools", optIn: true),
+        Shot(name: "start-agent-m3", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40", target: .sheet, optIn: true) { nav in
+            nav.starting = ProcessInfo.processInfo.environment["WH_SNAP_M4_DOCKET"] ?? "D-40"
+        },
     ]
 
     /// Scroll the docket to a section, once it's there.
@@ -438,6 +501,7 @@ enum Snapshot {
         nav.closing = nil
         nav.addingCall = nil
         nav.callOn = nil
+        nav.inspectingRun = nil
         NotificationCenter.default.post(name: .snapshotTab, object: "docket")
         NotificationCenter.default.post(name: .snapshotDisplay, object: false)
         NotificationCenter.default.post(name: .snapshotOutput, object: nil)
@@ -477,4 +541,5 @@ extension Notification.Name {
     static let snapshotEnvelope = Notification.Name("wheelhouse.snapshotEnvelope")
     static let snapshotEnvelopeRow = Notification.Name("wheelhouse.snapshotEnvelopeRow")
     static let snapshotPatch = Notification.Name("wheelhouse.snapshotPatch")
+    static let snapshotLineageMove = Notification.Name("wheelhouse.snapshotLineageMove")
 }

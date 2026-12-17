@@ -62,6 +62,11 @@ export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
   "secret",
   "lua_file",
   "saved_views",
+  // Fleet v2's object settings: shown read-only
+  // until their editors land; `wh settings` edits them.
+  "accounts",
+  "aging",
+  "admission",
 ]);
 
 /** Whether the generic registry renderer can display and/or edit `entry`. */

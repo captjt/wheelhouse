@@ -36,9 +36,12 @@ pub struct Live {
     pub block: Option<String>,
     pub misses: u32,
     task: tokio::task::JoinHandle<()>,
+    /// Shared from a remote run's pane: its message is on the run's
+    /// control plane, not here, and the worker's own sweep watches it.
+    pub remote: bool,
 }
 
-async fn answers(port: u16) -> bool {
+pub async fn answers(port: u16) -> bool {
     tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.is_ok_and(|r| r.is_ok())
 }
 
@@ -53,22 +56,93 @@ async fn tailscale(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// A preview's message: its title, its body with the address, and its
+/// options, the same from a local pane and a remote run's.
+pub fn words(app_port: u16, url: &str, title: Option<String>, ask: Option<String>, options: Vec<String>) -> (String, String, Vec<String>) {
+    let options = if options.is_empty() { vec!["Looks right".to_string(), "Needs work".to_string()] } else { options };
+    let title = title.unwrap_or_else(|| format!("Preview of :{app_port}"));
+    let body = format!("{}\n\n{url}", ask.as_deref().unwrap_or("Have a look."));
+    (title, body, options)
+}
+
+/// A preview opened, its message not sent yet.
+pub struct Opened {
+    pub https_port: u16,
+    pub url: String,
+    pub local: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// Share an app the caller's pane serves on `app_port`.
 pub async fn share(shared: &Shared, from: &Caller, app_port: u16, title: Option<String>, ask: Option<String>, options: Vec<String>) -> Result<Value> {
+    let o = open(shared, app_port).await?;
+    let (title, body, options) = words(app_port, &o.url, title, ask, options);
+    let mut core = shared.lock();
+    let m = crate::messages::send(&mut core, from, crate::messages::ME, Some(title), &body, options)?;
+    let preview = json!({ "url": o.url, "local": o.local, "https_port": o.https_port, "app_port": app_port });
+    core.store.set_message_preview(m.id, &preview)?;
+    core.previews.insert(o.https_port, Live { message: m.id, app_port, block: from.block.clone(), misses: 0, task: o.task, remote: false });
+    core.live_changed();
+    Ok(json!({ "message": m.id, "url": o.url, "local": o.local }))
+}
+
+/// Keep a preview a remote run's control plane sent its message for
+/// (`message` is that control plane's): up until the worker's sweep, or
+/// this hub's, takes it down.
+pub fn keep_remote(shared: &Shared, o: Opened, app_port: u16, block: Option<String>, message: i64) {
+    let mut core = shared.lock();
+    core.previews.insert(o.https_port, Live { message, app_port, block, misses: 0, task: o.task, remote: true });
+    core.live_changed();
+}
+
+/// Take down a preview whose message couldn't be sent.
+pub async fn abandon(o: Opened) {
+    o.task.abort();
+    if let Err(e) = tailscale(&["serve", &format!("--https={}", o.https_port), "off"]).await {
+        say!("preview {}: {e:#}", o.https_port);
+    }
+}
+
+/// Whether the preview on `https_port` is still up.
+pub fn is_up(shared: &Shared, https_port: u16) -> bool {
+    shared.lock().previews.contains_key(&https_port)
+}
+
+/// The first preview port this hub hasn't taken whose loopback backend is
+/// free, with its listener. Another process can hold a backend: another
+/// hub on this Mac (a practice hub beside the live one) or a test, whose
+/// tailnet port is then its, too, so it's skipped rather than refused.
+async fn bind_backend(taken: &[u16]) -> Result<(u16, u16, tokio::net::TcpListener)> {
+    let mut last = None;
+    for https_port in PORTS.clone().filter(|p| !taken.contains(p)) {
+        let backend = https_port + BACKEND_OFFSET;
+        match tokio::net::TcpListener::bind(("127.0.0.1", backend)).await {
+            Ok(l) => return Ok((https_port, backend, l)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = Some(backend),
+            Err(e) => bail!("binding 127.0.0.1:{backend}: {e}"),
+        }
+    }
+    match last {
+        Some(b) => bail!("every preview port is taken (the last, 127.0.0.1:{b}, by another process)"),
+        None => bail!("every preview port is taken"),
+    }
+}
+
+/// Open a preview of `app_port`: its proxy, and its tailnet port.
+pub async fn open(shared: &Shared, app_port: u16) -> Result<Opened> {
     if !answers(app_port).await {
         bail!("nothing answers on 127.0.0.1:{app_port}: start the app first");
     }
-    let (https_port, host) = {
+    let (taken, host) = {
         let core = shared.lock();
         let host = core.tailnet_host.clone().ok_or_else(|| anyhow!("Tailscale isn't running, so there's nowhere to share it"))?;
         if core.previews.values().any(|p| p.app_port == app_port) {
             bail!("{app_port} is already shared; stop it first with `wh share --stop {app_port}`");
         }
         let taken: Vec<u16> = core.previews.keys().copied().collect();
-        (PORTS.clone().find(|p| !taken.contains(p)).ok_or_else(|| anyhow!("every preview port is taken"))?, host)
+        (taken, host)
     };
-    let backend = https_port + BACKEND_OFFSET;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", backend)).await.map_err(|e| anyhow!("binding 127.0.0.1:{backend}: {e}"))?;
+    let (https_port, backend, listener) = bind_backend(&taken).await?;
     let app = axum::Router::new().fallback(proxy).with_state((shared.clone(), app_port));
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -79,19 +153,10 @@ pub async fn share(shared: &Shared, from: &Caller, app_port: u16, title: Option<
     }
     let url = format!("https://{host}:{https_port}/");
     let local = format!("http://127.0.0.1:{app_port}/");
-    let options = if options.is_empty() { vec!["Looks right".to_string(), "Needs work".to_string()] } else { options };
-    let title = title.unwrap_or_else(|| format!("Preview of :{app_port}"));
-    let body = format!("{}\n\n{url}", ask.as_deref().unwrap_or("Have a look."));
-    let mut core = shared.lock();
-    let m = crate::messages::send(&mut core, from, crate::messages::ME, Some(title), &body, options)?;
-    let preview = json!({ "url": url, "local": local, "https_port": https_port, "app_port": app_port });
-    core.store.set_message_preview(m.id, &preview)?;
-    core.previews.insert(https_port, Live { message: m.id, app_port, block: from.block.clone(), misses: 0, task });
-    core.live_changed();
-    Ok(json!({ "message": m.id, "url": url, "local": local }))
+    Ok(Opened { https_port, url, local, task })
 }
 
-async fn take_down(shared: &Shared, https_port: u16, why: &str) {
+pub async fn take_down(shared: &Shared, https_port: u16, why: &str) {
     let live = shared.lock().previews.remove(&https_port);
     let Some(live) = live else { return };
     live.task.abort();
@@ -99,7 +164,10 @@ async fn take_down(shared: &Shared, https_port: u16, why: &str) {
         say!("preview {https_port}: {e:#}");
     }
     let mut core = shared.lock();
-    let _ = core.store.set_message_preview_down(live.message, why);
+    // A remote run's message is on its control plane: the worker says so there.
+    if !live.remote {
+        let _ = core.store.set_message_preview_down(live.message, why);
+    }
     core.live_changed();
 }
 
@@ -119,14 +187,16 @@ pub async fn stop(shared: &Shared, from: &Caller, app_port: Option<u16>) -> Resu
 pub async fn sweep(shared: Shared) {
     loop {
         tokio::time::sleep(SWEEP).await;
-        let checks: Vec<(u16, i64, u16, Option<String>)> = shared.lock().previews.iter().map(|(k, p)| (*k, p.message, p.app_port, p.block.clone())).collect();
-        for (https_port, msg, app_port, block) in checks {
+        let checks: Vec<(u16, i64, u16, Option<String>, bool)> = shared.lock().previews.iter().map(|(k, p)| (*k, p.message, p.app_port, p.block.clone(), p.remote)).collect();
+        for (https_port, msg, app_port, block, remote) in checks {
             let why = {
                 let core = shared.lock();
-                let status = core.store.message(msg).ok().flatten().map(|m| m.status);
+                // A remote run's message is its control plane's: its worker
+                // asks there whether you answered.
+                let status = if remote { Some("open".to_string()) } else { core.store.message(msg).ok().flatten().map(|m| m.status) };
                 if !matches!(status.as_deref(), Some("open")) {
                     Some("you answered it")
-                } else if block.as_ref().is_some_and(|b| core.mirror.connected_for(b) && !core.mirror.panes.contains_key(b)) {
+                } else if block.as_ref().is_some_and(|b| !core.mirror.panes.contains_key(b) && core.mirror.seen(b) == crate::mirror::Seen::Gone) {
                     Some("the agent's pane closed")
                 } else {
                     None
@@ -196,5 +266,22 @@ async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) ->
             resp
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("the app on :{app_port} didn't answer: {e}")).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    /// A backend another process holds is skipped, not refused: the
+    /// live hub's share held 127.0.0.1:8510 and a scratch hub's `wh share`
+    /// failed "Address already in use" (2026-12-16).
+    #[tokio::test]
+    async fn a_backend_another_process_holds_is_skipped() {
+        let (first, _, held) = bind_backend(&[]).await.unwrap();
+        let (next, backend, _l) = bind_backend(&[]).await.unwrap();
+        assert_ne!(next, first, "the held one is skipped");
+        assert_eq!(backend, next + BACKEND_OFFSET);
+        drop(held);
     }
 }

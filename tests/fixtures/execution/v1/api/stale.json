@@ -1,0 +1,37 @@
+{
+  "about": "M1. A command against an old revision is refused with the current one (the revision compare run commands make).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/runs/7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c/commands",
+    "body": {
+      "command_id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "action": "cancel",
+      "expected_revision": 3
+    }
+  },
+  "given": {
+    "run_revision": 5,
+    "status": "running"
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "stale_revision",
+        "message": "D-57/r1 changed since revision 3: it's running now. Look again before canceling.",
+        "retry": "after_change",
+        "correlation": "77e0d1aa",
+        "revision": 5,
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c"
+      }
+    }
+  },
+  "then": {
+    "exec_runs": {
+      "desired": "run",
+      "revision": 5
+    },
+    "exec_owner_commands": [],
+    "record_appended": []
+  }
+}

@@ -161,7 +161,29 @@ pub fn redact_secrets(input: &str) -> String {
     let mut s = redact_url_userinfo(input);
     s = redact_auth_headers(&s);
     s = redact_kv_secrets(&s);
-    redact_long_tokens(&s)
+    s = redact_long_tokens(&s);
+    redact_fleet_secrets(&s)
+}
+
+/// Fleet v2's own secrets, wherever they are: an
+/// invite code (`whinv1_`), a run token (`whrun1_`) and a sandbox
+/// credential (`whsbx1.`), each to the end of its token.
+pub const FLEET_SECRET_PREFIXES: [&str; 3] = ["whinv1_", "whrun1_", "whsbx1."];
+
+fn redact_fleet_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let next = FLEET_SECRET_PREFIXES.iter().filter_map(|p| rest.find(p)).min();
+        let Some(at) = next else { break };
+        out.push_str(&rest[..at]);
+        out.push_str("[redacted]");
+        let after = &rest[at..];
+        let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '='))).unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn redact_url_userinfo(input: &str) -> String {
@@ -592,7 +614,10 @@ impl Runtime {
     /// Open `argv` in a pane labelled `label`, in `cwd`, without taking
     /// focus: in the session `session` (an id), or a new session named
     /// `name` when it's `None`. `on`: another machine (Herdr) or server
-    /// (Rex) to open it on, none for this Mac.
+    /// (Rex) to open it on, none for this Mac. In Rex an error is a definite
+    /// "not created", unless it's [`MaybeCreated`] ([`maybe_created`]): then
+    /// the pane may be open. Naming it after it's made never fails the open.
+    /// Herdr's errors aren't told apart (Fleet v2 is Rex only).
     #[allow(clippy::too_many_arguments)]
     pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
         // An anchor in another runtime (the setting changed mid-task) can't
@@ -814,6 +839,27 @@ pub fn pasted(e: &anyhow::Error) -> bool {
     e.downcast_ref::<PastedNoEnter>().is_some() || e.downcast_ref::<MaybeTyped>().is_some()
 }
 
+/// A call that makes a pane failed after it reached the runtime: it timed
+/// out, its reply didn't read, or the runtime failed without saying it
+/// refused first. The pane may be open, with its task, so it isn't opened
+/// again. A Rex open has three outcomes: created (its ids), not created
+/// (any other error), and this one, unknown.
+#[derive(Debug)]
+pub struct MaybeCreated(pub String);
+
+impl std::fmt::Display for MaybeCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it may have opened before the runtime failed ({}): look for its pane before starting it again", self.0)
+    }
+}
+
+impl std::error::Error for MaybeCreated {}
+
+/// Whether an error from opening a pane means it may be open anyway.
+pub fn maybe_created(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<MaybeCreated>().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,6 +983,24 @@ mod tests {
     fn default_spawn_kind_is_rex_when_installed_else_herdr() {
         assert_eq!(default_spawn_kind_with(true), Kind::Rex);
         assert_eq!(default_spawn_kind_with(false), Kind::Herdr);
+    }
+
+    #[test]
+    fn redact_secrets_strips_fleet_v2_secrets() {
+        let code = "whinv1_9n2kQf0aZbXc7Lm3Rt5Vw8Yp1Ds4Gh6Jk0Uq2Ei9Oa.9f2c41ab0d3e5f71";
+        let cases = [
+            (format!("wh worker enroll --code {code} --server https://studio"), "wh worker enroll --code [redacted] --server https://studio".to_string()),
+            ("token whrun1_abcDEF123-_xyz in a log".to_string(), "token [redacted] in a log".to_string()),
+            ("Authorization: Bearer whsbx1.eyJ2IjoxfQ.c2ln".to_string(), "Authorization: Bearer [redacted]".to_string()),
+            (format!("{{\"code\":\"{code}\"}}"), "{\"code\":\"[redacted]\"}".to_string()),
+        ];
+        for (raw, want) in cases {
+            let red = redact_secrets(&raw);
+            assert_eq!(red, want, "from {raw:?}");
+            for p in FLEET_SECRET_PREFIXES {
+                assert!(!red.contains(p), "{p} leaked in {red:?}");
+            }
+        }
     }
 
     #[test]

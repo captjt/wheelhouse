@@ -1,11 +1,12 @@
 ---
-// The fleet, drawn: two Macs, each writing its own dockets and reading the
-// other's ("model"), or one docket's chain as its pen moves between them
-// ("pen"). Inline SVG colored by the site's own variables, so it follows
-// the theme; a wide drawing for wide screens and a tall one for a phone.
-// No script, no style attribute: CSP-clean.
+// The fleet, drawn: the Studio's control plane and a worker it places runs
+// on ("plane"); two paired hubs, each writing its own dockets and reading
+// the other's ("model"); or one docket's chain as its pen moves between
+// them ("pen"). Inline SVG colored by the site's own variables, so it
+// follows the theme; a wide drawing for wide screens and a tall one for a
+// phone. No script, no style attribute: CSP-clean.
 interface Props {
-  kind: "model" | "pen";
+  kind: "plane" | "model" | "pen";
 }
 const { kind } = Astro.props;
 const id = `fd-${kind}`;
@@ -38,10 +39,119 @@ const tallPath = chain.map((d, i) => `${i ? "L" : "M"}${tx(d.on)} ${ty(i)}`).joi
 ---
 
 {
-  kind === "model" ? (
+  kind === "plane" ? (
+    <figure class="fd not-content" aria-labelledby={`${id}-cap`}>
+      <svg class="fd-wide" viewBox="0 0 760 436" role="img" aria-labelledby={`${id}-t ${id}-d`}>
+        <title id={`${id}-t`}>One control plane, a worker on each Mac</title>
+        <desc id={`${id}-d`}>
+          The Mac Studio is the control plane: it keeps the dockets and their runs, places each run, holds your approvals and
+          is the only Mac that writes to GitHub. Its own worker runs S-2/r1. The MacBook Pro's worker is enrolled with it: it
+          connects out to the Studio, signed, and runs S-1/r1 in its own Rex, while the MacBook Pro keeps its own D-12. Runs,
+          answers and messages go to the worker on that link. Your phone uses the Studio's app to start runs on either Mac
+          and answer them.
+        </desc>
+        <defs>
+          <marker id={`${id}-a`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+          <marker id={`${id}-l`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head-live" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+
+        <rect class="fd-mac" x="16" y="16" width="300" height="252" rx="14" />
+        <text class="fd-name" x="36" y="48">Mac Studio</text>
+        <text class="fd-sub" x="36" y="68">control plane · numbers S-</text>
+        <text class="fd-label" x="36" y="104">KEEPS</text>
+        <rect class="fd-own" x="36" y="114" width="260" height="30" rx="7" />
+        <text class="fd-id" x="48" y="134">S-1, S-2</text>
+        <text class="fd-t" x="118" y="134">dockets and runs</text>
+        <rect class="fd-own" x="36" y="152" width="260" height="30" rx="7" />
+        <text class="fd-t" x="48" y="172">Placement, approvals, GitHub</text>
+        <text class="fd-label" x="36" y="212">ITS OWN WORKER</text>
+        <rect class="fd-own" x="36" y="222" width="260" height="30" rx="7" />
+        <text class="fd-id" x="48" y="242">S-2/r1</text>
+        <text class="fd-t" x="108" y="242">in the Studio's Rex</text>
+
+        <rect class="fd-mac" x="444" y="16" width="300" height="252" rx="14" />
+        <text class="fd-name" x="464" y="48">MacBook Pro</text>
+        <text class="fd-sub" x="464" y="68">worker mbp · enrolled</text>
+        <text class="fd-label" x="464" y="104">RUNS, FOR THE STUDIO</text>
+        <rect class="fd-own" x="464" y="114" width="260" height="30" rx="7" />
+        <text class="fd-id" x="476" y="134">S-1/r1</text>
+        <text class="fd-t" x="536" y="134">in this Mac's Rex</text>
+        <text class="fd-label" x="464" y="212">KEEPS ITS OWN</text>
+        <rect class="fd-copy" x="464" y="222" width="260" height="30" rx="7" />
+        <text class="fd-id fd-dim" x="476" y="242">D-12</text>
+        <text class="fd-t fd-dim" x="520" y="242">as before it enrolled</text>
+
+        <!-- The worker connects out; the Studio sends on that link -->
+        <path class="fd-flow" d="M442 136 L318 136" marker-end={`url(#${id}-a)`} />
+        <text class="fd-note fd-mid" x="380" y="110">connects out,</text>
+        <text class="fd-note fd-mid" x="380" y="126">signed</text>
+        <path class="fd-live" d="M318 176 L442 176" marker-end={`url(#${id}-l)`} />
+        <text class="fd-note fd-mid" x="380" y="200">runs, answers,</text>
+        <text class="fd-note fd-mid" x="380" y="216">messages</text>
+
+        <!-- The phone, on the Studio's app -->
+        <path class="fd-push" d="M166 270 L166 334" marker-end={`url(#${id}-a)`} />
+        <rect class="fd-phone" x="144" y="338" width="44" height="88" rx="9" />
+        <rect class="fd-screen" x="150" y="350" width="32" height="62" rx="3" />
+        <text class="fd-note" x="204" y="376">Your phone, on the Studio's app:</text>
+        <text class="fd-note fd-dim" x="204" y="394">start a run on either Mac, and answer it</text>
+      </svg>
+
+      <svg class="fd-tall" viewBox="0 0 360 712" role="img" aria-labelledby={`${id}-tt ${id}-d`}>
+        <title id={`${id}-tt`}>One control plane, a worker on each Mac</title>
+        <defs>
+          <marker id={`${id}-ta`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+          <marker id={`${id}-tl`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="fd-head-live" d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+        <rect class="fd-mac" x="8" y="8" width="316" height="200" rx="14" />
+        <text class="fd-name" x="28" y="42">Mac Studio</text>
+        <text class="fd-sub" x="28" y="62">control plane · numbers S-</text>
+        <text class="fd-label" x="28" y="96">KEEPS</text>
+        <rect class="fd-own" x="28" y="104" width="276" height="30" rx="7" />
+        <text class="fd-t" x="40" y="124">Runs, approvals, GitHub</text>
+        <text class="fd-label" x="28" y="160">ITS OWN WORKER</text>
+        <rect class="fd-own" x="28" y="168" width="276" height="30" rx="7" />
+        <text class="fd-id" x="40" y="188">S-2/r1</text>
+
+        <rect class="fd-mac" x="8" y="330" width="316" height="200" rx="14" />
+        <text class="fd-name" x="28" y="364">MacBook Pro</text>
+        <text class="fd-sub" x="28" y="384">worker mbp · enrolled</text>
+        <text class="fd-label" x="28" y="418">RUNS, FOR THE STUDIO</text>
+        <rect class="fd-own" x="28" y="426" width="276" height="30" rx="7" />
+        <text class="fd-id" x="40" y="446">S-1/r1</text>
+        <text class="fd-label" x="28" y="482">KEEPS ITS OWN</text>
+        <rect class="fd-copy" x="28" y="490" width="276" height="30" rx="7" />
+        <text class="fd-id fd-dim" x="40" y="510">D-12</text>
+
+        <path class="fd-flow" d="M100 328 L100 210" marker-end={`url(#${id}-ta)`} />
+        <text class="fd-note" x="114" y="256">connects out, signed</text>
+        <path class="fd-live" d="M260 210 L260 328" marker-end={`url(#${id}-tl)`} />
+        <text class="fd-note fd-end" x="246" y="290">runs, answers,</text>
+        <text class="fd-note fd-end" x="246" y="306">messages</text>
+
+        <path class="fd-push" d="M324 108 L344 108 L344 652 L208 652" marker-end={`url(#${id}-ta)`} />
+        <rect class="fd-phone" x="160" y="608" width="44" height="88" rx="9" />
+        <rect class="fd-screen" x="166" y="620" width="32" height="62" rx="3" />
+        <text class="fd-note fd-end" x="146" y="640">Your phone,</text>
+        <text class="fd-note fd-end" x="146" y="656">on the Studio's app</text>
+      </svg>
+      <figcaption id={`${id}-cap`}>
+        The Studio keeps the dockets and decides where each run goes. A worker runs it in its own Mac's Rex, and only the
+        Studio writes to GitHub.
+      </figcaption>
+    </figure>
+  ) : kind === "model" ? (
     <figure class="fd not-content" aria-labelledby={`${id}-cap`}>
       <svg class="fd-wide" viewBox="0 0 760 452" role="img" aria-labelledby={`${id}-t ${id}-d`}>
-        <title id={`${id}-t`}>Two Macs, one Wheelhouse</title>
+        <title id={`${id}-t`}>Two paired hubs</title>
         <desc id={`${id}-d`}>
           The MacBook Pro writes its own dockets, D-12 and D-13, and reads the Mac Studio's, S-7 and S-8. The Mac Studio writes
           S-7 and S-8 and reads D-12 and D-13. Each copies what the other serves, signed and read only. Answers, notes and
@@ -105,7 +215,7 @@ const tallPath = chain.map((d, i) => `${i ? "L" : "M"}${tx(d.on)} ${ty(i)}`).joi
       </svg>
 
       <svg class="fd-tall" viewBox="0 0 360 700" role="img" aria-labelledby={`${id}-tt ${id}-d`}>
-        <title id={`${id}-tt`}>Two Macs, one Wheelhouse</title>
+        <title id={`${id}-tt`}>Two paired hubs</title>
         <defs>
           <marker id={`${id}-ta`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path class="fd-head" d="M0 0 L10 5 L0 10 z" />

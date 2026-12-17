@@ -1,0 +1,289 @@
+{
+  "about": "M4: Review's round 2 on acme/api#61 as dispatched runs: two blind reviewers and the fresh checker. Each spec is normalized, canonical and digested as the run-spec digest says; each policy carries its inputs (blobs, by digest, with where they land), the result it hands back and the features it needs; each workspace key names its run. The run ids are results.json's. The checker runs at the round head the delta moved to (5555555), with the admitted drafts results.json shows.",
+  "blobs": {
+    "claude.md": "# Your brief\n\nReview the retry change.\n",
+    "codex.md": "# Your brief\n\nReview the retry change, tests first.\n",
+    "pr.json": "{\"number\":61,\"head\":\"2222222222222222222222222222222222222222\"}\n",
+    "merge-drafts.md": "# Merge the drafts\n\nCheck each finding against the code; keep what holds.\n",
+    "claude-review.json": "{\"event\":\"COMMENT\",\"findings\":[]}\n",
+    "claude-report.md": "# Report\n\nOne blocking finding.\n"
+  },
+  "runs": [
+    {
+      "name": "claude reviewer",
+      "run": "b32cf326f93f2360f0eb63a6f7be0d67",
+      "request": {
+        "v": 1,
+        "request_id": "0be2a2a857f84db52da641347d1275c2",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-42"
+          },
+          "role": {
+            "kind": "reviewer",
+            "instance": "review:acme/api#61/r2/claude",
+            "label": "claude reviewer",
+            "round": 2
+          },
+          "agent": {
+            "app": "claude-code",
+            "effort": "high"
+          },
+          "prompt": {
+            "text": "Review acme/api#61 at its head. Your brief is .tmp/inputs/brief/claude.md."
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/api",
+            "base": "1111111111111111111111111111111111111111",
+            "head": "2222222222222222222222222222222222222222",
+            "mode": "blind"
+          },
+          "placement": {
+            "mode": "auto",
+            "requires": [
+              "git"
+            ]
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "normal"
+        }
+      },
+      "canonical": "{\"agent\":{\"app\":\"claude-code\",\"effort\":\"high\"},\"placement\":{\"mode\":\"auto\",\"requires\":[\"git\"]},\"priority\":\"normal\",\"prompt\":{\"text\":\"Review acme/api#61 at its head. Your brief is .tmp/inputs/brief/claude.md.\"},\"resources\":{\"slots\":1},\"role\":{\"instance\":\"review:acme/api#61/r2/claude\",\"kind\":\"reviewer\",\"label\":\"claude reviewer\",\"round\":2},\"target\":{\"docket\":\"D-42\",\"kind\":\"docket\"},\"v\":1,\"workspace\":{\"base\":\"1111111111111111111111111111111111111111\",\"head\":\"2222222222222222222222222222222222222222\",\"kind\":\"git\",\"mode\":\"blind\",\"repo\":\"acme/api\"}}",
+      "digest": "sha256:f4a2ea219fdc9e72b2db19308ed635212c37b1e880b43c375bc7885460b1a8bb",
+      "policy": {
+        "inputs": [
+          {
+            "digest": "sha256:e7b3147b6f8c58910898787e74399fd5db152340a02913c7b837884c7bff3cb1",
+            "bytes": 39,
+            "name": "claude.md",
+            "purpose": "brief"
+          },
+          {
+            "digest": "sha256:be0ebdfa7864e2811992b1ced7926285f04d8e1d161faf09a726b0ba2b6206ba",
+            "bytes": 64,
+            "name": "pr.json",
+            "purpose": "context"
+          }
+        ],
+        "results": [
+          {
+            "name": "draft",
+            "files": [
+              ".tmp/rounds/2/review.json",
+              ".tmp/rounds/2/report.md"
+            ],
+            "marker": {
+              "file": ".tmp/status",
+              "prefix": "READY_TO_POST"
+            },
+            "required": true
+          }
+        ],
+        "features": [
+          "inputs.v1",
+          "results.v1"
+        ]
+      },
+      "lands_at": [
+        ".tmp/inputs/brief/claude.md",
+        ".tmp/inputs/context/pr.json"
+      ],
+      "workspace": {
+        "key": "git:acme/api:blind:b32cf326f93f2360f0eb63a6f7be0d67.1",
+        "made_by": "git clone --shared <the worker's acme/api clone> <WH_STATE>/worker/ws/b32cf326f93f2360f0eb63a6f7be0d67.1, detached at 2222222",
+        "why": "blind: its own repository, so no shared worktree list"
+      }
+    },
+    {
+      "name": "codex reviewer",
+      "run": "5c1adc0dc18fd6895320da48974f8b9d",
+      "request": {
+        "v": 1,
+        "request_id": "988a8dbf1450b4fb58edb255478c3897",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-42"
+          },
+          "role": {
+            "kind": "reviewer",
+            "instance": "review:acme/api#61/r2/codex",
+            "label": "codex reviewer",
+            "round": 2
+          },
+          "agent": {
+            "app": "codex"
+          },
+          "prompt": {
+            "text": "Review acme/api#61 at its head. Your brief is .tmp/inputs/brief/codex.md."
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/api",
+            "base": "1111111111111111111111111111111111111111",
+            "head": "2222222222222222222222222222222222222222",
+            "mode": "blind"
+          },
+          "placement": {
+            "mode": "auto",
+            "requires": [
+              "git"
+            ]
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "normal"
+        }
+      },
+      "canonical": "{\"agent\":{\"app\":\"codex\"},\"placement\":{\"mode\":\"auto\",\"requires\":[\"git\"]},\"priority\":\"normal\",\"prompt\":{\"text\":\"Review acme/api#61 at its head. Your brief is .tmp/inputs/brief/codex.md.\"},\"resources\":{\"slots\":1},\"role\":{\"instance\":\"review:acme/api#61/r2/codex\",\"kind\":\"reviewer\",\"label\":\"codex reviewer\",\"round\":2},\"target\":{\"docket\":\"D-42\",\"kind\":\"docket\"},\"v\":1,\"workspace\":{\"base\":\"1111111111111111111111111111111111111111\",\"head\":\"2222222222222222222222222222222222222222\",\"kind\":\"git\",\"mode\":\"blind\",\"repo\":\"acme/api\"}}",
+      "digest": "sha256:83e65a9f90defa9d1676c1a692def9a3eb26bba849e597209d38a58225978f9d",
+      "policy": {
+        "inputs": [
+          {
+            "digest": "sha256:de6083c2d27f2c7ebbafc0c58122888fcfba882b2c628a5776f2a82ec9279221",
+            "bytes": 52,
+            "name": "codex.md",
+            "purpose": "brief"
+          },
+          {
+            "digest": "sha256:be0ebdfa7864e2811992b1ced7926285f04d8e1d161faf09a726b0ba2b6206ba",
+            "bytes": 64,
+            "name": "pr.json",
+            "purpose": "context"
+          }
+        ],
+        "results": [
+          {
+            "name": "draft",
+            "files": [
+              ".tmp/rounds/2/review.json",
+              ".tmp/rounds/2/report.md"
+            ],
+            "marker": {
+              "file": ".tmp/status",
+              "prefix": "READY_TO_POST"
+            },
+            "required": true
+          }
+        ],
+        "features": [
+          "inputs.v1",
+          "results.v1"
+        ]
+      },
+      "lands_at": [
+        ".tmp/inputs/brief/codex.md",
+        ".tmp/inputs/context/pr.json"
+      ],
+      "workspace": {
+        "key": "git:acme/api:blind:5c1adc0dc18fd6895320da48974f8b9d.1",
+        "made_by": "git clone --shared <the worker's acme/api clone> <WH_STATE>/worker/ws/5c1adc0dc18fd6895320da48974f8b9d.1, detached at 2222222",
+        "why": "blind: its own repository, so no shared worktree list"
+      }
+    },
+    {
+      "name": "checker",
+      "run": "96edf436a782529c24f24c92a2f6082f",
+      "request": {
+        "v": 1,
+        "request_id": "17e339f8c7469363839bf866395e5343",
+        "spec": {
+          "v": 1,
+          "target": {
+            "kind": "docket",
+            "docket": "D-42"
+          },
+          "role": {
+            "kind": "checker",
+            "instance": "review:acme/api#61/r2/check",
+            "label": "checker",
+            "round": 2
+          },
+          "agent": {
+            "app": "claude-code",
+            "effort": "high"
+          },
+          "prompt": {
+            "text": "Check the round's drafts in .tmp/inputs/draft/ against the code, and merge them."
+          },
+          "workspace": {
+            "kind": "git",
+            "repo": "acme/api",
+            "base": "1111111111111111111111111111111111111111",
+            "head": "5555555555555555555555555555555555555555",
+            "mode": "isolated"
+          },
+          "placement": {
+            "mode": "auto",
+            "requires": [
+              "git"
+            ]
+          },
+          "resources": {
+            "slots": 1
+          },
+          "priority": "normal"
+        }
+      },
+      "canonical": "{\"agent\":{\"app\":\"claude-code\",\"effort\":\"high\"},\"placement\":{\"mode\":\"auto\",\"requires\":[\"git\"]},\"priority\":\"normal\",\"prompt\":{\"text\":\"Check the round's drafts in .tmp/inputs/draft/ against the code, and merge them.\"},\"resources\":{\"slots\":1},\"role\":{\"instance\":\"review:acme/api#61/r2/check\",\"kind\":\"checker\",\"label\":\"checker\",\"round\":2},\"target\":{\"docket\":\"D-42\",\"kind\":\"docket\"},\"v\":1,\"workspace\":{\"base\":\"1111111111111111111111111111111111111111\",\"head\":\"5555555555555555555555555555555555555555\",\"kind\":\"git\",\"mode\":\"isolated\",\"repo\":\"acme/api\"}}",
+      "digest": "sha256:902f9790e86e32e1b17d7b14d7707a3f6daf5c28f11fcf1f7710d91134efdce9",
+      "policy": {
+        "inputs": [
+          {
+            "digest": "sha256:de2c102ff7be1cdf15f2a90c35af8f818caf071715889e36cc842ef842b69bfe",
+            "bytes": 74,
+            "name": "merge-drafts.md",
+            "purpose": "brief"
+          },
+          {
+            "digest": "sha256:63f434e181a3d7b14c52291ff025a05b8ece45d19f03a97756c884738e0020a9",
+            "bytes": 34,
+            "name": "claude-review.json",
+            "purpose": "draft"
+          },
+          {
+            "digest": "sha256:a496aa129fb1e39da454a41cf8053df0ff6bada09b924b10c5c44c6630d9afd5",
+            "bytes": 32,
+            "name": "claude-report.md",
+            "purpose": "draft"
+          }
+        ],
+        "results": [
+          {
+            "name": "verified",
+            "files": [
+              ".tmp/rounds/2/review.verified.json"
+            ],
+            "marker": {
+              "file": ".tmp/status",
+              "prefix": "CHECKED"
+            },
+            "required": true
+          }
+        ],
+        "features": [
+          "inputs.v1",
+          "results.v1"
+        ]
+      },
+      "lands_at": [
+        ".tmp/inputs/brief/merge-drafts.md",
+        ".tmp/inputs/draft/claude-review.json",
+        ".tmp/inputs/draft/claude-report.md"
+      ],
+      "workspace": {
+        "key": "git:acme/api:isolated:96edf436a782529c24f24c92a2f6082f.1",
+        "made_by": "git worktree add --detach <the worker's acme/api clone> at 5555555",
+        "why": "isolated: a fresh worktree with no reviewer's probes in it"
+      },
+      "note": "Accepted once Review has the drafts there are: claude's v2 (the version whose marker names 5555555); codex ended result_missing (results.json), so it has none."
+    }
+  ]
+}

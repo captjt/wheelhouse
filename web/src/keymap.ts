@@ -222,7 +222,10 @@ export function inboxEntries(
   return items;
 }
 
-export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items">>) | null | undefined;
+export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items" | "attention">>) | null | undefined;
+
+/** Agents on other Macs waiting on a permission prompt (kind `prompt` attention items): asks, like a local agent's. */
+export const remotePrompts = (state: NeedsYouState): number => (state?.attention ?? []).filter((a) => a.kind === "prompt").length;
 
 /** Visible (non-snoozed) Inbox entries for the given hub state. */
 export function visibleNeedsYou(
@@ -250,7 +253,7 @@ export function needsYouCount(
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): number {
-  return visibleNeedsYou(state, now, snoozed).filter((it) => isAnswerableKind(it.kind)).length;
+  return visibleNeedsYou(state, now, snoozed).filter((it) => isAnswerableKind(it.kind)).length + remotePrompts(state);
 }
 
 /** Visible (non-snoozed) failure count shown beside the waiting-on-you count. */
@@ -271,5 +274,5 @@ export function hasUrgent(
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): boolean {
-  return visibleNeedsYou(state, now, snoozed).some((it) => isAnswerableKind(it.kind) || it.kind === "error");
+  return remotePrompts(state) > 0 || visibleNeedsYou(state, now, snoozed).some((it) => isAnswerableKind(it.kind) || it.kind === "error");
 }

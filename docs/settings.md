@@ -203,6 +203,29 @@ its trust boundary (docs/security.md).
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
 | `runtime` | `rex` \| `herdr` | `"rex"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are. |
+| `execution.register_deadline` | seconds (10..600) | `60` | none | How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started. (restart required) |
+| `execution.starting_stall` | seconds (60..3600) | `600` | none | How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined. (restart required) |
+| `execution.unknown_stall` | seconds (60..86400) | `1800` | none | How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. (restart required) |
+| `execution.rex` | `cli` \| `auto` \| `api` | `"auto"` | none | How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each. (restart required) |
+| `execution.slots` | integer (0..10000) | `0` | none | How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects. (restart required) |
+| `execution.accounts` | list of accounts (`name`, `apps`, `workers`, `max`) | `[]` | none | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits. |
+| `execution.interactive_reserve` | integer (0..64) | `1` | none | How many of each worker's slots other work leaves free for interactive runs. A worker with no slot limit keeps none. |
+| `execution.max_preparing` | integer (1..256) | `4` | none | How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation. |
+| `execution.max_offers_per_pass` | integer (1..10000) | `64` | none | The most runs one pass of the dispatcher offers to workers. |
+| `execution.aging` | aging map (`normal`, `background`: a duration) | `{"normal": "10m", "background": "30m"}` | none | How long a normal run waits before it counts as interactive, and a background run before it counts as normal (and interactive after both). Durations such as 10m or 2h. |
+| `execution.project_max_active` | integer (1..100000) | none | none | The most runs one project has live at once. Unset, the default, is no limit. |
+| `execution.min_disk` | integer (0..1048576) | `2048` | none | A worker that reports less free disk than this, in MB, takes no new run. One that reports none passes. |
+| `execution.withdraw_after` | seconds (30..3600) | `120` | none | How long past the 30 s a worker may go quiet before Wheelhouse takes back a run it offered and never started there, in seconds. |
+| `execution.offer_unacked_after` | seconds (1..300) | `10` | none | How long a pending Offer waits on a worker that has not exchanged since it was queued before Wheelhouse takes it back, in seconds. |
+| `execution.declined_for` | seconds (60..86400) | `600` | none | How long a run isn't offered again to a worker that turned it down or couldn't prepare it, in seconds. |
+| `execution.admission` | limit map (`submit_per_s`, `submit_burst`, `queued_max`, `queued_per_project`; 0 is off) | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | none | How many new runs each submitter may send per second and in a burst, and how many may wait, in all and per project. 0 turns a limit off. Past one, a new run is told to try again shortly. |
+| `execution.events_keep` | seconds (3600..31536000) | `604800` | none | How long a worker's events keep their bytes once their run's attempt ended, in seconds. After it, only what proves them is kept. |
+| `execution.events_drop` | seconds (3600..31536000) | `2592000` | none | How long a worker's events are kept at all once their run's attempt ended, in seconds. Never less than the time they keep their bytes. |
+| `execution.changes_keep` | seconds (3600..31536000) | `604800` | none | How long the apps' change feed keeps each change, in seconds; the newest 100,000 always stay. An app away longer reads everything again. |
+| `execution.control` | text | none | none | The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it. |
+| `execution.publisher` | `on` \| `hold` | `"on"` | none | Whether the control plane's publisher sends authorized GitHub effects (on) or holds them while lookups keep running (hold). |
+| `execution.blob_grace` | seconds (60..86400) | `600` | none | How long a worker may still upload an ended attempt's outputs and checkpoint blobs, in seconds. |
+| `execution.lineage_auto_move` | seconds (300..86400) | `1800` | none | How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds. |
 | `build.builder` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Plans the work, builds it, and addresses review comments. |
 | `build.checker` | agent (`claude`, `codex`, `agy`, `pi`) | `"claude"` | none | Judges the branch against the intent and the plan in a fresh session. |
 | `build.prereview.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | `[]` | none | Blind reviewers that read the branch before the PR opens. |
@@ -249,6 +272,8 @@ its trust boundary (docs/security.md).
 | `build.repos.*.base` | text | none | none | Branch Builds fork from and target, instead of the repo default. |
 | `build.repos.*.plan` | `full` \| `summary` \| `off` | none | none | How much of the plan goes into the pull request description. |
 | `build.repos.*.checks` | witnessed check map | `{}` | none | Commands the hub runs itself at each commit before opening a PR or pushing a round. |
+| `build.repos.*.placement` | text | `"auto"` | none | Where Build places this repo's roles: auto, pool:<name>, or pin:<label>. |
+| `build.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos. |
 
 ### Guides
 
@@ -292,6 +317,8 @@ its trust boundary (docs/security.md).
 | `review.repos.*.on_push` | `by_size` \| `checker` \| `reviewers` | none | none | Per-repo policy for who follows a mid-round push. |
 | `review.repos.*.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for blind reviewers. |
 | `review.repos.*.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for the Review checker. |
+| `review.repos.*.placement` | text | `"auto"` | none | Where Review places this repo's roles: auto, pool:<name>, or pin:<label>. |
+| `review.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos. |
 
 ### Lua
 
@@ -382,6 +409,7 @@ its trust boundary (docs/security.md).
 | `hub.push_sink` | text | none | `WH_PUSH_SINK` | For tests only: an absolute path where each push is written as a line of JSON, and no push service is ever contacted; pushes go on with notifications off. Read from the environment only. Leave unset. (read-only) (restart required) |
 | `hub.fleet_web` | text | none | `WH_FLEET_WEB` | For tests only: the app address this hub names in its fleet hello (http://127.0.0.1:PORT on a stand-in), and it then also answers a peer's loopback app address. Read from the environment only. Leave unset: a hub names its tailnet address. (read-only) (restart required) |
 | `hub.mac_name` | text | none | `WH_MAC_NAME` | For tests only: the Mac's name a stand-in hub gives its peers and apps in place of this Mac's own. Read from the environment only, and only on a hub with WH_FLEET_WEB set. Leave unset: a hub gives this Mac's name. (read-only) (restart required) |
+| `hub.fault` | text | none | `WH_FAULT` | For tests only: a build made with the faults feature aborts the hub at this named point, as a crash would. NAME@N aborts the N-th time it gets there. Any other build has no fault points and ignores it. (read-only) (restart required) |
 | `hub.review_session` | text | `"review"` | `WH_REVIEW_SESSION` | Session/space name where Review opens panes. (read-only) (restart required) |
 | `hub.build_session` | text | `"build"` | `WH_BUILD_SESSION` | Session/space name where Build opens panes. (read-only) (restart required) |
 | `hub.owner` | text | none | `WH_OWNER` | Overrides the Tailscale login allowed over the tailnet. (read-only) (restart required) |

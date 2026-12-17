@@ -9,11 +9,17 @@ pub mod address;
 pub mod agents;
 pub mod config;
 pub mod decide;
+pub mod effects;
 pub mod intake;
 pub mod plan;
 pub mod prereview;
 pub mod steps;
+pub mod v2;
+#[cfg(test)]
+mod v2_tests;
 pub mod watch;
+
+pub use effects::register as register_hooks;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,7 +36,7 @@ pub fn session_name() -> String {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("WH_BUILD_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".local/share/wheelhouse/build"))
+    std::env::var_os("WH_BUILD_DATA").map(PathBuf::from).unwrap_or_else(|| crate::paths::wh_home().join(".local/share/wheelhouse/build"))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -161,6 +167,10 @@ pub struct Task {
     /// non_blocking, findings}}`, once it's run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prereview: Option<Value>,
+    /// Execution engine: `"legacy"` (M1 attached runs and local worktree) or
+    /// `"v2"` (dispatched runs, writable lineage and publisher effects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -172,6 +182,25 @@ impl Task {
 
     pub fn phase(&self) -> &str {
         self.phase.as_deref().unwrap_or("")
+    }
+
+    /// The effective execution engine for this Build (`"legacy"` or `"v2"`):
+    /// missing `engine` reads as `v2`, except `legacy` when the hub's spawn
+    /// runtime is Herdr.
+    pub fn effective_engine(&self) -> &'static str {
+        let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
+        crate::control::store::effective_engine(self.engine.as_deref(), herdr_spawn)
+    }
+
+    /// True when this Build runs on the M4 v2 engine (dispatched roles,
+    /// writable lineage, remote checks, and publisher effects).
+    pub fn is_v2(&self) -> bool {
+        self.effective_engine() == crate::control::store::ENGINE_V2
+    }
+
+    /// This Build's writable workspace lineage name (`build:<docket>`).
+    pub fn lineage(&self) -> String {
+        format!("build:{}", self.docket)
     }
 
     /// A pane label for a role: `d-41`, `d-41-check`, `d-41-codex` for a
@@ -222,6 +251,24 @@ pub struct Hub {
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Build panes by label: their docket and role.
     pub panes: BTreeMap<String, (String, String)>,
+    /// Test-only login override so Build unit tests never invoke `gh` or touch
+    /// GitHub's login cache.
+    #[cfg(test)]
+    pub test_login: Option<String>,
+}
+
+/// The signed-in GitHub login, using Build's `#[cfg(test)]` override when set.
+pub async fn github_login(shared: &Shared) -> String {
+    #[cfg(test)]
+    {
+        let override_login = shared.lock().build.test_login.clone();
+        if let Some(login) = override_login {
+            return login;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    crate::review::github::login().await.unwrap_or_else(|_| "you".into())
 }
 
 pub fn paused(core: &Core) -> bool {
@@ -273,6 +320,7 @@ pub fn all(core: &Core) -> Result<Vec<Task>> {
 pub fn summary(t: &Task) -> Value {
     json!({
         "docket": t.docket, "key": t.key, "title": t.title, "url": t.url, "source": t.source, "repo": t.repo,
+        "engine": t.effective_engine(),
         "state": t.state, "phase": t.phase, "branch": t.branch, "base": t.base,
         "plan_version": t.plan_version, "check_n": t.check_n, "fix_used": t.fix_used,
         "last_check": t.last_check, "checked_head": t.checked_head, "pushed_head": t.pushed_head,
@@ -298,9 +346,72 @@ pub fn set_trigger(shared: &crate::hub::Shared, docket: &str, trigger: &str) {
 }
 
 /// Save a Build's state; note its phase on the docket when it changes.
+/// Preserves newer chain pointers if a concurrent `BuildRetryHandler` bumped `v2_task_rev`.
 pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
     t.updated_at = Some(crate::time::now());
     let was: Option<Task> = get(core, &t.docket)?;
+    let db_rev = was.as_ref().and_then(|w| w.extra.get("v2_task_rev").and_then(Value::as_u64)).unwrap_or(0);
+    let my_rev = t.extra.get("v2_task_rev").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(ref w) = was
+        && db_rev > my_rev
+    {
+        if let Some(oc) = w.extra.get("v2_open_chain") {
+            let w_ver = oc.get("version").and_then(Value::as_u64).unwrap_or(0);
+            let my_ver = t.extra.get("v2_open_chain").and_then(|v| v.get("version")).and_then(Value::as_u64).unwrap_or(0);
+            if w_ver > my_ver {
+                t.extra.insert("v2_open_chain".into(), oc.clone());
+            }
+        }
+        if let Some(ac) = w.extra.get("v2_address_chain") {
+            let w_key = (ac.get("round").and_then(Value::as_i64).unwrap_or(0), ac.get("version").and_then(Value::as_u64).unwrap_or(0));
+            let my_key = t
+                .extra
+                .get("v2_address_chain")
+                .map(|v| (v.get("round").and_then(Value::as_i64).unwrap_or(0), v.get("version").and_then(Value::as_u64).unwrap_or(0)))
+                .unwrap_or((0, 0));
+            if w_key > my_key {
+                t.extra.insert("v2_address_chain".into(), ac.clone());
+            }
+        }
+        if let Some(ppr) = w.extra.get("v2_pending_push_retry")
+            && !t.extra.contains_key("v2_pending_push_retry")
+            && !t.finished()
+        {
+            // Preserve a concurrently queued push retry unless this step replaced that chain with a newer version.
+            let old_eff = ppr.get("old_effect").and_then(Value::as_str);
+            let still_matches = old_eff.is_some_and(|oe| {
+                t.extra.get("v2_open_chain").and_then(|c| c.get("push")).and_then(Value::as_str) == Some(oe)
+                    || t.extra.get("v2_address_chain").and_then(|c| c.get("push")).and_then(Value::as_str) == Some(oe)
+            });
+            if still_matches {
+                t.extra.insert("v2_pending_push_retry".into(), ppr.clone());
+            }
+        }
+        if !w.extra.contains_key("v2_push_retry_stopped") {
+            t.extra.remove("v2_push_retry_stopped");
+        }
+        // Never resurrect gate asks already settled via the Effects API.
+        if let Some(settled) = w.extra.get("v2_settled_gate_asks").and_then(Value::as_array) {
+            let mut merged: Vec<Value> = t.extra.get("v2_settled_gate_asks").and_then(Value::as_array).cloned().unwrap_or_default();
+            for entry in settled {
+                let msg_id = entry.get("message").and_then(Value::as_i64);
+                if let Some(id) = msg_id {
+                    t.asks.retain(|_, a| a.message != id);
+                    if !merged.iter().any(|e| e.get("message").and_then(Value::as_i64) == Some(id)) {
+                        merged.push(entry.clone());
+                    }
+                }
+            }
+            t.extra.insert("v2_settled_gate_asks".into(), Value::Array(merged));
+            if t.phase() == "open_gate" && !t.asks.contains_key("open") && w.phase() == "opening" {
+                t.phase = w.phase.clone();
+            }
+            if t.phase() == "push_gate" && !t.asks.contains_key("push") && w.phase() == "pushing" {
+                t.phase = w.phase.clone();
+            }
+        }
+    }
+    t.extra.insert("v2_task_rev".into(), json!(db_rev + 1));
     core.store.put_build_task(&t.docket, &serde_json::to_string(t)?)?;
     let moved = was.as_ref().is_none_or(|w| w.state != t.state || w.phase != t.phase);
     if moved {
@@ -323,6 +434,11 @@ pub fn save(core: &mut Core, t: &mut Task) -> Result<()> {
     Ok(())
 }
 
+/// Re-index panes for `t` after a transactional `build_tasks` update.
+pub(crate) fn refresh_panes(core: &mut Core, t: &Task) {
+    index_panes(core, t);
+}
+
 fn index_panes(core: &mut Core, t: &Task) {
     core.build.panes.retain(|_, (d, _)| *d != t.docket);
     if t.finished() {
@@ -337,10 +453,15 @@ fn index_panes(core: &mut Core, t: &Task) {
     }
 }
 
-/// Rebuild the pane map from every Build (at start).
+/// Rebuild the pane map (and restore persisted push-retry attention) from every Build (at start).
 pub fn load(core: &mut Core) -> Result<()> {
     for t in all(core)? {
         index_panes(core, &t);
+        if !t.finished()
+            && let Some(att) = effects::pending_push_retry_attention(&t)
+        {
+            core.build.attention.insert(t.docket.clone(), att);
+        }
     }
     Ok(())
 }

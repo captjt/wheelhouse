@@ -844,3 +844,300 @@ fn bench_recap() {
         );
     }
 }
+
+// ---- P01: start overhead, two builds side by side ------------------------------------
+
+/// A scratch hub for P01: its own home, state, socket and port, and a
+/// fake-rex world whose new panes really run their argv, with a stand-in
+/// `claude` (/bin/sleep run by a link named claude). The same as
+/// scripts/runs-lib.sh's, for any `wh` binary.
+struct StartHub {
+    name: String,
+    dir: PathBuf,
+    port: u16,
+    child: std::process::Child,
+    /// On a real Rex (`scripts/p01-real-rex.sh`'s scratch server), not fake-rex.
+    real: bool,
+}
+
+impl Drop for StartHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // fake-rex's monitors end each pane's program when its world goes.
+        let _ = std::fs::remove_file(self.dir.join("rex.json"));
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl StartHub {
+    /// `rex`: the Rex command the hub calls, a scratch server's own
+    /// (`scripts/p01-real-rex.sh`), or None for fake-rex.
+    fn start(name: &str, wh: &std::path::Path, port: u16, rex: Option<&str>, rex_mode: Option<&str>, rex_server: Option<&str>) -> StartHub {
+        let dir = std::env::temp_dir().join(format!("wh-p01-{name}-{}", std::process::id())).canonicalize().unwrap_or_else(|_| {
+            let d = std::env::temp_dir().join(format!("wh-p01-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            d.canonicalize().unwrap()
+        });
+        for sub in ["bin", "real", "home/code/api", "state"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let link = |from: &std::path::Path, to: &std::path::Path| {
+            let _ = std::fs::remove_file(to);
+            std::os::unix::fs::symlink(from, to).unwrap();
+        };
+        link(std::path::Path::new("/bin/sleep"), &dir.join("real/claude"));
+        let jq = std::process::Command::new("sh").args(["-c", "command -v jq"]).output().unwrap();
+        link(std::path::Path::new(String::from_utf8_lossy(&jq.stdout).trim()), &dir.join("bin/jq"));
+        let script = |p: PathBuf, text: String| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let bin = dir.join("bin");
+        script(bin.join("shell"), format!("#!/bin/sh\nPATH=\"{}:/usr/bin:/bin:/usr/sbin:/sbin\"\nexport PATH\nexec /bin/sh -c \"$2\"\n", bin.display()));
+        script(bin.join("claude"), format!("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\nexec \"{}\" 3600\n", dir.join("real/claude").display()));
+        let world = serde_json::json!({ "home": dir.join("home"), "exec_argv": true, "host_id": "host-p01", "instance_id": "rex-boot-1",
+            "sessions": [{ "session_id": "session:wheelhouse", "label": "wheelhouse", "windows": [] }] });
+        std::fs::write(dir.join("rex.json"), world.to_string()).unwrap();
+        let settings_json = match rex_mode {
+            Some(mode) => serde_json::json!({ "execution": { "rex": mode } }).to_string(),
+            None => "{}".to_string(),
+        };
+        std::fs::write(dir.join("settings.json"), settings_json).unwrap();
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let log = std::fs::File::create(dir.join("hub.log")).unwrap();
+        let mut cmd = std::process::Command::new(wh);
+        cmd.arg("serve")
+            .env_clear()
+            .env("HOME", dir.join("home"))
+            .env("USER", "you")
+            .env("TMPDIR", std::env::temp_dir())
+            .env("SHELL", bin.join("shell"))
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()))
+            .env("WH_STATE", dir.join("state"))
+            .env("WH_SOCKET", format!("/tmp/wh-p01-{name}-{}.sock", std::process::id()))
+            .env("WH_HTTP", format!("127.0.0.1:{port}"))
+            .env("WH_SETTINGS", dir.join("settings.json"))
+            .env("WH_TAILNET", "off")
+            .env("WH_NOTIFY", "off")
+            .env("WH_LINEAR_OFF", "1")
+            .env("WH_GH", "/usr/bin/false")
+            .env("WH_TAILSCALE", "/usr/bin/false")
+            .env("WH_RUNTIME", "rex")
+            .env("WH_REX", rex.map_or_else(|| scripts.join("fake-rex"), PathBuf::from))
+            .env("WH_WORLD", dir.join("rex.json"))
+            .env("WH_HC", "/usr/bin/false")
+            .env("WH_HERDR_APP", "/usr/bin/true")
+            .env("WH_REVIEW_CONFIG", dir.join("none.lua"))
+            .env("WH_BUILD_CONFIG", dir.join("none.lua"))
+            .env("WH_BUILD_DATA", dir.join("build"))
+            .env("WH_REVIEW_DATA", dir.join("review"))
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        if let Some(sock) = rex_server {
+            cmd.env("REX_SERVER", sock);
+        }
+        let child = cmd.spawn().unwrap();
+        StartHub { name: name.to_string(), dir, port, child, real: rex.is_some() }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// Until it answers, and (a build with runs) its worker's link registered.
+    async fn ready(&self, client: &reqwest::Client) {
+        for _ in 0..240 {
+            if client.get(self.url("/api/state")).header("x-wheelhouse", "1").send().await.is_ok_and(|r| r.status().is_success()) {
+                let w = client.get(self.url("/api/v1/workers")).header("x-wheelhouse", "1").send().await;
+                match w {
+                    Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return,
+                    Ok(r) if r.status().is_success() => {
+                        let v: serde_json::Value = r.json().await.unwrap_or_default();
+                        if v["workers"].as_array().is_some_and(|w| !w.is_empty() && w.iter().all(|w| !w["last_seen_at"].is_null())) {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("{}'s hub didn't get ready: {}", self.name, std::fs::read_to_string(self.dir.join("hub.log")).unwrap_or_default());
+    }
+
+    fn panes(&self) -> Vec<serde_json::Value> {
+        let v: serde_json::Value = std::fs::read_to_string(self.dir.join("rex.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        v["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["windows"].as_array().cloned().unwrap_or_default())
+            .flat_map(|w| w["blocks"].as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    /// One start as `wh start` sends it (POST /api/agents/start, with a
+    /// request ID of its own), timed from the request to its answer. Then
+    /// its stand-in agent ends and its pane closes, so each start finds the
+    /// world as the first did.
+    async fn start_once(&self, client: &reqwest::Client) -> Duration {
+        let cwd = self.dir.join("home/code/api");
+        let body = serde_json::json!({ "app": "claude-code", "cwd": cwd, "prompt": "P01", "title": null, "docket": null, "host": null });
+        let id = crate::worker::journal::random_id().hex();
+        let t = Instant::now();
+        let r = client.post(self.url("/api/agents/start")).header("x-wheelhouse", "1").header("x-wh-request-id", id).json(&body).send().await.unwrap();
+        let status = r.status();
+        let text = r.text().await.unwrap_or_default();
+        let took = t.elapsed();
+        assert_eq!(status, reqwest::StatusCode::OK, "{}'s start: {text}", self.name);
+        // On a real Rex the panes stay until its scratch server goes. The
+        // next start waits until the hub has read this one's pane (its
+        // process changes twice: the wrapper, then the agent), as the
+        // fake-rex run's wait for the pane to close does; back to back, a
+        // start meets the last one's reads (`WHEELHOUSE_BENCH_PAUSE_MS=0`).
+        if self.real {
+            let pause = std::env::var("WHEELHOUSE_BENCH_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            return took;
+        }
+        let mut pid = None;
+        for _ in 0..200 {
+            pid = self.panes().iter().find(|b| b["process"] == "claude").and_then(|b| b["pid"].as_u64());
+            if pid.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = pid.unwrap_or_else(|| panic!("{}'s stand-in agent never ran: {:?}", self.name, self.panes()));
+        crate::control::dispatch::tests::kill_pane_pid(pid, &self.dir);
+        for _ in 0..200 {
+            if self.panes().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        took
+    }
+}
+
+/// The nearest-rank percentile `p` (0 to 100) of sorted times, in ms.
+fn percentile(sorted: &[Duration], p: f64) -> f64 {
+    let rank = ((p / 100.0) * sorted.len() as f64).ceil().max(1.0) as usize;
+    ms(sorted[rank.min(sorted.len()) - 1])
+}
+
+/// P01 (M1's acceptance): the local p95
+/// from `wh start` to its HTTP 200, the same way for two builds, side by
+/// side on stand-ins: each a scratch hub with fake-rex running each pane's
+/// argv (the M1 head's wrapper registers, is activated and execs; the
+/// older build's pane runs the agent at once). Starts alternate between
+/// the two, the first of each pair switching every round, so the Mac's
+/// load falls on both alike. The bar: B's p95 within 10% of A's.
+///
+/// ```sh
+/// WHEELHOUSE_BENCH_WH_A=<3cea05b's wh> [WHEELHOUSE_BENCH_WH_B=<wh>] [WHEELHOUSE_BENCH_N=50] \
+///   [WHEELHOUSE_BENCH_PORT=17950] cargo test --release bench_start_p95 -- --ignored --nocapture
+/// ```
+///
+/// On real Rex, each hub on a scratch Rex server of its own (never your
+/// own server, its socket or the Rex app): `scripts/p01-real-rex.sh`,
+/// which sets `WHEELHOUSE_BENCH_REX_A` and `_B` to the Rex commands for
+/// those servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_start_p95() {
+    let Ok(a) = std::env::var("WHEELHOUSE_BENCH_WH_A") else {
+        eprintln!("WHEELHOUSE_BENCH_WH_A isn't set (the build to compare with, such as 3cea05b's wh): nothing measured");
+        return;
+    };
+    let b = std::env::var("WHEELHOUSE_BENCH_WH_B").map(PathBuf::from).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/wh"));
+    let n: usize = std::env::var("WHEELHOUSE_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+    let port: u16 = std::env::var("WHEELHOUSE_BENCH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(17950);
+    let rex_a = std::env::var("WHEELHOUSE_BENCH_REX_A").ok();
+    let rex_b = std::env::var("WHEELHOUSE_BENCH_REX_B").ok();
+    let mode_a = std::env::var("WHEELHOUSE_BENCH_REX_MODE_A").ok();
+    let mode_b = std::env::var("WHEELHOUSE_BENCH_REX_MODE_B").ok();
+    let srv_a = std::env::var("WHEELHOUSE_BENCH_REX_SERVER_A").ok();
+    let srv_b = std::env::var("WHEELHOUSE_BENCH_REX_SERVER_B").ok();
+    assert_eq!(rex_a.is_some(), rex_b.is_some(), "WHEELHOUSE_BENCH_REX_A and _B go together: a scratch Rex server each");
+    let hubs = [
+        StartHub::start("a", std::path::Path::new(&a), port, rex_a.as_deref(), mode_a.as_deref(), srv_a.as_deref()),
+        StartHub::start("b", &b, port + 1, rex_b.as_deref(), mode_b.as_deref(), srv_b.as_deref()),
+    ];
+    println!("P01 on {}", if rex_a.is_some() { "real Rex (two scratch servers)" } else { "fake-rex" });
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let modes = [mode_a.as_deref(), mode_b.as_deref()];
+    for (idx, h) in hubs.iter().enumerate() {
+        h.ready(&client).await;
+        // Warm: the first starts read Rex and its hosts for the first time.
+        for _ in 0..3 {
+            h.start_once(&client).await;
+        }
+        match modes[idx] {
+            Some(expected) => {
+                let resp = client
+                    .get(h.url("/api/v1/worker/status"))
+                    .header("x-wheelhouse", "1")
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("P01 {}: GET /api/v1/worker/status failed: {e}", h.name));
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_else(|e| panic!("P01 {}: reading /api/v1/worker/status failed: {e}", h.name));
+                assert!(status.is_success(), "P01 {}: /api/v1/worker/status returned {status}: {body}", h.name);
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("P01 {}: /api/v1/worker/status invalid JSON ({e}): {body}", h.name));
+                let backend = v["rex"]["backend"].as_str().unwrap_or_else(|| panic!("P01 {}: missing rex.backend in {v}", h.name));
+                let why = v["rex"]["why"].as_str().unwrap_or("");
+                println!("P01 {}: rex backend = {backend} ({why})", h.name);
+                if expected == "api" || expected == "cli" {
+                    assert_eq!(backend, expected, "P01 {}: expected rex backend {expected}, got {backend} ({why})", h.name);
+                }
+            }
+            None => {
+                if let Ok(resp) = client.get(h.url("/api/v1/worker/status")).header("x-wheelhouse", "1").send().await
+                    && resp.status().is_success()
+                    && let Ok(v) = resp.json::<serde_json::Value>().await
+                    && let Some(backend) = v["rex"]["backend"].as_str()
+                {
+                    let why = v["rex"]["why"].as_str().unwrap_or("");
+                    println!("P01 {}: rex backend = {backend} ({why})", h.name);
+                }
+            }
+        }
+    }
+    let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+    for round in 0..n {
+        let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+        for k in order {
+            times[k].push(hubs[k].start_once(&client).await);
+        }
+    }
+    let mut p95 = [0.0; 2];
+    let label_a = match mode_a.as_deref() {
+        Some(m) => format!("A ({m}) {a}"),
+        None => format!("A {a}"),
+    };
+    let label_b = match mode_b.as_deref() {
+        Some(m) => format!("B ({m}) {}", b.display()),
+        None => format!("B {}", b.display()),
+    };
+    for (k, label) in [(0, label_a), (1, label_b)] {
+        let mut v = times[k].clone();
+        v.sort();
+        p95[k] = percentile(&v, 95.0);
+        let mean = v.iter().map(|d| ms(*d)).sum::<f64>() / v.len() as f64;
+        println!(
+            "P01 {label}: n {}, min {:.0} ms, p50 {:.0} ms, mean {:.0} ms, p95 {:.0} ms, max {:.0} ms",
+            v.len(),
+            ms(v[0]),
+            percentile(&v, 50.0),
+            mean,
+            p95[k],
+            ms(v[v.len() - 1])
+        );
+        println!("P01 {label}: every start, in ms: {:?}", times[k].iter().map(|d| ms(*d).round() as u64).collect::<Vec<_>>());
+    }
+    let ratio = p95[1] / p95[0];
+    println!("P01: B's p95 is {:.2}x A's ({}; the bar is within 10%)", ratio, if ratio <= 1.10 { "within the bar" } else { "over the bar" });
+}

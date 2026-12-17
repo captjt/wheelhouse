@@ -74,6 +74,9 @@ pub fn run() -> Result<()> {
     }
 
     store_files(&mut r);
+    waiting_entries(&mut r);
+
+    fleet(&mut r);
 
     println!("\nAgents");
     // Every runtime that's on this Mac should be followed; the one new
@@ -206,6 +209,71 @@ pub fn run() -> Result<()> {
     finish(r)
 }
 
+/// Fleet v2's checks, as the hub reads them
+/// (`GET /api/v1/doctor`, no hub lock): each line `ok`, `note`, `warn` or
+/// `bad`, with its fix. A hub older than M3 has none to give.
+fn fleet(r: &mut Report) {
+    println!("\nFleet");
+    let Some(v) = get("/api/v1/doctor").filter(|v| v["checks"].is_array()) else {
+        r.note("fleet", "the hub didn't say how its fleet is: it may be older than this wh", "wh up, to run this build's hub");
+        return;
+    };
+    apply_fleet(r, &v);
+}
+
+/// Apply fleet checks from `/api/v1/doctor` to `r`: a non-ok check with no
+/// fix keeps its level and counts, never falling through to `ok`.
+fn apply_fleet(r: &mut Report, v: &Value) {
+    for (mark, what, text, fix) in fleet_lines(v) {
+        match mark {
+            "ok" => r.ok(&what, &text),
+            "note" => r.line("·", &what, &text, fix.as_deref()),
+            "warn" => {
+                r.warn += 1;
+                r.line("!", &what, &text, fix.as_deref());
+            }
+            _ => {
+                r.bad += 1;
+                r.line("✗", &what, &text, fix.as_deref());
+            }
+        }
+    }
+}
+
+/// Each check as a doctor line: (level, the name it's shown by, its text,
+/// its fix).
+fn fleet_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)> {
+    v["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let level = match c["level"].as_str() {
+                Some("note") => "note",
+                Some("warn") => "warn",
+                Some("bad") => "bad",
+                _ => "ok",
+            };
+            let what = match c["check"].as_str().unwrap_or("fleet") {
+                "control_plane" => "control",
+                "workers_reporting" | "quarantined_worker" | "disk" | "command_backlog" => "workers",
+                "duplicate_rex" | "rex_backend" => "rex",
+                "rotation" => "key",
+                "clock_skew" => "clocks",
+                "stalled_attempts" | "queued_nowhere" => "runs",
+                "accounts" => "accounts",
+                "stopped_streams" | "event_store" | "below_floor" => "events",
+                "change_feed" | "unreadable_subjects" => "feed",
+                "invites" => "invites",
+                "effects" => "effects",
+                "lineages" => "lineages",
+                _ => "fleet",
+            };
+            (level, what.to_string(), c["text"].as_str().unwrap_or_default().to_string(), c["fix"].as_str().map(str::to_string))
+        })
+        .collect()
+}
+
 /// Whether Tab completes `wh` in the shell this runs in (its hook exports
 /// a mark), or will in the next one (its startup file has the line).
 fn completion(r: &mut Report) {
@@ -250,8 +318,57 @@ fn store_files(r: &mut Report) {
     }
 }
 
+/// Run entries a docket's pen took away
+/// wait in `exec_record_outbox` until it's back, and are never dropped.
+/// Each docket's are listed, with how many and how long, read straight
+/// from the store (read only, as the hub's own readers do), so they show
+/// with the hub down too.
+fn waiting_entries(r: &mut Report) {
+    let db = crate::paths::db();
+    if !db.exists() {
+        return;
+    }
+    let read = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(anyhow::Error::from)
+        .and_then(|c| {
+            c.busy_timeout(std::time::Duration::from_secs(2))?;
+            let has: bool = c.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'exec_record_outbox'", [], |r| r.get(0))?;
+            if has { crate::control::record_outbox::waiting(&c) } else { Ok(Vec::new()) }
+        });
+    match read {
+        Ok(rows) => {
+            for (what, text, fix) in waiting_lines(&rows, time::OffsetDateTime::now_utc()) {
+                r.note(&what, &text, &fix);
+            }
+        }
+        Err(e) => r.warn("records", &format!("can't read the run entries waiting for a pen: {e:#}"), "wh doctor again; wh logs says more"),
+    }
+}
+
+/// `wh doctor`'s line for each docket with run entries waiting for its
+/// pen: "D-62: 2 run entries wait for its pen, queued …", and their age.
+fn waiting_lines(rows: &[(String, i64, String)], now: time::OffsetDateTime) -> Vec<(String, String, String)> {
+    rows.iter()
+        .map(|(docket, n, at)| {
+            let age = crate::time::parse(at).map(|t| (now - t).whole_seconds().max(0)).unwrap_or(0);
+            let age = match age {
+                s if s < 3600 => format!("{}m", s / 60),
+                s if s < 2 * 86_400 => format!("{}h", s / 3600),
+                s => format!("{} days", s / 86_400),
+            };
+            let entries = if *n == 1 { "1 run entry waits".to_string() } else { format!("{n} run entries wait") };
+            (
+                "records".to_string(),
+                format!("{docket}: {entries} for its pen, queued {at}"),
+                format!("{age} old: they go on the record when {docket}'s pen is back here (wh pen ask {docket}); never dropped"),
+            )
+        })
+        .collect()
+}
+
 fn offline(r: &mut Report) {
     store_files(r);
+    waiting_entries(r);
     if tool("luajit").is_none() && !Path::new("/opt/homebrew/bin/luajit").exists() {
         r.warn("luajit", "not found, so review.lua and build.lua can't be read", "brew install luajit");
     }
@@ -318,5 +435,84 @@ fn memory(r: &mut Report) {
         Some("off") | None if asked == "api" => r.warn("pick", "WH_MEMORY_LLM=api, but the hub has no key, so no model picks", "wh memory key, then wh up"),
         Some("off") | None => r.note("pick", "no model picks: the closest above a floor are handed out", "wh memory key, for a model to pick"),
         Some(l) => r.ok("pick", &format!("a model picks from the shortlist ({l})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// pen-away.json's `never_returns`: a docket's queued run entries
+    /// are listed by docket, with how many and how old.
+    #[test]
+    fn run_entries_waiting_for_a_pen_are_listed_by_docket_and_age() {
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/execution/v1/api/pen-away.json")).unwrap()).unwrap();
+        let now = crate::time::parse("2026-12-12T23:40:05.010Z").unwrap();
+        let rows = vec![("D-62".to_string(), 2, "2026-12-12T21:40:05.010Z".to_string()), ("D-9".to_string(), 1, "2026-12-09T23:40:05.010Z".to_string())];
+        let lines = waiting_lines(&rows, now);
+        assert_eq!(lines[0].1, f["never_returns"]["doctor"].as_str().unwrap(), "pen-away.json's line");
+        assert_eq!(lines[0].2, "2h old: they go on the record when D-62's pen is back here (wh pen ask D-62); never dropped");
+        assert_eq!((lines[1].1.as_str(), lines[1].2.starts_with("3 days old")), ("D-9: 1 run entry waits for its pen, queued 2026-12-09T23:40:05.010Z", true));
+    }
+
+    /// Each fleet check is a doctor line, its level and fix kept,
+    /// shown under a short name.
+    #[test]
+    fn fleet_checks_are_doctor_lines() {
+        let v = serde_json::json!({ "checks": [
+            { "check": "control_plane", "level": "ok", "text": "control plane c9f0f895, its own worker linked" },
+            { "check": "workers_reporting", "level": "warn", "text": "mbp hasn't reported for 12 min", "fix": "wake it, or wh workers drain mbp" },
+            { "check": "duplicate_rex", "level": "bad", "text": "mbp and mini report the same Rex", "fix": "wh workers revoke mini" },
+            { "check": "invites", "level": "note", "text": "1 invite expired unused (mini)", "fix": "none: they're dead" },
+            { "check": "effects", "level": "bad", "text": "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min", "fix": "wh effect show 5ff69b3a, then wh effect resolve 5ff69b3a --as confirmed|failed --reason TEXT" },
+            { "check": "lineages", "level": "warn", "text": "build:D-40 (D-40) is parked (checkpoint incomplete)", "fix": "wh lineage show build:D-40" },
+            { "check": "something_newer", "level": "weird", "text": "a check this wh doesn't know" },
+        ] });
+        let lines = fleet_lines(&v);
+        let got: Vec<(&str, &str, &str)> = lines.iter().map(|(l, w, t, _)| (*l, w.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("ok", "control", "control plane c9f0f895, its own worker linked"),
+                ("warn", "workers", "mbp hasn't reported for 12 min"),
+                ("bad", "rex", "mbp and mini report the same Rex"),
+                ("note", "invites", "1 invite expired unused (mini)"),
+                ("bad", "effects", "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min"),
+                ("warn", "lineages", "build:D-40 (D-40) is parked (checkpoint incomplete)"),
+                ("ok", "fleet", "a check this wh doesn't know"),
+            ]
+        );
+        assert_eq!(lines[1].3.as_deref(), Some("wake it, or wh workers drain mbp"));
+    }
+
+    /// A non-ok check with no fix keeps its level and
+    /// increments warn/bad rather than falling through to ok.
+    #[test]
+    fn a_non_ok_fleet_check_without_a_fix_is_not_ok() {
+        let v = serde_json::json!({ "checks": [
+            { "check": "control_plane", "level": "ok", "text": "ok line" },
+            { "check": "invites", "level": "note", "text": "note without fix" },
+            { "check": "disk", "level": "warn", "text": "warn without fix" },
+            { "check": "duplicate_rex", "level": "bad", "text": "bad without fix" },
+        ] });
+        let mut r = Report::default();
+        apply_fleet(&mut r, &v);
+        assert_eq!((r.warn, r.bad), (1, 1));
+    }
+
+    /// The list reads the store as the record outbox keeps it.
+    #[test]
+    fn the_list_comes_from_the_queue() {
+        let core = crate::hub::test_core();
+        let c = core.store.conn();
+        for (seq, docket, at) in [(1, "D-62", "2026-12-12T21:40:05.010Z"), (2, "D-62", "2026-12-12T21:41:00.000Z"), (3, "D-3", "2026-12-12T22:00:00.000Z")] {
+            c.execute(
+                "INSERT INTO exec_record_outbox (seq, docket, kind, data, run_id, queued_at) VALUES (?1, ?2, 'observed', '{}', '8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b', ?3)",
+                rusqlite::params![seq, docket, at],
+            )
+            .unwrap();
+        }
+        let rows = crate::control::record_outbox::waiting(c).unwrap();
+        assert_eq!(rows, [("D-62".to_string(), 2, "2026-12-12T21:40:05.010Z".to_string()), ("D-3".to_string(), 1, "2026-12-12T22:00:00.000Z".to_string())]);
     }
 }

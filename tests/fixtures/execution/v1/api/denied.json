@@ -1,0 +1,87 @@
+{
+  "about": "M1. A start on a held docket is refused before anything else happens: zero runtime create calls, no rows, no entries.",
+  "given": {
+    "docket": "D-42",
+    "hold": "waiting on the design review"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/runs",
+    "body": {
+      "v": 1,
+      "request_id": "6b1f0e2d3c4a59687a6b5c4d3e2f1a0b",
+      "spec": {
+        "v": 1,
+        "target": {
+          "kind": "docket",
+          "docket": "D-42"
+        },
+        "role": {
+          "kind": "agent"
+        },
+        "agent": {
+          "app": "claude-code"
+        },
+        "prompt": {
+          "text": "Fix the flaky retry test"
+        },
+        "workspace": {
+          "kind": "folder",
+          "path": "/Users/you/git/api"
+        },
+        "placement": {
+          "mode": "pin",
+          "worker": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "docket_held",
+        "message": "D-42 is on hold (waiting on the design review): resume it first.",
+        "retry": "after_change",
+        "correlation": "3fa9c210",
+        "docket": "D-42"
+      }
+    }
+  },
+  "then": {
+    "runtime_create_calls": 0,
+    "exec_requests": [],
+    "exec_runs": [],
+    "record_appended": []
+  },
+  "also_refused_the_same_way": [
+    {
+      "given": "D-42 is done",
+      "code": "docket_closed",
+      "status": 409
+    },
+    {
+      "given": "D-42's pen is the studio's (a read-only copy here)",
+      "code": "docket_not_writable",
+      "status": 409
+    },
+    {
+      "given": "a builder request for role instance build:D-40/builder while a live run holds it",
+      "code": "role_busy",
+      "status": 409
+    },
+    {
+      "given": "no docket D-999",
+      "code": "not_found",
+      "status": 404
+    }
+  ],
+  "legacy_route": {
+    "path": "POST /api/agents/start",
+    "status": 400,
+    "body": {
+      "error": "D-42 is on hold (waiting on the design review): resume it first",
+      "code": "docket_held"
+    }
+  }
+}

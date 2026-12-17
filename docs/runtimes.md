@@ -50,6 +50,37 @@ running keeps its panes where they are: every pane is driven by its own
 runtime, whatever the setting says now. A pane opened beside one in the
 other runtime gets a tab of its own.
 
+In Rex, opening a pane has three outcomes. Once Rex gives the new pane's
+ids it's started, and its name follows: a new session's first pane is
+renamed after it opens, off the start's way, and a rename that fails is
+tried again a moment later, never failing the start. When Rex refuses
+before making anything, nothing was started, and a docket made for that
+start is dropped, saying why. That's read from Rex's own error line and
+exit status: its usage (exit 2), no server reached (exit 4), no such
+session (exit 3), or a server error code that means it made nothing
+(`bad_request`, `not_found`, `conflict` and the like). Any other failure
+after Rex took the call (a timeout, a reply that doesn't read, a
+connection that drops, `timeout` or `internal`) may have opened the pane
+with its task: the docket stays open with a note saying so and where to
+look, and nothing is opened again. A start runs to its end whatever its
+caller does: `wh start` and the apps wait long enough to hear how it
+went, and one that gave up still finds it on the docket.
+
+When the pane of such a start turns up, it joins that docket, claimed as
+the start would have claimed it, with its first prompt (an agent on
+another host has no hook to say it) and a note that it did. It's known by
+where the note says to look: the `wheelhouse` session in the same runtime
+on the same host, and the start's name for it on the pane or its tab (Rex
+names the pane as `rex run` makes it, and the tab as `rex new` does). A
+pane Wheelhouse first followed on a docket of its own, before its name was
+read or before the start settled, moves over, and the docket opened for it
+is dropped, as it is when Rex answers late. None moves when two panes have
+that name, when the docket is closed or written on another Mac, or when
+the pane is on a docket it was put on or joined.
+
+A folder that isn't there doesn't stop a Rex pane: Rex starts it in the
+home folder instead.
+
 ## Agents on other hosts
 
 An agent can run on another machine: a **Herdr machine** (one you added
@@ -72,7 +103,10 @@ an approval goes to the agent's own server. Each follower replaces only
 its own server's part of the mirror. An agent on a host is that host's
 from the record as soon as the hub starts, so a hub that comes back
 before the host answers never takes it for a pane that closed. A host
-taken out of `rex hosts` is stopped being followed within a minute.
+taken out of `rex hosts` is stopped being followed within a minute. The
+list is read every minute; when reading it fails, the hub says so once
+(and again only if the error changes) and reads it again a second later,
+then twice as long each time, up to the minute.
 
 An agent on another machine runs through that machine's own login shell
 (`$SHELL -i -l`), so it gets that machine's PATH, not this Mac's. Its
@@ -180,6 +214,17 @@ The mirror (`src/mirror.rs`) holds every runtime's part, each replaced
 only by its own follower, with a link per runtime (connected, its error,
 installed). A runtime that isn't installed isn't an error: it's looked for
 again every minute.
+
+Each server, session and pane in the mirror also says how much of it the
+last read covered: `complete`, `partial` or `failed`. A Rex session whose
+view fails keeps its panes as last read, and a pane whose status fails
+keeps its records; both are marked stale (`live.stale`, and the link's
+error says why) and read again, waiting longer each time, up to 30 s. A
+failed read never shows an agent gone. An agent's docket is released only
+after it's been shown gone for the whole grace (six seconds): its pane
+closed, or a read in full of its pane, its session or its server's session
+list found no agent there. While its runtime isn't followed, or a read
+that would say failed, the grace holds.
 
 Pane ids carry their runtime: Rex's are its own, and every other runtime's
 start with its name. So the record, the store and the apps' JSON keep one

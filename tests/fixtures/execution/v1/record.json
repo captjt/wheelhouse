@@ -1,0 +1,301 @@
+{
+  "about": "Every run milestone's entry shape, as full record Entry objects. `entries` is one docket (D-57, M1) in record order: folding it with fold v6 must give the same DocketState as folding it with the run fields (`run`, `attempt`, `binding`, `generation`, `worker`) removed and the `observed run` entries dropped, except for the counts those entries move (updated_at, head, entries). The shapes, not the story, are what's pinned.",
+  "entries": [
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "open",
+      "at": "2026-12-12T18:04:01.000Z",
+      "actor": {
+        "type": "person",
+        "id": "you"
+      },
+      "body": "Fix the flaky retry test",
+      "data": {
+        "protocol": "agent",
+        "title_source": "prompt",
+        "started": true,
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:02.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "requested",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "alias": "D-57/r1",
+        "role": {
+          "kind": "agent"
+        },
+        "origin": "start",
+        "spec": "sha256:a4b08cf76bb7ac6416ee804bd00fe495fb8f5f01e58cab76627b818a7361949d",
+        "placement": "pin"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "claim",
+      "at": "2026-12-12T18:04:03.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "source": "wheelhouse",
+        "agent": {
+          "app": "claude-code",
+          "host": "local",
+          "block": "block:91",
+          "rex_session": "wheelhouse",
+          "pane": "D-57",
+          "cwd": "~/git/api"
+        },
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "binding": "b16d0c3a5e7f9a1b3c5d7e9f1a3b5c7d",
+        "generation": 1,
+        "worker": "mbp"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:04.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "uncertain",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "reason": "coverage_partial"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:05.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "reconciled",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:06.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "suspended",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "worker": "mbp"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:07.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "resumed",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "worker": "mbp"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:08.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "quarantined",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "reason": "identity_conflict"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "release",
+      "at": "2026-12-12T18:04:09.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "reason": "pane closed",
+        "block": "block:91",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:10.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "ended",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 1,
+        "outcome": "superseded",
+        "reason": "superseded_by_run",
+        "by": "you"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:11.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "retried",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 2,
+        "by": "you"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:12.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "cancel-requested",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "by": "you",
+        "reason": "canceled_by_owner"
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "release",
+      "at": "2026-12-12T18:04:13.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "reason": "new session (clear)",
+        "block": "block:91",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 2
+      }
+    },
+    {
+      "v": 1,
+      "docket": "D-57",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:14.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@mbp"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "ended",
+        "run": "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c",
+        "attempt": 2,
+        "outcome": "exited",
+        "reason": "new_session"
+      }
+    }
+  ],
+  "reported": {
+    "about": "M2: an entry resting on a remote worker's report. The receipt is the blob it names (wire/lost-ack.json).",
+    "entry": {
+      "v": 1,
+      "docket": "S-61",
+      "kind": "observed",
+      "at": "2026-12-12T18:04:01.000Z",
+      "actor": {
+        "type": "hub",
+        "id": "hub@studio"
+      },
+      "data": {
+        "what": "run",
+        "v": 1,
+        "event": "ended",
+        "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
+        "attempt": 1,
+        "outcome": "exited",
+        "reason": "agent_exited",
+        "exit": 0,
+        "reported_by": {
+          "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+          "label": "mbp"
+        }
+      },
+      "blobs": [
+        "sha256:803e88691b2b8b93c0e5df2159166ae9de43d1939104d178166cc858032f424f"
+      ]
+    },
+    "mark": {
+      "this_build": "said",
+      "older_builds": "witnessed"
+    }
+  }
+}

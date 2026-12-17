@@ -20,6 +20,22 @@ pub fn recall(words: Vec<String>, id: Option<String>, repo: Option<String>, limi
         bail!("recall what? `wh recall \"a few words\"`, or `wh recall --id ID`");
     }
     let (block, cwd) = here();
+    if client::run_token().is_some() {
+        // A remote run's pane: its run's control plane can't see this
+        // folder, so the repo is read here.
+        let repo = repo.or_else(|| cwd.as_deref().and_then(|c| crate::memory::repo_of_dir(std::path::Path::new(c))));
+        let v = client::agent_json(
+            "POST",
+            "recall",
+            Some(&json!({ "query": query, "id": id, "repo": repo, "limit": limit, "all": all, "mode": std::env::var("WH_MEMORY_MODE").ok() })),
+        )?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        } else {
+            print!("{}", v["text"].as_str().unwrap_or_default());
+        }
+        return Ok(());
+    }
     let v = client::json(
         "POST",
         "/api/memory/recall",
@@ -47,6 +63,18 @@ pub fn remember(
 ) -> Result<()> {
     let text = body_of(text, std::io::stdin().lock())?;
     let (block, cwd) = here();
+    if client::run_token().is_some() {
+        // A remote run's pane: a proposal on its run's control plane, the
+        // repo read here.
+        let repo = repo.or_else(|| cwd.as_deref().and_then(|c| crate::memory::repo_of_dir(std::path::Path::new(c)))).unwrap_or_default();
+        let v = client::agent_json(
+            "POST",
+            "memory",
+            Some(&json!({ "body": text, "subject": subject, "summary": summary, "type": typ, "cites": cites, "taint": taint, "replaces": replaces, "aka": aka, "repo": repo })),
+        )?;
+        println!("{}", said(&v));
+        return Ok(());
+    }
     let v = client::json(
         "POST",
         "/api/memory",

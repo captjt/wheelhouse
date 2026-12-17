@@ -37,6 +37,22 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     // `agy -p` or `claude -p` from a tool's shell) inherits the pane's
     // variables, and its session start would take the pane off its docket.
     let mut context = None;
+    // A remote run's pane: its worker makes the hook an
+    // event on the run's attempt, in order, for the run's control plane.
+    if crate::client::run_token().is_some() {
+        let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+        let block = crate::runtime::pane_from_env();
+        let body = json!({ "event": event, "agent": agent, "block": block, "payload": payload });
+        match crate::client::agent("POST", "hook", Some(&body), Duration::from_secs(2)) {
+            Ok((200, _)) => {}
+            Ok((code, bytes)) => log(&format!("{event}: the worker answered {code}: {}", crate::client::agent_error(&bytes))),
+            Err(e) => log(&format!("{event}: {e:#}")),
+        }
+        if let Some(out) = output(agent, event, None) {
+            println!("{out}");
+        }
+        return Ok(());
+    }
     // Herdr's panes only, where it's been measured; a Rex pane's hooks go
     // as before.
     let herdr = std::env::var("HC_TERMINAL_ID").is_ok_and(|v| !v.trim().is_empty());

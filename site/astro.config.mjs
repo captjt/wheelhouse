@@ -92,17 +92,21 @@ export default defineConfig({
           ],
         },
         {
-          label: "Two Macs",
+          label: "Fleet",
           // One badge on the group, none on its pages; a feature that is a single
           // page (Calls) has its own. Each page still opens with the aside.
           ...badge("fleet"),
           items: [
-            { label: "Two Macs, one Wheelhouse", slug: "fleet/overview" },
-            { label: "Pair your Macs", slug: "fleet/pair" },
-            { label: "Answer from either Mac", slug: "fleet/answer" },
-            { label: "Hand off work with the pen", slug: "fleet/pen" },
-            { label: "Move Review and Build", slug: "fleet/controllers" },
+            { label: "Your Macs, one fleet", slug: "fleet/overview" },
+            { label: "Add a Mac as a worker", slug: "fleet/workers" },
+            { label: "Start runs on any Mac", slug: "fleet/runs" },
+            { label: "When a Mac sleeps", slug: "fleet/asleep" },
+            { label: "Review and Build in a fleet", slug: "fleet/controllers" },
             { label: "How it stays correct", slug: "fleet/correct" },
+            // Paired hubs: the old way, until they're removed.
+            { label: "Pair two hubs (legacy)", slug: "fleet/pair" },
+            { label: "Answer from either Mac (legacy)", slug: "fleet/answer" },
+            { label: "Hand off work with the pen (legacy)", slug: "fleet/pen" },
           ],
         },
         {

@@ -1,0 +1,163 @@
+{
+  "about": "M3, on the Studio: compacting exec_events. An attempt that ended 8 days ago has its event bytes dropped (tombstones keep the digest); a resend with the same digest is a duplicate as before. At 30 days the rows go and the stream gets a floor; a resend at or below it is acknowledged, admits nothing, and is logged below_floor (\"stale epoch\" is the feed's word).",
+  "given": {
+    "events_keep": "7d",
+    "events_drop": "30d",
+    "attempt": {
+      "run": "f04d79e9fea992a5b5d5cae79cc53d0b",
+      "n": 1,
+      "phase": "ended",
+      "ended_at": "2026-12-05T09:00:00.000Z"
+    },
+    "now": "2026-12-13T10:00:00.000Z"
+  },
+  "before": {
+    "exec_events": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 1,
+        "event_id": "33015c3e7aee0b69245e1f0f2ceec38f",
+        "digest": "sha256:2ec3fbc50277f31437abc0293e0fd4e79bbf7cf9c96b165fb070ab552c393495",
+        "bytes": "{\"type\":\"started\",\"activation\":\"563f25208d9a41cbcdd6812af8cb7857\",\"binding\":\"3292e5899dd96c58f3f2a060c5056855\",\"generation\":1}",
+        "disposition": "admitted",
+        "reason": null
+      },
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 2,
+        "event_id": "d42df6a8ca1c2731045144839974b5af",
+        "digest": "sha256:195d99fbaf24dab915a2f1a7f3ea0d66a6f44ce8313237f2234efad7710c481c",
+        "bytes": "{\"type\":\"finishing\"}",
+        "disposition": "admitted",
+        "reason": null
+      },
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 3,
+        "event_id": "acb2a96de4c1780294a316f834637d37",
+        "digest": "sha256:507aa1141acbfcf4b76a82189dea12aefd8b9456d6dc751daeb663c01c957279",
+        "bytes": "{\"type\":\"ended\",\"receipt\":\"<the receipt envelope, as wire/lost-ack.json carries one>\"}",
+        "disposition": "admitted",
+        "reason": null
+      }
+    ],
+    "exec_cursors": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "committed": 3,
+        "floor": 0
+      }
+    ]
+  },
+  "after_keep": {
+    "exec_events": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 1,
+        "event_id": "33015c3e7aee0b69245e1f0f2ceec38f",
+        "digest": "sha256:2ec3fbc50277f31437abc0293e0fd4e79bbf7cf9c96b165fb070ab552c393495",
+        "bytes": "",
+        "disposition": "admitted",
+        "reason": null
+      },
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 2,
+        "event_id": "d42df6a8ca1c2731045144839974b5af",
+        "digest": "sha256:195d99fbaf24dab915a2f1a7f3ea0d66a6f44ce8313237f2234efad7710c481c",
+        "bytes": "",
+        "disposition": "admitted",
+        "reason": null
+      },
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "seq": 3,
+        "event_id": "acb2a96de4c1780294a316f834637d37",
+        "digest": "sha256:507aa1141acbfcf4b76a82189dea12aefd8b9456d6dc751daeb663c01c957279",
+        "bytes": "",
+        "disposition": "admitted",
+        "reason": null
+      }
+    ],
+    "exec_cursors": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "committed": 3,
+        "floor": 0
+      }
+    ]
+  },
+  "resend_same_digest": {
+    "event": {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "f04d79e9fea992a5b5d5cae79cc53d0b",
+          "n": 1
+        }
+      },
+      "seq": 2,
+      "digest": "sha256:195d99fbaf24dab915a2f1a7f3ea0d66a6f44ce8313237f2234efad7710c481c",
+      "bytes": "{\"type\":\"finishing\"}"
+    },
+    "disposition": "admitted",
+    "stored": "nothing new",
+    "ack": {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "f04d79e9fea992a5b5d5cae79cc53d0b",
+          "n": 1
+        }
+      },
+      "seq": 3
+    }
+  },
+  "after_drop": {
+    "at": "2027-01-05T10:00:00.000Z",
+    "exec_events": [],
+    "exec_cursors": [
+      {
+        "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+        "stream": "attempt:f04d79e9fea992a5b5d5cae79cc53d0b.1",
+        "committed": 3,
+        "floor": 3
+      }
+    ]
+  },
+  "resend_below_floor": {
+    "event": {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "f04d79e9fea992a5b5d5cae79cc53d0b",
+          "n": 1
+        }
+      },
+      "seq": 2,
+      "digest": "sha256:195d99fbaf24dab915a2f1a7f3ea0d66a6f44ce8313237f2234efad7710c481c",
+      "bytes": "{\"type\":\"finishing\"}"
+    },
+    "disposition": "stale",
+    "reason": "below_floor",
+    "stored": "nothing",
+    "ack": {
+      "stream": {
+        "kind": "attempt",
+        "attempt": {
+          "run": "f04d79e9fea992a5b5d5cae79cc53d0b",
+          "n": 1
+        }
+      },
+      "seq": 3
+    }
+  }
+}

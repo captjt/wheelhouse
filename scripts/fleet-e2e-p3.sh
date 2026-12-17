@@ -82,6 +82,13 @@ code=$(try -X POST "$(base studio)/fleet/v1/pair/keys" -d '{}')
 ok "the code and the words checked; studio is on the fleet log with its keys"
 
 step "the studio's Rex is the studio's: mbp lets go of it, and stays off it after a restart"
+# Each link of the chain, in turn, so a slow one is named: the studio names
+# its Rex as its own once it's in the fleet (it reads its Rex); mbp hears it
+# (its presence poll sees the studio's servers changed, and asks hello
+# again); then mbp's hosts loop lets go.
+rex_of() { db "$1" "SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'"; }
+until_ "the studio doesn't name its Rex as its own" sh -c "[ \"\$(sqlite3 $t/studio/state/wheelhouse.db \"SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'\")\" = studio ]"
+until_ "mbp doesn't hear the studio's Rex is the studio's (studio's own: $(rex_of studio))" sh -c "[ \"\$(sqlite3 $t/mbp/state/wheelhouse.db \"SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'\")\" = studio ]"
 until_ "mbp still follows the studio's Rex" sh -c "! curl -fsS -H 'x-wheelhouse: 1' $(base mbp)/api/hosts | jq -e '.[] | select(.id == \"rex:studio\")'"
 grep -q "stopped following Rex on studio: it's another Mac's in the fleet" "$t/mbp/hub.log" || fail "no reason said for letting go of the studio's Rex"
 db mbp "SELECT node FROM fleet_servers WHERE runtime = 'rex' AND server = 'studio-rex.tail0.ts.net'" | grep -qx studio || fail "fleet_servers: $(db mbp 'SELECT * FROM fleet_servers')"
@@ -134,6 +141,13 @@ for path in "D-1/set" "D-1/intent" "D-1/hold"; do
   code=$(try -X POST "$(base studio)/api/dockets/$path" -d '{"title": "x", "text": "x", "reason": "x"}')
   [ "$code" -ge 400 ] || fail "the studio wrote $path: $code"
 done
+# Nor does it start an agent on its copy: refused before its Rex is
+# asked for anything, so no pane opens there and the task goes nowhere.
+blocks() { jq '[.. | objects | select(has("block_id"))] | length' "$t/$1/rex.json"; }
+b0=$(blocks studio)
+code=$(try -X POST "$(base studio)/api/agents/start" -d "$(jq -nc --arg dir "$t/studio/code" '{cwd: $dir, docket: "D-1", prompt: "isolated test"}')")
+[ "$(blocks studio)" = "$b0" ] && ! grep -q "isolated test" "$t/studio/rex.json" || fail "a refused start on D-1 reached the studio's Rex: $b0 -> $(blocks studio) panes ($code)"
+[ "$code" = 400 ] && jq -e '.error | startswith("D-1 is written on mbp now, and this Mac holds a copy: start its agent on mbp")' "$t/body" >/dev/null || fail "a start on the studio's copy of D-1: $code $(cat "$t/body")"
 code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "from the studio"}')
 [ "$code" = 200 ] || fail "a live note to mbp: $code $(cat "$t/body")"
 # Written by mbp's hub, as told: never signed by mbp's owner key, whoever wrote it.
@@ -161,13 +175,14 @@ code=$(try -X POST "$(base studio)/api/dockets/D-1/note" -d '{"body": "while asl
 status studio | jq -e '.writes.by_outcome.sent >= 1 and .writes.by_outcome.asleep >= 1 and .writes.by_outcome.refused >= 1' >/dev/null || fail "the count: $(status studio | jq -c .writes)"
 db studio "SELECT count(*) FROM entries WHERE node = 'studio' AND docket LIKE 'D-%'" | grep -qx 0 || fail "the studio wrote a D- entry"
 start mbp || fail "mbp didn't start again"
-ok "sets refused, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
+ok "sets refused, an agent's start on D-1 refused with no pane, prompts and panes left to mbp, the note written by mbp, asleep said plainly; $(status studio | jq .writes.total) writes counted"
 
 step "the studio's agents from mbp: shown, refused until the studio takes answers, then the same guards, on the record with who"
 SD=$(api "$(base studio)/api/state" | jq -r '.agents[] | select(.block == "block:agent-1") | .docket')
 case $SD in S-*) ;; *) fail "the studio's agent has no docket: $(api "$(base studio)/api/state" | jq -c .agents)" ;; esac
 until_ "mbp doesn't hold $SD" sh -c "curl -fsS $(base mbp)/api/dockets/$SD >/dev/null"
-host_world studio --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: "Run cargo test?", updated_at: $at}]'
+at_ms=$(perl -MTime::HiRes=gettimeofday -MPOSIX=strftime -e 'my ($s,$u)=gettimeofday; printf "%s.%03dZ\n", strftime("%Y-%m-%dT%H:%M:%S", gmtime($s)), int($u/1000)' 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%S.000Z)
+host_world studio --arg at "$at_ms" '(.sessions[].windows[].blocks[] | select(.block_id == "block:agent-1") | .records) = [{state: "blocked", kind: "permission", app: "claude-code", msg: "Run cargo test?", updated_at: $at}]'
 live_on_mbp() { api "$(base mbp)/api/state" | jq -c --arg d "$SD" '.dockets[] | select(.id == $d) | .live'; }
 shows() { live_on_mbp | jq -e "$1" >/dev/null; }
 # Served as by default (memory only), the studio's agents aren't the MacBook

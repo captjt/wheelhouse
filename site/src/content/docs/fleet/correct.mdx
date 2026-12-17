@@ -1,22 +1,63 @@
 ---
 title: How it stays correct
-description: What each Mac checks before it keeps what the other sent, what the other Mac may and may not do here, what happens when something goes wrong, and the limits of a fleet today.
+description: What the Studio checks before it takes a worker's word, what paired hubs check before they keep what the other sent, what each Mac may and may not do, what happens when something goes wrong, and the limits of a fleet today.
 ---
 
-import { Aside } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
 
-Two hubs, two records, no server between them. This page says what keeps
-them in step, and what neither Mac takes on the other's word. What
-Wheelhouse protects on two Macs is in [Security](/reference/security/#two-macs),
-and every fleet and pen command in [the wh CLI](/reference/cli/#two-macs).
+What keeps a fleet correct, and what no Mac takes on another's word: first
+between the Studio and its workers, then between paired hubs. What
+Wheelhouse protects is in [Security](/reference/security/#a-fleet), and every
+fleet command in [the wh CLI](/reference/cli/#fleet).
 
-## Every entry is signed and checked
+## The Studio and its workers
+
+- **One authority.** Only the Studio places runs, writes their dockets, and
+  ends them. A worker runs what it's given, and reports. It never ends or
+  starts a run again on its own say, and a run on a worker the Studio can't
+  hear isn't ended for it.
+- **Enrolled by a code you carry.** An invite is good once, for 15 minutes
+  unless you set otherwise, and the Studio keeps only its hash. It carries
+  the Studio's key fingerprint, and the worker checks the Studio's answer
+  against it before it pins that key.
+- **Every request is signed.** The worker signs each request with its own
+  key, and the Studio signs what it sends back. A request from an old
+  session, an older key, or a revoked worker is refused. So is one more than
+  5 minutes off the Studio's clock.
+- **The worker connects out.** The Studio never reaches into a worker, and
+  never follows its Rex: runs, answers and messages go back on the worker's
+  own connection.
+- **Nothing starts twice.** Each start carries an ID, and the same ID again
+  answers the same run. When a worker connects again (after a sleep, or a
+  restart), it says what it holds, and the Studio settles each run against
+  that: it goes on, stops, or, when nothing can tell, goes uncertain for you.
+- **One driver per Rex.** Two workers that report the same Rex are both
+  quarantined until you revoke one.
+- **A worker's word is said.** What a run's agent wrote through its hooks,
+  and the checks a worker ran, go on the record marked **said**, never
+  witnessed. A check counts once the Studio has run it again itself.
+- **A run's agent has a key for that run alone.** Its `wh` reaches the Studio
+  through its worker, which checks that the caller is that run's agent and
+  signs for it. The token reaches only its own docket and you, and ends with
+  the run.
+- **No GitHub credentials leave the Studio.** Only the Studio's publisher
+  writes to GitHub, with its own login. A worker's agents have the tokens
+  taken out of their environment.
+- **An agent can't act as you.** Inviting, enrolling, revoking, pools,
+  effects and lineages are yours: an agent asking for them is refused, on
+  every Mac.
+
+## Paired hubs (legacy)
+
+Two paired hubs keep two records, with no server between them. This is what
+keeps them in step.
+
+### Every entry is signed and checked
 
 Each Mac signs what it writes with its own keys, and the
-[fleet log](/fleet/overview/#words-this-section-uses), `F-0`, lists every
+[fleet log](/fleet/pair/#what-crosses), `F-0`, lists every
 Mac and its keys, signed by the root key. Before a Mac keeps anything the
 other sent, it checks:
 
@@ -37,7 +78,7 @@ both Macs.
 included, against the fleet log's keys, and the fleet log against the root
 key.
 
-## Only what you serve leaves a Mac
+### Only what you serve leaves a Mac
 
 A Mac sends the other only the dockets [it serves](/fleet/pair/#choose-what-each-mac-serves),
 and the files their entries name. It sends only what it wrote itself, never
@@ -47,7 +88,7 @@ workspaces' dockets never go.
 What's served is the whole docket: prompts, turns, notes, attached files.
 Choose `fleet.serve` as you would choose where a repo's code may live.
 
-## One writer per docket
+### One writer per docket
 
 The [pen](/fleet/pen/) says which Mac writes a docket. Both stores refuse an
 entry written by a Mac that didn't hold the docket's pen at its place, and
@@ -57,7 +98,7 @@ once, and a docket's record is one chain whichever Mac wrote each entry.
 Everything here that would write the other Mac's docket (a status, a title,
 a claim, a Build) is refused, naming the Mac.
 
-## What the other Mac may do here
+### What the other Mac may do here
 
 Only these, and only on the dockets this Mac serves it:
 
@@ -74,7 +115,7 @@ It can't start an agent here, or approve anything Wheelhouse itself asks
 (a Build's "Build it?"). Who sent an answer is the other Mac's word: its hub
 signs the request, and its apps answer as you.
 
-### No commands from the other Mac
+#### No commands from the other Mac
 
 A message from the other Mac can't start with a character an agent acts on
 rather than reads:
@@ -89,7 +130,7 @@ Nor can it pass as one of this Mac's own messages to its agents. Text with
 anything in it that doesn't show is refused, and the screen comes back as
 text only.
 
-## Memory from either Mac
+### Memory from either Mac
 
 Each Mac writes its own memory, and recalls both Macs'. A memory from the
 other Mac says where it came from: `(gotcha, S-9#3, studio, agent)` is entry
@@ -99,7 +140,7 @@ agent on either Mac can't overrule what you wrote. Two versions written
 apart are both handed out, and shown in the Inbox, until you keep one. See
 [Memory on two Macs](/features/memory/#on-two-macs).
 
-## When something goes wrong
+### When something goes wrong
 
 | What | What happens |
 | --- | --- |
@@ -109,7 +150,7 @@ apart are both handed out, and shown in the Inbox, until you keep one. See
 | Different Wheelhouse builds | Said in Attention. A different protocol stops following until both Macs run the same build |
 | A key or Mac revoked on the fleet log | Nothing more it signed is taken in. What was taken before stands, and verifies |
 
-### For troubleshooting
+#### For troubleshooting
 
 You won't need these day to day:
 
@@ -119,7 +160,7 @@ You won't need these day to day:
 | `wh fleet sync` | Ask the other Mac for what's new, now, rather than at the next pass |
 | `wh fleet follow DOCKET NODE` | Follow a docket this Mac stopped following (a fork) again, from what it holds |
 
-## Losing a Mac
+### Losing a Mac
 
 **The Mac that doesn't hold the root key.** Revoke it from the one that
 does: its pens come home. See [If the Mac holding the pen is
@@ -137,7 +178,7 @@ stays read only, since only the root can revoke it, and `wh fleet leave`
 is refused, so the other Mac stays in the fleet, alone. A new Mac starts a
 fleet of its own.
 
-## Leaving a fleet
+### Leaving a fleet
 
 `wh fleet leave` stops following the other Mac. What this Mac holds of its
 dockets stays, read only. `wh fleet leave --drop` also takes those dockets
@@ -147,6 +188,25 @@ Both are refused while a pen is away, in either direction: bring it back
 first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
 
 ## Limits today
+
+### Workers
+
+- **One control plane, and no stand-in.** While the Studio is off, an
+  enrolled laptop starts nothing new: a new docket or a start is refused, and
+  its own dockets keep working. Nothing moves the control plane to another
+  Mac.
+- **The start sheet offers workers only for a Git repo.** A folder run from
+  the web app or your phone runs on the Studio ("This Mac"). From a shell,
+  `wh run start --on mbp -C DIR` puts a folder run on another Mac.
+- **`--on` from the laptop** names only the laptop's own workers. Use
+  `--auto`, or start the run on the Studio.
+- **A question Claude Code asks in its pane**, on a worker, is answered in
+  that pane. Its permission prompts are answered from anywhere.
+- **Wheelhouse.app** starts agents on its own Mac or a Rex host, as before.
+  It shows runs, workers, pools and effects.
+- **Rex only.** Herdr agents don't run on workers.
+
+### Paired hubs (legacy)
 
 - **Two Macs.** A Mac serves only what it wrote, so a third would have to
   follow each of the others, and that isn't built.
@@ -166,8 +226,3 @@ first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
   the other Mac, and your phone, with "Wheelhouse doesn't know its owner yet"
   until Tailscale is up. It asks Tailscale again every 10 seconds, so it
   answers within about 20 seconds of Tailscale coming up, without a restart.
-
-<Aside type="note" title="What's next">
-  Starting an agent on the other Mac, and the Mac Studio running Review and
-  Build for both Macs, are planned. A third Mac isn't yet.
-</Aside>

@@ -42,7 +42,7 @@ function mkEntry(partial: Partial<SchemaEntry> & Pick<SchemaEntry, "key" | "type
   };
 }
 
-test("canRenderSchemaEntry covers every single one of the 19 registry Kinds", () => {
+test("canRenderSchemaEntry covers every single one of the 22 registry Kinds", () => {
   const allKinds: SchemaEntry["type"][] = [
     { kind: "bool" },
     { kind: "int", min: 0, max: 10 },
@@ -63,9 +63,13 @@ test("canRenderSchemaEntry covers every single one of the 19 registry Kinds", ()
     { kind: "secret" },
     { kind: "lua_file" },
     { kind: "saved_views" },
+    // Fleet v2's object settings, read-only for now.
+    { kind: "accounts" },
+    { kind: "aging", keys: ["normal", "background"] },
+    { kind: "admission", keys: ["submit_per_s", "submit_burst", "queued_max", "queued_per_project"] },
   ];
 
-  assert.equal(SUPPORTED_SCHEMA_KINDS.size, 19);
+  assert.equal(SUPPORTED_SCHEMA_KINDS.size, 22);
   for (const t of allKinds) {
     assert.ok(SUPPORTED_SCHEMA_KINDS.has(t.kind), `missing ${t.kind} in SUPPORTED_SCHEMA_KINDS`);
     assert.equal(canRenderSchemaEntry(mkEntry({ key: `test.${t.kind}`, type: t })), true, `should render ${t.kind}`);

@@ -48,12 +48,51 @@ func line(_ bits: [Bit]) -> AttributedString {
     return out
 }
 
+/// A run milestone (`observed`, `what: "run"`) in one short line, as the
+/// hub's `diffs::run_label` writes it for `wh show`:
+/// "Run D-12/r2 requested", "Run D-12/r2 ended: exited". Named by the
+/// entry's alias, else its run ID's first 8; an attempt's own events name
+/// the attempt (D-12/r2.1). Nil for an entry that isn't one.
+func runLine(_ data: JSON, alias: String? = nil) -> String? {
+    guard data["what"].str == "run", let event = data["event"].str else { return nil }
+    guard let run = alias ?? data["alias"].str ?? data["run"].str.map({ String($0.prefix(8)) }) else { return nil }
+    let words = { (k: String) in data[k].str?.replacingOccurrences(of: "_", with: " ") }
+    let attempt = data["attempt"].int.map { "\(run).\($0)" } ?? run
+    let by = data["by"].str.map { ", by \($0)" } ?? ""
+    let why = words("reason").map { ": \($0)" } ?? ""
+    switch event {
+    case "requested": return "Run \(run) requested"
+    case "retried": return data["attempt"].int.map { "Run \(run) retried: attempt \($0)\(by)" } ?? "Run \(run) retried\(by)"
+    case "cancel-requested": return "Run \(run) cancel requested\(by)"
+    case "ended": return "Run \(run) ended: \(words("outcome") ?? "?")\(by)"
+    case "uncertain": return "Run \(attempt) uncertain\(why)"
+    case "reconciled": return "Run \(attempt) reconciled"
+    case "quarantined": return "Run \(attempt) quarantined\(why)"
+    case "suspended": return "Run \(attempt) suspended"
+    case "resumed": return "Run \(attempt) resumed"
+    default: return "Run \(run) \(event.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " "))"
+    }
+}
+
+/// Each run's alias on a docket, from its `requested` entry, as the web app
+/// reads them (`web/src/runs.ts`): what the run milestones after it are
+/// named by. No entry carries its run's alias but that one.
+func runAliases(_ entries: [Entry]) -> [String: String] {
+    var out: [String: String] = [:]
+    for e in entries where e.data["what"].str == "run" && e.data["event"].str == "requested" {
+        if let run = e.data["run"].str, let alias = e.data["alias"].str { out[run] = alias }
+    }
+    return out
+}
+
 /// One entry, as the web app's activity feed shows it: a quiet line for what
 /// happened, a card for what someone said.
 struct ActivityRow: View {
     let e: Entry
     let d: Docket
     let owner: String
+    /// The docket's run aliases (`runAliases` of its page), for its run milestones.
+    var aliases: [String: String] = [:]
     @Environment(Nav.self) private var nav
     @Environment(\.docketImages) private var docketImages
     @Environment(\.carriedImages) private var carriedImages
@@ -133,7 +172,7 @@ struct ActivityRow: View {
         case none
     }
 
-    private var shape: Shape {
+    var shape: Shape {
         let data = e.data
         // The agent it's by or about: its own, by block, on a docket with
         // several; the docket's agent for an older entry.
@@ -251,6 +290,8 @@ struct ActivityRow: View {
         case "observed":
             switch data["what"].str {
             case "review" where data["source"].str == "wheelhouse": return .none
+            case "run":
+                return runLine(data, alias: data["run"].str.flatMap { aliases[$0] }).map { sys(.hub, [.t($0)]) } ?? .none
             case "listen":
                 return sys(.hub, [.t(e.body ?? "")], data["state"].str == "failed" ? "error" : nil)
             case "review-event":
@@ -345,6 +386,7 @@ struct Mark: View {
         "witnessed": "Wheelhouse saw it happen and wrote it down.",
         "checkable": "Read from a source anyone can read again (GitHub, Linear).",
         "said": "A person or an agent said it: true if you trust them.",
+        "reported": "Reported by a worker or agent; not witnessed here yet.",
     ]
     var body: some View {
         Text(mark)

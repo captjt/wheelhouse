@@ -48,6 +48,16 @@ final class HubClient: @unchecked Sendable {
         return URLSession(configuration: c)
     }()
 
+    /// Long-poll session for `/api/v1/changes?wait_ms=25000` (35 s request timeout).
+    private let longPoll: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 35
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.httpAdditionalHeaders = ["Accept": "application/json"]
+        return URLSession(configuration: c)
+    }()
+
     /// The event stream waits on the hub's keep-alives; it gets its own session.
     private let streaming: URLSession = {
         let c = URLSessionConfiguration.ephemeral
@@ -103,7 +113,7 @@ final class HubClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // Writes must carry this header; it's how the hub refuses other sites.
         req.setValue("mac", forHTTPHeaderField: "X-Wheelhouse")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try Self.encodeJSONBody(body)
         let (data, res) = try await (slow ? patient : session).data(for: req)
         try check(res, data)
         return (try? JSON.parse(data)) ?? .null
@@ -112,8 +122,56 @@ final class HubClient: @unchecked Sendable {
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse, !(200 ..< 300).contains(h.statusCode) else { return }
         let parsed = (try? JSON.parse(data)) ?? .null
-        let msg = parsed["error"].text ?? String(decoding: data, as: UTF8.self)
+        let msg = parsed["error"]["message"].text ?? parsed["error"].text ?? String(decoding: data, as: UTF8.self)
         throw HubError(message: msg.isEmpty ? "The hub answered \(h.statusCode)" : msg, status: h.statusCode, body: parsed)
+    }
+
+    /// Raw HTTP response for typed owner-API v1 calls that inspect status codes
+    /// directly (410 cursor_expired, 409 stale_revision, 422 invalid_spec).
+    struct RawResponse: Sendable {
+        let status: Int
+        let data: Data
+        let etag: String?
+    }
+
+    func rawGet(_ path: String, longPoll isLongPoll: Bool = false) async throws -> RawResponse {
+        var req = URLRequest(url: url(path))
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, res) = try await (isLongPoll ? longPoll : fresh).data(for: req)
+        let h = res as? HTTPURLResponse
+        return RawResponse(status: h?.statusCode ?? 0, data: data, etag: h?.value(forHTTPHeaderField: "ETag"))
+    }
+
+    func rawPost(_ path: String, _ body: [String: Any], timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "POST", path: path, body: body, timeout: timeout)
+    }
+
+    func rawPut(_ path: String, _ body: [String: Any], timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "PUT", path: path, body: body, timeout: timeout)
+    }
+
+    func rawDelete(_ path: String, _ body: [String: Any]? = nil, timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "DELETE", path: path, body: body, timeout: timeout)
+    }
+
+    private func rawWrite(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> RawResponse {
+        var req = URLRequest(url: url(path))
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("mac", forHTTPHeaderField: "X-Wheelhouse")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try Self.encodeJSONBody(body)
+        }
+        let (data, res) = try await fresh.data(for: req)
+        let h = res as? HTTPURLResponse
+        return RawResponse(status: h?.statusCode ?? 0, data: data, etag: h?.value(forHTTPHeaderField: "ETag"))
+    }
+
+    nonisolated static func encodeJSONBody(_ body: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     /// What changes, as it happens: the hub's server-sent events, one JSON

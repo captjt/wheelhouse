@@ -227,7 +227,7 @@ pub fn tell(core: &mut Core, docket: &str, subject: &str, body: &str, seq: i64, 
 
 /// The docket an `@D-12` address names, if it's one: `@12` is this hub's
 /// own number 12 (`D-12`, or `S-12` on a hub with prefix S).
-fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
+pub(crate) fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
     let d = to.trim().strip_prefix('@')?.trim().to_ascii_uppercase();
     Some(if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) { format!("{}-{d}", fleet.prefix()) } else { d })
 }
@@ -333,6 +333,13 @@ pub fn send(core: &mut Core, from: &Caller, to: &str, subject: Option<String>, b
 /// `send`, with more on its entry: `images`, which each hub writes out for
 /// its agents as it delivers the message.
 pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<String>, body: &str, options: Vec<String>, extra: Value) -> Result<Message> {
+    send_on(core, from, None, to, subject, body, options, extra)
+}
+
+/// `send_with`, its thread on `docket` when given: a remote agent's (by its
+/// run token, `control::agent_api`), whose pane isn't this hub's to look up.
+#[allow(clippy::too_many_arguments)]
+pub fn send_on(core: &mut Core, from: &Caller, docket: Option<&str>, to: &str, subject: Option<String>, body: &str, options: Vec<String>, extra: Value) -> Result<Message> {
     let body = body.trim_end().to_string();
     if body.trim().is_empty() {
         bail!("an empty message");
@@ -358,13 +365,23 @@ pub fn send_with(core: &mut Core, from: &Caller, to: &str, subject: Option<Strin
         if Some(&p.block_id) == from.block.as_ref() {
             bail!("that's your own pane");
         }
+        // A pane this Mac's worker runs for another control plane (the
+        // Studio's run, on the laptop) takes input only through that control
+        // plane: this hub never types into it.
+        if let Some(h) = agents::served_elsewhere(core, &p.block_id) {
+            let name = agents::elsewhere_name(core, &h);
+            bail!("{} is {name}'s: its run's input goes through {name}. Send it there (wh send on {name}, or {name}'s app)", addr_of(core, p));
+        }
         (addr_of(core, p), Some(p.block_id.clone()))
     };
     if let Some(b) = &to_block {
         waiting_room(core, from, b, &to_addr)?;
     }
     // The thread lives on the sender's docket, or else the recipient's.
-    let docket = from.block.as_deref().and_then(|b| agents::docket_of(core, b)).or_else(|| to_block.as_deref().and_then(|b| agents::docket_of(core, b)));
+    let docket = docket
+        .map(str::to_string)
+        .or_else(|| from.block.as_deref().and_then(|b| agents::docket_of(core, b)))
+        .or_else(|| to_block.as_deref().and_then(|b| agents::docket_of(core, b)));
     let mut m = Message {
         from_addr: from.addr.clone(),
         from_block: from.block.clone(),
@@ -746,6 +763,11 @@ fn plan(core: &Core, last: &std::collections::HashMap<String, (Option<String>, I
         if !seen.insert(block.clone()) {
             continue;
         }
+        // A pane this Mac's worker holds for another control plane is never
+        // typed into from here: anything queued for it before stays queued.
+        if agents::served_elsewhere(core, &block).is_some() {
+            continue;
+        }
         // A pane that closed keeps its messages; `wh inbox` there finds none.
         let Some((session, root)) = ready(core, &block, last) else { continue };
         let docket = agents::docket_of(core, &block);
@@ -1041,7 +1063,10 @@ mod tests {
             crate::runtime::Kind::Rex => format!("session:{session}"),
             crate::runtime::Kind::Herdr => format!("herdr:space:{session}"),
         };
-        core.mirror.sessions.insert(sid.clone(), crate::mirror::Session { runtime: kind, session_id: sid.clone(), label: session.into(), windows: vec![], host: None });
+        core.mirror.sessions.insert(
+            sid.clone(),
+            crate::mirror::Session { runtime: kind, session_id: sid.clone(), label: session.into(), windows: vec![], host: None, coverage: crate::mirror::Coverage::Complete },
+        );
         let fg = json!({ "foreground": { "name": "claude", "cwd": "/w" } });
         let rec = Record { state: "idle".into(), app: Some("claude-code".into()), updated_at: Some("2026-01-01T00:00:00Z".into()), ..Default::default() };
         core.mirror.apply_pane_status(&sid, block, vec![rec], Some(&fg), None);
@@ -1277,6 +1302,43 @@ mod tests {
     fn queued_prompts_go_in_together_in_order() {
         assert_eq!(together(["Also run lint", "  ", "Then push it\n"].into_iter()), "Also run lint\n\nThen push it");
         assert_eq!(together(std::iter::empty()), "");
+    }
+
+    /// This hub never types into a pane its worker
+    /// holds for another control plane. A message to it is refused, saying
+    /// whose it is; one queued for it before (by an older build) is never
+    /// delivered, while one for this hub's own agent still is.
+    #[test]
+    fn a_pane_held_for_another_control_plane_is_never_typed_into() {
+        use crate::runtime::Kind::Rex;
+        let mut core = test_core();
+        agent_in(&mut core, Rex, "wheelhouse", "block:r1", "planner");
+        agent_in(&mut core, Rex, "wheelhouse", "block:studio", "S-4");
+        let dir = crate::worker::journal::temp_dir("b1");
+        let w = crate::worker::Worker::open(
+            &dir.0.join("worker"),
+            crate::worker::Settings::new("/bin/wh".into(), dir.0.join("w.sock")),
+            std::sync::Arc::new(crate::worker::observe::Later::default()),
+            crate::worker::rex::RexAdapter::open(Default::default()),
+        )
+        .unwrap();
+        crate::worker::expose(&mut core, &w);
+        let me = caller(&core, None);
+        // Queued before the partition held it (an older build's message).
+        let old = send(&mut core, &me, "block:studio", None, "Queued before", vec![]).unwrap();
+        let held = crate::worker::partition::Held {
+            control: crate::execution::ids::ControlId(crate::worker::journal::random_id()),
+            attempt: crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId(crate::worker::journal::random_id()), n: 1 },
+            remote: true,
+        };
+        w.partition.hold("block:studio", held);
+        for to in ["block:studio", "wheelhouse/S-4"] {
+            let e = send(&mut core, &me, to, None, "Typed in by the laptop", vec![]).unwrap_err().to_string();
+            assert!(e.contains("its run's input goes through"), "{to}: {e}");
+        }
+        send(&mut core, &me, "planner", None, "Still yours", vec![]).unwrap();
+        let due: Vec<String> = plan(&core, &Default::default()).into_iter().map(|d| d.2).collect();
+        assert_eq!(due, ["block:r1"], "message {} stays queued, never typed into the Studio's pane", old.id);
     }
 
     #[test]

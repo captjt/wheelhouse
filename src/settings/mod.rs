@@ -900,6 +900,16 @@ fn apply_change_with_hooks<F: FnOnce()>(
             return Err(SettingsError::Conflict { error: msg, conflicts, version: meta.version });
         }
 
+        // Atomic linked-intake check under `settings_lock`, right before
+        // writing: a v2 round that started after the early check in
+        // `settings_change` is still caught before `settings.json` changes.
+        if registry::control_from(&orig_settings) != registry::control_from(&cur_settings) {
+            let v22 = crate::control::role::control_change_refusal(&shared.lock(), &orig_settings, &cur_settings);
+            if let Some(msg) = v22 {
+                return Err(SettingsError::RuntimeConflict(msg));
+            }
+        }
+
         keep(&sp).map_err(SettingsError::Internal)?;
         let text = serde_json::to_string_pretty(&cur_settings).map_err(|e| SettingsError::Internal(e.into()))? + "\n";
         write(&sp, &text).map_err(SettingsError::Internal)?;
@@ -989,13 +999,20 @@ pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     // A restored settings.json is checked as any change is: one that would
-    // stop the hub at its next start (a node id taken since) is refused.
-    if history::is_settings(id)
-        && let Ok(text) = history::read(id)
-        && let Ok(old) = parse_settings_json(&text)
-        && old.get("fleet") != load_checked().ok().as_ref().and_then(|v| v.get("fleet"))
-    {
-        check_fleet(shared, &old)?;
+    // stop the hub at its next start (a node id taken since) or violate the
+    // linked intake rules is refused under `settings_lock` right before the
+    // restore writes.
+    if history::is_settings(id) {
+        let text = history::read(id).map_err(|_| SettingsError::RuntimeConflict(format!("History entry {id} can't be read, so restoring it is refused")))?;
+        let old = parse_settings_json(&text).map_err(|_| SettingsError::RuntimeConflict(format!("History entry {id} can't be parsed, so restoring it is refused")))?;
+        let current = load_checked().ok();
+        if old.get("fleet") != current.as_ref().and_then(|v| v.get("fleet")) {
+            check_fleet(shared, &old)?;
+        }
+        let v22 = crate::control::role::refuse_restored_settings(&shared.lock(), id, current.as_ref(), &old);
+        if let Err(e) = v22 {
+            return Err(SettingsError::RuntimeConflict(format!("{e:#}")));
+        }
     }
     let restored = history::restore(id, base)?;
     if let Some(parsed) = restored.parsed_settings {
@@ -2160,43 +2177,48 @@ pub fn view(
 #[cfg(test)]
 pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Environment variables a test sets while it holds [`ENV_LOCK`], put back
+/// as they were when it's dropped.
+#[cfg(test)]
+pub(crate) struct EnvGuard {
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
+        let mut prev = Vec::new();
+        for (k, v) in vars {
+            prev.push((*k, std::env::var_os(k)));
+            // SAFETY: guarded by `ENV_LOCK` across every test that reads/writes these vars.
+            unsafe {
+                match v {
+                    Some(p) => std::env::set_var(k, p),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        EnvGuard { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..).rev() {
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct EnvGuard {
-        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
-            let mut prev = Vec::new();
-            for (k, v) in vars {
-                prev.push((*k, std::env::var_os(k)));
-                // SAFETY: guarded by `ENV_LOCK` across every test that reads/writes these vars.
-                unsafe {
-                    match v {
-                        Some(p) => std::env::set_var(k, p),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-            EnvGuard { prev }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, v) in self.prev.drain(..).rev() {
-                unsafe {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-    }
 
     fn test_env(name: &str) -> (crate::hub::TestDir, Shared, EnvGuard) {
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-set-{name}-{}", std::process::id())));

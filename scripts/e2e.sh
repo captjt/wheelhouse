@@ -26,14 +26,27 @@ suites=(
   "runtimes-1|7634|0 1|env RUNTIMES_SHARD=1 scripts/runtimes-e2e.sh"
   "runtimes-2|7684|0 1|env RUNTIMES_SHARD=2 scripts/runtimes-e2e.sh"
   "team|7710|0 1 2 10 11|scripts/team-e2e.sh"
-  "build-rex|7614|0 1|scripts/build-e2e.sh rex"
-  "build-herdr|7624|0 1|scripts/build-e2e.sh herdr"
+  "build-rex|7614|0 1 2|scripts/build-e2e.sh rex"
+  # Herdr is on its way out as a runtime; its Build and Review suites are
+  # off on this branch. scripts/build-e2e.sh herdr and WH_RUNTIME=herdr
+  # scripts/review-e2e.sh still run them by hand.
+  # "build-herdr|7624|0 1|scripts/build-e2e.sh herdr"
   "review-rex|7664|0|scripts/review-e2e.sh"
-  "review-herdr|7674|0|env WH_RUNTIME=herdr scripts/review-e2e.sh"
+  # "review-herdr|7674|0|env WH_RUNTIME=herdr scripts/review-e2e.sh"
   "settings|7638|0|scripts/settings-e2e.sh"
   "shared|7654|0|scripts/shared-e2e.sh"
   "hosts|7644|0|scripts/hosts-e2e.sh"
   "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
+  # T05's kill matrix (M1 + M3): a scratch hub per fault point, a few at a time.
+  "t05|7750|0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15|scripts/t05-e2e.sh"
+  # Fleet v2's runs through the owner API and the CLI (one run per request first).
+  "runs|7770|0 1 2|scripts/runs-e2e.sh"
+  # Fleet v2's worker transport: a second hub's worker enrolls with the first.
+  "workers|7790|0 1|scripts/workers-e2e.sh"
+  # Fleet v2's placement, pools, wh run why and change feed.
+  "placement|7800|0 1 2|scripts/placement-e2e.sh"
+  # Fleet v2's M4 effects, checkpoints, blind review, Build, T20 and M4 kill points.
+  "effects|7810|0 1 2 3 4 5|scripts/effects-e2e.sh"
 )
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -107,6 +120,18 @@ fi
 logs=$(mktemp -d "${TMPDIR:-/tmp}"/wh-e2e.XXXXXX)
 logs=${logs//\/\//\/}
 # Built once, here; the suites skip their own build when WH_E2E_BUILT is set.
+# Suites that use fault points (t05) or the publisher stand-in gh seam
+# (build-rex, review-rex, fleet) run target/release/faults/wh; then the plain
+# build is put back (cargo keeps both, so that's only a copy).
+need_faults=""
+for s in "${chosen[@]}"; do
+  case $(field "$s" 1) in t05 | build-rex | review-rex | fleet | effects) need_faults=1 ;; esac
+done
+if [ -n "$need_faults" ]; then
+  cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
+  mkdir -p "$root/target/release/faults"
+  cp "$root/target/release/wh" "$root/target/release/faults/wh"
+fi
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 export WH_E2E_BUILT=1
 
@@ -149,7 +174,9 @@ start() { # suite
   # set -m gives the suite its own process group, so stop_all can end all of it.
   set -m
   # shellcheck disable=SC2046 # the table's command, split into its words
-  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) >"$logs/$name.log" 2>&1 &
+  # No suite reads the terminal: a stray read stops its whole process group
+  # (SIGTTIN) and the run never ends.
+  (cd "$root" && exec env PORT="$port" $(field "$s" 4)) <"/dev/null" >"$logs/$name.log" 2>&1 &
   set +m
   pids+=("$!")
   names+=("$name")

@@ -33,8 +33,15 @@ pub fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
 impl Envelope {
     /// Sign `payload` (an entry's exact bytes) with `key`.
     pub fn sign(payload: &[u8], key: &Key) -> Envelope {
-        let sig = key.sign(&pae(PAYLOAD_TYPE, payload));
-        Envelope { payload_type: PAYLOAD_TYPE.to_string(), payload: B64.encode(payload), signatures: vec![Signature { keyid: key.keyid(), sig: B64.encode(sig) }] }
+        Self::sign_as(PAYLOAD_TYPE, payload, key)
+    }
+
+    /// Sign `payload` under another payload type than an entry's: a Fleet
+    /// v2 receipt (`application/vnd.wheelhouse.receipt+json`) is a DSSE
+    /// envelope like an entry.
+    pub fn sign_as(payload_type: &str, payload: &[u8], key: &Key) -> Envelope {
+        let sig = key.sign(&pae(payload_type, payload));
+        Envelope { payload_type: payload_type.to_string(), payload: B64.encode(payload), signatures: vec![Signature { keyid: key.keyid(), sig: B64.encode(sig) }] }
     }
 
     pub fn payload_bytes(&self) -> Result<Vec<u8>> {
@@ -44,8 +51,13 @@ impl Envelope {
     /// Check the one signature. `known` says whether a key id belongs to
     /// this record; the key itself is in the id.
     pub fn verify(&self, known: impl Fn(&str) -> bool) -> Result<String> {
-        if self.payload_type != PAYLOAD_TYPE {
-            bail!("payload type is {}, not {PAYLOAD_TYPE}", self.payload_type);
+        self.verify_as(PAYLOAD_TYPE, known)
+    }
+
+    /// `verify`, for an envelope of `payload_type`: any other is refused.
+    pub fn verify_as(&self, payload_type: &str, known: impl Fn(&str) -> bool) -> Result<String> {
+        if self.payload_type != payload_type {
+            bail!("payload type is {}, not {payload_type}", self.payload_type);
         }
         let [s] = self.signatures.as_slice() else { bail!("{} signatures; v1 has exactly one", self.signatures.len()) };
         if !known(&s.keyid) {
@@ -91,5 +103,51 @@ mod tests {
         let mut swapped = env.clone();
         swapped.signatures[0].keyid = other.keyid();
         assert!(swapped.verify(|_| true).is_err(), "another key's id fails");
+    }
+
+    /// A receipt is signed and checked under its own payload type, and
+    /// never passes for an entry, nor an entry for a receipt.
+    #[test]
+    fn a_receipt_is_its_own_payload_type() {
+        const RECEIPT: &str = "application/vnd.wheelhouse.receipt+json";
+        let key = Key::generate("worker");
+        let id = key.keyid();
+        let r = Envelope::sign_as(RECEIPT, br#"{"v":1,"class":"observed_exit"}"#, &key);
+        assert_eq!(r.payload_type, RECEIPT);
+        assert_eq!(r.verify_as(RECEIPT, |k| k == id).unwrap(), id);
+        assert!(r.verify(|_| true).unwrap_err().to_string().contains("not application/vnd.wheelhouse.entry+json"));
+        let e = Envelope::sign(br#"{"v":1}"#, &key);
+        assert!(e.verify_as(RECEIPT, |_| true).is_err());
+        assert_eq!(e.to_string_compact(), Envelope::sign_as(PAYLOAD_TYPE, br#"{"v":1}"#, &key).to_string_compact(), "sign is sign_as for an entry");
+    }
+
+    /// The v1 fixtures' receipts verify under the M1 worker's key (bytes 0
+    /// to 31), and their bytes are kept exactly.
+    #[test]
+    fn the_fixture_receipts_verify() {
+        let key = Key::from_seed("worker", &(0u8..32).collect::<Vec<_>>()).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/api");
+        let mut seen = 0;
+        for f in ["canceled.json", "pen-away.json"] {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join(f)).unwrap()).unwrap();
+            let mut found = Vec::new();
+            fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+                match v {
+                    serde_json::Value::Object(m) => m.iter().for_each(|(k, x)| match x.as_str() {
+                        Some(s) if k == "receipt_envelope" => out.push(s.to_string()),
+                        _ => walk(x, out),
+                    }),
+                    serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                    _ => {}
+                }
+            }
+            walk(&v, &mut found);
+            for text in found {
+                let env: Envelope = serde_json::from_str(&text).unwrap();
+                assert_eq!(env.verify_as("application/vnd.wheelhouse.receipt+json", |k| k == key.keyid()).unwrap(), key.keyid(), "{f}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2, "read {seen} receipts");
     }
 }

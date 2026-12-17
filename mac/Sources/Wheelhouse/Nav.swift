@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The sidebar's places.
 enum Place: Hashable {
-    case inbox, reviews, builds, active, all, done, agents, traffic, team, memory, recap
+    case inbox, reviews, builds, active, all, done, agents, traffic, team, memory, recap, effects
     case session(String)
     case saved(String)
 
@@ -22,6 +22,7 @@ enum Place: Hashable {
         case .team: "Team"
         case .memory: "Memory"
         case .recap: "Recap"
+        case .effects: "Effects"
         case let .session(s): s
         case let .saved(id): UiPrefs.shared.views.first(where: { $0.id == id })?.name ?? id
         }
@@ -40,6 +41,7 @@ enum Place: Hashable {
         case .team: "person.2"
         case .memory: "book.closed"
         case .recap: "chart.bar.xaxis"
+        case .effects: "paperplane"
         case .session: "rectangle.split.3x1"
         case .saved: "line.3.horizontal.decrease.circle"
         }
@@ -68,7 +70,7 @@ enum Place: Hashable {
         case .team: "team"
         case .memory: "memory"
         case .recap: "recap"
-        case .session, .saved: nil
+        case .effects, .session, .saved: nil
         }
     }
 
@@ -136,6 +138,27 @@ enum NewMode: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Target for opening a run's detail sheet (optionally straight into an action form).
+struct RunInspectTarget: Identifiable, Hashable {
+    let runId: String
+    var initialAction: RunAction? = nil
+    var id: String { "\(runId):\(initialAction?.rawValue ?? "")" }
+}
+
+/// Target for opening an effect's detail sheet (optionally straight into an action form).
+struct EffectInspectTarget: Identifiable, Hashable {
+    let effectId: String
+    var initialAction: EffectAction? = nil
+    var id: String { "\(effectId):\(initialAction?.rawValue ?? "")" }
+}
+
+/// Shared selection state for Settings › Workers when opened from an attention item.
+@Observable @MainActor
+final class WorkersNav {
+    static let shared = WorkersNav()
+    var selectedWorkerId: String?
+}
+
 /// One window's place: its section, what's selected in each list, and the
 /// sheets it has open.
 @Observable @MainActor
@@ -172,6 +195,10 @@ final class Nav {
     var closing: Closing?
     /// Adding a call's transcript to a docket, from its page.
     var addingCall: String?
+    /// Inspecting a run's detail sheet (from a docket, Workers, or Inbox attention).
+    var inspectingRun: RunInspectTarget?
+    /// Inspecting an effect's detail sheet (from a docket, run, or Inbox attention).
+    var inspectingEffect: EffectInspectTarget?
     /// The docket New Docket's Call starts About on: the one you were on.
     var callOn: String?
     var inspector = true
@@ -183,6 +210,23 @@ final class Nav {
     func peek(_ id: String, block: String? = nil) {
         paneBlock = block
         pane = id
+    }
+
+    /// Open a run's detail sheet (optionally straight into an action form).
+    func openRun(_ runId: String, action: RunAction? = nil) {
+        inspectingRun = RunInspectTarget(runId: runId, initialAction: action)
+    }
+
+    /// Open an effect's detail sheet (optionally straight into an action form).
+    func openEffect(_ effectId: String, action: EffectAction? = nil) {
+        inspectingEffect = EffectInspectTarget(effectId: effectId, initialAction: action)
+    }
+
+    /// Open Settings › Workers, optionally focusing a specific worker.
+    func openWorker(_ workerId: String? = nil) {
+        WorkersNav.shared.selectedWorkerId = workerId
+        UserDefaults.standard.set("workers", forKey: "settingsTab")
+        Windows.openSettings?()
     }
 
     func selected(_ s: Place) -> String? { selection[s] }
