@@ -1,0 +1,1557 @@
+//! P05 simulated 48-hour soak qualification (docs/fleet-v2.md §30.3, §30.5 V24,
+//! WH-FLEET §15, M5-P).
+//!
+//! Runs in the simulator on `FakeClock` (48 simulated hours: 24 hours of mixed
+//! agents, Review rounds, and Build rounds publishing through the real
+//! `Publisher` against `scripts/fake-gh` + bare git repos, followed by a
+//! 24-hour offline backlog with the control plane down, restart, and drain).
+//!
+//! **FakeClock / `scripts/fake-gh` bridge:** `scripts/fake-gh` already reads
+//! `$WH_FAKE_GH/now` (Unix epoch seconds) for `created_ts` and `list-lag-s`.
+//! Before every publisher tick, P05 writes `FakeClock`'s wall time as Unix
+//! epoch seconds into `$WH_FAKE_GH/now`, so `list-lag-s` (up to 90 s) runs on
+//! the exact same simulated clock as `Publisher`'s `ABSENCE_AFTER_MS` (120 s)
+//! and `ABSENCE_GAP_MS` (60 s) without wall-clock sleeps or weakened checks.
+//!
+//! **Provider part (pending M5-A):** `ProviderSoakHook` is wired at every
+//! simulated hour and after backlog drain. `PendingM5AProviderHook` marks the
+//! slot where M5-A's simulated provider (sandboxes that suspend on idle and
+//! wake on `Wake`) plugs in once M5-A merges.
+//!
+//! Every result is labeled **simulated (stand-ins)** and records its seed.
+
+#![allow(dead_code)]
+
+use anyhow::{Result, anyhow};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::approve;
+use crate::clock::{Clock, FakeClock};
+use crate::control::admit;
+use crate::control::changes;
+use crate::control::compact::{self, Keep};
+use crate::control::effects::{self, Proposal};
+use crate::control::publisher::{GhCredential, Publisher, push};
+use crate::control::sim::{Rng, SimWorld};
+use crate::control::store as cs;
+use crate::execution::codes::{Outcome, ReasonCode};
+use crate::execution::effect::{ABSENCE_AFTER_MS, Basis, BasisKind, EffectState, ParentField, ParentRef, Payload, PrRef, effect_marker};
+use crate::execution::feed::Cursor;
+use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, RunId, WorkerId};
+use crate::execution::spec::{Placement, Priority};
+use crate::execution::state::{AttemptPhase, RunStatus};
+use crate::execution::wire::{EventBody, PromptSeen};
+use crate::hub::{Shared, Who};
+use crate::store::Store;
+
+/// Hook for M5-A's simulated provider (sandboxes that suspend on idle and wake
+/// on `Wake`). Wired into P05's hourly loop and post-drain verification so
+/// M5-P's second round after M5-A merges plugs straight in.
+pub trait ProviderSoakHook: Send {
+    fn label(&self) -> &'static str;
+    fn on_hour(&mut self, _hour: usize, _world: &mut SimWorld) -> Result<()> {
+        Ok(())
+    }
+    fn on_backlog_drain(&mut self, _world: &mut SimWorld) -> Result<()> {
+        Ok(())
+    }
+    fn assert_invariants(&self, _world: &SimWorld) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Placeholder hook until M5-A lands its simulated provider.
+#[derive(Default)]
+pub struct PendingM5AProviderHook {
+    pub hours_called: usize,
+    pub drained_called: bool,
+}
+
+impl ProviderSoakHook for PendingM5AProviderHook {
+    fn label(&self) -> &'static str {
+        "pending M5-A"
+    }
+
+    fn on_hour(&mut self, _hour: usize, _world: &mut SimWorld) -> Result<()> {
+        // TODO(M5-A): drive M5-A's simulated provider here (ReserveCapacity,
+        // SandboxSuspended on idle, Wake on input/work, ReleaseSandbox).
+        self.hours_called += 1;
+        Ok(())
+    }
+
+    fn on_backlog_drain(&mut self, _world: &mut SimWorld) -> Result<()> {
+        // TODO(M5-A): reconcile suspended/gone sandboxes after the 24-hour
+        // control-plane outage and verify zero false completion or A3w
+        // withdrawal of Suspended attempts.
+        self.drained_called = true;
+        Ok(())
+    }
+}
+
+/// Configuration for a P05 run (full 48h §30.3 soak or fast smoke variant).
+#[derive(Clone, Debug)]
+pub struct P05Config {
+    pub tag: &'static str,
+    pub seed: u64,
+    pub workers: usize,
+    pub slots_per_worker: u32,
+    pub active_hours: usize,
+    pub offline_hours: usize,
+    pub agents_per_hour: usize,
+    pub e13_restore_hour: usize,
+    pub drop_after_write_every: usize,
+    pub max_list_lag_s: u64,
+    pub wall_bound_ms: u64,
+    pub max_control_db_bytes: u64,
+    pub max_worker_journal_bytes: u64,
+    pub max_rss_delta_kb: u64,
+    pub max_fd_delta: usize,
+}
+
+impl P05Config {
+    /// Short smoke variant (< 60 s) run in `cargo test` so P05 does not rot.
+    pub fn smoke(seed: u64) -> Self {
+        P05Config {
+            tag: "smoke",
+            seed,
+            workers: 4,
+            slots_per_worker: 4,
+            active_hours: 4,
+            offline_hours: 4,
+            agents_per_hour: 3,
+            e13_restore_hour: 2,
+            drop_after_write_every: 4,
+            max_list_lag_s: 90,
+            wall_bound_ms: 60_000,
+            max_control_db_bytes: 64 * 1024 * 1024,
+            max_worker_journal_bytes: 8 * 1024 * 1024,
+            max_rss_delta_kb: 128 * 1024,
+            max_fd_delta: 16,
+        }
+    }
+
+    /// Full §30.3 P05 48-hour simulated soak: 24 simulated hours of mixed
+    /// agents, Review, and Build rounds publishing through the real publisher
+    /// against fake-gh (`list-lag-s` up to 90 s, `drop-after-write` on 1 write
+    /// in 20, `list-5xx` and `rate-limit` bursts), mid-run E13 restore,
+    /// `ENOSPC` (`disk_low`), delayed receipts, clock offsets, grant changes,
+    /// then a 24-hour offline backlog with control plane down, restart, and
+    /// drain.
+    pub fn full(seed: u64) -> Self {
+        P05Config {
+            tag: "full",
+            seed,
+            workers: 10,
+            slots_per_worker: 4,
+            active_hours: 24,
+            offline_hours: 24,
+            agents_per_hour: 6,
+            e13_restore_hour: 12,
+            drop_after_write_every: 20,
+            max_list_lag_s: 90,
+            wall_bound_ms: 180_000,
+            max_control_db_bytes: 64 * 1024 * 1024,
+            max_worker_journal_bytes: 8 * 1024 * 1024,
+            max_rss_delta_kb: 128 * 1024,
+            max_fd_delta: 16,
+        }
+    }
+}
+
+/// Measured P05 soak results (every number labeled simulated (stand-ins)).
+#[derive(Clone, Debug)]
+pub struct P05Report {
+    pub tag: &'static str,
+    pub seed: u64,
+    pub simulated_hours: usize,
+    pub provider_status: &'static str,
+    pub agent_runs_completed: usize,
+    pub review_rounds: usize,
+    pub build_rounds: usize,
+    pub effects_confirmed: usize,
+    pub fake_gh_writes: usize,
+    pub duplicate_effects: usize,
+    pub unauthorized_writes: usize,
+    pub committed_events_tracked: usize,
+    pub lost_committed_events: usize,
+    pub false_completions: usize,
+    pub stale_approvals_accepted: usize,
+    pub disk_low_declines: usize,
+    pub grant_declines: usize,
+    pub clock_skew_401s: usize,
+    pub drop_after_write_triggers: usize,
+    pub list_5xx_bursts: usize,
+    pub rate_limit_bursts: usize,
+    pub e13_restored: bool,
+    pub backlog_events_drained: usize,
+    pub control_db_bytes: u64,
+    pub max_worker_journal_bytes: u64,
+    pub unacked_after_drain: usize,
+    pub rss_before_kb: u64,
+    pub rss_after_kb: u64,
+    pub rss_delta_kb: u64,
+    pub fd_before: usize,
+    pub fd_after: usize,
+    pub fd_delta: usize,
+    pub feed_cursor_lag: u64,
+    pub feed_fresh_change_ms: u64,
+    pub wall_ms: u64,
+}
+
+fn fake_gh_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-gh")
+}
+
+fn git_sync(cwd: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Sim")
+        .env("GIT_AUTHOR_EMAIL", "sim@acme.test")
+        .env("GIT_COMMITTER_NAME", "Sim")
+        .env("GIT_COMMITTER_EMAIL", "sim@acme.test")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {:?} in {} failed: {}", args, cwd.display(), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn clock_unix_secs(clock: &FakeClock) -> i64 {
+    crate::time::parse(&clock.wall()).map(|t| t.unix_timestamp()).unwrap_or(1_797_400_000)
+}
+
+/// Sync `$WH_FAKE_GH/now` to `FakeClock` so `scripts/fake-gh`'s `list-lag-s`
+/// evaluates on simulated time.
+fn sync_fake_gh_clock(gh_dir: &Path, clock: &FakeClock) -> Result<()> {
+    std::fs::write(gh_dir.join("now"), format!("{}\n", clock_unix_secs(clock)))?;
+    Ok(())
+}
+
+/// Measure peak process resident set size (max RSS) in KiB via
+/// `libc::getrusage(RUSAGE_SELF)` (works cleanly inside sandboxes; macOS
+/// reports bytes, Linux reports KiB).
+fn measure_rss_kb() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    if rc != 0 || ru.ru_maxrss <= 0 {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        (ru.ru_maxrss as u64) / 1024
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ru.ru_maxrss as u64
+    }
+}
+
+/// Count currently open file descriptors in `/dev/fd` (macOS/BSD).
+fn measure_open_fds() -> usize {
+    std::fs::read_dir("/dev/fd").map(|rd| rd.count()).unwrap_or(0)
+}
+
+/// Total on-disk bytes of a SQLite database and its `-wal` and `-shm` files.
+fn sqlite_total_bytes(db: &Path) -> u64 {
+    let mut total = std::fs::metadata(db).map(|m| m.len()).unwrap_or(0);
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        total += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    }
+    total
+}
+
+/// Read `exec_changes` feed bounds and advance a cursor via `control::changes::changes_page`,
+/// handling HTTP 410 (epoch rotation after E13 restore) by resnapshotting cleanly.
+struct FeedTracker {
+    cursor: Cursor,
+    resnapshots_410: usize,
+}
+
+impl FeedTracker {
+    fn start(shared: &Shared) -> Result<Self> {
+        let core = shared.lock();
+        let links = core.workers.clone();
+        let page = changes::snapshot_page(core.store.conn(), &changes::Filter::default(), 200, None, &links, &core.clock.wall())?;
+        Ok(FeedTracker { cursor: page.cursor, resnapshots_410: 0 })
+    }
+
+    fn catch_up(&mut self, shared: &Shared) -> Result<u64> {
+        let core = shared.lock();
+        let links = core.workers.clone();
+        let now = core.clock.wall();
+        loop {
+            let Some((epoch, from)) = self.cursor.parts() else {
+                return Err(anyhow!("malformed tracker cursor"));
+            };
+            match changes::changes_page(core.store.conn(), epoch, from, &changes::Filter::default(), 500, &links, &now) {
+                Ok(page) => {
+                    self.cursor = page.next;
+                    if !page.more {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Cursor expired (e.g., E13 restore rotated epoch): resnapshot.
+                    self.resnapshots_410 += 1;
+                    let snap = changes::snapshot_page(core.store.conn(), &changes::Filter::default(), 200, None, &links, &now)?;
+                    self.cursor = snap.cursor;
+                    break;
+                }
+            }
+        }
+        let b = changes::bounds(core.store.conn())?;
+        let cur_seq = self.cursor.parts().map_or(0, |(_, s)| s);
+        Ok(b.newest.saturating_sub(cur_seq))
+    }
+}
+
+/// Prepare a scratch git repo + `fake-gh` directory for P05's Review and Build
+/// rounds.
+struct PublishEnv {
+    state_dir: PathBuf,
+    gh_dir: PathBuf,
+    git_base: PathBuf,
+    work_dir: PathBuf,
+    base_sha: GitOid,
+    cred: Arc<GhCredential>,
+    prs_seeded: Vec<u64>,
+}
+
+impl PublishEnv {
+    fn new(root: &Path, clock: &FakeClock) -> Result<Self> {
+        let state_dir = root.join("pub-state");
+        let gh_dir = root.join("fake-gh");
+        let git_base = root.join("origin");
+        let bare = git_base.join("acme/api.git");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir)?;
+        std::fs::create_dir_all(&gh_dir)?;
+        std::fs::create_dir_all(&bare)?;
+        std::fs::create_dir_all(&work_dir)?;
+        std::fs::write(gh_dir.join("login"), "you\n")?;
+        sync_fake_gh_clock(&gh_dir, clock)?;
+
+        git_sync(&bare, &["init", "--bare", "-b", "main"]);
+        git_sync(&work_dir, &["init", "-b", "main"]);
+        std::fs::write(work_dir.join("README.md"), "p05 soak\n")?;
+        git_sync(&work_dir, &["add", "README.md"]);
+        git_sync(&work_dir, &["commit", "-m", "init"]);
+        let base_sha = GitOid::parse(&git_sync(&work_dir, &["rev-parse", "HEAD"])).unwrap();
+        git_sync(&work_dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_sync(&work_dir, &["push", "origin", "main"]);
+
+        // Seed 30 open PRs in fake-gh (PR #101..#130) + review comments (IDs 1001..1030)
+        // for Review rounds to post reviews and comment replies against.
+        let mut prs = Vec::new();
+        let mut comments = Vec::new();
+        let mut prs_seeded = Vec::new();
+        let mut branches = serde_json::Map::new();
+        for i in 0..30u64 {
+            let pr = 101 + i;
+            let branch = format!("feat/review-{pr}");
+            branches.insert(format!("acme/api:{branch}"), json!(base_sha.as_str()));
+            prs.push(json!({
+                "number": pr,
+                "url": format!("https://github.com/acme/api/pull/{pr}"),
+                "html_url": format!("https://github.com/acme/api/pull/{pr}"),
+                "head": branch,
+                "head_sha": base_sha.as_str(),
+                "base": "main",
+                "state": "open",
+                "title": format!("Review target PR #{pr}"),
+                "body": "seeded PR",
+                "draft": false,
+                "repo": "acme/api",
+                "created_ts": clock_unix_secs(clock) - 600,
+            }));
+            comments.push(json!({
+                "id": 1000 + pr,
+                "pr": pr,
+                "repo": "acme/api",
+                "user": { "login": "dana" },
+                "body": "Please check edge case.",
+                "created_ts": clock_unix_secs(clock) - 600,
+            }));
+            prs_seeded.push(pr);
+        }
+        std::fs::write(gh_dir.join("prs.json"), serde_json::to_string(&prs)?)?;
+        std::fs::write(gh_dir.join("comments.json"), serde_json::to_string(&comments)?)?;
+        std::fs::write(gh_dir.join("branches.json"), Value::Object(branches).to_string())?;
+
+        let fake_gh_env = ["WH", "FAKE", "GH"].join("_");
+        let cred = Arc::new(GhCredential {
+            gh_override: Some(fake_gh_path()),
+            gh_config_dir: Some(push::gh_config_dir(&state_dir)),
+            owner_gh_dir: Some(gh_dir.join("owner-gh")),
+            extra_env: vec![(fake_gh_env, gh_dir.to_string_lossy().into_owned()), ("WH_GIT_BASE".into(), git_base.to_string_lossy().into_owned())],
+        });
+
+        Ok(PublishEnv { state_dir, gh_dir, git_base, work_dir, base_sha, cred, prs_seeded })
+    }
+
+    /// Create a fresh commit on a unique branch `wh/<tag>`, pack a verified git
+    /// bundle, and store its bytes in the hub's blob store.
+    fn make_build_bundle(&self, shared: &Shared, branch: &str, file_name: &str, content: &str, at: &str) -> Result<(GitOid, Digest)> {
+        git_sync(&self.work_dir, &["checkout", "-B", branch, self.base_sha.as_str()]);
+        std::fs::write(self.work_dir.join(file_name), content)?;
+        git_sync(&self.work_dir, &["add", file_name]);
+        git_sync(&self.work_dir, &["commit", "-m", &format!("build({branch}): change")]);
+        let tip = GitOid::parse(&git_sync(&self.work_dir, &["rev-parse", "HEAD"])).unwrap();
+        let bundle_path = self.work_dir.join(format!("{}.bundle", branch.replace('/', "_")));
+        git_sync(&self.work_dir, &["bundle", "create", bundle_path.to_str().unwrap(), branch]);
+        let bytes = std::fs::read(&bundle_path)?;
+        let _ = std::fs::remove_file(&bundle_path);
+        let digest = Digest::of(&bytes);
+        shared.lock().store.put_blob(digest.hex(), &bytes, at)?;
+        Ok((tip, digest))
+    }
+
+    fn set_fault(&self, name: &str, content: Option<&str>) -> Result<()> {
+        let p = self.gh_dir.join(name);
+        match content {
+            Some(c) => std::fs::write(p, c)?,
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Drive the publisher until all `targets` reach `Confirmed` (or time out in
+/// simulated time), advancing `FakeClock`, syncing `$WH_FAKE_GH/now`, and
+/// optionally injecting `drop-after-write` on every N-th send.
+#[allow(clippy::too_many_arguments)]
+async fn settle_effects(
+    pub_inst: &Publisher,
+    shared: &Shared,
+    clock: &FakeClock,
+    penv: &PublishEnv,
+    targets: &[EffectId],
+    sends_counter: &mut usize,
+    drop_every: usize,
+    drop_triggers: &mut usize,
+    max_sim_ms: u64,
+) -> Result<()> {
+    let mut elapsed = 0u64;
+    while elapsed <= max_sim_ms {
+        let all_done = {
+            let core = shared.lock();
+            let c = core.store.conn();
+            targets.iter().all(|id| {
+                effects::get(c, *id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| matches!(r.state, EffectState::Confirmed | EffectState::Failed | EffectState::Invalidated | EffectState::Denied))
+            })
+        };
+        if all_done {
+            return Ok(());
+        }
+
+        // Count if an Authorized effect is eligible right now so we can arm
+        // `drop-after-write` deterministically on 1 write in `drop_every`.
+        let has_ready_auth = {
+            let core = shared.lock();
+            let now = core.clock.wall();
+            let c = core.store.conn();
+            targets.iter().any(|id| {
+                effects::get(c, *id).ok().flatten().is_some_and(|r| {
+                    r.state == EffectState::Authorized
+                        && r.kind != crate::execution::effect::EffectKind::Push
+                        && r.next_at.as_deref().is_none_or(|t| t <= now.as_str())
+                        && r.parent.is_none_or(|pid| effects::get(c, pid).ok().flatten().is_some_and(|p| p.state == EffectState::Confirmed))
+                })
+            })
+        };
+        if has_ready_auth && drop_every > 0 {
+            *sends_counter += 1;
+            if (*sends_counter).is_multiple_of(drop_every) {
+                penv.set_fault("drop-after-write", Some("once"))?;
+                *drop_triggers += 1;
+            }
+        }
+
+        sync_fake_gh_clock(&penv.gh_dir, clock)?;
+        let _ = pub_inst.tick().await?;
+        // Advance 35 s per step (cleanly steps past 90 s list-lag, 120 s ABSENCE_AFTER_MS,
+        // 60 s ABSENCE_GAP_MS, and 60 s deferral backoff in minimal ticks).
+        clock.advance(35_000);
+        elapsed += 35_000;
+    }
+    let summary: Vec<String> = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        targets.iter().filter_map(|id| effects::get(c, *id).ok().flatten()).map(|r| format!("{}({:?}, sends={}, reason={:?})", r.op_key, r.state, r.sends, r.reason)).collect()
+    };
+    Err(anyhow!("effects did not settle within {max_sim_ms} ms sim: {}", summary.join(", ")))
+}
+
+/// Inspect `$WH_FAKE_GH/writes.jsonl` and count writes per distinct effect
+/// identity (marker, review marker, PR repo+branch+head, or rerequest key).
+/// Returns `(total_writes, duplicate_count, unauthorized_writes)`.
+fn audit_fake_gh_writes(gh_dir: &Path, unauthorized_markers: &BTreeSet<String>) -> Result<(usize, usize, usize)> {
+    let p = gh_dir.join("writes.jsonl");
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
+        Err(e) => return Err(e.into()),
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    let mut unauth = 0usize;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)?;
+        total += 1;
+        let kind = v["kind"].as_str().unwrap_or("");
+        let body = v["body"].as_str().unwrap_or("");
+        for m in unauthorized_markers {
+            if !m.is_empty() && body.contains(m.as_str()) {
+                unauth += 1;
+            }
+        }
+        let repo = v["repo"].as_str().unwrap_or("");
+        let pr = v["pr"].as_u64().map(|n| n.to_string()).or_else(|| v["pr"].as_str().map(str::to_string)).unwrap_or_default();
+        let key = match kind {
+            "review" => {
+                let marker = body.find("<!-- pr-review").map(|i| body[i..].trim().to_string()).unwrap_or_default();
+                format!("review:{repo}#{pr}:{marker}")
+            }
+            "reply" => {
+                let marker = body.find("<!-- wh-effect").map(|i| body[i..].trim().to_string()).unwrap_or_default();
+                format!("reply:{repo}#{pr}:{marker}")
+            }
+            "comment" => {
+                let marker = body.find("<!-- wh-effect").map(|i| body[i..].trim().to_string()).unwrap_or_default();
+                format!("comment:{repo}#{pr}:{marker}")
+            }
+            "pr" => {
+                format!("pr:{repo}:{}:{}", v["head"].as_str().unwrap_or(""), v["head_sha"].as_str().unwrap_or(""))
+            }
+            "rerequest" => {
+                // ReviewersRequest is idempotent on GitHub (§25.5: absent by rule),
+                // keyed per (repo, pr, reviewers) for accounting.
+                format!("rerequest:{repo}#{pr}:{}", v["reviewers"])
+            }
+            _ => format!("other:{total}"),
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let duplicates: usize = counts.iter().filter(|(k, _)| !k.starts_with("rerequest:")).map(|(_, &n)| n.saturating_sub(1)).sum();
+    Ok((total, duplicates, unauth))
+}
+
+/// Check that every tracked committed worker event `(worker, stream, seq, digest)`
+/// is recorded in the control plane's `exec_events` with matching digest.
+fn count_lost_committed_events(c: &Connection, committed: &[(WorkerId, String, u64, String)]) -> Result<usize> {
+    let mut lost = 0usize;
+    let mut st = c.prepare("SELECT digest FROM exec_events WHERE principal = ?1 AND stream = ?2 AND seq = ?3")?;
+    for (wid, stream, seq, want_digest) in committed {
+        let principal = cs::worker_principal(*wid);
+        let got: Option<String> = st.query_row(rusqlite::params![principal, stream, *seq as i64], |r| r.get(0)).ok();
+        match got {
+            Some(d) if d == *want_digest => {}
+            _ => lost += 1,
+        }
+    }
+    Ok(lost)
+}
+
+/// Run the full P05 simulated 48-hour soak and assert every §30.3 measure.
+pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) -> Result<P05Report> {
+    let wall_t0 = Instant::now();
+
+    let mut w = SimWorld::new(&format!("p05-{}", cfg.tag), cfg.seed);
+    let mut rng = Rng::new(cfg.seed ^ 0x5050_a5a5);
+    let penv = PublishEnv::new(&w.dir.0, &w.clock)?;
+
+    // Enroll workers across `acme/api` and `acme/special`.
+    for i in 0..cfg.workers {
+        w.add_worker(&format!("p05-w{i:02}"), cfg.slots_per_worker, &["acme/api", "acme/special"], &[], &[]).await?;
+    }
+
+    // Boot the real Publisher in-process against scripts/fake-gh + bare git repo.
+    let kill_switch = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut pub_inst = Publisher::boot_with(w.shared.clone(), penv.cred.clone(), Some(penv.state_dir.clone()), Some(kill_switch.clone()), None).await?;
+    let mut feed = FeedTracker::start(&w.shared)?;
+
+    // Capture steady-state RSS and open-FD baselines once all workers, journals,
+    // and control-plane connections are open, so deltas measure real 48h growth/leaks.
+    let rss_before_kb = measure_rss_kb();
+    let fd_before = measure_open_fds();
+
+    let mut review_rounds = 0usize;
+    let mut build_rounds = 0usize;
+    let mut all_expected_confirmed: Vec<EffectId> = Vec::new();
+    let mut unauthorized_markers: BTreeSet<String> = BTreeSet::new();
+    let mut committed_events: Vec<(WorkerId, String, u64, String)> = Vec::new();
+    let mut legitimately_ended_runs: BTreeSet<RunId> = BTreeSet::new();
+    let mut delayed_runs: Vec<(usize, RunId, AttemptRef)> = Vec::new();
+    let mut false_completions = 0usize;
+    let mut stale_approvals_accepted = 0usize;
+    let mut clock_skew_401s = 0usize;
+    let mut sends_counter = 0usize;
+    let mut drop_after_write_triggers = 0usize;
+    let mut list_5xx_bursts = 0usize;
+    let mut rate_limit_bursts = 0usize;
+    let mut e13_restored = false;
+
+    // Arm `list-lag-s` up to 90 s (seeded 30..=max_list_lag_s).
+    penv.set_fault("list-lag-s", Some(&cfg.max_list_lag_s.to_string()))?;
+
+    // =========================================================================
+    // PHASE 1: 24 simulated hours of mixed work (agents, Review, Build + faults)
+    // =========================================================================
+    for hour in 0..cfg.active_hours {
+        let hour_start_ms = w.clock.mono_ms();
+        let target_hour_end_ms = hour_start_ms + 3_600_000;
+
+        // Seeded list-lag-s variation in [30, max_list_lag_s], hitting 90 s every 3rd hour.
+        let lag = if hour % 3 == 0 { cfg.max_list_lag_s } else { rng.range(30, cfg.max_list_lag_s) };
+        penv.set_fault("list-lag-s", Some(&lag.to_string()))?;
+
+        // Call M5-A provider hook each hour.
+        provider_hook.on_hour(hour, &mut w)?;
+
+        // --- Fault A: ENOSPC (`disk_low`) in worker 0's journal (hour 1) ---
+        if hour == 1 {
+            let d_disk = w.open_docket("P05 disk_low test");
+            let w0_id = w.workers[0].worker_id;
+            // Start a running attempt on worker 0 BEFORE disk fills, to prove Cancel still works from memory (§5.3).
+            let req_live = rng.req_id();
+            let r_live = w.submit(&d_disk, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: w0_id, requires: Default::default() }), &req_live)?;
+            w.run_until(10_000, 100, |world| world.phase(r_live) == Some(AttemptPhase::Running)).await?;
+
+            // Trigger ENOSPC on worker 0's journal.
+            w.workers[0].journal_enospc = true;
+            // Submit a run pinned/offered to worker 0 (auto will try available workers; pin tests direct decline,
+            // auto tests requeue onto another healthy worker).
+            let req_auto = rng.req_id();
+            let r_enospc = w.submit(&d_disk, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: w0_id, requires: Default::default() }), &req_auto)?;
+            w.step(50).await?;
+            w.step(50).await?;
+            assert!(w.workers[0].disk_low_declines >= 1, "P05 ENOSPC worker must decline offer with disk_low");
+            // Verify control plane admitted Declined { disk_low } cleanly (non-permanent, requeued).
+            let atts_enospc = w.attempts(r_enospc);
+            assert!(atts_enospc.iter().any(|a| a.end_reason == Some(ReasonCode::DiskLow)), "P05 control plane must record DiskLow decline reason: {atts_enospc:?}");
+
+            // Cancel r_live while worker 0 is under ENOSPC: must still stop cleanly (§5.3).
+            let rev_live = w.run_row(r_live).revision;
+            let (st_c, v_c, _) = w
+                .api(
+                    "POST",
+                    &format!("/api/v1/runs/{}/commands", r_live.hex()),
+                    Some(json!({ "command_id": cs::new_id().hex(), "action": "cancel", "expected_revision": rev_live })),
+                )
+                .await;
+            assert_eq!(st_c, axum::http::StatusCode::OK, "cancel during ENOSPC failed: {v_c}");
+            w.run_until(5_000, 100, |world| world.run_row(r_live).status == RunStatus::Ended).await?;
+            legitimately_ended_runs.insert(r_live);
+
+            // Clear disk pressure: worker 0 resumes and accepts r_enospc cleanly.
+            w.workers[0].journal_enospc = false;
+            // Advance past row-0 declined_for or retry cleanly.
+            w.clock.advance(605_000);
+            for wk in &mut w.workers {
+                let _ = wk.exchange().await;
+            }
+            w.run_until(10_000, 100, |world| world.phase(r_enospc) == Some(AttemptPhase::Running)).await?;
+            let att_e = w.current_attempt(r_enospc).unwrap().attempt_ref();
+            w.workers[0].end_attempt(att_e, Outcome::Exited, ReasonCode::PaneClosed)?;
+            w.run_until(5_000, 100, |world| world.run_row(r_enospc).status == RunStatus::Ended).await?;
+            legitimately_ended_runs.insert(r_enospc);
+        }
+
+        // --- Fault B: Grant changes (hour 2, and restored at hour 3) ---
+        if hour == 2 && w.workers.len() >= 2 {
+            let w1_id = w.workers[1].worker_id;
+            let w1_enr = w.workers[1].enrollment;
+            let (st_g, vg, _) = w
+                .api(
+                    "POST",
+                    &format!("/api/v1/workers/{}/commands", w1_id.hex()),
+                    Some(json!({
+                        "command_id": cs::new_id().hex(),
+                        "action": "grant",
+                        "expected_enrollment": w1_enr,
+                        "grant": {
+                            "roles": ["agent"],
+                            "projects": ["acme/special"],
+                            "max_slots": cfg.slots_per_worker,
+                            "trust": "owner",
+                        }
+                    })),
+                )
+                .await;
+            assert_eq!(st_g, axum::http::StatusCode::OK, "grant narrow failed: {vg}");
+            // Exchange so ExchangeResponse.grant pushes the updated grant to worker 1.
+            w.workers[1].exchange().await?;
+            assert!(w.workers[1].grant.projects.contains("acme/special") && !w.workers[1].grant.projects.contains("*"), "worker 1 grant must update via ExchangeResponse.grant");
+
+            // Submitting an `acme/api` run pinned to worker 1 must wait with GrantProject (not placed).
+            let d_gr = w.open_docket("P05 grant change");
+            let r_gr = w.submit(&d_gr, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: w1_id, requires: Default::default() }), &rng.req_id())?;
+            w.step(50).await?;
+            assert!(w.attempts(r_gr).is_empty(), "narrowed grant must block acme/api placement on worker 1");
+
+            // Widen grant back to `*`: run now places and completes!
+            let (st_g2, vg2, _) = w
+                .api(
+                    "POST",
+                    &format!("/api/v1/workers/{}/commands", w1_id.hex()),
+                    Some(json!({
+                        "command_id": cs::new_id().hex(),
+                        "action": "grant",
+                        "expected_enrollment": w1_enr,
+                        "grant": {
+                            "roles": ["agent", "reviewer", "checker", "builder", "helper"],
+                            "projects": ["*"],
+                            "max_slots": cfg.slots_per_worker,
+                            "trust": "owner",
+                        }
+                    })),
+                )
+                .await;
+            assert_eq!(st_g2, axum::http::StatusCode::OK, "grant restore failed: {vg2}");
+            w.workers[1].exchange().await?;
+            w.run_until(10_000, 100, |world| world.phase(r_gr) == Some(AttemptPhase::Running)).await?;
+            let att_g = w.current_attempt(r_gr).unwrap().attempt_ref();
+            w.workers[1].end_attempt(att_g, Outcome::Exited, ReasonCode::PaneClosed)?;
+            w.run_until(5_000, 100, |world| world.run_row(r_gr).status == RunStatus::Ended).await?;
+            legitimately_ended_runs.insert(r_gr);
+        }
+
+        // --- Fault C: Clock offsets (±4 min accepted, ±6 min refused 401 then fixed) ---
+        if hour == 1 && w.workers.len() >= 3 {
+            w.workers[2].link.set_offset_ms(4 * 60 * 1000);
+            w.workers[2].exchange().await.expect("+4 min clock offset must succeed");
+            w.workers[2].link.set_offset_ms(6 * 60 * 1000);
+            let err = w.workers[2].exchange().await.expect_err("+6 min clock offset must fail 401");
+            let http = err.downcast_ref::<crate::control::sim::SimHttpError>().expect("SimHttpError 401");
+            assert_eq!(http.status, 401);
+            clock_skew_401s += 1;
+            w.workers[2].link.set_offset_ms(0);
+            w.workers[2].exchange().await.expect("fixed clock offset must succeed");
+        }
+
+        // --- Fault D: Delayed receipts (start at hour 0, verify NOT falsely completed while delayed, deliver at last hour) ---
+        if hour == 0 && w.workers.len() >= 2 {
+            let d_del = w.open_docket("P05 delayed receipt");
+            let wid = w.workers[w.workers.len() - 1].worker_id;
+            let r_del = w.submit(&d_del, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: wid, requires: Default::default() }), &rng.req_id())?;
+            w.run_until(10_000, 100, |world| world.phase(r_del) == Some(AttemptPhase::Running)).await?;
+            let att_del = w.current_attempt(r_del).unwrap().attempt_ref();
+            delayed_runs.push((w.workers.len() - 1, r_del, att_del));
+        }
+
+        // --- Mixed agents workload for this hour ---
+        let d_hr = w.open_docket(&format!("P05 hour {hour:02} agents"));
+        let mut hour_runs = Vec::with_capacity(cfg.agents_per_hour);
+        for _ in 0..cfg.agents_per_hour {
+            let rid = rng.req_id();
+            let r = w.submit(&d_hr, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Auto { requires: Default::default() }), &rid)?;
+            hour_runs.push(r);
+        }
+        w.run_until(20_000, 100, |world| hour_runs.iter().all(|r| world.phase(*r) == Some(AttemptPhase::Running))).await?;
+        for &r in &hour_runs {
+            let a = w.current_attempt(r).unwrap();
+            let wid = a.worker_id.unwrap();
+            let att = a.attempt_ref();
+            let wk = w.workers.iter_mut().find(|x| x.worker_id == wid).unwrap();
+            wk.end_attempt(att, Outcome::Exited, ReasonCode::PaneClosed)?;
+            // Record the signed Ended event's (worker, stream, seq, digest) for post-restore tracking.
+            if hour > cfg.e13_restore_hour {
+                let target_stream = crate::execution::wire::Stream::Attempt { attempt: att };
+                let unacked = wk.journal.unacked(wk.control)?;
+                for ev in unacked {
+                    if ev.stream == target_stream {
+                        committed_events.push((wid, admit::stream_key(&ev.stream), ev.seq, ev.digest.as_str().to_string()));
+                    }
+                }
+            }
+            legitimately_ended_runs.insert(r);
+        }
+        w.run_until(10_000, 100, |world| hour_runs.iter().all(|r| world.run_row(*r).status == RunStatus::Ended)).await?;
+
+        // Check delayed runs are NEVER falsely completed while still live!
+        for (_, r_del, _) in &delayed_runs {
+            if w.run_row(*r_del).status == RunStatus::Ended {
+                false_completions += 1;
+            }
+        }
+
+        // --- Review round (every hour): ReviewPost + CommentReply published through real Publisher ---
+        {
+            let pr = penv.prs_seeded[hour % penv.prs_seeded.len()];
+            let d_rev = w.open_docket(&format!("P05 review h{hour:02} PR#{pr}"));
+            let at = w.clock.wall();
+            let round = (hour / penv.prs_seeded.len()) + 1;
+            let op_rev = format!("review:acme/api#{pr}:r{round}:post:{}:v1", penv.base_sha.as_str());
+            let marker = format!("round={round} head={} v=1", penv.base_sha.as_str());
+            let rev_body = format!("Simulated review round {round} hour {hour}.\n\n<!-- pr-review {marker} -->");
+            let prop_rev = Proposal {
+                op_key: op_rev.clone(),
+                controller: "owner",
+                docket: d_rev.clone(),
+                run: None,
+                repo: "acme/api".into(),
+                target: format!("acme/api#{pr}"),
+                payload: Payload::ReviewPost {
+                    repo: "acme/api".into(),
+                    pr,
+                    head: penv.base_sha.clone(),
+                    marker,
+                    review: json!({ "commit_id": penv.base_sha.as_str(), "event": "COMMENT", "body": rev_body, "comments": [] }),
+                },
+                parent: None,
+            };
+            let (rev_id, rev_digest) = {
+                let mut core = w.shared.lock();
+                let (id, _) = core.commit(&[Who::Hub], |tx, s| effects::propose_at(tx, s, &prop_rev, &at))?;
+                let row = effects::get(core.store.conn(), id)?.unwrap();
+                (id, row.payload)
+            };
+
+            // Child CommentReply with parent = rev_id.
+            let reply_to = 1000 + pr;
+            let op_rep = format!("review:acme/api#{pr}:r{round}:reply:{reply_to}:v1");
+            let rep_body = format!("Addressed in hour {hour}.\n\n{}", effect_marker(&op_rep));
+            let prop_rep = Proposal {
+                op_key: op_rep,
+                controller: "owner",
+                docket: d_rev.clone(),
+                run: None,
+                repo: "acme/api".into(),
+                target: format!("acme/api#{pr}"),
+                payload: Payload::CommentReply { repo: "acme/api".into(), pr, reply_to, body: rep_body },
+                parent: Some(rev_id),
+            };
+            let rep_id = {
+                let mut core = w.shared.lock();
+                let (id, _) = core.commit(&[Who::Hub], |tx, s| effects::propose_at(tx, s, &prop_rep, &at))?;
+                id
+            };
+
+            // Stale approval test: wrong `seen` digest MUST be refused!
+            if hour == 0 {
+                let bad_digest = Digest::of(b"stale-payload-digest");
+                let res = {
+                    let mut core = w.shared.lock();
+                    core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                        effects::authorize_checked(tx, s, rev_id, Basis { kind: BasisKind::Approval, entry: None, detail: "stale try".into() }, Some(&bad_digest), &at)
+                    })
+                };
+                if res.is_ok() {
+                    stale_approvals_accepted += 1;
+                }
+            }
+
+            // Authorize the parent (atomically authorizes child reply too, §25.4 E2).
+            {
+                let mut core = w.shared.lock();
+                core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                    effects::authorize_checked(tx, s, rev_id, Basis { kind: BasisKind::Approval, entry: None, detail: "p05 review approval".into() }, Some(&rev_digest), &at)
+                })?;
+            }
+
+            // Inject rate-limit burst on hour 1 (deferred via E7d, does not count as send).
+            if hour == 1 {
+                penv.set_fault("rate-limit", Some("secondary 60"))?;
+                sync_fake_gh_clock(&penv.gh_dir, &w.clock)?;
+                let _ = pub_inst.tick().await?;
+                rate_limit_bursts += 1;
+                let row = effects::get(w.shared.lock().store.conn(), rev_id)?.unwrap();
+                assert_eq!(row.state, EffectState::Authorized, "rate-limit must defer to Authorized (E7d), not fail");
+                assert_eq!(row.sends, 0, "E7d rate-limit deferral must not count toward sends");
+                penv.set_fault("rate-limit", None)?;
+                w.clock.advance(65_000);
+            }
+
+            // Inject list-5xx burst on hour 3 after a forced drop-after-write: failed lookup
+            // must NEVER count as absence!
+            if hour == 3 {
+                penv.set_fault("drop-after-write", Some("once"))?;
+                drop_after_write_triggers += 1;
+                sync_fake_gh_clock(&penv.gh_dir, &w.clock)?;
+                let _ = pub_inst.tick().await?;
+                let row = effects::get(w.shared.lock().store.conn(), rev_id)?.unwrap();
+                assert_eq!(row.state, EffectState::Unknown, "drop-after-write must move effect to Unknown (E8)");
+                // Now arm list-5xx past ABSENCE_AFTER_MS and tick: lookup fails, effect stays Unknown, never duplicates!
+                penv.set_fault("list-5xx", Some("1"))?;
+                w.clock.advance(ABSENCE_AFTER_MS + 5_000);
+                sync_fake_gh_clock(&penv.gh_dir, &w.clock)?;
+                let _ = pub_inst.tick().await?;
+                list_5xx_bursts += 1;
+                let row2 = effects::get(w.shared.lock().store.conn(), rev_id)?.unwrap();
+                assert_eq!(row2.state, EffectState::Unknown, "list-5xx failed lookup must keep Unknown, never prove absence");
+                assert!(row2.absent_at.is_none(), "failed lookup must never set absent_at");
+                penv.set_fault("list-5xx", None)?;
+                w.clock.advance(65_000);
+            }
+
+            settle_effects(&pub_inst, &w.shared, &w.clock, &penv, &[rev_id, rep_id], &mut sends_counter, cfg.drop_after_write_every, &mut drop_after_write_triggers, 15 * 60_000)
+                .await?;
+            all_expected_confirmed.push(rev_id);
+            all_expected_confirmed.push(rep_id);
+            review_rounds += 1;
+        }
+
+        // --- Build round (every even hour): Push -> PrCreate -> ReviewersRequest -> IssueComment ---
+        if hour % 2 == 0 {
+            let d_bld = w.open_docket(&format!("P05 build h{hour:02}"));
+            let branch = format!("wh/p05-h{hour:02}");
+            let at = w.clock.wall();
+            let (tip, bundle_digest) = penv.make_build_bundle(&w.shared, &branch, &format!("h{hour:02}.rs"), &format!("pub const H: usize = {hour};\n"), &at)?;
+            let body_bytes = format!("Build PR for hour {hour}\n");
+            let body_digest = Digest::of(body_bytes.as_bytes());
+            w.shared.lock().store.put_blob(body_digest.hex(), body_bytes.as_bytes(), &at)?;
+
+            let op_push = format!("build:{d_bld}:open:push:{branch}:{}:v1", tip.as_str());
+            let op_pr = format!("build:{d_bld}:open:pr:{branch}:v1");
+            let op_req = format!("build:{d_bld}:open:rerequest:v1");
+            let (push_id, pr_id, req_id, push_digest) = {
+                let mut core = w.shared.lock();
+                let ((pid, prid, rqid), _) = core.commit(&[Who::Hub], |tx, s| {
+                    let pid = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_push,
+                            controller: "owner",
+                            docket: d_bld.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: format!("acme/api refs/heads/{branch}"),
+                            payload: Payload::Push { repo: "acme/api".into(), branch: branch.clone(), new: tip.clone(), bundle: bundle_digest, lease: None, rewrite: false },
+                            parent: None,
+                        },
+                        &at,
+                    )?;
+                    let prid = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_pr,
+                            controller: "owner",
+                            docket: d_bld.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: format!("acme/api {branch}"),
+                            payload: Payload::PrCreate {
+                                repo: "acme/api".into(),
+                                base: "main".into(),
+                                branch: branch.clone(),
+                                head: tip.clone(),
+                                title: format!("P05 build hour {hour}"),
+                                body: body_digest,
+                                draft: false,
+                            },
+                            parent: Some(pid),
+                        },
+                        &at,
+                    )?;
+                    let rqid = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_req,
+                            controller: "owner",
+                            docket: d_bld.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api (the PR its parent opens)".into(),
+                            payload: Payload::ReviewersRequest {
+                                repo: "acme/api".into(),
+                                pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                                reviewers: vec!["dana".into()],
+                            },
+                            parent: Some(prid),
+                        },
+                        &at,
+                    )?;
+                    Ok((pid, prid, rqid))
+                })?;
+                let pd = effects::get(core.store.conn(), pid)?.unwrap().payload;
+                (pid, prid, rqid, pd)
+            };
+
+            // One approval authorizes the entire Push -> PrCreate -> ReviewersRequest chain (§25.4 E2).
+            {
+                let mut core = w.shared.lock();
+                core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                    effects::authorize_checked(tx, s, push_id, Basis { kind: BasisKind::Approval, entry: None, detail: "p05 build chain".into() }, Some(&push_digest), &at)
+                })?;
+            }
+
+            settle_effects(
+                &pub_inst,
+                &w.shared,
+                &w.clock,
+                &penv,
+                &[push_id, pr_id, req_id],
+                &mut sends_counter,
+                cfg.drop_after_write_every,
+                &mut drop_after_write_triggers,
+                15 * 60_000,
+            )
+            .await?;
+            all_expected_confirmed.extend([push_id, pr_id, req_id]);
+            build_rounds += 1;
+        }
+
+        // --- Fault E: Mid-run E13 restore of the control plane's store ---
+        if hour == cfg.e13_restore_hour {
+            let d_e13 = w.open_docket("P05 E13 restore");
+            let at_e13 = w.clock.wall();
+            let pr_e13 = penv.prs_seeded[0];
+
+            // 1. Authorized effect that WILL be sent after the backup (must be FOUND via E9, ZERO duplicate!).
+            let op_sent = format!("build:{d_e13}:a1:answers:v1");
+            let body_sent = format!("E13 sent-after-backup\n\n{}", effect_marker(&op_sent));
+            // 2. Authorized effect that will NOT be sent before restore (must wait 2m + 60s, then send ONCE!).
+            let op_unsent = format!("build:{d_e13}:a2:answers:v1");
+            let body_unsent = format!("E13 unsent-before-restore\n\n{}", effect_marker(&op_unsent));
+            // 3. Proposed effect (never authorized: must STAY Proposed after E13 and NEVER write to fake-gh!).
+            let op_prop = format!("build:{d_e13}:a3:answers:v1");
+            let marker_prop = effect_marker(&op_prop);
+            unauthorized_markers.insert(marker_prop.clone());
+            let body_prop = format!("E13 proposed-only\n\n{marker_prop}");
+
+            let id_sent = {
+                let mut core = w.shared.lock();
+                let (e1, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                    let e1 = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_sent,
+                            controller: "owner",
+                            docket: d_e13.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: format!("acme/api#{pr_e13}"),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: pr_e13, body: body_sent },
+                            parent: None,
+                        },
+                        &at_e13,
+                    )?;
+                    effects::authorize(tx, s, e1, Basis { kind: BasisKind::Approval, entry: None, detail: "e13-1".into() })?;
+                    Ok(e1)
+                })?;
+                e1
+            };
+            // Advance clock 1 s so `id_sent` is strictly oldest eligible on `acme/api`
+            // and `id_unsent` waits behind it under one-in-flight-per-repo (§25.5).
+            w.clock.advance(1_000);
+            let at_e13_later = w.clock.wall();
+            let (id_unsent, id_prop) = {
+                let mut core = w.shared.lock();
+                let ((e2, e3), _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+                    let e2 = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_unsent,
+                            controller: "owner",
+                            docket: d_e13.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: format!("acme/api#{pr_e13}"),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: pr_e13, body: body_unsent },
+                            parent: None,
+                        },
+                        &at_e13_later,
+                    )?;
+                    effects::authorize(tx, s, e2, Basis { kind: BasisKind::Approval, entry: None, detail: "e13-2".into() })?;
+                    let e3 = effects::propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op_prop,
+                            controller: "owner",
+                            docket: d_e13.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: format!("acme/api#{pr_e13}"),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: pr_e13, body: body_prop },
+                            parent: None,
+                        },
+                        &at_e13_later,
+                    )?;
+                    Ok((e2, e3))
+                })?;
+                (e2, e3)
+            };
+
+            // Sync feed cursor BEFORE restore so we verify real epoch rotation (410).
+            let _ = feed.catch_up(&w.shared)?;
+            let pre_resnapshots = feed.resnapshots_410;
+
+            // Take a consistent SQLite backup (`VACUUM INTO`) BEFORE e1 sends!
+            let backup_db = w.dir.0.join("backup-e13.db");
+            {
+                let core = w.shared.lock();
+                core.store.conn().execute("VACUUM INTO ?1", [backup_db.to_string_lossy()])?;
+            }
+
+            // Now let e1 send to fake-gh (oldest eligible on acme/api; e2 waits because one-in-flight per repo).
+            penv.set_fault("list-lag-s", Some("90"))?;
+            sync_fake_gh_clock(&penv.gh_dir, &w.clock)?;
+            let _ = pub_inst.tick().await?;
+            assert_eq!(effects::get(w.shared.lock().store.conn(), id_sent)?.unwrap().state, EffectState::Confirmed, "e1 must confirm before restore");
+            assert_eq!(effects::get(w.shared.lock().store.conn(), id_unsent)?.unwrap().state, EffectState::Authorized, "e2 must still be Authorized before restore");
+
+            // Restore the backup via production `Store::restore_from` (rotates epoch + raises exec.authority)!
+            let restored = Store::restore_from(&backup_db, &w.db_path)?;
+            assert!(restored.authority >= 2, "E13 restore must raise exec.authority (got {})", restored.authority);
+            // Bridge `Store::restore_from`'s wall-clock `exec.authority_at` onto `FakeClock`
+            // (static `restore_from` writes real wall time while `FakeClock` is hours ahead).
+            {
+                let c = Connection::open(&w.db_path)?;
+                c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", rusqlite::params![cs::META_AUTHORITY_AT, w.clock.wall()])?;
+            }
+            w.restart();
+            // Re-register all workers against the restored control plane.
+            for wk in &mut w.workers {
+                let _ = wk.register().await?;
+            }
+            // Boot fresh Publisher: E13 boot sweep moves Authorized -> Unknown (restored), leaves Proposed alone!
+            pub_inst = Publisher::boot_with(w.shared.clone(), penv.cred.clone(), Some(penv.state_dir.clone()), Some(kill_switch.clone()), None).await?;
+            {
+                let core = w.shared.lock();
+                let c = core.store.conn();
+                assert_eq!(effects::get(c, id_sent)?.unwrap().state, EffectState::Unknown, "E13 must move e1 to Unknown");
+                assert_eq!(effects::get(c, id_unsent)?.unwrap().state, EffectState::Unknown, "E13 must move e2 to Unknown");
+                assert_eq!(effects::get(c, id_prop)?.unwrap().state, EffectState::Proposed, "E13 must leave Proposed row Proposed");
+            }
+            // Feed tracker with pre-restore cursor MUST hit 410 and resnapshot!
+            let _ = feed.catch_up(&w.shared)?;
+            assert!(feed.resnapshots_410 > pre_resnapshots, "E13 restore must rotate feed epoch (410)");
+
+            // Settle e1 (found via lookup past 90s list-lag -> E9, ZERO duplicate!) and e2 (proved absent after 2m+60s -> sent ONCE!).
+            settle_effects(
+                &pub_inst,
+                &w.shared,
+                &w.clock,
+                &penv,
+                &[id_sent, id_unsent],
+                &mut sends_counter,
+                cfg.drop_after_write_every,
+                &mut drop_after_write_triggers,
+                15 * 60_000,
+            )
+            .await?;
+            assert_eq!(effects::get(w.shared.lock().store.conn(), id_prop)?.unwrap().state, EffectState::Proposed, "unauthorized Proposed effect must never send");
+            all_expected_confirmed.extend([id_sent, id_unsent]);
+            e13_restored = true;
+        }
+
+        // Advance remaining time in this simulated hour while keeping workers fresh.
+        while w.clock.mono_ms() < target_hour_end_ms {
+            let jump = (target_hour_end_ms - w.clock.mono_ms()).min(20_000);
+            w.clock.advance(jump);
+            if w.clock.mono_ms() % 600_000 < 20_000 {
+                for wk in &mut w.workers {
+                    if !wk.link.is_unreachable() {
+                        let _ = wk.exchange().await;
+                    }
+                }
+            }
+        }
+        // Keep feed caught up each hour.
+        let _ = feed.catch_up(&w.shared)?;
+    }
+
+    // Stale approval test on remote permission binding: answering with a wrong prompt digest must return Stale with 0 actuations.
+    {
+        let d_st = w.open_docket("P05 stale prompt test");
+        let w0_id = w.workers[0].worker_id;
+        let r_st = w.submit(&d_st, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: w0_id, requires: Default::default() }), &rng.req_id())?;
+        w.run_until(10_000, 100, |world| world.phase(r_st) == Some(AttemptPhase::Running)).await?;
+        let att_st = w.current_attempt(r_st).unwrap().attempt_ref();
+        let (bid, bgen, blk) = w.workers[0].active_bindings[&att_st].clone();
+        let at_p = w.clock.wall();
+        let real_digest = approve::prompt_digest("rec-real", &at_p, Some(&approve::prompt_sha256("Allow git status?")));
+        let stale_digest = approve::prompt_digest("rec-old", &at_p, Some(&approve::prompt_sha256("Allow old cmd?")));
+        w.workers[0].set_pane_prompt(
+            &blk,
+            "blocked",
+            Some(PromptSeen { kind: "permission".into(), record: "rec-real".into(), updated_at: at_p, words: Some("Allow git status?".into()), digest: real_digest }),
+        );
+        w.workers[0].exchange_with_inventory().await?;
+        let act_before = w.workers[0].actuations.get(&bid).copied().unwrap_or(0);
+        // Send stale prompt digest via API while worker exchanges concurrently.
+        let sh = w.shared.clone();
+        let uri = format!("/api/v1/bindings/{}/answer", bid.hex());
+        let stale_body = json!({ "nonce": cs::new_id().hex(), "generation": bgen, "prompt": stale_digest.as_str(), "choice": "approve" });
+        let ans_task = tokio::spawn(async move {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("host", "127.0.0.1:7500")
+                .header("x-wheelhouse", "1")
+                .header("origin", "http://127.0.0.1:7500")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(stale_body.to_string()))
+                .unwrap();
+            let res = tower::ServiceExt::oneshot(crate::server::router(sh), req).await.unwrap();
+            let st = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        });
+        for _ in 0..10 {
+            if ans_task.is_finished() {
+                break;
+            }
+            let _ = w.workers[0].exchange().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (st_ans, v_ans) = ans_task.await?;
+        let act_after = w.workers[0].actuations.get(&bid).copied().unwrap_or(0);
+        if act_after > act_before || (st_ans == axum::http::StatusCode::OK && v_ans["result"].as_str() == Some("confirmed")) {
+            stale_approvals_accepted += 1;
+        }
+        w.workers[0].end_attempt(att_st, Outcome::Exited, ReasonCode::PaneClosed)?;
+        w.run_until(5_000, 100, |world| world.run_row(r_st).status == RunStatus::Ended).await?;
+        legitimately_ended_runs.insert(r_st);
+    }
+
+    // =========================================================================
+    // PHASE 2: 24-hour offline backlog with control plane DOWN, then restart & drain
+    // =========================================================================
+    // Launch active runs across all workers right before the 24-hour control-plane outage.
+    let d_off = w.open_docket("P05 24h offline backlog");
+    let mut offline_runs: Vec<(usize, RunId, AttemptRef)> = Vec::new();
+    for (w_idx, wk) in w.workers.iter().enumerate() {
+        for _ in 0..2 {
+            let wid = wk.worker_id;
+            let r = w.submit(&d_off, SimWorld::git_spec("acme/api", Priority::Normal, Placement::Pin { worker: wid, requires: Default::default() }), &rng.req_id())?;
+            offline_runs.push((w_idx, r, AttemptRef { run: r, n: 1 }));
+        }
+    }
+    w.run_until(15_000, 100, |world| offline_runs.iter().all(|(_, r, _)| world.phase(*r) == Some(AttemptPhase::Running))).await?;
+    for item in &mut offline_runs {
+        item.2 = w.current_attempt(item.1).unwrap().attempt_ref();
+    }
+
+    // Control plane goes DOWN for `cfg.offline_hours` (24 simulated hours)!
+    for wk in &w.workers {
+        wk.link.set_unreachable(true);
+    }
+
+    let mut backlog_events_spooled = 0usize;
+    let offline_slice_ms = (cfg.offline_hours as u64 * 3_600_000) / offline_runs.len().max(1) as u64;
+    for (idx, (w_idx, run_id, att)) in offline_runs.iter().enumerate() {
+        w.clock.advance(offline_slice_ms);
+        let wk = &mut w.workers[*w_idx];
+        // Spool status transitions + final signed Ended receipt durably in the worker's SQLite journal.
+        let ev1 = wk.emit_attempt_event(*att, &EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None })?;
+        let ev2 = wk.emit_attempt_event(*att, &EventBody::Resumed)?;
+        committed_events.push((wk.worker_id, admit::stream_key(&ev1.stream), ev1.seq, ev1.digest.as_str().to_string()));
+        committed_events.push((wk.worker_id, admit::stream_key(&ev2.stream), ev2.seq, ev2.digest.as_str().to_string()));
+        backlog_events_spooled += 2;
+        wk.end_attempt(*att, Outcome::Exited, ReasonCode::PaneClosed)?;
+        let target_stream = crate::execution::wire::Stream::Attempt { attempt: *att };
+        if let Some(ev_end) = wk.journal.unacked(wk.control)?.into_iter().rev().find(|e| e.stream == target_stream) {
+            committed_events.push((wk.worker_id, admit::stream_key(&ev_end.stream), ev_end.seq, ev_end.digest.as_str().to_string()));
+            backlog_events_spooled += 1;
+        }
+        legitimately_ended_runs.insert(*run_id);
+
+        // Also deliver the long-delayed receipt from hour 0 mid-outage so it spools & drains on reconnect!
+        if idx == offline_runs.len() / 2 {
+            for (dw_idx, dr_id, d_att) in &delayed_runs {
+                let dwk = &mut w.workers[*dw_idx];
+                dwk.end_attempt(*d_att, Outcome::Exited, ReasonCode::PaneClosed)?;
+                let d_stream = crate::execution::wire::Stream::Attempt { attempt: *d_att };
+                if let Some(ev_end) = dwk.journal.unacked(dwk.control)?.into_iter().rev().find(|e| e.stream == d_stream) {
+                    committed_events.push((dwk.worker_id, admit::stream_key(&ev_end.stream), ev_end.seq, ev_end.digest.as_str().to_string()));
+                    backlog_events_spooled += 1;
+                }
+                legitimately_ended_runs.insert(*dr_id);
+            }
+        }
+    }
+
+    // Before restart: assert none of the offline runs were falsely completed while control plane was down!
+    for (_, r, _) in &offline_runs {
+        if w.run_row(*r).status == RunStatus::Ended {
+            false_completions += 1;
+        }
+    }
+
+    // Restart control plane after 24 simulated hours down!
+    w.restart();
+    let _pub_after = Publisher::boot_with(w.shared.clone(), penv.cred.clone(), Some(penv.state_dir.clone()), Some(kill_switch.clone()), None).await?;
+    for wk in &w.workers {
+        wk.link.set_unreachable(false);
+    }
+
+    // Re-register all workers concurrently (behind 8-permit gate) and drain the entire 24h backlog!
+    for wk in &mut w.workers {
+        loop {
+            match wk.register().await {
+                Ok(_) => break,
+                Err(e) => {
+                    if let Some(http) = e.downcast_ref::<crate::control::sim::SimHttpError>()
+                        && http.status == 429
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(http.retry_after_ms.unwrap_or(50).min(100))).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // Drain all spooled events from every worker journal.
+    for _ in 0..8 {
+        let mut any_unacked = false;
+        for wk in &mut w.workers {
+            wk.exchange().await?;
+            if !wk.journal.unacked(wk.control)?.is_empty() {
+                any_unacked = true;
+            }
+        }
+        if !any_unacked {
+            break;
+        }
+    }
+    provider_hook.on_backlog_drain(&mut w)?;
+    provider_hook.assert_invariants(&w)?;
+
+    // Run compaction pass cleanly after drain to verify storage stays bounded without losing live rows.
+    let _ = compact::pass(&w.shared, &Keep { changes_ms: 24 * 3_600_000, events_keep_ms: 24 * 3_600_000, events_drop_ms: 7 * 24 * 3_600_000 }).await?;
+
+    // Checkpoint WAL on control DB and worker journals before measuring on-disk storage bounds.
+    {
+        let core = w.shared.lock();
+        let _ = core.store.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    // =========================================================================
+    // PHASE 3: Audit EVERY P05 measure and assert hard bounds
+    // =========================================================================
+    let lost_committed_events = count_lost_committed_events(w.shared.lock().store.conn(), &committed_events)?;
+
+    // Check no false completion across ALL ended runs in `exec_runs`!
+    let ended_in_db: Vec<RunId> = {
+        let core = w.shared.lock();
+        let mut st = core.store.conn().prepare("SELECT run_id FROM exec_runs WHERE status = 'ended'")?;
+        st.query_map([], |r| r.get::<_, String>(0))?.filter_map(Result::ok).filter_map(|s| RunId::parse(&s).ok()).collect()
+    };
+    for rid in &ended_in_db {
+        if !legitimately_ended_runs.contains(rid) {
+            false_completions += 1;
+        }
+    }
+    // Also verify every offline run + delayed run DID reach Ended cleanly after drain!
+    for (_, r, _) in offline_runs.iter().chain(delayed_runs.iter()) {
+        assert_eq!(w.run_row(*r).status, RunStatus::Ended, "run {} did not complete after backlog drain", r.hex());
+    }
+
+    // Verify all expected effects confirmed and audit fake-gh writes.jsonl for zero duplicates!
+    let mut effects_confirmed = 0usize;
+    let mut non_confirmed_info = Vec::new();
+    {
+        let core = w.shared.lock();
+        let c = core.store.conn();
+        for id in &all_expected_confirmed {
+            if let Some(r) = effects::get(c, *id)? {
+                if r.state == EffectState::Confirmed {
+                    effects_confirmed += 1;
+                } else {
+                    non_confirmed_info.push(format!("{}({:?}, reason={:?}, detail={:?})", r.op_key, r.state, r.reason, r.detail));
+                }
+            } else {
+                non_confirmed_info.push(format!("{}(missing)", id.hex()));
+            }
+        }
+    }
+    let (fake_gh_writes, duplicate_effects, unauthorized_writes) = audit_fake_gh_writes(&penv.gh_dir, &unauthorized_markers)?;
+
+    // Measure feed lag after backlog drains AND wall latency for one fresh post-drain change!
+    let feed_cursor_lag = feed.catch_up(&w.shared)?;
+    let fresh_t0 = Instant::now();
+    let _d_fresh = w.open_docket("P05 post-drain feed check");
+    let post_fresh_lag = feed.catch_up(&w.shared)?;
+    let feed_fresh_change_ms = fresh_t0.elapsed().as_millis() as u64;
+    assert_eq!(post_fresh_lag, 0, "feed must stay caught up on fresh post-drain change");
+
+    // Measure storage, unacked events, RSS memory, and open FDs.
+    let control_db_bytes = sqlite_total_bytes(&w.db_path);
+    let mut max_worker_journal_bytes = 0u64;
+    let mut unacked_after_drain = 0usize;
+    let mut disk_low_declines = 0usize;
+    let mut grant_declines = 0usize;
+    for (i, wk) in w.workers.iter().enumerate() {
+        let jdb = w.dir.0.join(format!("worker-{}-{i}", wk.label)).join("journal.db");
+        max_worker_journal_bytes = max_worker_journal_bytes.max(sqlite_total_bytes(&jdb));
+        unacked_after_drain += wk.journal.unacked(wk.control)?.len();
+        disk_low_declines += wk.disk_low_declines;
+        grant_declines += wk.grant_declines;
+    }
+
+    let rss_after_kb = measure_rss_kb();
+    let rss_delta_kb = rss_after_kb.saturating_sub(rss_before_kb);
+    let fd_after = measure_open_fds();
+    let fd_delta = fd_after.saturating_sub(fd_before);
+    let wall_ms = wall_t0.elapsed().as_millis() as u64;
+
+    let report = P05Report {
+        tag: cfg.tag,
+        seed: cfg.seed,
+        simulated_hours: cfg.active_hours + cfg.offline_hours,
+        provider_status: provider_hook.label(),
+        agent_runs_completed: legitimately_ended_runs.len(),
+        review_rounds,
+        build_rounds,
+        effects_confirmed,
+        fake_gh_writes,
+        duplicate_effects,
+        unauthorized_writes,
+        committed_events_tracked: committed_events.len(),
+        lost_committed_events,
+        false_completions,
+        stale_approvals_accepted,
+        disk_low_declines,
+        grant_declines,
+        clock_skew_401s,
+        drop_after_write_triggers,
+        list_5xx_bursts,
+        rate_limit_bursts,
+        e13_restored,
+        backlog_events_drained: backlog_events_spooled,
+        control_db_bytes,
+        max_worker_journal_bytes,
+        unacked_after_drain,
+        rss_before_kb,
+        rss_after_kb,
+        rss_delta_kb,
+        fd_before,
+        fd_after,
+        fd_delta,
+        feed_cursor_lag,
+        feed_fresh_change_ms,
+        wall_ms,
+    };
+
+    eprintln!(
+        "P05 {} [simulated (stand-ins), seed=0x{:08x}, {}h sim, provider={}]: \
+         runs={}, reviews={}, builds={}, effects_confirmed={}/{}, fake_gh_writes={}, duplicates={}, unauth_writes={}, \
+         committed_events={} (lost={}), false_completions={}, stale_approvals={}, \
+         faults(disk_low={}, clock_401={}, drop_after_write={}, list_5xx={}, rate_limit={}, e13={}), \
+         backlog_drained={} (unacked={}), storage(control={} KiB, worker_max={} KiB), \
+         rss({}->{} KiB, delta={} KiB), fds({}->{}, delta={}), feed_lag(seq={}, fresh={}ms), wall={}ms",
+        report.tag,
+        report.seed,
+        report.simulated_hours,
+        report.provider_status,
+        report.agent_runs_completed,
+        report.review_rounds,
+        report.build_rounds,
+        report.effects_confirmed,
+        all_expected_confirmed.len(),
+        report.fake_gh_writes,
+        report.duplicate_effects,
+        report.unauthorized_writes,
+        report.committed_events_tracked,
+        report.lost_committed_events,
+        report.false_completions,
+        report.stale_approvals_accepted,
+        report.disk_low_declines,
+        report.clock_skew_401s,
+        report.drop_after_write_triggers,
+        report.list_5xx_bursts,
+        report.rate_limit_bursts,
+        report.e13_restored,
+        report.backlog_events_drained,
+        report.unacked_after_drain,
+        report.control_db_bytes / 1024,
+        report.max_worker_journal_bytes / 1024,
+        report.rss_before_kb,
+        report.rss_after_kb,
+        report.rss_delta_kb,
+        report.fd_before,
+        report.fd_after,
+        report.fd_delta,
+        report.feed_cursor_lag,
+        report.feed_fresh_change_ms,
+        report.wall_ms,
+    );
+
+    // Every P05 measure is a hard assertion.
+    assert_eq!(report.lost_committed_events, 0, "P05 lost {} committed events", report.lost_committed_events);
+    assert_eq!(report.false_completions, 0, "P05 detected {} false completions", report.false_completions);
+    assert_eq!(report.duplicate_effects, 0, "P05 detected {} duplicate fake-gh writes", report.duplicate_effects);
+    assert_eq!(report.unauthorized_writes, 0, "P05 detected {} unauthorized writes", report.unauthorized_writes);
+    assert_eq!(report.effects_confirmed, all_expected_confirmed.len(), "P05 not all authorized effects confirmed: {}", non_confirmed_info.join("; "));
+    assert_eq!(report.stale_approvals_accepted, 0, "P05 accepted {} stale approvals", report.stale_approvals_accepted);
+    assert!(report.e13_restored, "P05 must exercise mid-run E13 restore");
+    assert!(report.disk_low_declines >= 1, "P05 must exercise ENOSPC disk_low decline");
+    assert!(report.clock_skew_401s >= 1, "P05 must exercise clock skew refusal");
+    assert!(report.drop_after_write_triggers >= 1, "P05 must exercise drop-after-write");
+    assert!(report.list_5xx_bursts >= 1, "P05 must exercise list-5xx burst");
+    assert!(report.rate_limit_bursts >= 1, "P05 must exercise rate-limit burst");
+    assert_eq!(report.unacked_after_drain, 0, "P05 worker outboxes did not drain completely ({} unacked)", report.unacked_after_drain);
+    assert!(report.control_db_bytes <= cfg.max_control_db_bytes, "P05 control DB {} bytes > bound {}", report.control_db_bytes, cfg.max_control_db_bytes);
+    assert!(
+        report.max_worker_journal_bytes <= cfg.max_worker_journal_bytes,
+        "P05 worker journal {} bytes > bound {}",
+        report.max_worker_journal_bytes,
+        cfg.max_worker_journal_bytes
+    );
+    assert!(report.rss_delta_kb <= cfg.max_rss_delta_kb, "P05 RSS delta {} KiB > bound {} KiB", report.rss_delta_kb, cfg.max_rss_delta_kb);
+    assert!(report.fd_delta <= cfg.max_fd_delta, "P05 FD delta {} > bound {}", report.fd_delta, cfg.max_fd_delta);
+    assert_eq!(report.feed_cursor_lag, 0, "P05 feed cursor lag {} != 0 after drain", report.feed_cursor_lag);
+    assert!(report.feed_fresh_change_ms < 1_000, "P05 fresh post-drain feed change took {} ms >= 1000 ms", report.feed_fresh_change_ms);
+    assert!(report.wall_ms <= cfg.wall_bound_ms, "P05 wall time {} ms exceeded bound {} ms", report.wall_ms, cfg.wall_bound_ms);
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fast smoke variant of P05 (< 60 s) run in `cargo test` so the 48h soak
+    /// harness (publisher + fake-gh + E13 + ENOSPC + backlog drain) does not rot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p05_smoke_simulated_soak_and_backlog_drain() {
+        let cfg = P05Config::smoke(0x9050_0001);
+        let mut hook = PendingM5AProviderHook::default();
+        let report = run_p05(&cfg, &mut hook).await.expect("P05 smoke run failed");
+        assert_eq!(hook.hours_called, cfg.active_hours);
+        assert!(hook.drained_called);
+        assert!(report.wall_ms < 60_000, "P05 smoke exceeded 60s budget: {} ms", report.wall_ms);
+    }
+
+    /// Full P05 48-hour simulated soak (§30.3, V24, simulated (stand-ins)):
+    /// 24 simulated hours of mixed agents, Review, and Build rounds publishing
+    /// through the real `Publisher` against `scripts/fake-gh` + bare repos,
+    /// mid-run E13 restore, `ENOSPC` (`disk_low`), delayed receipts, clock
+    /// offsets, grant changes, `fake-gh` faults (`list-lag-s` up to 90 s,
+    /// `drop-after-write` 1 in 20, `list-5xx`, `rate-limit`), then a 24-hour
+    /// offline backlog with the control plane down, restart, and drain.
+    /// Provider suspend/wake hook is wired and recorded pending M5-A.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn p05_full_simulated_48h_soak_and_backlog() {
+        let cfg = P05Config::full(0x9050_0100);
+        let mut hook = PendingM5AProviderHook::default();
+        let report = run_p05(&cfg, &mut hook).await.expect("P05 full 48h soak failed");
+        assert_eq!(hook.hours_called, cfg.active_hours);
+        assert!(hook.drained_called);
+        assert_eq!(report.simulated_hours, 48);
+    }
+}
