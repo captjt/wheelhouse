@@ -253,6 +253,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
     let control = ControlId(cs::new_id());
     let provider = ProviderId(cs::new_id());
     let now_ms = 1_800_000_000_000i64;
+    let rk = receipt_key_fingerprint(&Key::from_seed("sbx-rk", &[22u8; 32]).unwrap().keyid());
     let claim = |sandbox: &str, exp: i64| SandboxClaim {
         v: 1,
         control,
@@ -260,6 +261,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
         sandbox: sandbox.into(),
         worker: sandbox_worker(provider, sandbox),
         boot: crate::execution::ids::BootId(cs::new_id()),
+        rk: rk.clone(),
         exp,
     };
     let key = provider_key.keyid();
@@ -292,6 +294,10 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
     assert!(err(&cred, &SandboxCheck { gone: true, ..check_clone(&check) }).contains("gone"));
     assert!(err("Bearer something", &check).contains("not a sandbox credential"));
     assert!(err(&format!("{SANDBOX_PREFIX}abc"), &check).contains("payload and a signature"));
+    // V26: malformed `rk` fingerprint is refused.
+    let mut bad_rk = good.clone();
+    bad_rk.rk = "not-hex".into();
+    assert!(err(&sandbox_credential(&provider_key, &bad_rk), &check).contains("receipt key fingerprint"));
 }
 
 fn check_clone<'a>(c: &SandboxCheck<'a>) -> SandboxCheck<'a> {
@@ -310,6 +316,7 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
     let t0_s = 1_800_000_000i64;
     let key = provider_key.keyid();
     let check_at = |s: i64| SandboxCheck { control, provider, provider_key: &key, gone: false, now_ms: s * 1000 };
+    let rk = receipt_key_fingerprint(&Key::from_seed("sbx-bound-rk", &[23u8; 32]).unwrap().keyid());
     let mint = |exp: i64| {
         sandbox_credential(
             &provider_key,
@@ -320,6 +327,7 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
                 sandbox: "sb-bound".into(),
                 worker: sandbox_worker(provider, "sb-bound"),
                 boot: crate::execution::ids::BootId(cs::new_id()),
+                rk: rk.clone(),
                 exp,
             },
         )

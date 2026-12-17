@@ -157,7 +157,11 @@ def sandbox_worker_id(provider_hex: str, sandbox: str) -> str:
     return d[:16].hex()
 
 
-def mint_whsbx1(seed: bytes, control: str, provider: str, sandbox: str, boot: str, ttl_s: int) -> str:
+def receipt_key_fingerprint(receipt_key: str) -> str:
+    return hashlib.sha256(receipt_key.encode("utf-8")).digest()[:16].hex()
+
+
+def mint_whsbx1(seed: bytes, control: str, provider: str, sandbox: str, boot: str, receipt_key: str, ttl_s: int) -> str:
     worker = sandbox_worker_id(provider, sandbox)
     claim = {
         "v": 1,
@@ -166,6 +170,7 @@ def mint_whsbx1(seed: bytes, control: str, provider: str, sandbox: str, boot: st
         "sandbox": sandbox,
         "worker": worker,
         "boot": boot,
+        "rk": receipt_key_fingerprint(receipt_key),
         "exp": int(time.time()) + ttl_s,
     }
     payload = json.dumps(claim, separators=(",", ":")).encode("utf-8")
@@ -731,7 +736,7 @@ class FakeYard:
 
     def _sbx_auth_headers(self, sbx: FakeSandbox) -> dict[str, str]:
         ttl = -600 if self.stale_cred else CRED_TTL_S
-        cred = mint_whsbx1(self.seed, self.control, self.provider_id, sbx.name, sbx.boot, ttl)
+        cred = mint_whsbx1(self.seed, self.control, self.provider_id, sbx.name, sbx.boot, sbx.receipt_key, ttl)
         return {"content-type": "application/json", "authorization": f"Bearer {cred}"}
 
     def _drive_sandbox(self, sbx: FakeSandbox) -> int | None:

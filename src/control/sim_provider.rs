@@ -474,12 +474,22 @@ impl SimProvider {
     }
 
     /// Mint a `whsbx1.` bearer credential signed by this provider's key using
-    /// the simulated world's `FakeClock` (P10).
+    /// the simulated world's `FakeClock` (P10) and bound to the sandbox's
+    /// receipt key fingerprint (V26).
     pub fn mint_credential(&self, sandbox: &str, boot: BootId, ttl_s: i64) -> String {
+        let receipt_key = self.sandboxes.get(sandbox).map(|s| s.receipt_key()).unwrap_or_else(|| self.key.keyid());
+        self.mint_credential_with_key(sandbox, boot, &receipt_key, ttl_s)
+    }
+
+    pub fn mint_credential_with_key(&self, sandbox: &str, boot: BootId, receipt_key: &str, ttl_s: i64) -> String {
         let now_s =
             crate::time::parse(&self.clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000_000) as i64).unwrap_or_else(|| crate::fleet::link::now_ms().div_euclid(1000));
         let worker = enroll::sandbox_worker(self.provider_id, sandbox);
-        enroll::sandbox_credential(&self.key, &SandboxClaim { v: 1, control: self.control, provider: self.provider_id, sandbox: sandbox.into(), worker, boot, exp: now_s + ttl_s })
+        let rk = enroll::receipt_key_fingerprint(receipt_key);
+        enroll::sandbox_credential(
+            &self.key,
+            &SandboxClaim { v: 1, control: self.control, provider: self.provider_id, sandbox: sandbox.into(), worker, boot, rk, exp: now_s + ttl_s },
+        )
     }
 
     /// Find the sandbox associated with `docket` (affinity key), if created.
@@ -2780,5 +2790,96 @@ mod tests {
         }
         let rows: i64 = world.shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// R5 Item 1 / V26 (`m5a4_probe_p2_stale_incarnation_names_zero`): after a
+    /// recreate raises a sandbox row to enrollment 2 with a new receipt key, a
+    /// stale incarnation (old boot, credential minted for the old receipt key,
+    /// naming enrollment 0) is refused with final `401 not_enrolled` on register,
+    /// exchange, and blobs; the new pod keeps its session and is not quarantined.
+    #[tokio::test]
+    async fn r5_1_v26_stale_incarnation_naming_zero_refused_by_rk_binding() {
+        let mut world = SimWorld::new("m5-r5-1", 501);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R5-1 V26 review", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let old_boot = world.providers[pidx].sandboxes[&name].boot;
+        let old_cred = world.providers[pidx].mint_credential(&name, old_boot, SIM_CRED_TTL_S);
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+
+        // Delete volume -> recreate sandbox with a brand-new receipt key (enrollment 2).
+        world.providers[pidx].delete_volume(&name, true).unwrap();
+        world.step(1_000).await.unwrap();
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let session_before = world.shared.lock().workers.session_of(wid);
+        assert_eq!(cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().enrollment, 2);
+
+        // Stale incarnation (old boot, old receipt-key credential) registers naming enrollment 0.
+        let stale_reg = Register {
+            v: wire::PROTOCOL_MAJOR,
+            minor_min: 0,
+            minor_max: wire::PROTOCOL_MINOR,
+            control: world.providers[pidx].control,
+            principal: Principal::Worker { worker: wid, enrollment: 0 },
+            boot: old_boot,
+            capabilities: None,
+            pools: vec![],
+            inventory: Inventory {
+                revision: 1,
+                base: None,
+                runtimes: vec![],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+            },
+            cursors: Cursors { commands_acked: 0, written: vec![] },
+        };
+        let auth_old = vec![("authorization".to_string(), format!("Bearer {old_cred}"))];
+        let (st_reg, body_reg) = post_raw(world.shared.clone(), "/worker/v1/register", auth_old.clone(), serde_json::to_vec(&stale_reg).unwrap()).await.unwrap();
+        let v_reg: serde_json::Value = serde_json::from_slice(&body_reg).unwrap_or_default();
+        assert_eq!(st_reg, StatusCode::UNAUTHORIZED, "stale incarnation naming 0 must be refused 401 by V26 rk check, got {st_reg}: {v_reg}");
+        assert_eq!(v_reg["refusal"].as_str(), Some(crate::control::worker_api::NOT_ENROLLED), "V26 mismatch must return final not_enrolled, got {v_reg}");
+        assert_eq!(world.shared.lock().workers.session_of(wid), session_before, "new pod's session must stay intact");
+
+        // Stale credential also refused final 401 not_enrolled on exchange and blobs.
+        let new_header = world.providers[pidx].sandboxes[&name].header.clone().unwrap();
+        let ex_body = serde_json::to_vec(&ExchangeRequest { header: new_header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let (st_ex, body_ex) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth_old.clone(), ex_body).await.unwrap();
+        let v_ex: serde_json::Value = serde_json::from_slice(&body_ex).unwrap_or_default();
+        assert_eq!(st_ex, StatusCode::UNAUTHORIZED, "stale rk on exchange must be 401");
+        assert_eq!(v_ex["refusal"].as_str(), Some(crate::control::worker_api::NOT_ENROLLED));
+
+        let a2 = world.current_attempt(run2).unwrap().attempt_ref();
+        let app = crate::control::worker_api::routes(world.shared.clone()).with_state(world.shared.clone());
+        let blob_req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/worker/v1/blobs/sha256:{}?attempt={}.{}", "0".repeat(64), a2.run.hex(), a2.n))
+            .header("authorization", format!("Bearer {old_cred}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let blob_resp = tower::ServiceExt::oneshot(app, blob_req).await.unwrap();
+        assert_eq!(blob_resp.status(), StatusCode::UNAUTHORIZED, "stale rk on blobs must be 401");
+        let blob_bytes = axum::body::to_bytes(blob_resp.into_body(), 1 << 20).await.unwrap();
+        let v_blob: serde_json::Value = serde_json::from_slice(&blob_bytes).unwrap_or_default();
+        assert_eq!(v_blob["refusal"].as_str(), Some(crate::control::worker_api::NOT_ENROLLED));
+
+        // 30 s later: new pod is still active (not quarantined) and run2 stays Running.
+        for _ in 0..6 {
+            world.step(5_000).await.unwrap();
+        }
+        let row_after = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(row_after.state, "active", "new pod must stay active, not quarantined");
+        assert_eq!(world.phase(run2), Some(AttemptPhase::Running));
+        assert_eq!(world.providers[pidx].sandboxes[&name].last_status, Some(StatusCode::OK));
     }
 }

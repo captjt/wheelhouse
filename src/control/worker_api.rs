@@ -132,7 +132,7 @@ pub fn sign_provider_request(
 pub enum AuthedKind {
     Host,
     Provider(ProviderId),
-    Sandbox { provider: ProviderId, sandbox: String, boot: BootId, row_exists: bool },
+    Sandbox { provider: ProviderId, sandbox: String, boot: BootId, rk: String, row_exists: bool },
 }
 
 /// A request that checked: whose, at which enrollment, with which key.
@@ -417,6 +417,12 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
                 if wr.state == "revoked" {
                     return Err(unauthenticated("The sandbox is gone.").into());
                 }
+                // V26 (§10.2, §10.3): bind `whsbx1` to the sandbox row's current receipt key.
+                // A mismatch means this credential belongs to an older incarnation: refuse
+                // with final 401 `not_enrolled` across register, exchange, blobs, and tokens/claim.
+                if !wr.key.is_empty() && enroll::receipt_key_fingerprint(&wr.key) != claim.rk {
+                    return Err(final_401("This sandbox credential's receipt key does not match the current enrollment.", NOT_ENROLLED));
+                }
                 true
             }
             None => false,
@@ -436,7 +442,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         control,
         authority,
         label,
-        kind: AuthedKind::Sandbox { provider: claim.provider, sandbox: claim.sandbox, boot: claim.boot, row_exists: wrow_exists },
+        kind: AuthedKind::Sandbox { provider: claim.provider, sandbox: claim.sandbox, boot: claim.boot, rk: claim.rk, row_exists: wrow_exists },
     })
 }
 
@@ -1802,12 +1808,19 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
                 super::providers::upsert_sandbox_worker(c, provider, sandbox, w, None, None, &at)?;
             }
         }
-        let (state, enrollment, old_boot, grant): (String, i64, Option<String>, String) =
-            c.query_row("SELECT state, enrollment, boot_id, grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
+        let (state, enrollment, old_boot, grant, row_key): (String, i64, Option<String>, String, Option<String>) =
+            c.query_row("SELECT state, enrollment, boot_id, grant_json, key FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| {
+                Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?))
+            })?;
         if state == "revoked" {
             return Ok(Err(final_401("This worker was revoked here.", REVOKED)));
         }
-        if is_sandbox {
+        if let AuthedKind::Sandbox { ref rk, .. } = who.kind {
+            if let Some(k) = row_key.as_deref().filter(|k| !k.is_empty())
+                && enroll::receipt_key_fingerprint(k) != *rk
+            {
+                return Ok(Err(final_401("This sandbox credential's receipt key does not match the current enrollment.", NOT_ENROLLED)));
+            }
             if claimed_enrollment != 0 && i64::from(claimed_enrollment) != enrollment {
                 return Ok(Err(final_401("This sandbox enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
             }

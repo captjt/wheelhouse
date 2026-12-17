@@ -190,7 +190,7 @@ pub const SANDBOX_PREFIX: &str = "whsbx1.";
 /// sees it, whatever the provider's clock.
 pub const SANDBOX_MAX_S: i64 = 10 * 60;
 
-/// What a `whsbx1` credential says (§10.2).
+/// What a `whsbx1` credential says (§10.2, V25, V26).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxClaim {
@@ -200,8 +200,23 @@ pub struct SandboxClaim {
     pub sandbox: String,
     pub worker: WorkerId,
     pub boot: crate::execution::ids::BootId,
+    /// V26: lowercase hex SHA-256 fingerprint (first 16 bytes, 32 hex chars) of
+    /// the sandbox's `receipt_key` (`CapacityReserved.receipt_key` / `exec_workers.key`).
+    pub rk: String,
     /// Unix seconds.
     pub exp: i64,
+}
+
+/// V26 (§10.2, §10.3): lowercase hex SHA-256 fingerprint (first 16 bytes) of a
+/// sandbox's `receipt_key` (`"ed25519:<hex>"`), binding `whsbx1` to one incarnation.
+pub fn receipt_key_fingerprint(receipt_key: &str) -> String {
+    let d = sha2::Sha256::digest(receipt_key.as_bytes());
+    crate::record::hex::encode(&d[..16])
+}
+
+/// Whether `rk` is a valid 32-char lowercase hex SHA-256 fingerprint (V26).
+pub fn rk_ok(rk: &str) -> bool {
+    rk.len() == 32 && rk.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Whether a sandbox name is valid (§10.3, S6): 1 to 128 ASCII characters of `[A-Za-z0-9._-]`.
@@ -264,6 +279,7 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     anyhow::ensure!(claim.control == c.control, "the credential is for another control plane");
     anyhow::ensure!(claim.provider == c.provider, "the credential is another provider's");
     anyhow::ensure!(claim.worker == sandbox_worker(claim.provider, &claim.sandbox), "the credential's worker isn't its sandbox's");
+    anyhow::ensure!(rk_ok(&claim.rk), "the credential's receipt key fingerprint isn't valid");
     anyhow::ensure!(!c.gone, "the sandbox is gone");
     let now_s = c.now_ms.div_euclid(1000);
     let allowance = crate::fleet::wire::WINDOW_MS / 1000;

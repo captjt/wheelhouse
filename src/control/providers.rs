@@ -686,7 +686,8 @@ mod tests {
             .unwrap()
             .0;
         let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let cred = enroll::sandbox_credential(pkey, &enroll::SandboxClaim { v: 1, control, provider, sandbox: sandbox.into(), worker, boot, exp: now_s + 500 });
+        let rk = enroll::receipt_key_fingerprint(&sbx_key.keyid());
+        let cred = enroll::sandbox_credential(pkey, &enroll::SandboxClaim { v: 1, control, provider, sandbox: sandbox.into(), worker, boot, rk, exp: now_s + 500 });
         (worker, boot, attempt, cred, secret)
     }
 
@@ -828,9 +829,14 @@ mod tests {
     }
 
     fn r2_mint(pkey: &Key, control: ControlId, provider: ProviderId, sandbox: &str, boot: BootId) -> String {
+        let rk = enroll::receipt_key_fingerprint(&Key::from_seed("r2-sbx-rk", &[42u8; 32]).unwrap().keyid());
+        r2_mint_with_rk(pkey, control, provider, sandbox, boot, &rk)
+    }
+
+    fn r2_mint_with_rk(pkey: &Key, control: ControlId, provider: ProviderId, sandbox: &str, boot: BootId, rk: &str) -> String {
         let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let worker = enroll::sandbox_worker(provider, sandbox);
-        enroll::sandbox_credential(pkey, &enroll::SandboxClaim { v: 1, control, provider, sandbox: sandbox.into(), worker, boot, exp: now_s + 480 })
+        enroll::sandbox_credential(pkey, &enroll::SandboxClaim { v: 1, control, provider, sandbox: sandbox.into(), worker, boot, rk: rk.to_string(), exp: now_s + 480 })
     }
 
     fn r2_sandbox_reg(control: ControlId, worker: WorkerId, enrollment: u32, boot: BootId) -> wire::Register {
@@ -1166,7 +1172,7 @@ mod tests {
         let wid = enroll::sandbox_worker(provider, "sb-extra");
         let payload = serde_json::to_vec(&json!({
             "v": 1, "control": control, "provider": provider, "sandbox": "sb-extra",
-            "worker": wid, "boot": boot, "exp": now_s + 300, "extra_field": true
+            "worker": wid, "boot": boot, "rk": enroll::receipt_key_fingerprint(&pkey.keyid()), "exp": now_s + 300, "extra_field": true
         }))
         .unwrap();
         let mut msg = b"wh-sandbox-cred/v1\n".to_vec();
@@ -1218,7 +1224,8 @@ mod tests {
         .unwrap();
         // Existing sandbox can still register and exchange while provider is draining!
         let boot = BootId(cs::new_id());
-        let cred = r2_mint(&pkey, control, provider, "sb-drain", boot);
+        let rk = enroll::receipt_key_fingerprint(&sbx_key.keyid());
+        let cred = r2_mint_with_rk(&pkey, control, provider, "sb-drain", boot, &rk);
         let reg_body = serde_json::to_vec(&r2_sandbox_reg(control, wid, 1, boot)).unwrap();
         let (st, v) = r2_send(&shared, "POST", "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], reg_body).await;
         assert_eq!(st, StatusCode::OK, "draining provider's sandbox must keep registering: {v}");
